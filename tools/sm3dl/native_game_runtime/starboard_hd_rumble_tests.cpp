@@ -675,6 +675,65 @@ void TestPerPlayerRoutingAndDspScopeMask() {
     SetTitleHooks(previous);
 }
 
+void TestAsyncDispatchQueueCoalescingAndShutdown() {
+    HdRumbleAsyncDispatchQueue q{};
+    HdRumbleAsyncDispatchItem item{};
+    const HdRumbleFrame silent{};
+    HdRumbleFrame activeA{};
+    activeA.Left.AmpLow = 0.45F;
+    activeA.Left.FreqLow = 160.0F;
+    HdRumbleFrame activeB{};
+    activeB.Right.AmpHigh = 0.80F;
+    activeB.Right.FreqHigh = 320.0F;
+
+    // Steady-state silence drops without waking the worker.
+    Require(!q.EnqueueFrame(silent, silent), "initial silent frame does not wake worker");
+    Require(!q.Take(item), "empty queue returns false from Take()");
+
+    // Active frame wakes worker and later frames coalesce (latest wins).
+    Require(q.EnqueueFrame(activeA, silent), "first active frame wakes worker");
+    Require(q.EnqueueFrame(activeB, activeA), "second active frame coalesces while pending");
+    Require(q.Take(item), "Take() returns coalesced active frame");
+    Require(std::fabs(item.FrameP1.Right.AmpHigh - 0.80F) < 1e-5F &&
+                std::fabs(item.FrameP2.Left.AmpLow - 0.45F) < 1e-5F &&
+                !item.ForceZero && !item.NeedsReinit,
+            "coalesced frame retains latest P1/P2 amplitudes");
+
+    // Transition from active -> silent wakes once to zero motors, then stays idle.
+    Require(q.EnqueueFrame(silent, silent), "transition to silence wakes worker once");
+    Require(q.Take(item) && item.FrameP1.IsSilent() && item.FrameP2.IsSilent() && !item.ForceZero,
+            "transition-to-silence item delivers zero frames");
+    Require(!q.EnqueueFrame(silent, silent), "consecutive silent frame after silence is dropped");
+
+    // ForceZero wakes even when already silent, and a fresh active cue before Take() supersedes it.
+    Require(q.EnqueueFrame(silent, silent, true), "ForceZero wakes worker even when silent");
+    Require(q.EnqueueFrame(activeA, silent, false), "fresh active cue coalesces over ForceZero");
+    Require(q.Take(item) && !item.ForceZero && std::fabs(item.FrameP1.Left.AmpLow - 0.45F) < 1e-5F,
+            "active cue clears pending ForceZero and preserves active vibration");
+
+    // ForceZero overrides a pending active frame and clears both players.
+    Require(q.EnqueueFrame(activeA, activeB, false), "queue active P1+P2");
+    Require(q.EnqueueFrame(activeA, activeB, true), "ForceZero supersedes pending active frame");
+    Require(q.Take(item) && item.ForceZero && item.FrameP1.IsSilent() && item.FrameP2.IsSilent(),
+            "ForceZero zeroes both P1 and P2 frames unconditionally");
+
+    // MarkNeedsReinit stays sticky across subsequent EnqueueFrame calls until consumed.
+    q.MarkNeedsReinit();
+    Require(q.EnqueueFrame(activeA, silent), "EnqueueFrame after MarkNeedsReinit keeps pending");
+    Require(q.Take(item) && item.NeedsReinit && std::fabs(item.FrameP1.Left.AmpLow - 0.45F) < 1e-5F,
+            "NeedsReinit flag survives coalesced frame until Take()");
+
+    // RequestShutdown zeroes frames, sets Stopping + ForceZero, and Reset() restores clean state.
+    Require(q.EnqueueFrame(activeA, activeB), "queue active frames before shutdown");
+    q.RequestShutdown();
+    Require(q.Stopping && q.Take(item) && item.ForceZero &&
+                item.FrameP1.IsSilent() && item.FrameP2.IsSilent(),
+            "RequestShutdown delivers final unconditional ForceZero item");
+    q.Reset();
+    Require(!q.Stopping && !q.HasPending && q.LastQueuedSilent && !q.Take(item),
+            "Reset() restores clean initial queue state");
+}
+
 int main() {
     TestWaveformHashing();
     TestParseAndLookup();
@@ -687,6 +746,7 @@ int main() {
     TestMonotonicDspClockAndGameplaySuppression();
     TestRuntimeRoutingWithTitleHooks();
     TestPerPlayerRoutingAndDspScopeMask();
+    TestAsyncDispatchQueueCoalescingAndShutdown();
     if (gFailures != 0) {
         std::fprintf(stderr, "starboard_hd_rumble_tests: %d failure(s)\n", gFailures);
         return EXIT_FAILURE;

@@ -790,21 +790,58 @@ void PlanSkyLast(const Sm3dlPicaVisualFrameViewSample &sample, Skip skip,
   }
 }
 
-// config/depth_prepass: "0" off, "auto" (or anything starting with 'a')
-// chosen per scene by the GPU time the console measures (GpuVariantTuner),
-// other content on. Without the file: auto. Desktop SM3DL_DEPTH_PREPASS:
-// "1" on, "a" auto, otherwise off. The comparison cycle's "prepass" variant
-// and the settings menu turn it around: off becomes on, on and auto off.
+// config/depth_prepass: "0"/"off"/"false" off, "auto"/"a" chosen per scene
+// by the GPU time the console measures (GpuVariantTuner), "1"/"on"/"true"
+// (or other content) on. Without the file: auto (unless title defaults off).
+// Desktop SM3DL_DEPTH_PREPASS: "1"/"on"/"true" on, "a"/"auto" auto, otherwise
+// off. The comparison cycle's "prepass" variant and the settings menu turn it
+// around: off becomes on, on and auto off.
 enum class DepthPrepassMode : uint8_t { Off, On, Auto };
+DepthPrepassMode ParseDepthPrepassModeText(std::string_view raw,
+                                           DepthPrepassMode fallback) noexcept {
+  while (!raw.empty() &&
+         (raw.front() == ' ' || raw.front() == '\t' ||
+          raw.front() == '\r' || raw.front() == '\n')) {
+    raw.remove_prefix(1U);
+  }
+  while (!raw.empty() &&
+         (raw.back() == ' ' || raw.back() == '\t' ||
+          raw.back() == '\r' || raw.back() == '\n')) {
+    raw.remove_suffix(1U);
+  }
+  if (raw.empty()) {
+    return fallback;
+  }
+  char lowered[16]{};
+  const size_t len = std::min(raw.size(), sizeof(lowered) - 1U);
+  for (size_t i = 0U; i < len; ++i) {
+    const char ch = raw[i];
+    lowered[i] = (ch >= 'A' && ch <= 'Z')
+                     ? static_cast<char>(ch - 'A' + 'a')
+                     : ch;
+  }
+  const std::string_view token(lowered, len);
+  if (token == "0" || token == "off" || token == "false") {
+    return DepthPrepassMode::Off;
+  }
+  if (token == "a" || token == "auto") {
+    return DepthPrepassMode::Auto;
+  }
+  if (token == "1" || token == "on" || token == "true") {
+    return DepthPrepassMode::On;
+  }
+  return fallback;
+}
+
 DepthPrepassMode ConfiguredDepthPrepassMode() {
   static const DepthPrepassMode mode = [] {
 #if defined(__SWITCH__)
     if (std::FILE *file = std::fopen(StarboardCtr::GetTitleIdentity().SwitchConfigPath("depth_prepass").c_str(), "rb")) {
-      const int first = std::fgetc(file);
+      char buf[32]{};
+      const size_t readBytes = std::fread(buf, 1U, sizeof(buf) - 1U, file);
       std::fclose(file);
-      if (first == '0') return DepthPrepassMode::Off;
-      if (first == 'a' || first == 'A') return DepthPrepassMode::Auto;
-      return DepthPrepassMode::On;
+      return ParseDepthPrepassModeText(std::string_view(buf, readBytes),
+                                       DepthPrepassMode::On);
     }
     return StarboardCtr::GetTitleHooks().DefaultDepthPrepassOff
                ? DepthPrepassMode::Off
@@ -812,9 +849,8 @@ DepthPrepassMode ConfiguredDepthPrepassMode() {
 #else
     const char *value = std::getenv("SM3DL_DEPTH_PREPASS");
     if (value == nullptr) return DepthPrepassMode::Off;
-    if (value[0] == '1') return DepthPrepassMode::On;
-    if (value[0] == 'a') return DepthPrepassMode::Auto;
-    return DepthPrepassMode::Off;
+    return ParseDepthPrepassModeText(std::string_view(value),
+                                     DepthPrepassMode::Off);
 #endif
   }();
   return mode;
@@ -839,12 +875,18 @@ GpuVariantTuner::Config MakeDepthPrepassTunerConfig() noexcept {
   GpuVariantTuner::Config cfg;
   // Require a clear >= 6% GPU win before doubling vertex draws with a depth
   // prepass (hardware logs showed 10.82 vs 10.72 ms noise trips causing
-  // 19-22 ms spikes), abort hurting trials in 2 frames, and drop a held
-  // prepass immediately if a vertex-heavy cutscene/boss spikes >= 14.5 ms.
+  // 19-22 ms spikes), abort hurting trials symmetrically in 2 frames, drop an
+  // unproven held prepass if a vertex-heavy cutscene/boss spikes >= 14.5 ms,
+  // lock a proven stage-winning prepass (>= 10% or >= 1.5 ms win) ON for the
+  // rest of the stage, and never probe prepass=off when GPU mean > 10.5 ms.
   cfg.MinGain = 0.06;
   cfg.TrialPictures = 12U;
   cfg.TrialAbortRegressFraction = 0.12;
   cfg.HoldBSpikeMs = 14.5;
+  cfg.LockProvenB = true;
+  cfg.ProvenBGain = 0.10;
+  cfg.ProvenBGainMs = 1.5;
+  cfg.ProbeOffMaxMeanMs = 10.5;
   cfg.StartWithB = StarboardCtr::GetTitleHooks().StartDepthPrepassEnabled;
   return cfg;
 }

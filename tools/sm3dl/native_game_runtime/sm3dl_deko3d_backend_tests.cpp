@@ -479,8 +479,9 @@ void TestSamplerAndTextureKeys() {
   const auto hdPackMips = MakePicaReplacementSamplerKey(blurred, 512, 256, 6);
   Require(hdPackMips.MinLinear && hdPackMips.MagLinear && hdPackMips.Mip == PicaMipFilter::Linear &&
               hdPackMips.MinLevel == 0 && hdPackMips.MaxLevel == 5 && hdPackMips.LodBiasRaw == 0 &&
-              hdPackMips.DrsLodBiasQuarters == Fast::Deko3d::kPicaReplacementWorldMipLodBiasQuarters,
-          "HD replacement with mip chain enables linear mip filtering, clamps guest bias, and applies -0.50 world bias");
+              hdPackMips.DrsLodBiasQuarters == Fast::Deko3d::kPicaReplacementWorldMipLodBiasQuarters &&
+              hdPackMips.DrsLodBiasQuarters == 0,
+          "HD replacement with mip chain enables linear mip filtering, clamps guest bias, and uses neutral 0.00 world bias");
   // Fix #4: negative guest PICA LOD bias (authored for tiny 64x64 3DS textures)
   // is clamped to 0 on multi-level HD pack replacements to stop 4K ground/moss
   // shimmer, while native 3DS textures keep their exact guest LOD bias.
@@ -4053,13 +4054,15 @@ void TestDrsMipLodBiasAndFxaaPolicy() {
   view.MipLinear = true;
   const auto nativeRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 6U, 0);
   const auto drsRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 6U, -3);
+  const auto cutoutRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 6U, -3, true);
   const auto sameSizeMipsRepl = MakePicaReplacementSamplerKey(view, 128U, 128U, 6U, -3);
   const auto singleLevelRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 1U, -3);
   Require(nativeRepl.DrsLodBiasQuarters == kPicaReplacementWorldMipLodBiasQuarters &&
               drsRepl.DrsLodBiasQuarters == kPicaReplacementWorldMipLodBiasQuarters &&
+              cutoutRepl.DrsLodBiasQuarters == 0 &&
               sameSizeMipsRepl.DrsLodBiasQuarters == 0 &&
               singleLevelRepl.DrsLodBiasQuarters == 0,
-          "multi-level upscaled HD world replacements apply -0.50 (-2 quarters) bias while ignoring DRS and keeping 1x/single-mip at 0");
+          "multi-level upscaled HD world replacements use neutral 0.00 bias while ignoring DRS and keeping cutouts/1x/single-mip at 0");
   PicaSamplerKey negativeBiasKey = nativeRepl;
   negativeBiasKey.DrsLodBiasQuarters = -3;
   PicaSamplerKeyHash samplerHash;
@@ -4897,8 +4900,8 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
                 staticMipOutKey.Mip == PicaMipFilter::Linear && staticMipOutKey.MinLevel == 0U &&
                 staticMipOutKey.MaxLevel == 4U &&
                 staticMipOutKey.DrsLodBiasQuarters == Fast::Deko3d::kScaleForceStaticWorldLodBiasQuarters &&
-                Fast::Deko3d::kScaleForceStaticWorldLodBiasQuarters == -2,
-            "static 3D ScaleForce mipmapped sampler applies -0.50 (-2 quarters) LOD bias for crisp 4x world detail");
+                Fast::Deko3d::kScaleForceStaticWorldLodBiasQuarters == -1,
+            "static 3D ScaleForce mipmapped sampler applies gentle -0.25 (-1 quarter) LOD bias for crisp 4x world detail");
     const PicaSamplerKey staticAlphaCutoutMipOutKey =
         MakeScaleForceOutputSamplerKey(staticTex, 512U, 512U, 5U, false, true);
     Require(staticAlphaCutoutMipOutKey.Mip == PicaMipFilter::Linear &&
@@ -5841,6 +5844,45 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
       Require(ComputeScaleForceMipDownsampleRects({0U, 0U, 0U, 64U}, 4096U, 4096U).Empty() &&
                   ComputeScaleForceMipDownsampleRects({4096U, 0U, 32U, 32U}, 4096U, 4096U).Empty(),
               "empty or out-of-bounds dirty rects return empty mip downsample rects");
+    }
+
+    // Generic sub-tile HSV fallback recolor (preserves alpha and neutral highlights).
+    {
+      using Fast::Deko3d::ApplySubTileHsvRecolorRgba8;
+      const DynamicAtlasSubTileReplacement defRule{};
+      Require(defRule.FallbackPackSourceHash == 0ULL && defRule.FallbackHueShiftDeg == 0.0F &&
+                  defRule.FallbackSatScale == 1.0F && defRule.FallbackValScale == 1.0F,
+              "DynamicAtlasSubTileReplacement fallback recolor fields default to disabled identity");
+
+      // Pixel 0: transparent gold (must stay untouched), Pixel 1: neutral white,
+      // Pixel 2: opaque yellow/gold (245, 204, 0, 255), Pixel 3: half-alpha gold.
+      const std::vector<uint8_t> base{
+          245U, 204U, 0U, 0U,
+          240U, 240U, 240U, 255U,
+          245U, 204U, 0U, 255U,
+          245U, 204U, 0U, 128U,
+      };
+      std::vector<uint8_t> id = base;
+      ApplySubTileHsvRecolorRgba8(id, 0.0F, 1.0F, 1.0F);
+      Require(id == base, "ApplySubTileHsvRecolorRgba8 identity parameters are an exact no-op");
+
+      std::vector<uint8_t> red = base;
+      ApplySubTileHsvRecolorRgba8(red, -52.0F, 0.85F, 1.00F);
+      Require(red[0] == 245U && red[1] == 204U && red[2] == 0U && red[3] == 0U,
+              "ApplySubTileHsvRecolorRgba8 leaves alpha=0 pixels untouched");
+      Require(red[4] == 240U && red[5] == 240U && red[6] == 240U && red[7] == 255U,
+              "ApplySubTileHsvRecolorRgba8 preserves neutral white highlights");
+      Require(red[8] > 220U && red[9] < 60U && red[10] < 60U && red[11] == 255U,
+              "ApplySubTileHsvRecolorRgba8 shifts warm yellow cleanly to red");
+      Require(red[12] == red[8] && red[13] == red[9] && red[14] == red[10] && red[15] == 128U,
+              "ApplySubTileHsvRecolorRgba8 preserves non-zero alpha bit-for-bit");
+
+      std::vector<uint8_t> blue = base;
+      ApplySubTileHsvRecolorRgba8(blue, +158.6F, 1.05F, 0.90F);
+      Require(blue[8] < 25U && blue[9] >= 90U && blue[9] <= 145U && blue[10] > 195U && blue[11] == 255U,
+              "ApplySubTileHsvRecolorRgba8 shifts warm yellow cleanly to blue");
+      Require(blue[4] == blue[5] && blue[5] == blue[6] && blue[4] >= 214U && blue[4] <= 218U && blue[7] == 255U,
+              "ApplySubTileHsvRecolorRgba8 scales neutral luminance cleanly by valScale");
     }
   }
 }
@@ -8248,13 +8290,15 @@ int main() {
           worldView.Height = 256U;
           worldView.NativeFormat = worldFmt;
           const auto worldKey = MakePicaReplacementSamplerKey(worldView, 2048U, 2048U, 5U, -3);
+          const auto worldCutoutKey = MakePicaReplacementSamplerKey(worldView, 2048U, 2048U, 5U, -3, true);
           const auto world1xKey = MakePicaReplacementSamplerKey(worldView, 256U, 256U, 5U, -3);
           const auto worldSingleKey = MakePicaReplacementSamplerKey(worldView, 2048U, 2048U, 1U, -3);
           Require(worldKey.DrsLodBiasQuarters == kPicaReplacementWorldMipLodBiasQuarters &&
-                      worldKey.DrsLodBiasQuarters == -2 &&
+                      worldKey.DrsLodBiasQuarters == 0 &&
+                      worldCutoutKey.DrsLodBiasQuarters == 0 &&
                       world1xKey.DrsLodBiasQuarters == 0 &&
                       worldSingleKey.DrsLodBiasQuarters == 0,
-                  "MakePicaReplacementSamplerKey applies -0.50 (-2 quarters) on multi-mip upscaled world packs and 0 on 1x/single-mip");
+                  "MakePicaReplacementSamplerKey uses neutral 0.00 LOD bias on multi-mip upscaled world packs, cutouts, and 1x/single-mip");
         }
         using namespace Sm3dl::Renderer;
         const auto uiLimits = ResolveSwitchTexturePackLimits(true, 256U, 256U, 0U);
@@ -8869,7 +8913,7 @@ int main() {
                     "depth image switch is never elided, even right after a ZCULL barrier");
         }
 
-        // 4. PlanPicaViewportDepth invariants (in-range viewport fold + hardware Z24S8 polygon-offset depth bias).
+        // 4. PlanPicaViewportDepth invariants (in-range viewport fold; out-of-[0, 1] polygon-offset stays explicit).
         const auto vpDef = PlanPicaViewportDepth(-1.0F, 0.0F, true, 0U, true, true, false);
         Require(vpDef.Folded && vpDef.Near == 0.0F && vpDef.Far == 1.0F && !vpDef.UseDepthBias &&
                     vpDef.DepthBiasUnits == 0.0F,
@@ -8887,28 +8931,16 @@ int main() {
                     std::fabs(vpRev.Far - 0.0F) < 1e-6F && !vpRev.UseDepthBias,
                 "reversed-Z in-range depth (+1.0, 1.0) folds to near=1.0, far=0.0");
         const auto vpNegBias1 = PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, false, false, true);
-        Require(vpNegBias1.Folded && vpNegBias1.Near == 0.0F && vpNegBias1.Far == 1.0F &&
-                    vpNegBias1.UseDepthBias && std::fabs(vpNegBias1.DepthBiasUnits - (-256.0F)) < 1e-4F,
-                "negative polygon offset -1.5258789e-5 folds to HW depth bias -256.0 Z24 units");
         const auto vpNegBias2 = PlanPicaViewportDepth(-1.0F, -4.58e-5F, true, 0U, false, false, true);
-        Require(vpNegBias2.Folded && vpNegBias2.Near == 0.0F && vpNegBias2.Far == 1.0F &&
-                    vpNegBias2.UseDepthBias &&
-                    std::fabs(vpNegBias2.DepthBiasUnits - (-4.58e-5F * 16777216.0F)) < 1e-3F,
-                "negative polygon offset -4.58e-5 folds to HW depth bias ~-768.4 Z24 units");
         const auto vpPosBias = PlanPicaViewportDepth(-1.0F, 3.0517578125e-5F, true, 0U, false, false, true);
-        Require(vpPosBias.Folded && vpPosBias.Near == 0.0F && vpPosBias.Far == 1.0F &&
-                    vpPosBias.UseDepthBias && std::fabs(vpPosBias.DepthBiasUnits - 512.0F) < 1e-4F,
-                "positive polygon offset +3.0517578125e-5 folds to HW depth bias +512.0 Z24 units");
         const auto vpFogBias = PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, true, false, true);
-        Require(!vpFogBias.Folded && !vpFogBias.UseDepthBias,
-                "fogged polygon-offset draw must stay explicit so fog sees exact nearPlane");
-        const auto vpNonZ24Bias = PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, false, false, true, false);
-        Require(!vpNonZ24Bias.Folded && !vpNonZ24Bias.UseDepthBias,
-                "non-Z24 depth format must reject Z24 depth-bias folding");
         const auto vpMaxBias = PlanPicaViewportDepth(-1.0F, -0.015625F, true, 0U, false, false, true);
-        Require(vpMaxBias.Folded && vpMaxBias.UseDepthBias &&
-                    std::fabs(vpMaxBias.DepthBiasUnits - (-262144.0F)) < 1e-2F,
-                "boundary polygon offset -0.015625 folds cleanly to HW depth bias");
+        Require(!vpNegBias1.Folded && !vpNegBias1.UseDepthBias &&
+                    !vpNegBias2.Folded && !vpNegBias2.UseDepthBias &&
+                    !vpPosBias.Folded && !vpPosBias.UseDepthBias &&
+                    !vpFogBias.Folded && !vpFogBias.UseDepthBias &&
+                    !vpMaxBias.Folded && !vpMaxBias.UseDepthBias,
+                "out-of-[0, 1] polygon-offset NearPlane draws stay explicit gl_FragDepth until GM20B depth bias is calibrated");
         Require(!PlanPicaViewportDepth(-0.5F, 0.25F, false, 0U, false, false, true).Folded &&
                     !PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, false, 0U, false, false, true).Folded &&
                     !PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, false, 0U, false, false, true).UseDepthBias &&
@@ -9225,21 +9257,34 @@ int main() {
         PicaScaleForceFrameBudget visHh{};
         visHh.BeginFrame(/*docked=*/false, /*opaqueBlackout=*/false);
         Require(!visHh.HiddenTransition() &&
-                    visHh.MaxStaticWorldPasses() == kPicaScaleForceVisibleStaticMaxPasses &&
-                    visHh.MaxStaticWorldPasses() == 2U &&
-                    visHh.MaxStaticWorldPixels() == kPicaScaleForceVisibleStaticMaxPixels &&
-                    visHh.MaxStaticWorldPixels() == 256ULL * 1024ULL,
-                "visible handheld ScaleForce static budget caps at 2 passes and 256 Kpx");
+                    visHh.MaxStaticWorldPasses() == Fast::Deko3d::kPicaScaleForceVisibleStaticMaxPassesHandheld &&
+                    visHh.MaxStaticWorldPasses() == 1U &&
+                    visHh.MaxStaticWorldPixels() == Fast::Deko3d::kPicaScaleForceVisibleStaticMaxPixelsHandheld &&
+                    visHh.MaxStaticWorldPixels() == 128ULL * 1024ULL,
+                "visible handheld ScaleForce static budget caps at 1 pass and 128 Kpx");
         const uint64_t static256Mips = (256ULL * 256ULL) + ComputePicaScaleForceMipPyramidPixels(256U, 256U, 4U);
         const uint64_t static128Mips = (128ULL * 128ULL) + ComputePicaScaleForceMipPyramidPixels(128U, 128U, 3U);
         Require(visHh.TryConsumeStaticWorld(static256Mips) &&
-                    visHh.TryConsumeStaticWorld(static256Mips) &&
                     !visHh.TryConsumeStaticWorld(static128Mips) &&
-                    visHh.UsedStaticWorldPasses() == 2U,
-                "visible handheld static world burst caps at 2 textures per frame");
+                    visHh.UsedStaticWorldPasses() == 1U,
+                "visible handheld static world burst caps at 1 texture per frame");
         // Smooth 2D artwork panels stay responsive even after static-world pass cap is reached.
-        Require(visHh.TryConsume(64ULL * 1024ULL) && visHh.UsedPasses() == 3U,
+        Require(visHh.TryConsume(64ULL * 1024ULL) && visHh.UsedPasses() == 2U,
                 "smooth 2D artwork ScaleForce stays responsive after static world pass cap");
+
+        // Heavy native texture-creation or geometry-burst deferral for visible handheld static ScaleForce.
+        static_assert(!Fast::Deko3d::ShouldDeferVisibleStaticScaleForce(
+            false, false, Fast::Deko3d::kDeferOptionalUploadNativeTexNs - 1ULL, 0U));
+        static_assert(Fast::Deko3d::ShouldDeferVisibleStaticScaleForce(
+            false, false, Fast::Deko3d::kDeferOptionalUploadNativeTexNs, 0U));
+        static_assert(Fast::Deko3d::ShouldDeferVisibleStaticScaleForce(
+            false, false, 0U, Fast::Deko3d::kDeferOptionalUploadGeometryBytes));
+        static_assert(!Fast::Deko3d::ShouldDeferVisibleStaticScaleForce(
+            true, false, Fast::Deko3d::kDeferOptionalUploadNativeTexNs * 10ULL,
+            Fast::Deko3d::kDeferOptionalUploadGeometryBytes * 4ULL));
+        static_assert(!Fast::Deko3d::ShouldDeferVisibleStaticScaleForce(
+            false, true, Fast::Deko3d::kDeferOptionalUploadNativeTexNs * 10ULL,
+            Fast::Deko3d::kDeferOptionalUploadGeometryBytes * 4ULL));
 
         PicaScaleForceFrameBudget visDocked{};
         visDocked.BeginFrame(/*docked=*/true, /*opaqueBlackout=*/false);
@@ -9671,7 +9716,7 @@ int main() {
                     "TraceLightingMaxLinesPerFrame balances per-frame lines within 200-line log cap");
           }
 
-          // (e) MakeScaleForceOutputSamplerKey applies -2 quarters (-0.50) on opaque multi-mip static world targets
+          // (e) MakeScaleForceOutputSamplerKey applies -1 quarter (-0.25) on opaque multi-mip static world targets
           //     and 0 quarters (0.00) on alpha-tested cutout targets, with L1 key isolation in PackPicaTextureKeyMode.
           Fast::Renderer3ds::PicaTextureView floorTex{};
           floorTex.Width = 128U;
@@ -9683,14 +9728,14 @@ int main() {
           const auto cutoutFoliageKey = MakeScaleForceOutputSamplerKey(floorTex, 512U, 512U, 5U, false, true);
           const auto dynAtlasKey = MakeScaleForceOutputSamplerKey(floorTex, 4096U, 4096U, 3U, true);
           const auto singleMipKey = MakeScaleForceOutputSamplerKey(floorTex, 128U, 128U, 1U, false);
-          Require(staticFloorKey.DrsLodBiasQuarters == -2 &&
+          Require(staticFloorKey.DrsLodBiasQuarters == -1 &&
                       staticFloorKey.DrsLodBiasQuarters == kScaleForceStaticWorldLodBiasQuarters &&
                       cutoutFoliageKey.DrsLodBiasQuarters == 0 &&
                       cutoutFoliageKey.DrsLodBiasQuarters ==
                           Fast::Deko3d::kScaleForceStaticWorldAlphaTestLodBiasQuarters &&
                       dynAtlasKey.DrsLodBiasQuarters == kScaleForceDynamicAtlasLodBiasQuarters &&
                       singleMipKey.DrsLodBiasQuarters == 0,
-                  "MakeScaleForceOutputSamplerKey applies -2 quarters on opaque static world and 0 on alpha-test cutouts");
+                  "MakeScaleForceOutputSamplerKey applies -1 quarter on opaque static world and 0 on alpha-test cutouts");
           const auto opaqueL1Key = MakePicaTextureKey(
               floorTex, 0xCAFE1234ULL, PackPicaTextureKeyMode(3U, 0, false, false, false));
           const auto cutoutL1Key = MakePicaTextureKey(
@@ -10010,17 +10055,19 @@ int main() {
           worldTex.Height = 128U;
           worldTex.NativeFormat = 12U;
           const auto hdWorldKey = MakePicaReplacementSamplerKey(worldTex, 1024U, 1024U, 6U, 0);
+          const auto hdCutoutKey = MakePicaReplacementSamplerKey(worldTex, 1024U, 1024U, 6U, 0, true);
           const auto same1xWorldKey = MakePicaReplacementSamplerKey(worldTex, 128U, 128U, 6U, 0);
           const auto singleMipHdKey = MakePicaReplacementSamplerKey(worldTex, 1024U, 1024U, 1U, 0);
           Fast::Renderer3ds::PicaTextureView fontTex = worldTex;
           fontTex.NativeFormat = 11U;
           const auto hdFontKey = MakePicaReplacementSamplerKey(fontTex, 1024U, 1024U, 3U, 0);
-          Require(kPicaReplacementWorldMipLodBiasQuarters == -2 &&
-                      hdWorldKey.DrsLodBiasQuarters == -2 &&
+          Require(kPicaReplacementWorldMipLodBiasQuarters == 0 &&
+                      hdWorldKey.DrsLodBiasQuarters == 0 &&
+                      hdCutoutKey.DrsLodBiasQuarters == 0 &&
                       same1xWorldKey.DrsLodBiasQuarters == 0 &&
                       singleMipHdKey.DrsLodBiasQuarters == 0 &&
                       hdFontKey.DrsLodBiasQuarters == kPicaAlphaAtlasMipLodBiasQuarters,
-                  "Wave 24B: multi-mip upscaled HD world replacements apply -0.50 (-2 quarters) LOD bias");
+                  "multi-mip upscaled HD world replacements use neutral 0.00 LOD bias while alpha-atlas fonts keep -0.75");
 
           // BC7 texcache-backed world limit allows 2048px (4 MiB in BC7) except in
           // constrained applet mode or when TextureCacheEnabled is false.
@@ -10914,6 +10961,414 @@ int main() {
                         99U, false, false, false, true, false, 2U, PicaTopology::TriangleList, 0.0F),
                     "Wave 28A: unknown mode safely disables normquat GS");
 
+            // 7b) Track 1 Wave B1: reason-split classification and census of the normquat GS decision.
+            {
+              using Fast::Deko3d::ClassifyPicaNormquatAlignGeometryShader;
+              using Fast::Deko3d::PicaNormquatGsCensus;
+              using Fast::Deko3d::PicaNormquatGsReason;
+              using Fast::Deko3d::PicaNormquatGsReasonBindsShader;
+              using R = PicaNormquatGsReason;
+              constexpr PicaTopology kBadTopology = static_cast<PicaTopology>(99U);
+              // A lit, color-shaded, non-UI, non-outline draw: only mode, canonicalization, bump and topology vary.
+              const auto lit = [](uint8_t mode, bool canon, uint8_t bump,
+                                  PicaTopology topo = PicaTopology::TriangleList) noexcept {
+                  return ClassifyPicaNormquatAlignGeometryShader(mode, false, false, false, true, canon, bump, topo,
+                                                                 0.0F);
+              };
+              static_assert(ClassifyPicaNormquatAlignGeometryShader(
+                                kDeko3dNormquatGsModeAuto, false, false, false, true, false, 0U,
+                                PicaTopology::TriangleList) == R::Uncanon);
+              static_assert(ClassifyPicaNormquatAlignGeometryShader(
+                                kDeko3dNormquatGsModeAuto, false, false, false, true, true, 0U,
+                                PicaTopology::TriangleList) == R::SkippedCanon);
+
+              // Which reasons bind the shader.
+              static_assert(PicaNormquatGsReasonBindsShader(R::Forced) && PicaNormquatGsReasonBindsShader(R::Bump) &&
+                            PicaNormquatGsReasonBindsShader(R::Uncanon));
+              static_assert(!PicaNormquatGsReasonBindsShader(R::None) &&
+                            !PicaNormquatGsReasonBindsShader(R::SkippedCanon) &&
+                            !PicaNormquatGsReasonBindsShader(R::SkippedOff) &&
+                            !PicaNormquatGsReasonBindsShader(R::SkippedNonTriangle));
+
+              // Bump: every enabled mode keeps the alignment, canonicalized or not, on each bump slot.
+              for (const uint8_t mode : {kDeko3dNormquatGsModeAuto, kDeko3dNormquatGsModeBumpOnly,
+                                         kDeko3dNormquatGsModeAllLit}) {
+                for (const uint8_t bump : {uint8_t{1U}, uint8_t{2U}, uint8_t{4U}, uint8_t{7U}}) {
+                  Require(lit(mode, false, bump) == R::Bump && lit(mode, true, bump) == R::Bump,
+                          "Wave B1: bump-mapped lit draws classify as Bump in Auto, BumpOnly and AllLit");
+                }
+              }
+              // Uncanon: non-bump lit draw without vertex canonicalization (Auto and AllLit bind it).
+              Require(lit(kDeko3dNormquatGsModeAuto, false, 0U) == R::Uncanon &&
+                          lit(kDeko3dNormquatGsModeAllLit, false, 0U) == R::Uncanon &&
+                          lit(kDeko3dNormquatGsModeAuto, false, 0xF8U) == R::Uncanon,
+                      "Wave B1: uncanonicalized non-bump lit draws classify as Uncanon (mask bits 3..7 ignored)");
+              // SkippedCanon: the vertex shader canonicalized, so Auto and BumpOnly go without the GS.
+              Require(lit(kDeko3dNormquatGsModeAuto, true, 0U) == R::SkippedCanon &&
+                          lit(kDeko3dNormquatGsModeBumpOnly, true, 0U) == R::SkippedCanon &&
+                          lit(kDeko3dNormquatGsModeAuto, true, 0xF8U) == R::SkippedCanon,
+                      "Wave B1: canonicalized non-bump lit draws classify as SkippedCanon");
+              // Forced: AllLit binds the GS where Auto would have skipped.
+              Require(lit(kDeko3dNormquatGsModeAllLit, true, 0U) == R::Forced,
+                      "Wave B1: AllLit on a canonicalized non-bump lit draw classifies as Forced");
+              // SkippedOff: Off, an unknown mode, or BumpOnly dropping what Auto would have bound.
+              for (const bool canon : {false, true}) {
+                for (const uint8_t bump : {uint8_t{0U}, uint8_t{1U}}) {
+                  Require(lit(kDeko3dNormquatGsModeOff, canon, bump) == R::SkippedOff &&
+                              lit(kDeko3dNormquatGsModeOff, canon, bump, kBadTopology) == R::SkippedOff &&
+                              lit(uint8_t{99U}, canon, bump) == R::SkippedOff,
+                          "Wave B1: Off and unknown modes classify every lit draw as SkippedOff");
+                }
+              }
+              Require(lit(kDeko3dNormquatGsModeBumpOnly, false, 0U) == R::SkippedOff,
+                      "Wave B1: BumpOnly on an uncanonicalized non-bump lit draw classifies as SkippedOff");
+              // SkippedNonTriangle: enabled mode, topology the GS cannot consume.
+              for (const uint8_t mode : {kDeko3dNormquatGsModeAuto, kDeko3dNormquatGsModeBumpOnly,
+                                         kDeko3dNormquatGsModeAllLit, uint8_t{99U}}) {
+                Require(lit(mode, false, 0U, kBadTopology) == R::SkippedNonTriangle &&
+                            lit(mode, true, 2U, kBadTopology) == R::SkippedNonTriangle,
+                        "Wave B1: an invalid topology classifies as SkippedNonTriangle");
+              }
+              // None: not a lit color draw at all, whatever the mode.
+              for (const uint8_t mode : {kDeko3dNormquatGsModeOff, kDeko3dNormquatGsModeAuto,
+                                         kDeko3dNormquatGsModeBumpOnly, kDeko3dNormquatGsModeAllLit, uint8_t{99U}}) {
+                Require(ClassifyPicaNormquatAlignGeometryShader(
+                            mode, true, false, false, true, false, 2U, PicaTopology::TriangleList, 0.0F) == R::None &&
+                            ClassifyPicaNormquatAlignGeometryShader(
+                                mode, false, true, false, true, false, 2U, PicaTopology::TriangleList, 0.0F) ==
+                                R::None &&
+                            ClassifyPicaNormquatAlignGeometryShader(
+                                mode, false, false, true, true, false, 2U, PicaTopology::TriangleList, 0.0F) ==
+                                R::None &&
+                            ClassifyPicaNormquatAlignGeometryShader(
+                                mode, false, false, false, false, false, 2U, PicaTopology::TriangleList, 0.0F) ==
+                                R::None &&
+                            ClassifyPicaNormquatAlignGeometryShader(
+                                mode, false, false, false, true, false, 2U, PicaTopology::TriangleList, 1.5F) ==
+                                R::None &&
+                            ClassifyPicaNormquatAlignGeometryShader(
+                                mode, false, false, false, true, false, 2U, kBadTopology,
+                                std::numeric_limits<float>::quiet_NaN()) == R::None,
+                        "Wave B1: no color shader, depth-only, 2D UI, unlit and glyph-outline draws classify as None");
+              }
+
+              // Exhaustive: the classifier binds exactly where the pre-split boolean planner did, the public
+              // predicate agrees, bump alignment is never weakened, and the census adds up.
+              const auto refBind = [](uint8_t mode, bool noColor, bool depthOnly, bool ui, bool lighting, bool canon,
+                                      uint8_t bump, PicaTopology topo, float outline) noexcept {
+                  if (mode == kDeko3dNormquatGsModeOff || noColor || depthOnly || ui || !lighting ||
+                      !IsPicaTriangleTopologyForNormquatGs(topo) || !(outline == 0.0F)) {
+                      return false;
+                  }
+                  const bool hasBump = (bump & 0x07U) != 0U;
+                  if (mode == kDeko3dNormquatGsModeAuto) {
+                      return !canon || hasBump;
+                  }
+                  if (mode == kDeko3dNormquatGsModeBumpOnly) {
+                      return hasBump;
+                  }
+                  return mode == kDeko3dNormquatGsModeAllLit;
+              };
+              PicaNormquatGsCensus walk;
+              uint64_t refBound = 0U;
+              uint64_t refLit = 0U;
+              uint64_t cases = 0U;
+              bool sameAsRef = true;
+              bool noneIffNotLit = true;
+              bool bumpNeverWeakened = true;
+              for (const uint8_t mode : {kDeko3dNormquatGsModeOff, kDeko3dNormquatGsModeAuto,
+                                         kDeko3dNormquatGsModeBumpOnly, kDeko3dNormquatGsModeAllLit, uint8_t{99U}}) {
+                for (uint32_t bits = 0U; bits < 32U; ++bits) {
+                  const bool noColor = (bits & 1U) != 0U;
+                  const bool depthOnly = (bits & 2U) != 0U;
+                  const bool ui = (bits & 4U) != 0U;
+                  const bool lighting = (bits & 8U) != 0U;
+                  const bool canon = (bits & 16U) != 0U;
+                  for (const uint8_t bump : {uint8_t{0U}, uint8_t{1U}, uint8_t{2U}, uint8_t{4U}, uint8_t{7U},
+                                             uint8_t{8U}}) {
+                    for (const PicaTopology topo : {PicaTopology::TriangleList, PicaTopology::TriangleStrip,
+                                                    PicaTopology::TriangleFan, PicaTopology::GeometryShader,
+                                                    kBadTopology}) {
+                      for (const float outline : {0.0F, 1.5F, std::numeric_limits<float>::quiet_NaN()}) {
+                        const R reason = ClassifyPicaNormquatAlignGeometryShader(
+                            mode, noColor, depthOnly, ui, lighting, canon, bump, topo, outline);
+                        const bool ref = refBind(mode, noColor, depthOnly, ui, lighting, canon, bump, topo, outline);
+                        const bool isLit = !noColor && !depthOnly && !ui && lighting && outline == 0.0F;
+                        sameAsRef = sameAsRef && PicaNormquatGsReasonBindsShader(reason) == ref &&
+                                    ShouldUsePicaNormquatAlignGeometryShader(
+                                        mode, noColor, depthOnly, ui, lighting, canon, bump, topo, outline) == ref;
+                        noneIffNotLit = noneIffNotLit && (reason == R::None) == !isLit;
+                        const bool enabledMode = mode == kDeko3dNormquatGsModeAuto ||
+                                                 mode == kDeko3dNormquatGsModeBumpOnly ||
+                                                 mode == kDeko3dNormquatGsModeAllLit;
+                        if (isLit && enabledMode && (bump & 0x07U) != 0U &&
+                            IsPicaTriangleTopologyForNormquatGs(topo)) {
+                          bumpNeverWeakened = bumpNeverWeakened && reason == R::Bump;
+                        }
+                        walk.NoteDraw(reason);
+                        refBound += ref ? 1U : 0U;
+                        refLit += isLit ? 1U : 0U;
+                        ++cases;
+                      }
+                    }
+                  }
+                }
+              }
+              Require(cases == 5U * 32U * 6U * 5U * 3U && sameAsRef,
+                      "Wave B1: classifier and ShouldUsePicaNormquatAlignGeometryShader match the pre-split planner");
+              Require(noneIffNotLit, "Wave B1: reason is None exactly when the draw is not a lit color draw");
+              Require(bumpNeverWeakened,
+                      "Wave B1: every lit bump-mapped triangle draw keeps the GS in Auto, BumpOnly and AllLit");
+              Require(walk.Bound() == refBound && walk.Bound() + walk.Skipped() == refLit && walk.Bound() != 0U &&
+                          walk.Forced != 0U && walk.Bump != 0U && walk.Uncanon != 0U && walk.SkippedCanon != 0U &&
+                          walk.SkippedOff != 0U && walk.SkippedNonTriangle != 0U,
+                      "Wave B1: census Bound()/Skipped() add up over the exhaustive walk and reach every reason");
+
+              // Census reasons, one by one.
+              PicaNormquatGsCensus census;
+              Require(census.Bound() == 0U && census.Skipped() == 0U, "Wave B1: a fresh census is empty");
+              census.NoteDraw(R::None);
+              Require(census.Bound() == 0U && census.Skipped() == 0U, "Wave B1: None is not counted");
+              census.NoteDraw(R::Forced);
+              census.NoteDraw(R::Bump);
+              census.NoteDraw(R::Bump);
+              census.NoteDraw(R::Uncanon);
+              census.NoteDraw(R::Uncanon);
+              census.NoteDraw(R::Uncanon);
+              census.NoteDraw(R::SkippedCanon);
+              census.NoteDraw(R::SkippedCanon);
+              census.NoteDraw(R::SkippedCanon);
+              census.NoteDraw(R::SkippedCanon);
+              census.NoteDraw(R::SkippedOff);
+              census.NoteDraw(R::SkippedOff);
+              census.NoteDraw(R::SkippedOff);
+              census.NoteDraw(R::SkippedOff);
+              census.NoteDraw(R::SkippedOff);
+              census.NoteDraw(R::SkippedNonTriangle);
+              census.NoteDraw({});
+              Require(census.Forced == 1U && census.Bump == 2U && census.Uncanon == 3U &&
+                          census.SkippedCanon == 4U && census.SkippedOff == 5U && census.SkippedNonTriangle == 1U &&
+                          census.Bound() == 6U && census.Skipped() == 10U,
+                      "Wave B1: census counts each lit draw under exactly its reason");
+              constexpr PicaNormquatGsCensus kConstexprCensus = [] {
+                  PicaNormquatGsCensus c;
+                  c.NoteDraw(R::Bump);
+                  c.NoteDraw(R::SkippedCanon);
+                  return c;
+              }();
+              static_assert(kConstexprCensus.Bound() == 1U && kConstexprCensus.Skipped() == 1U);
+            }
+
+            // 7c) Track 1 Wave B3: pre-canonicalization vertex fallback propagation for older shader packs.
+            {
+              using Fast::Deko3d::ClassifyPicaNormquatAlignGeometryShader;
+              using Fast::Deko3d::DrainPendingPicaStages;
+              using Fast::Deko3d::IsPreCanonVertexFallback;
+              using Fast::Deko3d::PicaNormquatGsReason;
+              using Fast::Deko3d::PicaPendingStage;
+              using Fast::Deko3d::PicaShaderIdentityHash;
+              using Fast::Deko3d::PicaStageCache;
+              using Fast::Deko3d::PicaStageEntry;
+              using Fast::Deko3d::ResolvePicaStageWithFallback;
+              using Fast::Deko3d::ShouldUsePicaNormquatAlignGeometryShader;
+              using Fast::Renderer3ds::PicaShaderSourceIdentity;
+              using R = PicaNormquatGsReason;
+
+              constexpr std::string_view kCanonVs =
+                  "uniform vs_data { uint b; int flip_viewport; int canonicalize_normquat; };\n"
+                  "void main() { if (uniforms.canonicalize_normquat != 0) {} }\n";
+              constexpr std::string_view kPreCanonVs =
+                  "uniform vs_data { uint b; int flip_viewport; };\n"
+                  "void main() {}\n";
+              constexpr std::string_view kNoNormquatVs =
+                  "uniform vs_data { uint b; int flip_viewport; };\n"
+                  "void main() { gl_Position = vec4(0.0); }\n";
+
+              // Detector: only flags a fallback vertex stage lacking canonicalize_normquat
+              // when the primary vertex stage requested and emitted canonicalization.
+              static_assert(IsPreCanonVertexFallback(
+                  ShaderStage::Vertex, kShaderDialectCanonicalizeNormquat, kCanonVs, kPreCanonVs));
+              static_assert(!IsPreCanonVertexFallback(
+                  ShaderStage::Vertex, kShaderDialectCanonicalizeNormquat, kCanonVs, kCanonVs));
+              static_assert(!IsPreCanonVertexFallback(
+                  ShaderStage::Vertex, kShaderDialectCanonicalizeNormquat, kCanonVs, ""));
+              static_assert(!IsPreCanonVertexFallback(
+                  ShaderStage::Vertex, kShaderDialectCanonicalizeNormquat, kNoNormquatVs, kPreCanonVs));
+              static_assert(!IsPreCanonVertexFallback(
+                  ShaderStage::Vertex, 0U, kCanonVs, kPreCanonVs));
+              static_assert(!IsPreCanonVertexFallback(
+                  ShaderStage::Fragment, kShaderDialectCanonicalizeNormquat, kCanonVs, kPreCanonVs));
+              static_assert(IsPreCanonVertexFallback(
+                  ShaderStage::Vertex,
+                  static_cast<uint16_t>(kShaderDialectCanonicalizeNormquat | kShaderDialectParametric),
+                  kCanonVs, kPreCanonVs));
+              static_assert(!IsPreCanonVertexFallback(
+                  ShaderStage::Vertex,
+                  static_cast<uint16_t>(kShaderDialectCanonicalizeNormquat | kShaderDialectBoolSpecialized),
+                  kCanonVs, kCanonVs));
+
+              // Classifier: vertexStageUsedPreCanonFallback=true treats normquatCanonicalized as false
+              // across every mode, bump mask, topology, and draw class.
+              static_assert(ClassifyPicaNormquatAlignGeometryShader(
+                                kDeko3dNormquatGsModeAuto, false, false, false, true, true, 0U,
+                                PicaTopology::TriangleList, 0.0F, /*vertexStageUsedPreCanonFallback=*/false) ==
+                            R::SkippedCanon);
+              static_assert(ClassifyPicaNormquatAlignGeometryShader(
+                                kDeko3dNormquatGsModeAuto, false, false, false, true, true, 0U,
+                                PicaTopology::TriangleList, 0.0F, /*vertexStageUsedPreCanonFallback=*/true) ==
+                            R::Uncanon);
+              static_assert(ShouldUsePicaNormquatAlignGeometryShader(
+                  kDeko3dNormquatGsModeAuto, false, false, false, true, true, 0U,
+                  PicaTopology::TriangleList, 0.0F, /*vertexStageUsedPreCanonFallback=*/true));
+              static_assert(ClassifyPicaNormquatAlignGeometryShader(
+                                kDeko3dNormquatGsModeAllLit, false, false, false, true, true, 0U,
+                                PicaTopology::TriangleList, 0.0F, /*vertexStageUsedPreCanonFallback=*/true) ==
+                            R::Uncanon);
+              static_assert(ClassifyPicaNormquatAlignGeometryShader(
+                                kDeko3dNormquatGsModeBumpOnly, false, false, false, true, true, 0U,
+                                PicaTopology::TriangleList, 0.0F, /*vertexStageUsedPreCanonFallback=*/true) ==
+                            R::SkippedOff);
+
+              bool fallbackMatchesUncanon = true;
+              constexpr PicaTopology kBadTopo = static_cast<PicaTopology>(99U);
+              for (const uint8_t mode : {kDeko3dNormquatGsModeOff, kDeko3dNormquatGsModeAuto,
+                                         kDeko3dNormquatGsModeBumpOnly, kDeko3dNormquatGsModeAllLit, uint8_t{99U}}) {
+                for (uint32_t bits = 0U; bits < 32U; ++bits) {
+                  const bool noColor = (bits & 1U) != 0U;
+                  const bool depthOnly = (bits & 2U) != 0U;
+                  const bool ui = (bits & 4U) != 0U;
+                  const bool lighting = (bits & 8U) != 0U;
+                  const bool canon = (bits & 16U) != 0U;
+                  for (const uint8_t bump : {uint8_t{0U}, uint8_t{1U}, uint8_t{4U}}) {
+                    for (const PicaTopology topo : {PicaTopology::TriangleList, PicaTopology::TriangleStrip,
+                                                    PicaTopology::TriangleFan, kBadTopo}) {
+                      const R withFallback = ClassifyPicaNormquatAlignGeometryShader(
+                          mode, noColor, depthOnly, ui, lighting, canon, bump, topo, 0.0F, true);
+                      const R uncanonRef = ClassifyPicaNormquatAlignGeometryShader(
+                          mode, noColor, depthOnly, ui, lighting, false, bump, topo, 0.0F, false);
+                      const bool bindWithFallback = ShouldUsePicaNormquatAlignGeometryShader(
+                          mode, noColor, depthOnly, ui, lighting, canon, bump, topo, 0.0F, true);
+                      const bool bindUncanonRef = ShouldUsePicaNormquatAlignGeometryShader(
+                          mode, noColor, depthOnly, ui, lighting, false, bump, topo, 0.0F, false);
+                      fallbackMatchesUncanon = fallbackMatchesUncanon &&
+                                               withFallback == uncanonRef &&
+                                               bindWithFallback == bindUncanonRef;
+                    }
+                  }
+                }
+              }
+              Require(fallbackMatchesUncanon,
+                      "Wave B3: vertexStageUsedPreCanonFallback=true must match normquatCanonicalized=false across all draw combinations");
+
+              // End-to-end stage cache + pending fallback propagation:
+              //   1) Pending pre-canon fallback binds GS (Uncanon) while canonicalizing VS compiles.
+              //   2) Completing primary hot-swaps to UsedPreCanonFallback=false (SkippedCanon).
+              //   3) Failed primary (via poll or DrainPendingPicaStages) permanently pins
+              //      UsedPreCanonFallback=true (Uncanon) so upgraders never see seams.
+              //   4) Canonicalizing generic fallback (e.g. bool-spec) keeps UsedPreCanonFallback=false.
+              int preCanonVs = 11;
+              int canonVs = 22;
+              int genericCanonVs = 33;
+              PicaStageCache<int> stageCache;
+              std::unordered_map<PicaShaderSourceIdentity, PicaPendingStage<int>, PicaShaderIdentityHash> pendingMap;
+
+              const PicaShaderSourceIdentity upgradeId{0xB301ULL, 0x1111ULL, 512U};
+              bool compileReady = false;
+              bool compileFailed = false;
+              auto pollFn = [&](uint64_t, bool, uint64_t, bool* failed) -> const int* {
+                if (failed != nullptr) *failed = compileFailed;
+                return compileReady ? &canonVs : nullptr;
+              };
+              const bool preCanonFlag = IsPreCanonVertexFallback(
+                  ShaderStage::Vertex, kShaderDialectCanonicalizeNormquat, kCanonVs, kPreCanonVs);
+              auto resolveUpgradeFresh = [&](PicaPendingStage<int>& pendingInfo) -> PicaStageEntry<int> {
+                pendingInfo = {0xB3010001ULL, 336U, &preCanonVs, 320U, 0U, 0U, preCanonFlag};
+                return {&preCanonVs, 320U, true, 0U, preCanonFlag};
+              };
+
+              const auto e1 = ResolvePicaStageWithFallback(
+                  stageCache, pendingMap, upgradeId, true, kUnlimitedWaitNs, pollFn, resolveUpgradeFresh);
+              Require(e1.Shader == &preCanonVs && e1.Pending && e1.UsedPreCanonFallback &&
+                          ClassifyPicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeAuto, false, false, false, true, true, 0U,
+                              PicaTopology::TriangleList, 0.0F, e1.UsedPreCanonFallback) == R::Uncanon,
+                      "Wave B3: initial pre-canon fallback bind must classify as Uncanon and bind GS");
+
+              const auto e2 = ResolvePicaStageWithFallback(
+                  stageCache, pendingMap, upgradeId, true, kUnlimitedWaitNs, pollFn, resolveUpgradeFresh);
+              Require(e2.Shader == &preCanonVs && e2.Pending && e2.UsedPreCanonFallback &&
+                          ClassifyPicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeAuto, false, false, false, true, true, 0U,
+                              PicaTopology::TriangleList, 0.0F, e2.UsedPreCanonFallback) == R::Uncanon,
+                      "Wave B3: subsequent pending polls must preserve UsedPreCanonFallback=true");
+
+              compileReady = true;
+              const auto e3 = ResolvePicaStageWithFallback(
+                  stageCache, pendingMap, upgradeId, true, kUnlimitedWaitNs, pollFn, resolveUpgradeFresh);
+              Require(e3.Shader == &canonVs && !e3.Pending && !e3.UsedPreCanonFallback &&
+                          ClassifyPicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeAuto, false, false, false, true, true, 0U,
+                              PicaTopology::TriangleList, 0.0F, e3.UsedPreCanonFallback) == R::SkippedCanon,
+                      "Wave B3: primary completion must clear UsedPreCanonFallback and drop GS to SkippedCanon");
+
+              const auto e4 = ResolvePicaStageWithFallback(
+                  stageCache, pendingMap, upgradeId, true, kUnlimitedWaitNs, pollFn, resolveUpgradeFresh);
+              Require(e4.Shader == &canonVs && !e4.Pending && !e4.UsedPreCanonFallback,
+                      "Wave B3: cached primary stage retains UsedPreCanonFallback=false");
+
+              // Failed compile via ResolvePicaStageWithFallback poll permanently pins UsedPreCanonFallback=true.
+              const PicaShaderSourceIdentity pollFailId{0xB302ULL, 0x2222ULL, 512U};
+              compileReady = false;
+              compileFailed = false;
+              (void)ResolvePicaStageWithFallback(
+                  stageCache, pendingMap, pollFailId, true, kUnlimitedWaitNs, pollFn, resolveUpgradeFresh);
+              compileFailed = true;
+              const auto failPoll = ResolvePicaStageWithFallback(
+                  stageCache, pendingMap, pollFailId, true, kUnlimitedWaitNs, pollFn, resolveUpgradeFresh);
+              const auto failCached = stageCache.GetEntry(pollFailId, []() -> PicaStageEntry<int> { return {}; });
+              Require(failPoll.Shader == &preCanonVs && !failPoll.Pending && failPoll.UsedPreCanonFallback &&
+                          failCached.Shader == &preCanonVs && failCached.UsedPreCanonFallback &&
+                          ClassifyPicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeAuto, false, false, false, true, true, 0U,
+                              PicaTopology::TriangleList, 0.0F, failCached.UsedPreCanonFallback) == R::Uncanon,
+                      "Wave B3: poll failure must permanently pin UsedPreCanonFallback=true in stage cache");
+
+              // Failed compile via DrainPendingPicaStages also permanently pins UsedPreCanonFallback=true.
+              const PicaShaderSourceIdentity drainFailId{0xB303ULL, 0x3333ULL, 512U};
+              pendingMap.emplace(
+                  drainFailId, PicaPendingStage<int>{0xB3030001ULL, 336U, &preCanonVs, 320U, 0U, 0U, true});
+              DrainPendingPicaStages(stageCache, pendingMap, [](uint64_t, bool* failed) -> const int* {
+                if (failed != nullptr) *failed = true;
+                return nullptr;
+              });
+              const auto drainPinned = stageCache.GetEntry(drainFailId, []() -> PicaStageEntry<int> { return {}; });
+              Require(drainPinned.Shader == &preCanonVs && !drainPinned.Pending && drainPinned.UsedPreCanonFallback &&
+                          ClassifyPicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeAuto, false, false, false, true, true, 0U,
+                              PicaTopology::TriangleList, 0.0F, drainPinned.UsedPreCanonFallback) == R::Uncanon,
+                      "Wave B3: DrainPendingPicaStages compile failure must preserve UsedPreCanonFallback=true");
+
+              // Canonicalizing fallback (bool-spec falling back to generic canonicalizing VS) keeps SkippedCanon.
+              const PicaShaderSourceIdentity boolSpecId{0xB304ULL, 0x4444ULL, 512U};
+              const bool boolSpecFallbackPreCanon = IsPreCanonVertexFallback(
+                  ShaderStage::Vertex,
+                  static_cast<uint16_t>(kShaderDialectCanonicalizeNormquat | kShaderDialectBoolSpecialized),
+                  kCanonVs, kCanonVs);
+              compileReady = false;
+              compileFailed = false;
+              const auto bsEntry = ResolvePicaStageWithFallback(
+                  stageCache, pendingMap, boolSpecId, true, kUnlimitedWaitNs, pollFn,
+                  [&](PicaPendingStage<int>& pendingInfo) -> PicaStageEntry<int> {
+                    pendingInfo = {0xB3040001ULL, 336U, &genericCanonVs, 336U, 0U, 0U, boolSpecFallbackPreCanon};
+                    return {&genericCanonVs, 336U, true, 0U, boolSpecFallbackPreCanon};
+                  });
+              Require(bsEntry.Shader == &genericCanonVs && bsEntry.Pending && !bsEntry.UsedPreCanonFallback &&
+                          ClassifyPicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeAuto, false, false, false, true, true, 0U,
+                              PicaTopology::TriangleList, 0.0F, bsEntry.UsedPreCanonFallback) == R::SkippedCanon,
+                      "Wave B3: canonicalizing generic fallback must keep UsedPreCanonFallback=false (SkippedCanon)");
+            }
+
             // 8) Embedded kPicaNormquatAlignGeometryDksh binary verification:
             //    valid DKSH layout, geometry stage (type == 2), 0 per-warp scratch, compact GPRs (<= 32).
             const std::span<const uint8_t> gsDksh(kPicaNormquatAlignGeometryDksh);
@@ -11467,6 +11922,566 @@ int main() {
         }
       }
     }
+  }
+  // Track 1 Wave B2: config-gated two-pass early-Z alpha-cutout prepass (config/deko3d_cutout_prepass).
+  {
+    using Fast::Deko3d::BuildPicaAlphaOnlyDiscardFragmentSource;
+    using Fast::Deko3d::ComputeCanonicalShaderStageFlags;
+    using Fast::Deko3d::PicaCutoutTwoPassCensus;
+    using Fast::Deko3d::PicaCutoutTwoPassInfo;
+    using Fast::Deko3d::PicaCutoutTwoPassPlan;
+    using Fast::Deko3d::PicaCutoutTwoPassReason;
+    using Fast::Deko3d::PicaNoDiscardFragmentKeepsTestAlpha;
+    using Fast::Deko3d::PicaRopAlphaTestPlan;
+    using Fast::Deko3d::PlanPicaCutoutTwoPass;
+    using Fast::Deko3d::PlanPicaRopAlphaTest;
+    using Fast::Deko3d::ResolveDeko3dCutoutPrepass;
+    using R = PicaCutoutTwoPassReason;
+    using C = decltype(PicaCutoutTwoPassInfo{}.DepthCompare);
+
+    // 1) config/deko3d_cutout_prepass: off unless the file opts in.
+    static_assert(!ResolveDeko3dCutoutPrepass(false, "") && !ResolveDeko3dCutoutPrepass(false, "1") &&
+                  !ResolveDeko3dCutoutPrepass(false, "on"));
+    static_assert(ResolveDeko3dCutoutPrepass(true, "") && ResolveDeko3dCutoutPrepass(true, " \r\n") &&
+                  ResolveDeko3dCutoutPrepass(true, "1") && ResolveDeko3dCutoutPrepass(true, "1\n") &&
+                  ResolveDeko3dCutoutPrepass(true, "  ON \r\n") && ResolveDeko3dCutoutPrepass(true, "true") &&
+                  ResolveDeko3dCutoutPrepass(true, "Yes") && ResolveDeko3dCutoutPrepass(true, "enable") &&
+                  ResolveDeko3dCutoutPrepass(true, "ENABLED") && ResolveDeko3dCutoutPrepass(true, "1\n0"));
+    static_assert(!ResolveDeko3dCutoutPrepass(true, "0") && !ResolveDeko3dCutoutPrepass(true, "off") &&
+                  !ResolveDeko3dCutoutPrepass(true, "false") && !ResolveDeko3dCutoutPrepass(true, "no") &&
+                  !ResolveDeko3dCutoutPrepass(true, "2") && !ResolveDeko3dCutoutPrepass(true, "11") &&
+                  !ResolveDeko3dCutoutPrepass(true, "garbage") && !ResolveDeko3dCutoutPrepass(true, "on now") &&
+                  !ResolveDeko3dCutoutPrepass(true, "0\n1"));
+
+    // 2) Planner: a lit, specialized, opaque, LessOrEqual depth-writing cutout with both stages ready.
+    const auto good = []() noexcept {
+      PicaCutoutTwoPassInfo i;
+      i.Enabled = true;
+      i.HasDepth = true;
+      i.DepthTestEnabled = true;
+      i.DepthWriteEnabled = true;
+      i.DepthCompare = C::LessOrEqual;
+      i.AlphaTestEnabled = true;
+      i.AlphaCompare = C::GreaterOrEqual;
+      i.AlphaReference = 128U;
+      i.FragmentLightingEnabled = true;
+      i.ProgramSpecialized = true;
+      i.ShaderHasDiscard = true;
+      i.LogicOpIsCopy = true;
+      i.ColorMask = 0x0FU;
+      i.AlphaOnlyStageReady = true;
+      i.ColorStageReady = true;
+      return i;
+    };
+    const auto planWith = [&](auto&& mutate) {
+      PicaCutoutTwoPassInfo i = good();
+      mutate(i);
+      return PlanPicaCutoutTwoPass(i);
+    };
+    const auto skippedAs = [](const PicaCutoutTwoPassPlan& plan, R reason) noexcept {
+      PicaCutoutTwoPassPlan expected;
+      expected.Reason = reason;
+      return !plan.Use && plan == expected;
+    };
+    const auto& ropTable = Fast::Deko3d::PicaRopAlphaThresholdTable();
+    Require(skippedAs(PlanPicaCutoutTwoPass(PicaCutoutTwoPassInfo{}), R::None),
+            "Wave B2: a default draw is no cutout candidate and plans a single pass");
+    {
+      const PicaCutoutTwoPassPlan plan = PlanPicaCutoutTwoPass(good());
+      Require(plan.Use && plan.Reason == R::TwoPass && plan.Pass1DkDepthCompareOp == 4U &&
+                  plan.Pass2DkDepthCompareOp == 3U &&
+                  plan.Pass2DkDepthCompareOp == Fast::Deko3d::kPicaCutoutPass2DkDepthCompareOp &&
+                  plan.Pass2DkAlphaCompareOp == 7U && plan.Pass2AlphaRef == ropTable[128],
+              "Wave B2: LessOrEqual cutout splits into Lequal depth pass + EQUAL color pass with ROP Gequal alpha");
+      const PicaCutoutTwoPassPlan gequal = planWith([](PicaCutoutTwoPassInfo& i) {
+        i.DepthCompare = C::GreaterOrEqual;
+        i.AlphaCompare = C::Less;
+        i.AlphaReference = 64U;
+      });
+      Require(gequal.Use && gequal.Reason == R::TwoPass && gequal.Pass1DkDepthCompareOp == 7U &&
+                  gequal.Pass2DkDepthCompareOp == 3U && gequal.Pass2DkAlphaCompareOp == 2U &&
+                  gequal.Pass2AlphaRef == ropTable[64],
+              "Wave B2: GreaterOrEqual cutout splits into Gequal depth pass + EQUAL color pass with ROP Less alpha");
+    }
+    Require(skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.NoColorShader = true; }), R::None) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.AlphaTestEnabled = false; }), R::None) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.AlphaCompare = C::Always; }), R::None) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.AlphaAlwaysPass = true; }), R::None) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.HasDepth = false; }), R::None) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.DepthWriteEnabled = false; }), R::None),
+            "Wave B2: no color shader, no effective alpha test, no depth buffer or no depth write is no candidate");
+    Require(skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.Enabled = false; }), R::SkippedOff),
+            "Wave B2: config off keeps a perfect candidate single-pass (SkippedOff)");
+    Require(skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.FragmentLightingEnabled = false; }),
+                      R::SkippedUnlit),
+            "Wave B2: unlit cutouts stay single-pass");
+    Require(skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.ProgramSpecialized = false; }), R::SkippedProgram) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.ShaderHasDiscard = false; }),
+                          R::SkippedProgram) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.ShaderWritesFragDepth = true; }),
+                          R::SkippedProgram) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.ShaderStoresImage = true; }),
+                          R::SkippedProgram),
+            "Wave B2: uber programs and stages without discard, with gl_FragDepth or image stores stay single-pass");
+    Require(skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.StencilEnabled = true; }), R::SkippedState) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.BlendEnable = true; }), R::SkippedState) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.LogicOpIsCopy = false; }), R::SkippedState) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.ColorMask = 0U; }), R::SkippedState) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.FragmentOperationMode = 3U; }),
+                          R::SkippedState) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.GlyphOutlineActive = true; }),
+                          R::SkippedState) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.AlphaToCoverage = true; }), R::SkippedState),
+            "Wave B2: stencil, blend, logic op, color mask 0, fragment op mode, outline and A2C stay single-pass");
+    for (const C func : {C::Never, C::Always, C::Equal, C::NotEqual, C::Less, C::Greater}) {
+      Require(skippedAs(planWith([func](PicaCutoutTwoPassInfo& i) { i.DepthCompare = func; }), R::SkippedDepthFunc),
+              "Wave B2: only LessOrEqual / GreaterOrEqual depth compares are split");
+    }
+    Require(skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.DepthTestEnabled = false; }), R::SkippedDepthFunc),
+            "Wave B2: depth write without depth test (Always) is not split");
+    Require(skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.AlphaCompare = C::Equal; }), R::SkippedAlphaFunc) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.AlphaCompare = C::NotEqual; }),
+                          R::SkippedAlphaFunc) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.AlphaCompare = C::Never; }),
+                          R::SkippedAlphaFunc) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) {
+                            i.AlphaCompare = C::Greater;
+                            i.AlphaReference = 255U;
+                          }),
+                          R::SkippedAlphaFunc) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) {
+                            i.AlphaCompare = C::GreaterOrEqual;
+                            i.AlphaReference = 0U;
+                          }),
+                          R::SkippedAlphaFunc) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) {
+                            i.AlphaCompare = C::Less;
+                            i.AlphaReference = 0U;
+                          }),
+                          R::SkippedAlphaFunc) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) {
+                            i.AlphaCompare = C::LessOrEqual;
+                            i.AlphaReference = 255U;
+                          }),
+                          R::SkippedAlphaFunc),
+            "Wave B2: alpha compares without an exact ROP threshold stay single-pass");
+    Require(skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.AlphaOnlyStageReady = false; }),
+                      R::SkippedNoShader) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) { i.ColorStageReady = false; }),
+                          R::SkippedNoShader) &&
+                skippedAs(planWith([](PicaCutoutTwoPassInfo& i) {
+                            i.AlphaOnlyStageReady = false;
+                            i.ColorStageReady = false;
+                          }),
+                          R::SkippedNoShader),
+            "Wave B2: a missing pass-1 or pass-2 stage keeps the draw single-pass");
+    {
+      // Reason priority: Off > Unlit > Program > State > DepthFunc > AlphaFunc > NoShader.
+      PicaCutoutTwoPassInfo i = good();
+      i.Enabled = false;
+      i.FragmentLightingEnabled = false;
+      i.ProgramSpecialized = false;
+      i.StencilEnabled = true;
+      i.DepthCompare = C::Less;
+      i.AlphaCompare = C::Equal;
+      i.AlphaOnlyStageReady = false;
+      bool ordered = PlanPicaCutoutTwoPass(i).Reason == R::SkippedOff;
+      i.Enabled = true;
+      ordered = ordered && PlanPicaCutoutTwoPass(i).Reason == R::SkippedUnlit;
+      i.FragmentLightingEnabled = true;
+      ordered = ordered && PlanPicaCutoutTwoPass(i).Reason == R::SkippedProgram;
+      i.ProgramSpecialized = true;
+      ordered = ordered && PlanPicaCutoutTwoPass(i).Reason == R::SkippedState;
+      i.StencilEnabled = false;
+      ordered = ordered && PlanPicaCutoutTwoPass(i).Reason == R::SkippedDepthFunc;
+      i.DepthCompare = C::LessOrEqual;
+      ordered = ordered && PlanPicaCutoutTwoPass(i).Reason == R::SkippedAlphaFunc;
+      i.AlphaCompare = C::GreaterOrEqual;
+      ordered = ordered && PlanPicaCutoutTwoPass(i).Reason == R::SkippedNoShader;
+      i.AlphaOnlyStageReady = true;
+      ordered = ordered && PlanPicaCutoutTwoPass(i).Reason == R::TwoPass;
+      Require(ordered, "Wave B2: reasons resolve in priority order Off > Unlit > Program > State > Depth > Alpha > Shader");
+    }
+
+    // 3) Exhaustive walk: 2^21 flag combinations x 4 depth compares x 3 alpha tests against a reference.
+    {
+      const auto refReason = [](const PicaCutoutTwoPassInfo& i) noexcept -> R {
+        const bool cutout = !i.NoColorShader && i.AlphaTestEnabled && i.AlphaCompare != C::Always &&
+                            !i.AlphaAlwaysPass && i.HasDepth && i.DepthWriteEnabled;
+        if (!cutout) {
+          return R::None;
+        }
+        if (!i.Enabled) {
+          return R::SkippedOff;
+        }
+        if (!i.FragmentLightingEnabled) {
+          return R::SkippedUnlit;
+        }
+        if (!i.ProgramSpecialized || !i.ShaderHasDiscard || i.ShaderWritesFragDepth || i.ShaderStoresImage) {
+          return R::SkippedProgram;
+        }
+        if (i.StencilEnabled || i.BlendEnable || !i.LogicOpIsCopy || i.ColorMask == 0U ||
+            i.FragmentOperationMode != 0U || i.GlyphOutlineActive || i.AlphaToCoverage) {
+          return R::SkippedState;
+        }
+        if (!i.DepthTestEnabled || (i.DepthCompare != C::LessOrEqual && i.DepthCompare != C::GreaterOrEqual)) {
+          return R::SkippedDepthFunc;
+        }
+        const PicaRopAlphaTestPlan rop =
+            PlanPicaRopAlphaTest(true, true, i.AlphaCompare, i.AlphaReference, false, false, 0U, false);
+        if (!rop.HandledByRop || (rop.DkAlphaCompareOp != 2U && rop.DkAlphaCompareOp != 7U)) {
+          return R::SkippedAlphaFunc;
+        }
+        if (!i.AlphaOnlyStageReady || !i.ColorStageReady) {
+          return R::SkippedNoShader;
+        }
+        return R::TwoPass;
+      };
+      struct AlphaCase {
+        C Func;
+        uint8_t Reference;
+      };
+      static constexpr std::array<C, 4> kDepthFuncs{C::Less, C::LessOrEqual, C::GreaterOrEqual, C::Always};
+      static constexpr std::array<AlphaCase, 3> kAlphaCases{
+          {{C::GreaterOrEqual, 128U}, {C::Equal, 128U}, {C::Always, 0U}}};
+      constexpr uint32_t kFlagBits = 21U;
+      uint64_t cases = 0U;
+      uint64_t refTwoPass = 0U;
+      uint64_t refCandidates = 0U;
+      bool matchesRef = true;
+      bool offNeverSplits = true;
+      bool splitIsSafe = true;
+      bool skippedPlansAreInert = true;
+      PicaCutoutTwoPassCensus walk;
+      for (uint32_t bits = 0U; bits < (1U << kFlagBits); ++bits) {
+        const auto bit = [bits](uint32_t n) noexcept { return ((bits >> n) & 1U) != 0U; };
+        PicaCutoutTwoPassInfo i;
+        i.Enabled = bit(0U);
+        i.NoColorShader = bit(1U);
+        i.HasDepth = bit(2U);
+        i.DepthTestEnabled = bit(3U);
+        i.DepthWriteEnabled = bit(4U);
+        i.AlphaTestEnabled = bit(5U);
+        i.AlphaAlwaysPass = bit(6U);
+        i.FragmentLightingEnabled = bit(7U);
+        i.ProgramSpecialized = bit(8U);
+        i.ShaderHasDiscard = bit(9U);
+        i.ShaderWritesFragDepth = bit(10U);
+        i.ShaderStoresImage = bit(11U);
+        i.StencilEnabled = bit(12U);
+        i.BlendEnable = bit(13U);
+        i.LogicOpIsCopy = bit(14U);
+        i.ColorMask = bit(15U) ? uint8_t{0x0FU} : uint8_t{0U};
+        i.FragmentOperationMode = bit(16U) ? uint8_t{3U} : uint8_t{0U};
+        i.GlyphOutlineActive = bit(17U);
+        i.AlphaToCoverage = bit(18U);
+        i.AlphaOnlyStageReady = bit(19U);
+        i.ColorStageReady = bit(20U);
+        for (const C depthFunc : kDepthFuncs) {
+          i.DepthCompare = depthFunc;
+          for (const AlphaCase& alpha : kAlphaCases) {
+            i.AlphaCompare = alpha.Func;
+            i.AlphaReference = alpha.Reference;
+            const PicaCutoutTwoPassPlan plan = PlanPicaCutoutTwoPass(i);
+            const R ref = refReason(i);
+            matchesRef = matchesRef && plan.Reason == ref && plan.Use == (ref == R::TwoPass);
+            offNeverSplits = offNeverSplits && (i.Enabled || !plan.Use);
+            if (plan.Use) {
+              splitIsSafe = splitIsSafe && i.Enabled && !i.NoColorShader && i.HasDepth && i.DepthTestEnabled &&
+                            i.DepthWriteEnabled && i.AlphaTestEnabled && !i.AlphaAlwaysPass &&
+                            i.FragmentLightingEnabled && i.ProgramSpecialized && i.ShaderHasDiscard &&
+                            !i.ShaderWritesFragDepth && !i.ShaderStoresImage && !i.StencilEnabled &&
+                            !i.BlendEnable && i.LogicOpIsCopy && i.ColorMask != 0U &&
+                            i.FragmentOperationMode == 0U && !i.GlyphOutlineActive && !i.AlphaToCoverage &&
+                            i.AlphaOnlyStageReady && i.ColorStageReady &&
+                            (i.DepthCompare == C::LessOrEqual || i.DepthCompare == C::GreaterOrEqual) &&
+                            plan.Pass1DkDepthCompareOp == (i.DepthCompare == C::LessOrEqual ? 4U : 7U) &&
+                            plan.Pass2DkDepthCompareOp == 3U &&
+                            (plan.Pass2DkAlphaCompareOp == 2U || plan.Pass2DkAlphaCompareOp == 7U);
+            } else {
+              skippedPlansAreInert = skippedPlansAreInert && plan.Pass1DkDepthCompareOp == 8U &&
+                                     plan.Pass2DkDepthCompareOp == 8U && plan.Pass2DkAlphaCompareOp == 8U &&
+                                     plan.Pass2AlphaRef == 0.0F;
+            }
+            walk.NoteDraw(plan.Reason, 3U);
+            refTwoPass += ref == R::TwoPass ? 1U : 0U;
+            refCandidates += ref != R::None ? 1U : 0U;
+            ++cases;
+          }
+        }
+      }
+      Require(cases == (uint64_t{1U} << kFlagBits) * 4U * 3U && matchesRef,
+              "Wave B2: PlanPicaCutoutTwoPass matches the reference over the 25165824-case exhaustive walk");
+      Require(offNeverSplits, "Wave B2: config off never plans two passes (zero regression by default)");
+      Require(splitIsSafe, "Wave B2: every planned split satisfies all exactness preconditions");
+      Require(skippedPlansAreInert, "Wave B2: a skipped plan carries no pass state");
+      Require(walk.TwoPass == refTwoPass && walk.TwoPass != 0U && walk.TwoPassVertices == 3U * refTwoPass &&
+                  walk.Candidates() == refCandidates && walk.Skipped() == refCandidates - refTwoPass &&
+                  walk.SkippedOff != 0U && walk.SkippedUnlit != 0U && walk.SkippedProgram != 0U &&
+                  walk.SkippedState != 0U && walk.SkippedDepthFunc != 0U && walk.SkippedAlphaFunc != 0U &&
+                  walk.SkippedNoShader != 0U,
+              "Wave B2: census totals add up over the exhaustive walk and reach every reason");
+    }
+
+    // 4) Pass 1 (shader discard on int(alpha * 255.0)) and pass 2 (ROP alpha test) kill the same fragments.
+    {
+      uint32_t splitAlphaStates = 0U;
+      uint64_t alphaSamples = 0U;
+      bool killsAgree = true;
+      for (const C func : {C::Never, C::Always, C::Equal, C::NotEqual, C::Less, C::LessOrEqual, C::Greater,
+                           C::GreaterOrEqual}) {
+        for (uint32_t ref = 0U; ref < 256U; ++ref) {
+          const PicaCutoutTwoPassPlan plan = planWith([func, ref](PicaCutoutTwoPassInfo& i) {
+            i.AlphaCompare = func;
+            i.AlphaReference = static_cast<uint8_t>(ref);
+          });
+          if (!plan.Use) {
+            continue;
+          }
+          ++splitAlphaStates;
+          const int refByte = static_cast<int>(ref);
+          for (uint32_t k = 0U; k < 256U; ++k) {
+            for (const float alpha : {ropTable[k], std::nextafterf(ropTable[k], -1.0F),
+                                      std::nextafterf(ropTable[k], 2.0F), static_cast<float>(k) / 255.0F}) {
+              if (alpha < 0.0F) {
+                continue;
+              }
+              const int alphaByte = static_cast<int>(alpha * 255.0F);
+              const bool shaderKeeps = func == C::Less             ? alphaByte < refByte
+                                       : func == C::LessOrEqual    ? alphaByte <= refByte
+                                       : func == C::Greater        ? alphaByte > refByte
+                                                                   : alphaByte >= refByte;
+              const bool ropKeeps = plan.Pass2DkAlphaCompareOp == 7U ? alpha >= plan.Pass2AlphaRef
+                                                                     : alpha < plan.Pass2AlphaRef;
+              killsAgree = killsAgree && shaderKeeps == ropKeeps;
+              ++alphaSamples;
+            }
+          }
+        }
+      }
+      Require(splitAlphaStates == 4U * 255U && alphaSamples != 0U && killsAgree,
+              "Wave B2: pass-1 discard and pass-2 ROP alpha test agree on every byte threshold of all 1020 states");
+    }
+
+    // 5) Per-pixel proof: two passes leave the depth and color of the single pass for every fragment
+    //    sequence (up to 4 fragments, 3 depths, alive/killed, 3 starting depths) with LessOrEqual /
+    //    GreaterOrEqual; a strict compare or a pass 2 without alpha test would not.
+    {
+      enum class Z { Lequal, Gequal, Less };
+      struct Pixel {
+        int Depth;
+        int Color; // index of the fragment that wrote the color; -1: untouched
+        bool operator==(const Pixel&) const = default;
+      };
+      const auto zPass = [](Z func, int z, int depth) noexcept {
+        return func == Z::Lequal ? z <= depth : func == Z::Gequal ? z >= depth : z < depth;
+      };
+      const auto singlePass = [&](Z func, int startDepth, uint32_t code, uint32_t count) noexcept {
+        Pixel pixel{startDepth, -1};
+        for (uint32_t f = 0U; f < count; ++f, code /= 6U) {
+          const uint32_t digit = code % 6U;
+          const int z = static_cast<int>(digit / 2U);
+          const bool alive = (digit & 1U) != 0U;
+          if (alive && zPass(func, z, pixel.Depth)) {
+            pixel.Depth = z;
+            pixel.Color = static_cast<int>(f);
+          }
+        }
+        return pixel;
+      };
+      const auto twoPass = [&](Z func, int startDepth, uint32_t code, uint32_t count,
+                               bool pass2AlphaTest) noexcept {
+        Pixel pixel{startDepth, -1};
+        uint32_t rest = code;
+        for (uint32_t f = 0U; f < count; ++f, rest /= 6U) {
+          const uint32_t digit = rest % 6U;
+          const int z = static_cast<int>(digit / 2U);
+          if ((digit & 1U) != 0U && zPass(func, z, pixel.Depth)) {
+            pixel.Depth = z; // pass 1: depth only
+          }
+        }
+        rest = code;
+        for (uint32_t f = 0U; f < count; ++f, rest /= 6U) {
+          const uint32_t digit = rest % 6U;
+          const int z = static_cast<int>(digit / 2U);
+          const bool alive = (digit & 1U) != 0U;
+          if ((alive || !pass2AlphaTest) && z == pixel.Depth) {
+            pixel.Color = static_cast<int>(f); // pass 2: EQUAL, no depth write
+          }
+        }
+        return pixel;
+      };
+      uint64_t sequences = 0U;
+      uint64_t lequalMismatches = 0U;
+      uint64_t gequalMismatches = 0U;
+      uint64_t strictMismatches = 0U;
+      uint64_t noAlphaTestMismatches = 0U;
+      uint32_t codes = 1U;
+      for (uint32_t count = 1U; count <= 4U; ++count) {
+        codes *= 6U;
+        for (uint32_t code = 0U; code < codes; ++code) {
+          for (int startDepth = 0; startDepth < 3; ++startDepth) {
+            ++sequences;
+            lequalMismatches += singlePass(Z::Lequal, startDepth, code, count) ==
+                                        twoPass(Z::Lequal, startDepth, code, count, true)
+                                    ? 0U
+                                    : 1U;
+            gequalMismatches += singlePass(Z::Gequal, startDepth, code, count) ==
+                                        twoPass(Z::Gequal, startDepth, code, count, true)
+                                    ? 0U
+                                    : 1U;
+            strictMismatches += singlePass(Z::Less, startDepth, code, count) ==
+                                        twoPass(Z::Less, startDepth, code, count, true)
+                                    ? 0U
+                                    : 1U;
+            noAlphaTestMismatches += singlePass(Z::Lequal, startDepth, code, count) ==
+                                             twoPass(Z::Lequal, startDepth, code, count, false)
+                                         ? 0U
+                                         : 1U;
+          }
+        }
+      }
+      Require(sequences == 3U * (6U + 36U + 216U + 1296U) && lequalMismatches == 0U && gequalMismatches == 0U,
+              "Wave B2: two-pass LessOrEqual / GreaterOrEqual is pixel-exact over all 4662 fragment sequences");
+      Require(strictMismatches != 0U && noAlphaTestMismatches != 0U,
+              "Wave B2: strict depth compares and an untested pass 2 are inexact, so the planner rejects them");
+    }
+
+    // 6) Census, one reason at a time.
+    {
+      PicaCutoutTwoPassCensus census;
+      Require(census.Candidates() == 0U && census.Skipped() == 0U, "Wave B2: a fresh census is empty");
+      census.NoteDraw(R::None, 99U);
+      census.NoteDraw({});
+      Require(census.Candidates() == 0U && census.TwoPassVertices == 0U, "Wave B2: None is not counted");
+      census.NoteDraw(R::TwoPass, 30U);
+      census.NoteDraw(R::TwoPass, 12U);
+      census.NoteDraw(R::SkippedOff, 1000U);
+      for (int n = 0; n < 2; ++n) {
+        census.NoteDraw(R::SkippedUnlit);
+      }
+      for (int n = 0; n < 3; ++n) {
+        census.NoteDraw(R::SkippedProgram, 7U);
+      }
+      for (int n = 0; n < 4; ++n) {
+        census.NoteDraw(R::SkippedState);
+      }
+      for (int n = 0; n < 5; ++n) {
+        census.NoteDraw(R::SkippedDepthFunc);
+      }
+      for (int n = 0; n < 6; ++n) {
+        census.NoteDraw(R::SkippedAlphaFunc);
+      }
+      for (int n = 0; n < 7; ++n) {
+        census.NoteDraw(R::SkippedNoShader);
+      }
+      Require(census.TwoPass == 2U && census.TwoPassVertices == 42U && census.SkippedOff == 1U &&
+                  census.SkippedUnlit == 2U && census.SkippedProgram == 3U && census.SkippedState == 4U &&
+                  census.SkippedDepthFunc == 5U && census.SkippedAlphaFunc == 6U && census.SkippedNoShader == 7U &&
+                  census.Skipped() == 28U && census.Candidates() == 30U,
+              "Wave B2: census counts each candidate under exactly its reason and vertices only for splits");
+      constexpr PicaCutoutTwoPassCensus kConstexprCutoutCensus = [] {
+        PicaCutoutTwoPassCensus c;
+        c.NoteDraw(R::TwoPass, 6U);
+        c.NoteDraw(R::SkippedOff, 6U);
+        c.NoteDraw(R::None, 6U);
+        return c;
+      }();
+      static_assert(kConstexprCutoutCensus.TwoPass == 1U && kConstexprCutoutCensus.TwoPassVertices == 6U &&
+                    kConstexprCutoutCensus.Skipped() == 1U && kConstexprCutoutCensus.Candidates() == 2U);
+    }
+
+    // 7) Pass-1 stage derivation and the zero-rebuild contract: the AlphaOnlyDiscard stage is the canonical
+    //    text cut after its hoisted alpha kill; the canonical text, its flags and its layout are untouched.
+    {
+      const std::string canonical =
+          "#version 450\n"
+          "layout(location=0) in vec4 pica_primary_color;\n"
+          "layout(location=0) out vec4 pica_color;\n"
+          "layout(std140, binding=4) uniform PicaFragmentUniforms { vec4 tev_constant[6]; int alpha_reference; };\n"
+          "layout(binding=1) uniform sampler2D pica_texture0;\n"
+          "uniform sampler2D pica_lighting_lut;\n"
+          "void main() {\n"
+          "    vec4 combiner_output = texture(pica_texture0, vec2(0.5));\n"
+          "    float pica_early_alpha = combiner_output.a;\n"
+          "    int alpha_byte = int(pica_early_alpha * 255.0);\n"
+          "    if (alpha_byte < alpha_reference) discard;\n"
+          "    vec3 lit = combiner_output.rgb * texture(pica_lighting_lut, vec2(0.5)).r;\n"
+          "    combiner_output.a = pica_early_alpha;\n"
+          "    pica_color = vec4(lit, combiner_output.a);\n"
+          "}\n";
+      const std::string before = canonical;
+      const std::string_view killLine = "    if (alpha_byte < alpha_reference) discard;\n";
+      const size_t cut = canonical.find(killLine) + killLine.size();
+      std::string derived = "stale";
+      const bool built = BuildPicaAlphaOnlyDiscardFragmentSource(canonical, derived);
+      Require(built && derived == canonical.substr(0U, cut) + std::string(Fast::Deko3d::kPicaAlphaOnlyDiscardEpilogue),
+              "Wave B2: AlphaOnlyDiscard stage is the canonical text through the hoisted kill plus a constant write");
+      Require(canonical == before && derived != canonical && derived.find("vec3 lit") == std::string::npos &&
+                  derived.find("discard") != std::string::npos,
+              "Wave B2: derivation leaves the canonical text untouched and drops the lighting, not the kill");
+      const uint8_t canonicalFlags =
+          ComputeCanonicalShaderStageFlags(Fast::Deko3d::ShaderStage::Fragment, canonical);
+      const uint8_t derivedFlags = ComputeCanonicalShaderStageFlags(Fast::Deko3d::ShaderStage::Fragment, derived);
+      Require(derivedFlags == canonicalFlags &&
+                  (derivedFlags & Fast::Deko3d::kShaderStageFlagNoDiscard) == 0U &&
+                  (derivedFlags & Fast::Deko3d::kShaderStageFlagNoFragDepth) != 0U &&
+                  (derivedFlags & Fast::Deko3d::kShaderStageFlagNoImageStore) != 0U &&
+                  (derivedFlags & Fast::Deko3d::kShaderStageFlagFloatLut) != 0U &&
+                  (derivedFlags & Fast::Deko3d::kShaderStageFlagCompactFragmentUbo) != 0U,
+              "Wave B2: AlphaOnlyDiscard stage keeps the stage flags and uniform layout of the stage it was cut from");
+      std::string again;
+      std::string twice;
+      Require(BuildPicaAlphaOnlyDiscardFragmentSource(canonical, again) && again == derived &&
+                  BuildPicaAlphaOnlyDiscardFragmentSource(derived, twice) && twice == derived,
+              "Wave B2: derivation is deterministic and idempotent (stable text key for the DKSH cache)");
+      const auto replaced = [&](std::string_view from, std::string_view to) {
+        std::string text = canonical;
+        const size_t at = text.find(from);
+        Require(at != std::string::npos, "Wave B2: test fixture anchor present");
+        text.replace(at, from.size(), to);
+        return text;
+      };
+      const auto rejects = [&](const std::string& text) {
+        std::string out = "stale";
+        return !BuildPicaAlphaOnlyDiscardFragmentSource(text, out) && out.empty();
+      };
+      Require(rejects("") && rejects(replaced("float pica_early_alpha", "float pica_alpha_x")),
+              "Wave B2: text without the hoisted alpha kill is not derivable");
+      Require(rejects(replaced("    combiner_output.a = pica_early_alpha;\n",
+                               "    if (lit.r < 0.0) discard;\n")) &&
+                  rejects(replaced(") discard;\n", ") { discard; }\n")),
+              "Wave B2: a second discard or a kill that is not the hoisted one-liner is not derivable");
+      Require(rejects(replaced("    combiner_output.a = pica_early_alpha;\n", "    gl_FragDepth = 0.5;\n")) &&
+                  rejects(replaced("#version 450\n", "#version 450\nlayout(early_fragment_tests) in;\n")) &&
+                  rejects(replaced("    combiner_output.a = pica_early_alpha;\n",
+                                   "    imageStore(pica_shadow_buffer, ivec2(0), uvec4(0U));\n")),
+              "Wave B2: gl_FragDepth, early_fragment_tests and image stores are not derivable");
+      Require(rejects(replaced("layout(location=0) out vec4 pica_color;\n",
+                               "layout(location=0) out vec4 pica_out;\n")) &&
+                  rejects(replaced("    float pica_early_alpha = combiner_output.a;\n",
+                                   "    if (combiner_output.r >= 0.0) {\n"
+                                   "    float pica_early_alpha = combiner_output.a;\n")),
+              "Wave B2: a missing color output or a kill below main's top brace level is not derivable");
+
+      // Pass 2 must output the alpha the test looks at.
+      static_assert(!PicaNoDiscardFragmentKeepsTestAlpha(""));
+      static_assert(PicaNoDiscardFragmentKeepsTestAlpha(
+          "void main() {\n    pica_color = vec4(combiner_output.rgb, combiner_output.a);\n}\n"));
+      static_assert(PicaNoDiscardFragmentKeepsTestAlpha(
+          "void main() {\n    pica_color = vec4(byteround3(combiner_output.rgb), combiner_output.a);\n}\n"));
+      static_assert(!PicaNoDiscardFragmentKeepsTestAlpha(
+          "void main() {\n    pica_color = vec4(combiner_output.rgb, 1.0);\n}\n"));
+      static_assert(!PicaNoDiscardFragmentKeepsTestAlpha(
+          "void main() {\n    pica_color = vec4(byteround3(combiner_output.rgb), byteround1(combiner_output.a));\n}\n"));
+      static_assert(!PicaNoDiscardFragmentKeepsTestAlpha(
+          "void main() {\n    if (a) discard;\n    pica_color = vec4(combiner_output.rgb, combiner_output.a);\n}\n"));
+      static_assert(!PicaNoDiscardFragmentKeepsTestAlpha(
+          "void main() {\n    gl_FragDepth = 0.5;\n    pica_color = vec4(combiner_output.rgb, combiner_output.a);\n}\n"));
+      Require(!PicaNoDiscardFragmentKeepsTestAlpha(canonical) && !PicaNoDiscardFragmentKeepsTestAlpha(derived),
+              "Wave B2: discard stages never qualify as the pass-2 color stage");
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Wave B2 cutout two-pass: ok");
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;

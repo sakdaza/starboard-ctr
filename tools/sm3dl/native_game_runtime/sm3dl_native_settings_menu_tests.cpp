@@ -5171,13 +5171,13 @@ int main() {
                             kApmHandheldGpu460Ram1331,
                         "Auto GPU stays at 460 MHz when GPU timestamps are missing (0.0 ms)");
             }
-            // Above initial 460->384 down-threshold (72.6% >= 72%): stays at 460 MHz.
+            // Above initial 460->384 down-threshold (63.6% >= 63%): stays at 460 MHz.
             for (uint32_t i = 0U; i < 150U; ++i) {
-                Require(ctrl.Update(false, 12.1, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                Require(ctrl.Update(false, 10.6, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu460Ram1331,
-                        "Auto GPU stays at 460 MHz when utilization is 72.6% (>= 72% initial floor)");
+                        "Auto GPU stays at 460 MHz when utilization is 63.6% (>= 63% initial floor)");
             }
-            // Reset warmup cleanly and test EMA step-DOWN 460 -> 384 (< 68% for 120 frames)
+            // Reset warmup cleanly and test EMA step-DOWN 460 -> 384 (< 63% for 120 frames)
             // with a 1-frame transient blip (81%) mid-countdown that does NOT wipe the streak!
             ctrl.Reset();
             for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
@@ -5186,9 +5186,9 @@ int main() {
             for (uint32_t i = 0U; i < 60U; ++i) {
                 Require(ctrl.Update(false, 9.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu460Ram1331,
-                        "Auto GPU stays at 460 MHz for first 60 calm frames (54% < 68%)");
+                        "Auto GPU stays at 460 MHz for first 60 calm frames (54% < 63%)");
             }
-            // Single transient blip to 81% (13.5 ms): EMA nudges 0.54 -> 0.557 < 68%, streak survives!
+            // Single transient blip to 81% (13.5 ms): EMA nudges 0.54 -> 0.557 < 63%, streak survives!
             Require(ctrl.Update(false, 13.5, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                         kApmHandheldGpu460Ram1331,
                     "single 81% transient blip does not prematurely drop or break EMA calm streak");
@@ -5201,53 +5201,54 @@ int main() {
                         kApmHandheldGpu384Ram1331,
                     "Auto GPU steps down 460 -> 384 on 120th calm EMA frame despite mid-streak 1-frame blip");
 
-            // Zero ping-pong after 460 -> 384: 9.0 ms at 460 scales 1.20x -> 10.8 ms (64.8% < 84% up, >= 64% down).
+            // Zero ping-pong after 460 -> 384: 12.72 ms (76.3% < 78% up, >= 48% down).
             for (uint32_t i = 0U; i < 150U; ++i) {
                 Require(ctrl.Update(false, 12.72, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu384Ram1331,
-                        "Auto GPU holds 384 MHz at 76.3% with zero ping-pong (well below 84% step-up and above 64% floor)");
+                        "Auto GPU holds 384 MHz at 76.3% with zero ping-pong (below 78% step-up and above 48% floor)");
             }
-            // 384 -> 307 does NOT drop at 64.02% (10.67 ms >= 64% floor); steps down cleanly on fresh calm 54% streak.
+            // 384 -> 307 does NOT drop at 8.1 ms (projected 10.125 ms > 10.0 ms at 307 MHz);
+            // steps down cleanly on calm 7.0 ms (42%, projected 8.75 ms <= 10.0 ms).
             for (uint32_t i = 0U; i < 150U; ++i) {
-                Require(ctrl.Update(false, 10.67, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                Require(ctrl.Update(false, 8.1, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu384Ram1331,
-                        "Auto GPU stays at 384 MHz when utilization is 64.02% (>= 64% floor)");
+                        "Auto GPU stays at 384 MHz when projected 307 MHz time exceeds 10.0 ms (8.1 ms -> 10.125 ms)");
             }
-            // Pin 384 -> return to Auto (resets EMA cleanly), then 120 calm frames at 54% (with 1 blip at 75%) -> 307 MHz!
+            // Pin 384 -> return to Auto (resets EMA cleanly), then 120 calm frames at 42% (with 1 blip at 66%) -> 307 MHz!
             Require(ctrl.Update(false, 10.0, kBudget, false, false, HandheldGpuMode::Mhz384, HandheldRamMode::Auto) ==
                         kApmHandheldGpu384Ram1331,
                     "manual 384 pin resets EMA cleanly");
             for (uint32_t i = 0U; i < 60U; ++i) {
-                Require(ctrl.Update(false, 9.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                Require(ctrl.Update(false, 7.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu384Ram1331,
-                        "Auto GPU stays at 384 MHz for first 60 calm frames < 62%");
+                        "Auto GPU stays at 384 MHz for first 60 calm frames (< 48%)");
             }
-            Require(ctrl.Update(false, 12.5, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+            Require(ctrl.Update(false, 11.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                         kApmHandheldGpu384Ram1331,
-                    "single 75% transient blip at 384 MHz keeps EMA under 62%");
+                    "single 66% transient blip at 384 MHz keeps EMA under 48%");
             for (uint32_t i = 0U; i < 58U; ++i) {
-                Require(ctrl.Update(false, 9.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                Require(ctrl.Update(false, 7.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu384Ram1331,
                         "Auto GPU stays at 384 MHz through frame 119");
             }
-            Require(ctrl.Update(false, 9.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+            Require(ctrl.Update(false, 7.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                         kApmHandheldGpu307Ram1331,
-                    "Auto GPU steps down 384 -> 307 on 120th calm EMA frame < 62%");
+                    "Auto GPU steps down 384 -> 307 on 120th calm EMA frame (< 48%, projected <= 10.0 ms)");
 
-            // Zero ping-pong after 384 -> 307: 10.2 ms at 384 scales 1.25x -> 12.75 ms (76.5% < 84% up).
+            // Zero ping-pong after 384 -> 307: 12.75 ms (76.5% < 78% up).
             for (uint32_t i = 0U; i < 150U; ++i) {
                 Require(ctrl.Update(false, 12.75, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu307Ram1331,
-                        "Auto GPU holds 307 MHz at 76.5% with zero ping-pong below 84% step-up");
+                        "Auto GPU holds 307 MHz at 76.5% with zero ping-pong below 78% step-up");
             }
 
-            // Instant raw-frame step-UP: 2 consecutive frames > 84% (14.2 ms = 85.2%) -> 307 -> 384.
-            Require(ctrl.Update(false, 14.2, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+            // Instant raw-frame step-UP: 2 consecutive frames >= 78% (13.01 ms = 78.06%) -> 307 -> 384.
+            Require(ctrl.Update(false, 13.01, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                         kApmHandheldGpu307Ram1331,
-                    "1st raw frame at 85.2% (>84%, <=93%) arms GPU step-up");
-            Require(ctrl.Update(false, 14.2, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                    "1st raw frame at 78.06% (>=78%, <=93%) arms GPU step-up");
+            Require(ctrl.Update(false, 13.01, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                         kApmHandheldGpu384Ram1331,
-                    "2nd consecutive raw frame at 85.2% steps GPU 307 -> 384 immediately");
+                    "2nd consecutive raw frame at 78.06% steps GPU 307 -> 384 immediately");
             // 1 raw frame > 93% (15.6 ms = 93.6%) -> instant step-UP 384 -> 460 (RAM stays 1331 until ALREADY at 460!).
             Require(ctrl.Update(false, 15.6, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                         kApmHandheldGpu460Ram1331,
@@ -5423,22 +5424,22 @@ int main() {
             {
                 HandheldClockController adaptCtrl;
                 for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
-                    (void)adaptCtrl.Update(false, 10.0, kBudget, false, false,
+                    (void)adaptCtrl.Update(false, 8.5, kBudget, false, false,
                                            HandheldGpuMode::Auto, HandheldRamMode::Auto);
                 }
-                Require(std::fabs(adaptCtrl.CurrentGpuStepDownThreshold() - 0.72) < 1e-4,
-                        "initial 460->384 down-threshold starts cleanly at 0.72 (12.00 ms)");
-                // Step down 460 -> 384 from 10.0 ms (60%).
+                Require(std::fabs(adaptCtrl.CurrentGpuStepDownThreshold() - 0.63) < 1e-4,
+                        "initial 460->384 down-threshold starts cleanly at 0.63 (10.50 ms)");
+                // Step down 460 -> 384 from 8.5 ms (51%).
                 for (uint32_t i = 0U; i < 120U; ++i) {
-                    (void)adaptCtrl.Update(false, 10.0, kBudget, false, false,
+                    (void)adaptCtrl.Update(false, 8.5, kBudget, false, false,
                                            HandheldGpuMode::Auto, HandheldRamMode::Auto);
                 }
                 Require(adaptCtrl.CurrentConfig() == kApmHandheldGpu384Ram1331,
-                        "adaptive test steps down 460 -> 384 at 10.0 ms");
-                // Simulate bandwidth-bound scaling: 10.0 ms -> 11.1 ms (ratio = 1.11) for > 24 post frames,
+                        "adaptive test steps down 460 -> 384 at 8.5 ms");
+                // Simulate bandwidth-bound scaling: 8.5 ms -> 9.435 ms (ratio = 1.11) for > 24 post frames,
                 // then stay past the 300-frame bounce window before stepping back up.
                 for (uint32_t i = 0U; i < 310U; ++i) {
-                    (void)adaptCtrl.Update(false, 11.1, kBudget, false, false,
+                    (void)adaptCtrl.Update(false, 9.435, kBudget, false, false,
                                            HandheldGpuMode::Auto, HandheldRamMode::Auto);
                 }
                 Require(std::fabs(adaptCtrl.MeasuredRatioFrom460() - 1.11) < 0.02,
@@ -5448,32 +5449,32 @@ int main() {
                                          HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu460Ram1331 &&
                             adaptCtrl.CurrentGpuStepDownHoldFrames() == 120U &&
-                            adaptCtrl.CurrentGpuStepDownThreshold() > 0.733 &&
-                            adaptCtrl.CurrentGpuStepDownThreshold() < 0.744,
-                        "bandwidth-bound 1.11 ratio adapts 460->384 threshold up to ~0.739 (12.31 ms) with 120-frame hold");
-                // Now a 12.1 ms (72.6%, above initial 72% floor and below adapted ~73.9%) scene steps down cleanly!
+                            adaptCtrl.CurrentGpuStepDownThreshold() > 0.643 &&
+                            adaptCtrl.CurrentGpuStepDownThreshold() < 0.654,
+                        "bandwidth-bound 1.11 ratio adapts 460->384 threshold up to ~0.649 (10.81 ms) with 120-frame hold");
+                // Now a 10.65 ms (63.9%, above initial 63% floor and below adapted ~64.9%) scene steps down cleanly!
                 for (uint32_t i = 0U; i < 120U; ++i) {
-                    (void)adaptCtrl.Update(false, 12.1, kBudget, false, false,
+                    (void)adaptCtrl.Update(false, 10.65, kBudget, false, false,
                                            HandheldGpuMode::Auto, HandheldRamMode::Auto);
                 }
                 Require(adaptCtrl.CurrentConfig() == kApmHandheldGpu384Ram1331,
-                        "12.1 ms bandwidth-bound scene steps down 460 -> 384 under adapted ~73.9% threshold");
+                        "10.65 ms bandwidth-bound scene steps down 460 -> 384 under adapted ~64.9% threshold");
 
-                // Compute-bound ratio check on fresh controller: 10.0 ms -> 12.5 ms (ratio = 1.25 -> threshold 0.656).
+                // Compute-bound ratio check on fresh controller: 8.5 ms -> 10.625 ms (ratio = 1.25 -> threshold 0.576).
                 HandheldClockController compCtrl;
                 for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames + 120U; ++i) {
-                    (void)compCtrl.Update(false, 10.0, kBudget, false, false,
+                    (void)compCtrl.Update(false, 8.5, kBudget, false, false,
                                           HandheldGpuMode::Auto, HandheldRamMode::Auto);
                 }
                 for (uint32_t i = 0U; i < 310U; ++i) {
-                    (void)compCtrl.Update(false, 12.5, kBudget, false, false,
+                    (void)compCtrl.Update(false, 10.625, kBudget, false, false,
                                           HandheldGpuMode::Auto, HandheldRamMode::Auto);
                 }
                 (void)compCtrl.Update(false, 15.8, kBudget, false, false,
                                       HandheldGpuMode::Auto, HandheldRamMode::Auto);
                 Require(std::fabs(compCtrl.MeasuredRatioFrom460() - 1.25) < 0.01 &&
-                            std::fabs(compCtrl.CurrentGpuStepDownThreshold() - 0.656) < 1e-4,
-                        "compute-bound 1.25 ratio tightens 460->384 threshold back down to 0.656 (10.93 ms)");
+                            std::fabs(compCtrl.CurrentGpuStepDownThreshold() - 0.576) < 1e-4,
+                        "compute-bound 1.25 ratio tightens 460->384 threshold back down to 0.576 (9.60 ms)");
 
                 // Bounce-back hold doubling: 120 -> 240 -> 480 -> 960 (cap), then 30s (1800 frames) decay!
                 HandheldClockController bounceCtrl;
@@ -5822,8 +5823,8 @@ int main() {
                                 "Wave 24B: 30->60 pair holds 460/1331 with zero ping-pong");
                     }
 
-                    // 3. Gentler 460 -> 384 step-down on 30->60 pairs (12.0 ms step + 9.5 ms interp)
-                    //    and native 60 Hz (11.8 ms = 70.8% < 72%).
+                    // 3. Tightened 460 -> 384 step-down headroom on 30->60 pairs (10.5 ms step + 8.5 ms interp)
+                    //    and native 60 Hz (10.3 ms = 61.8% < 63%), while 12.0 ms holds 460 MHz for spike margin.
                     HandheldClockController pair384Ctrl;
                     for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
                         (void)pair384Ctrl.Update(false, 10.0, kBudget, false, false,
@@ -5832,20 +5833,81 @@ int main() {
                     }
                     for (uint32_t i = 0U; i < 160U; ++i) {
                         const bool interp = (i & 1U) != 0U;
-                        (void)pair384Ctrl.Update(false, interp ? 9.5 : 12.0, kBudget, false, false,
+                        (void)pair384Ctrl.Update(false, interp ? 8.5 : 10.5, kBudget, false, false,
                                                  HandheldGpuMode::Auto, HandheldRamMode::Auto,
                                                  interp);
                     }
                     Require(pair384Ctrl.CurrentConfig() == kApmHandheldGpu384Ram1331,
-                            "Wave 24B: 30->60 pair (12.0 ms step + 9.5 ms interp) steps down 460 -> 384");
+                            "Wave 24B: 30->60 pair (10.5 ms step + 8.5 ms interp) steps down 460 -> 384");
 
                     HandheldClockController native384Ctrl;
                     for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames + 120U; ++i) {
-                        (void)native384Ctrl.Update(false, 11.8, kBudget, false, false,
+                        (void)native384Ctrl.Update(false, 10.3, kBudget, false, false,
                                                    HandheldGpuMode::Auto, HandheldRamMode::Auto);
                     }
                     Require(native384Ctrl.CurrentConfig() == kApmHandheldGpu384Ram1331,
-                            "Wave 24B: native 60 Hz 11.8 ms (70.8% < 72%) steps down 460 -> 384");
+                            "Wave 24B: native 60 Hz 10.3 ms (61.8% < 63%) steps down 460 -> 384");
+
+                    // 4. 307 MHz projected-10ms headroom gate + prompt >= 0.78 GPU step-up +
+                    //    fast 2-frame RAM 1331 -> 1600 escalation on acute > 1.02 overruns.
+                    HandheldClockController headroomCtrl;
+                    for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames + 120U; ++i) {
+                        (void)headroomCtrl.Update(false, 8.5, kBudget, false, false,
+                                                  HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                    }
+                    Require(headroomCtrl.CurrentConfig() == kApmHandheldGpu384Ram1331,
+                            "headroom test settles at 384 MHz on 8.5 ms load");
+                    // At 8.5 ms (projected 8.5 * 384/307.2 = 10.625 ms > 10.0 ms): stays at 384 MHz indefinitely.
+                    for (uint32_t i = 0U; i < 300U; ++i) {
+                        Require(headroomCtrl.Update(false, 8.5, kBudget, false, false,
+                                                    HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                    kApmHandheldGpu384Ram1331,
+                                "8.5 ms at 384 MHz (projected 10.625 ms > 10.0 ms) never enters 307 MHz");
+                    }
+                    // Light 6.9 ms scene (projected 6.9 * 1.25 = 8.625 ms <= 10.0 ms): steps cleanly to 307 MHz!
+                    for (uint32_t i = 0U; i < HandheldClockController::kGpuStepDownFrames + 40U; ++i) {
+                        (void)headroomCtrl.Update(false, 6.9, kBudget, false, false,
+                                                  HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                    }
+                    Require(headroomCtrl.CurrentConfig() == kApmHandheldGpu307Ram1331,
+                            "6.9 ms light 60 Hz scene (projected 8.625 ms <= 10.0 ms) still enters 307 MHz");
+                    // Prompt step-up at util >= 0.78 (13.01 ms / 16.6667 = 78.06%):
+                    // 2 frames step 307 -> 384, next 2 frames 384 -> 460.
+                    Require(headroomCtrl.Update(false, 13.01, kBudget, false, false,
+                                                HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                kApmHandheldGpu307Ram1331 &&
+                                headroomCtrl.Update(false, 13.01, kBudget, false, false,
+                                                    HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                    kApmHandheldGpu384Ram1331 &&
+                                headroomCtrl.Update(false, 13.01, kBudget, false, false,
+                                                    HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                    kApmHandheldGpu384Ram1331 &&
+                                headroomCtrl.Update(false, 13.01, kBudget, false, false,
+                                                    HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                    kApmHandheldGpu460Ram1331,
+                            "prompt util >= 0.78 (13.01 ms) steps 307 -> 384 -> 460 in 2 frames per tier");
+
+                    // Fast RAM escalation at 460 MHz: 1 frame > 1.02 (17.2 ms) followed by calm holds 1331 MHz;
+                    // 2 consecutive frames > 1.02 escalate 1331 -> 1600 MHz immediately (without waiting 6 frames).
+                    HandheldClockController fastRamCtrl;
+                    for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                        (void)fastRamCtrl.Update(false, 12.0, kBudget, false, false,
+                                                 HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                    }
+                    Require(fastRamCtrl.Update(false, 17.2, kBudget, false, false,
+                                               HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                kApmHandheldGpu460Ram1331 &&
+                                fastRamCtrl.Update(false, 14.0, kBudget, false, false,
+                                                   HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                    kApmHandheldGpu460Ram1331,
+                            "single > 1.02 frame at 460 MHz does not prematurely boost RAM");
+                    Require(fastRamCtrl.Update(false, 17.2, kBudget, false, false,
+                                               HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                kApmHandheldGpu460Ram1331 &&
+                                fastRamCtrl.Update(false, 17.2, kBudget, false, false,
+                                                   HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                    kApmHandheldGpu460Ram1600,
+                            "2 consecutive > 1.02 frames (17.2 ms) at 460 MHz immediately escalate RAM 1331 -> 1600");
                 }
 
                 // Wave 25C: Blackout-exit 460 MHz pre-boost (opaqueBlackout true -> false).

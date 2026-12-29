@@ -117,6 +117,8 @@ void TestInvariants() {
             Require(preprep.CoreMask == 0x7U && preprep.IdealCore == 2,
                     "StepPrePrepare floats across cores 0|1|2 with ideal core 2");
             Require(service.Priority == kSwitchServicePriority &&
+                        plan.Priority < kSwitchPredecodePriority &&
+                        kSwitchPredecodePriority < service.Priority &&
                         service.Priority > plan.Priority,
                     "service threads below every thread that matters");
             Require(service.CoreMask == 0x6U, "service threads float on cores 1|2");

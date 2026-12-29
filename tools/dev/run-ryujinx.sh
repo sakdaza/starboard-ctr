@@ -200,7 +200,13 @@ if [ -n "$DRS_SCALE" ]; then
   fi
 fi
 if [ -n "$PREPASS_MODE" ]; then
-  CONFIG_OVERRIDES+=("depth_prepass=$PREPASS_MODE")
+  case "$(printf '%s' "$PREPASS_MODE" | tr '[:upper:]' '[:lower:]')" in
+    off|0|false) PREPASS_CFG="0" ;;
+    on|1|true)   PREPASS_CFG="1" ;;
+    auto|a)      PREPASS_CFG="auto" ;;
+    *)           PREPASS_CFG="$PREPASS_MODE" ;;
+  esac
+  CONFIG_OVERRIDES+=("depth_prepass=$PREPASS_CFG")
 fi
 CONFIG_BACKUP_DIR=""
 restore_hermetic_configs() {

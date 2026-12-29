@@ -87,21 +87,6 @@ void main() {
     vec4 rgbaM;
     if (maxW < 1.0e-4) {
         rgbaM = texelFetch(pica_scanout, p, 0);
-        if (maxW <= 0.0 && pica_clamp.z > 0.0 && pica_clamp.w > 0.0 && pica_post0.y > 0.0) {
-            vec3 color0 = rgbaM.rgb;
-            vec3 rgbMin = color0;
-            vec3 rgbMax = color0;
-            vec3 cSum = vec3(0.0);
-            for (int i = 0; i < int(step(0.0, pica_post0.y)) * 4; ++i) {
-                ivec2 ioff = (i < 2) ? ivec2(0, i * 2 - 1) : ivec2((i - 2) * 2 - 1, 0);
-                vec3 cn = texelFetch(pica_scanout, clamp(p + ioff, ivec2(0), ivec2(pica_post10.zw)), 0).rgb;
-                rgbMin = min(rgbMin, cn);
-                rgbMax = max(rgbMax, cn);
-                cSum += cn;
-            }
-            float casEdgeDamp = 1.0 - smoothstep(0.18, 0.42, Luma(rgbMax) - Luma(rgbMin));
-            rgbaM.rgb = color0 + CasRgbSum(color0, cSum, rgbMin, rgbMax) * casEdgeDamp;
-        }
     } else if (maxH > 1.0e-4 && maxV > 1.0e-4) {
         vec2 baseUv = clamp((vec2(p) + vec2(0.5)) * pica_clamp.zw, pica_offset.zw, pica_clamp.xy);
         vec4 cH = (wRight * texture(pica_scanout, clamp(baseUv + vec2(pica_clamp.z * wRight, 0.0), pica_offset.zw, pica_clamp.xy)) +
@@ -120,6 +105,23 @@ void main() {
         vec4 cPos = texture(pica_scanout, clamp(baseUv + stepUv * wPos, pica_offset.zw, pica_clamp.xy));
         vec4 cNeg = texture(pica_scanout, clamp(baseUv - stepUv * wNeg, pica_offset.zw, pica_clamp.xy));
         rgbaM = (wPos * cPos + wNeg * cNeg) / max(wPos + wNeg, 1.0e-5);
+    }
+
+    if (maxW < 0.25 && pica_clamp.z > 0.0 && pica_clamp.w > 0.0 && pica_post0.y > 0.0) {
+        vec3 color0 = rgbaM.rgb;
+        vec3 rgbMin = color0;
+        vec3 rgbMax = color0;
+        vec3 cSum = vec3(0.0);
+        for (int i = 0; i < int(step(0.0, pica_post0.y)) * 4; ++i) {
+            ivec2 ioff = (i < 2) ? ivec2(0, i * 2 - 1) : ivec2((i - 2) * 2 - 1, 0);
+            vec3 cn = texelFetch(pica_scanout, clamp(p + ioff, ivec2(0), ivec2(pica_post10.zw)), 0).rgb;
+            rgbMin = min(rgbMin, cn);
+            rgbMax = max(rgbMax, cn);
+            cSum += cn;
+        }
+        float casEdgeDamp = 1.0 - smoothstep(0.18, 0.42, Luma(rgbMax) - Luma(rgbMin));
+        float casSmaaDamp = 1.0 - smoothstep(0.0, 0.25, maxW);
+        rgbaM.rgb = color0 + CasRgbSum(color0, cSum, rgbMin, rgbMax) * (casEdgeDamp * casSmaaDamp);
     }
 
     vec3 color = rgbaM.rgb;

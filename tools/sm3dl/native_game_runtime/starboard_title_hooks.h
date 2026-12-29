@@ -240,6 +240,10 @@ struct DynamicAtlasSubTileReplacement {
     uint16_t PackSrcY = 0U;
     uint16_t PackSrcW = 0U;
     uint16_t PackSrcH = 0U;
+    uint64_t FallbackPackSourceHash = 0U;
+    float FallbackHueShiftDeg = 0.0F;
+    float FallbackSatScale = 1.0F;
+    float FallbackValScale = 1.0F;
 };
 
 struct TextureColorTransformHooks {
@@ -286,6 +290,10 @@ struct TitleCheatsProvider {
     // Optional title-specific key=value metrics appended to each periodic perf.txt window
     // (returns bytes written, excluding NUL; 0 omits).
     size_t (*FormatPerfMetrics)(char* out, size_t size) noexcept = nullptr;
+    // Optional guest screen-transition fade opacity in [0.0, 1.0] (0.0 when idle,
+    // >= 0.99 when the guest fader holds a full-screen opaque transition blackout
+    // even if a small corner loading indicator is drawn over the black clear).
+    float (*GuestFadeAlpha)() noexcept = nullptr;
 };
 
 // Optional save-file layout for titles that embed 3DS CFSD Mii structs inside

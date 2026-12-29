@@ -75,6 +75,10 @@ inline std::atomic<bool>& GpuScaleForceDynamicDirtyActiveFlag() noexcept {
     static std::atomic<bool> active{false};
     return active;
 }
+inline std::atomic<bool>& HardwareEtc2PredecodeBypassActiveFlag() noexcept {
+    static std::atomic<bool> active{false};
+    return active;
+}
 inline std::atomic<uint8_t>& DefaultDeko3dMsaaModeValue() noexcept {
     static std::atomic<uint8_t> mode{0U};
     return mode;
@@ -366,6 +370,16 @@ inline void SetGpuScaleForceDynamicDirtyActive(bool active) noexcept {
 
 [[nodiscard]] inline bool GpuScaleForceDynamicDirtyActive() noexcept {
     return detail::GpuScaleForceDynamicDirtyActiveFlag().load(std::memory_order_acquire);
+}
+
+// Live status set by Deko3D when hardware RGB_ETC2 uploads handle ETC1 / opaque
+// ETC1A4 textures directly without needing a CPU RGBA8 predecode.
+inline void SetHardwareEtc2PredecodeBypassActive(bool active) noexcept {
+    detail::HardwareEtc2PredecodeBypassActiveFlag().store(active, std::memory_order_release);
+}
+
+[[nodiscard]] inline bool HardwareEtc2PredecodeBypassActive() noexcept {
+    return detail::HardwareEtc2PredecodeBypassActiveFlag().load(std::memory_order_acquire);
 }
 
 // Title opt-in default hardware MSAA mode on deko3d (0 = off, 1 = auto

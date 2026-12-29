@@ -54,6 +54,9 @@ inline constexpr int kSwitchRenderPriority = 0x2C;
 inline constexpr int kSwitchPicaFrontendPriority = 0x2D;
 inline constexpr int kSwitchStepPrePreparePriority = 0x2E;
 inline constexpr int kSwitchPicaPlanPriority = 0x2F;
+// Dedicated async texture predecode worker: strictly below PicaPlan (0x2F)
+// and Render/Game (0x2C), well above 0x3B service/RomFS/pack workers.
+inline constexpr int kSwitchPredecodePriority = 0x30;
 inline constexpr int kSwitchAudioPriority = 0x2B;
 // The only priority with time slicing; below all the others.
 inline constexpr int kSwitchServicePriority = 0x3B;

@@ -86,6 +86,80 @@ struct HdRumbleFrame {
     }
 };
 
+// Pure, host-testable coalescing dispatch queue decoupling Core-0 mixer ticks
+// from Switch Horizon HID vibration IPC on a background worker thread.
+struct HdRumbleAsyncDispatchItem {
+    HdRumbleFrame FrameP1{};
+    HdRumbleFrame FrameP2{};
+    bool ForceZero = false;
+    bool NeedsReinit = false;
+};
+
+struct HdRumbleAsyncDispatchQueue {
+    HdRumbleAsyncDispatchItem Pending{};
+    bool HasPending = false;
+    bool LastQueuedSilent = true;
+    bool Stopping = false;
+
+    void Reset() noexcept {
+        Pending = {};
+        HasPending = false;
+        LastQueuedSilent = true;
+        Stopping = false;
+    }
+
+    // Coalesces a per-frame vibration snapshot; returns true iff the background
+    // worker should be woken. Consecutive silent frames with no ForceZero or
+    // NeedsReinit are dropped in O(1) without waking the worker.
+    [[nodiscard]] bool EnqueueFrame(const HdRumbleFrame& frameP1,
+                                    const HdRumbleFrame& frameP2,
+                                    bool forceZero = false) noexcept {
+        const bool silent = frameP1.IsSilent() && frameP2.IsSilent();
+        if (silent && !forceZero && LastQueuedSilent && !HasPending) {
+            return false;
+        }
+        Pending.FrameP1 = forceZero ? HdRumbleFrame{} : frameP1;
+        Pending.FrameP2 = forceZero ? HdRumbleFrame{} : frameP2;
+        if (forceZero) {
+            Pending.ForceZero = true;
+        } else if (!silent) {
+            // A fresh active cue supersedes an unconsumed ForceZero.
+            Pending.ForceZero = false;
+        }
+        LastQueuedSilent = forceZero || silent;
+        HasPending = true;
+        return true;
+    }
+
+    // Marks Switch vibration device handles for lazy re-initialization on the
+    // background worker (sticky until consumed by Take()).
+    void MarkNeedsReinit() noexcept {
+        Pending.NeedsReinit = true;
+        HasPending = true;
+    }
+
+    // Marks shutdown with an unconditional final motor zeroing pass.
+    void RequestShutdown() noexcept {
+        Pending.FrameP1 = {};
+        Pending.FrameP2 = {};
+        Pending.ForceZero = true;
+        LastQueuedSilent = true;
+        HasPending = true;
+        Stopping = true;
+    }
+
+    // Consumes the latest coalesced item if present.
+    [[nodiscard]] bool Take(HdRumbleAsyncDispatchItem& out) noexcept {
+        if (!HasPending) {
+            return false;
+        }
+        out = Pending;
+        Pending = {};
+        HasPending = false;
+        return true;
+    }
+};
+
 struct DspVoiceStartInfo {
     uint64_t WaveformHash = 0U;
     uint8_t Format = 0U;         // 0 = PCM8, 1 = PCM16, 2 = ADPCM

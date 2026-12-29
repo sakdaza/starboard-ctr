@@ -4,14 +4,17 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #if defined(__SWITCH__)
 #include <switch.h>
+#include "sm3dl_switch_thread_layout.h"
 #endif
 
 namespace StarboardCtr {
@@ -254,6 +257,18 @@ struct RuntimeState {
     std::atomic<size_t> PendingDspCount{0U};
     bool Configured = false;
     bool NeedsReinit = false;
+
+#if defined(__SWITCH__)
+    // Dedicated low-priority background thread for Horizon OS HID vibration
+    // IPC (hidSendVibrationValues / hidIsVibrationPermitted /
+    // hidInitializeVibrationDevices / appletGetOperationMode) so Core 0 never
+    // blocks on Switch HID IPC during active gameplay.
+    std::mutex IoMutex;
+    std::condition_variable IoCv;
+    HdRumbleAsyncDispatchQueue IoQueue{};
+    std::thread IoThread;
+    bool IoWorkerStarted = false;
+#endif
 
     static uint8_t SanitizePlayerMask(uint8_t mask) noexcept {
         const uint8_t masked = mask & kHapticAllPlayers;
@@ -701,6 +716,133 @@ struct RuntimeState {
         target->Active = true;
         LastActiveGroup = groupIdx;
     }
+
+    void EnsureIoWorkerStartedLocked() noexcept {
+        if (IoWorkerStarted) {
+            return;
+        }
+        IoQueue.Stopping = false;
+        try {
+            IoThread = std::thread([this]() noexcept { IoWorkerLoop(); });
+            IoWorkerStarted = true;
+        } catch (...) {
+            IoWorkerStarted = false;
+        }
+    }
+
+    void EnqueueIoFrame(const HdRumbleFrame& frameP1,
+                        const HdRumbleFrame& frameP2,
+                        bool forceZero = false) noexcept {
+        bool wake = false;
+        {
+            std::lock_guard ioLock(IoMutex);
+            const bool silent = frameP1.IsSilent() && frameP2.IsSilent();
+            if (!IoWorkerStarted && silent && !forceZero && !IoQueue.HasPending) {
+                return;
+            }
+            EnsureIoWorkerStartedLocked();
+            wake = IoQueue.EnqueueFrame(frameP1, frameP2, forceZero);
+        }
+        if (wake) {
+            IoCv.notify_one();
+        }
+    }
+
+    void EnqueueIoReinit() noexcept {
+        {
+            std::lock_guard ioLock(IoMutex);
+            IoQueue.MarkNeedsReinit();
+            if (!IoWorkerStarted) {
+                return;
+            }
+        }
+        IoCv.notify_one();
+    }
+
+    void StartIoWorkerEagerly() noexcept {
+        std::lock_guard ioLock(IoMutex);
+        EnsureIoWorkerStartedLocked();
+    }
+
+    void ShutdownIoWorker() noexcept {
+        std::thread toJoin;
+        bool runDirectZero = false;
+        {
+            std::lock_guard ioLock(IoMutex);
+            if (IoWorkerStarted && IoThread.joinable()) {
+                IoQueue.RequestShutdown();
+                toJoin = std::move(IoThread);
+                IoWorkerStarted = false;
+            } else {
+                IoQueue.Reset();
+                runDirectZero = true;
+            }
+        }
+        if (toJoin.joinable()) {
+            IoCv.notify_all();
+            try {
+                toJoin.join();
+            } catch (...) {
+            }
+            std::lock_guard ioLock(IoMutex);
+            IoQueue.Reset();
+            return;
+        }
+        if (runDirectZero) {
+            ZeroAllGroupsLocked(true);
+        }
+    }
+
+    void IoWorkerLoop() noexcept {
+        const Handle self = threadGetCurHandle();
+        // Run strictly off Core 0 (Game) at service priority so HID IPC never
+        // preempts gameplay, audio, or rendering.
+        (void)svcSetThreadCoreMask(self, 1, 0x6U);
+        (void)svcSetThreadPriority(self, Sm3dlNativeGame::kSwitchServicePriority);
+        for (;;) {
+            HdRumbleAsyncDispatchItem item{};
+            bool hasItem = false;
+            bool stopping = false;
+            {
+                std::unique_lock ioLock(IoMutex);
+                IoCv.wait(ioLock, [this]() noexcept {
+                    return IoQueue.HasPending || IoQueue.Stopping;
+                });
+                hasItem = IoQueue.Take(item);
+                stopping = IoQueue.Stopping;
+            }
+            if (hasItem) {
+                if (item.NeedsReinit) {
+                    NeedsReinit = true;
+                }
+                if (item.ForceZero) {
+                    if (NeedsReinit) {
+                        NeedsReinit = false;
+                        HasPermittedCheck = false;
+                        ResetGroupState(Handheld);
+                        ResetGroupState(FullKey);
+                        ResetGroupState(JoyDual);
+                        ResetGroupState(JoyLeft);
+                        ResetGroupState(JoyRight);
+                        LastActiveGroup = -1;
+                        ResetP2GroupsLocked();
+                    }
+                    ZeroAllGroupsLocked(true);
+                } else {
+                    SendToSwitchLocked(item.FrameP1, item.FrameP2);
+                }
+            }
+            if (stopping && !hasItem) {
+                return;
+            }
+            if (stopping) {
+                std::lock_guard ioLock(IoMutex);
+                if (!IoQueue.HasPending) {
+                    return;
+                }
+            }
+        }
+    }
 #endif
 };
 
@@ -1147,38 +1289,48 @@ namespace HdRumble {
 
 void ConfigureFromEnvironmentAndFiles() noexcept {
     auto& st = State();
-    std::lock_guard lock(st.Mutex);
-    if (st.Configured) return;
-    st.Configured = true;
+    {
+        std::lock_guard lock(st.Mutex);
+        if (st.Configured) return;
+        st.Configured = true;
 
-    const std::string rumbleText = ReadConfigLine("rumble", "SM3DL_RUMBLE");
-    const RumbleStrength strength =
-        rumbleText.empty() ? RumbleStrength::Normal : ParseRumbleStrength(rumbleText);
-    st.Mixer.SetStrength(strength);
-    st.StrengthAtomic.store(static_cast<uint8_t>(strength), std::memory_order_relaxed);
+        const std::string rumbleText = ReadConfigLine("rumble", "SM3DL_RUMBLE");
+        const RumbleStrength strength =
+            rumbleText.empty() ? RumbleStrength::Normal : ParseRumbleStrength(rumbleText);
+        st.Mixer.SetStrength(strength);
+        st.MixerP2.SetStrength(strength);
+        st.StrengthAtomic.store(static_cast<uint8_t>(strength), std::memory_order_relaxed);
 
-    const std::string debugText = ReadConfigLine("rumble_debug", "SM3DL_RUMBLE_DEBUG");
-    int debugLevel = 0;
-    if (!debugText.empty()) {
-        if (debugText[0] == '2' || debugText[0] == 'a' || debugText[0] == 'A') {
-            debugLevel = 2;
-        } else if (debugText[0] != '0') {
-            debugLevel = 1;
+        const std::string debugText = ReadConfigLine("rumble_debug", "SM3DL_RUMBLE_DEBUG");
+        int debugLevel = 0;
+        if (!debugText.empty()) {
+            if (debugText[0] == '2' || debugText[0] == 'a' || debugText[0] == 'A') {
+                debugLevel = 2;
+            } else if (debugText[0] != '0') {
+                debugLevel = 1;
+            }
         }
+        st.DebugLevelAtomic.store(debugLevel, std::memory_order_relaxed);
     }
-    st.DebugLevelAtomic.store(debugLevel, std::memory_order_relaxed);
+#if defined(__SWITCH__)
+    // Pre-spawn the Switch HID vibration worker eagerly at boot so the first
+    // rumble cue never triggers lazy thread creation during gameplay.
+    st.StartIoWorkerEagerly();
+#endif
 }
 
 void SetStrength(RumbleStrength strength) noexcept {
     auto& st = State();
-    std::lock_guard lock(st.Mutex);
-    st.Configured = true;
-    st.Mixer.SetStrength(strength);
-    st.MixerP2.SetStrength(strength);
-    st.StrengthAtomic.store(static_cast<uint8_t>(strength), std::memory_order_relaxed);
+    {
+        std::lock_guard lock(st.Mutex);
+        st.Configured = true;
+        st.Mixer.SetStrength(strength);
+        st.MixerP2.SetStrength(strength);
+        st.StrengthAtomic.store(static_cast<uint8_t>(strength), std::memory_order_relaxed);
+    }
 #if defined(__SWITCH__)
     if (strength == RumbleStrength::Off) {
-        st.ZeroAllGroupsLocked(false);
+        st.EnqueueIoFrame({}, {}, /*forceZero=*/false);
     }
 #endif
 }
@@ -1189,14 +1341,20 @@ RumbleStrength Strength() noexcept {
 
 void SetPaused(bool paused) noexcept {
     auto& st = State();
-    std::lock_guard lock(st.Mutex);
-    st.Mixer.SetPaused(paused);
-    st.MixerP2.SetPaused(paused);
-#if defined(__SWITCH__)
-    if (paused && st.Mixer.ActiveVoiceCount() == 0U &&
-        st.MixerP2.ActiveVoiceCount() == 0U) {
-        st.ZeroAllGroupsLocked(false);
+    bool zeroNow = false;
+    {
+        std::lock_guard lock(st.Mutex);
+        st.Mixer.SetPaused(paused);
+        st.MixerP2.SetPaused(paused);
+        zeroNow = paused && st.Mixer.ActiveVoiceCount() == 0U &&
+                  st.MixerP2.ActiveVoiceCount() == 0U;
     }
+#if defined(__SWITCH__)
+    if (zeroNow) {
+        st.EnqueueIoFrame({}, {}, /*forceZero=*/false);
+    }
+#else
+    (void)zeroNow;
 #endif
 }
 
@@ -1544,17 +1702,25 @@ void NotifyActiveInputHandheld(bool isHandheld) noexcept {
 
 void NotifySwitchResume() noexcept {
     auto& st = State();
+#if defined(__SWITCH__)
+    st.EnqueueIoReinit();
+#else
     std::lock_guard lock(st.Mutex);
     st.NeedsReinit = true;
+#endif
 }
 
 void TickHostFrame(float dtSeconds) noexcept {
     auto& st = State();
-    std::lock_guard lock(st.Mutex);
-    const HdRumbleFrame frame = st.Mixer.Advance(dtSeconds);
-    const HdRumbleFrame frameP2 = st.MixerP2.Advance(dtSeconds);
+    HdRumbleFrame frame{};
+    HdRumbleFrame frameP2{};
+    {
+        std::lock_guard lock(st.Mutex);
+        frame = st.Mixer.Advance(dtSeconds);
+        frameP2 = st.MixerP2.Advance(dtSeconds);
+    }
 #if defined(__SWITCH__)
-    st.SendToSwitchLocked(frame, frameP2);
+    st.EnqueueIoFrame(frame, frameP2, /*forceZero=*/false);
 #else
     (void)frame;
     (void)frameP2;
@@ -1567,16 +1733,30 @@ void SilenceForBlockingIo() noexcept {
         std::lock_guard batchLock(st.DspBatchMutex);
         st.PendingDspCount.store(0U, std::memory_order_release);
     }
-    std::lock_guard lock(st.Mutex);
-    st.Mixer.StopAll();
-    st.MixerP2.StopAll();
+    {
+        std::lock_guard lock(st.Mutex);
+        st.Mixer.StopAll();
+        st.MixerP2.StopAll();
+    }
 #if defined(__SWITCH__)
-    st.ZeroAllGroupsLocked(true);
+    st.EnqueueIoFrame({}, {}, /*forceZero=*/true);
 #endif
 }
 
 void Shutdown() noexcept {
-    SilenceForBlockingIo();
+    auto& st = State();
+    {
+        std::lock_guard batchLock(st.DspBatchMutex);
+        st.PendingDspCount.store(0U, std::memory_order_release);
+    }
+    {
+        std::lock_guard lock(st.Mutex);
+        st.Mixer.StopAll();
+        st.MixerP2.StopAll();
+    }
+#if defined(__SWITCH__)
+    st.ShutdownIoWorker();
+#endif
 }
 
 } // namespace HdRumble

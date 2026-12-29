@@ -142,8 +142,8 @@ void TestGovernorKeepsInBetweenWithoutTheRenderWait() {
 void TestDepthPrepassDefaultTunerThresholds() {
   using Sm3dlNativeGame::GpuVariantTuner;
   GpuVariantTuner::Config defaults;
-  CHECK(defaults.EnterMs == 8.5);
-  CHECK(defaults.ExitMs == 6.0);
+  CHECK(defaults.EnterMs == 12.5);
+  CHECK(defaults.ExitMs == 9.5);
 
   const auto runWithLag = [](GpuVariantTuner &tuner, double msA, double msB,
                              int pictures) {
@@ -158,22 +158,21 @@ void TestDepthPrepassDefaultTunerThresholds() {
     }
   };
 
-  // A heavy GPU scene just below the old 12.0 ms EnterMs (11.84 ms -> 6.66 ms
-  // with depth prepass) engages immediately and stays in Hold/Check instead of
-  // reverting to Idle when B drops below 8.0 ms.
+  // A heavy GPU scene above EnterMs (15.5 ms -> 10.6 ms with depth prepass)
+  // engages immediately and stays in Hold/Check while B remains above ExitMs.
   {
     GpuVariantTuner tuner;
-    runWithLag(tuner, 11.84, 6.66, 200);
+    runWithLag(tuner, 15.5, 10.6, 200);
     CHECK(tuner.Trials() == 1U && tuner.ChosenB());
     CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold);
     // Run past the long hold (3 * 1800 = 5400 pictures) to confirm Check keeps B.
-    runWithLag(tuner, 11.84, 6.66, 6000);
+    runWithLag(tuner, 15.5, 10.6, 6000);
     CHECK(tuner.ChosenB() && tuner.Checks() >= 1U &&
           tuner.ChecksConfirmed() == tuner.Checks());
     CHECK(tuner.CurrentState() != GpuVariantTuner::State::Idle);
   }
 
-  // Light scenes (< 6.0 ms) stay Idle and never run a trial.
+  // Light scenes (< 9.5 ms) stay Idle and never run a trial.
   {
     GpuVariantTuner tuner;
     runWithLag(tuner, 5.0, 5.0, 400);
@@ -181,7 +180,7 @@ void TestDepthPrepassDefaultTunerThresholds() {
           tuner.Trials() == 0U);
   }
 
-  // Sudden transition from light World Map (4.0 ms) to heavy open stage W1-3
+  // Sudden transition from light hub (4.0 ms) to heavy open stage
   // (17.5 ms plain vs 11.7 ms prepass) engages prepass rapidly (< 40 pictures).
   {
     GpuVariantTuner tuner;
@@ -191,21 +190,21 @@ void TestDepthPrepassDefaultTunerThresholds() {
     CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && tuner.ChosenB());
   }
 
-  // Holding plain A from a light stage (9.0 ms) and entering W1-3 (17.5 ms vs
-  // 11.7 ms) breaks out of Hold immediately without waiting 600 MinimumHoldPictures.
+  // Holding plain A from a medium stage (12.8 ms) and entering a heavy stage
+  // (17.5 ms vs 11.7 ms) breaks out of Hold without waiting 600 MinimumHoldPictures.
   {
     GpuVariantTuner tuner;
-    runWithLag(tuner, 9.0, 9.2, 200);
+    runWithLag(tuner, 12.8, 13.0, 200);
     CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && !tuner.ChosenB());
     runWithLag(tuner, 17.5, 11.7, 36);
     CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && tuner.ChosenB());
   }
 
-  // Stage transition clears stale Hold(off) back to Idle immediately, while
-  // keeping Hold(on) active across heavy stages.
+  // Stage transition clears stale Hold(off) back to Idle when GPU >= EnterMs,
+  // while keeping Hold(on) active across heavy stages.
   {
     GpuVariantTuner tuner;
-    runWithLag(tuner, 9.0, 9.2, 200);
+    runWithLag(tuner, 12.8, 13.0, 200);
     CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && !tuner.ChosenB());
     tuner.NotifySceneTransition();
     CHECK(tuner.CurrentState() == GpuVariantTuner::State::Idle && !tuner.ChosenB());
@@ -290,6 +289,103 @@ void TestDepthPrepassDefaultTunerThresholds() {
     runWithLag(fasterATuner, 10.5, 13.0, 120);
     CHECK(fasterATuner.CurrentState() == GpuVariantTuner::State::Hold &&
           !fasterATuner.ChosenB() && fasterATuner.Trials() >= 1U);
+  }
+
+  // Proven-B stage lock (LockProvenB=true): once a Trial proves B faster by
+  // >= ProvenBGain (10%) or >= ProvenBGainMs (1.5 ms), Hold(B) stays locked on
+  // spike, drift, and hold expiry above ExitMs (zero mid-stage off-probes), and
+  // exits cleanly to Idle once GPU drops below ExitMs (or unlocks on transition).
+  {
+    GpuVariantTuner::Config cfg;
+    cfg.MinGain = 0.06;
+    cfg.TrialPictures = 12U;
+    cfg.HoldPictures = 60U;
+    cfg.MinimumHoldPictures = 20U;
+    cfg.LongHoldFactor = 2U;
+    cfg.TrialAbortRegressFraction = 0.12;
+    cfg.HoldBSpikeMs = 14.5;
+    cfg.LockProvenB = true;
+    cfg.ProvenBGain = 0.10;
+    cfg.ProvenBGainMs = 1.5;
+    cfg.ProbeOffMaxMeanMs = 10.5;
+    GpuVariantTuner tuner(cfg);
+    runWithLag(tuner, 15.6, 12.6, 80);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold &&
+          tuner.ChosenB() && tuner.ProvenB() && tuner.Trials() == 1U);
+    const uint64_t trialsAfterWin = tuner.Trials();
+    // Advance past mHeld >= 24, then hit HoldBSpikeMs spikes >= 14.5 ms:
+    // proven stage-winning B must stay locked ON (never evicted to Idle).
+    runWithLag(tuner, 16.0, 12.6, 30);
+    tuner.Observe(true, 16.2);
+    tuner.Observe(true, 16.5);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold &&
+          tuner.ChosenB() && tuner.ProvenB());
+    // Drift slower (+30% over baseline) and run well past hold expiry while
+    // still above ExitMs: zero extra trials or off-checks!
+    runWithLag(tuner, 19.5, 16.4, 300);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold &&
+          tuner.ChosenB() && tuner.ProvenB() &&
+          tuner.Trials() == trialsAfterWin && tuner.Checks() == 0U);
+    // Dropping below ExitMs (7.0 ms) cleanly returns to Idle and clears ProvenB.
+    runWithLag(tuner, 7.0, 7.0, 200);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Idle &&
+          !tuner.ChosenB() && !tuner.ProvenB());
+  }
+
+  // Headroom guard (ProbeOffMaxMeanMs=10.5): even while holding an unproven
+  // StartWithB prepass, never flip prepass=off when mMeanMs > 10.5 ms; once GPU
+  // load sits safely inside [ExitMs, ProbeOffMaxMeanMs], off-probing is allowed.
+  {
+    GpuVariantTuner::Config cfg;
+    cfg.StartWithB = true;
+    cfg.HoldPictures = 40U;
+    cfg.MinimumHoldPictures = 20U;
+    cfg.TrialPictures = 12U;
+    cfg.ProbeOffMaxMeanMs = 10.5;
+    GpuVariantTuner tuner(cfg);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold &&
+          tuner.ChosenB() && !tuner.ProvenB());
+    runWithLag(tuner, 18.8, 12.8, 160);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold &&
+          tuner.ChosenB() && tuner.Trials() == 0U && tuner.Checks() == 0U);
+    // In the safe headroom band (9.9 ms in [9.5, 10.5]), hold expiry probes A.
+    runWithLag(tuner, 9.8, 10.0, 140);
+    CHECK(tuner.Trials() >= 1U);
+  }
+
+  // Symmetric Trial early-abort when A regresses >= 12% over B: aborts quickly
+  // into Hold(B) with ProvenB=true instead of burning 16-24 slow plain-A frames.
+  {
+    GpuVariantTuner::Config cfg;
+    cfg.BlockPictures = 4U;
+    cfg.EarlyPictures = 16U;
+    cfg.TrialPictures = 24U;
+    cfg.TrialAbortRegressFraction = 0.12;
+    cfg.LockProvenB = true;
+    cfg.ProvenBGain = 0.10;
+    cfg.ProvenBGainMs = 1.5;
+    GpuVariantTuner tuner(cfg);
+    // Enter Trial via 2 heavy plain-A samples, then measure A vs B.
+    tuner.Observe(false, 18.5);
+    tuner.Observe(false, 18.5);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Trial);
+    int drawnA = 0;
+    std::vector<bool> pending;
+    for (int i = 0; i < 40; ++i) {
+      const bool b = tuner.NextPicture();
+      if (!b && tuner.CurrentState() == GpuVariantTuner::State::Trial) {
+        ++drawnA;
+      }
+      pending.push_back(b);
+      if (pending.size() > 2U) {
+        const bool oldB = pending.front();
+        pending.erase(pending.begin());
+        tuner.Observe(oldB, oldB ? 12.6 : 18.5);
+      }
+    }
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold &&
+          tuner.ChosenB() && tuner.ProvenB() &&
+          tuner.Trials() == 1U && drawnA <= 8);
   }
 }
 

@@ -134,6 +134,7 @@ void CtrWidescreenFilter::Reset() noexcept {
     mLastLowerPopupSrcPacked.store(0U, std::memory_order_relaxed);
     mLastLowerPopupDstPacked.store(0U, std::memory_order_relaxed);
     mLowerHudAbsentFrames.store(255U, std::memory_order_relaxed);
+    mLatchedLowerMenuLiftCount = 0U;
     mLowerMenuShown.store(false, std::memory_order_relaxed);
     mUpperWideOverlayActive.store(false, std::memory_order_relaxed);
     mUpperBottomDialogActive.store(false, std::memory_order_relaxed);
@@ -203,6 +204,7 @@ void CtrWidescreenFilter::Reset() noexcept {
     mCurrentUpper3dSceneSeen = false;
     mUpper3dSceneSeenThisPass = false;
     mOffscreenRttAddrCount = 0U;
+    mBlackFilledUpperPhysCount = 0U;
     mUpper3dSceneGracePasses = 0U;
     mEmptyLowerTransferStreak.store(0U, std::memory_order_relaxed);
     mConsecutiveSkippedLowerPasses = 0U;
@@ -224,7 +226,7 @@ void CtrWidescreenFilter::ResetForStateLoad() noexcept {
     const bool prevSameTarget = mSawLowerPassToSameTarget;
     const uint32_t prevLowerDraws = mLastLowerTexturedDraws.load(std::memory_order_relaxed);
     const uint8_t prevMatchedHud = mLastMatchedLowerHudMask.load(std::memory_order_relaxed);
-    const uint8_t prevPresenceHud = mLastLowerHudPresenceMask.load(std::memory_order_relaxed);
+    const uint16_t prevPresenceHud = mLastLowerHudPresenceMask.load(std::memory_order_relaxed);
     const bool prevLowerHudComposed = mLastLowerHudComposedActive.load(std::memory_order_relaxed);
     const uint8_t prevAbsentFrames = mLowerHudAbsentFrames.load(std::memory_order_relaxed);
     const uint8_t prevUpperProbeMask = mLastUpperProbeMask;
@@ -333,6 +335,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         const auto rawOutPhys = mMemory.TranslateGuest(transfer.OutputAddress, 1U);
         if (rawOutPhys.has_value()) {
             RecordOffscreenRttAddr(*rawOutPhys);
+            ClearBlackFilledUpperPhys(*rawOutPhys);
         }
         return mQueue.SubmitDisplayTransfer(transfer, deferredToGpu, error, cpuCopySuppressed);
     }
@@ -420,6 +423,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         if (const auto nonLcdOutPhys = mMemory.TranslateGuest(transfer.OutputAddress, 1U);
             nonLcdOutPhys.has_value()) {
             RecordOffscreenRttAddr(*nonLcdOutPhys);
+            ClearBlackFilledUpperPhys(*nonLcdOutPhys);
         }
     }
 
@@ -699,6 +703,19 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             mFirstUpperOutputAddrThisFrame =
                 disarmedRightEyeOnThisTransfer ? 0U : transfer.OutputAddress;
             mLastUpperColorPhys = mMemory.TranslateGuest(transfer.InputAddress, 1U);
+            if (mLastUpperColorPhys.has_value() &&
+                HasBlackFilledUpperPhys(*mLastUpperColorPhys) &&
+                !mUpperSolidBlackoutSeenThisPass &&
+                !mUpper3dSceneSeenThisPass &&
+                !mUpperPauseMenuSeenThisPass &&
+                !mUpperBandDialogSeenThisPass &&
+                !mUpperCenterModalSeenThisPass &&
+                !mUpperWideOverlaySeenThisPass) {
+                mUpperSolidBlackoutSeenThisPass = true;
+                mUpperOpaqueFullscreenFadeSeenThisPass = true;
+                mUpperFullscreenFadeCoverSeenThisPass = true;
+                mUpperFadeAlphaThisPass = 1.0F;
+            }
         } else if (!disarmedRightEyeOnThisTransfer &&
                    mUpperTransfersThisFrame == 2U &&
                    (mUpperTransfersPerFrame >= 2U || mLowerTransferCount > 0U)) {
@@ -895,12 +912,22 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             mLowerHudRegionCount > 0U &&
             (!mLowerHudRequiresUpper3dScene || mCurrentUpper3dSceneSeen) &&
             lowerDrawsReady;
+        if (isFirstUpperPass) {
+            if (mHasStagedLowerMenuLifts.load(std::memory_order_acquire) ||
+                mLatchedLowerMenuLiftCount > 0U) {
+                std::lock_guard guard(mLowerMenuLiftsMutex);
+                mLatchedLowerMenuLifts = mStagedLowerMenuLifts;
+                mLatchedLowerMenuLiftCount = mStagedLowerMenuLiftCount;
+            }
+        }
+        const bool lowerMenuLiftReady =
+            !upperFullscreenFadeCover && HasEligibleLatchedLowerMenuLift();
         const bool subtitleComposeReady =
             (ActiveSubtitleStripRule() != nullptr) && SubtitleComposeAllowed();
         const bool wantCompose =
             isFirstUpperPass &&
             mUpperTransfersPerFrame > 0U &&
-            (hudComposeReady || subtitleComposeReady) &&
+            (hudComposeReady || subtitleComposeReady || lowerMenuLiftReady) &&
             mSawLowerPassToSameTarget &&
             mLastUpperColorPhys.has_value();
         if (wantCompose) {
@@ -967,7 +994,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         const uint32_t draws = mCurrentLowerTexturedDraws;
         const uint32_t nonBackdropDraws = mCurrentLowerNonBackdropDraws;
         const uint8_t matchedHudMask = mCurrentLowerMatchedHudMask;
-        const uint8_t presenceHudMask = mCurrentLowerHudPresenceMask;
+        const uint16_t presenceHudMask = mCurrentLowerHudPresenceMask;
         const uint8_t autoProbeHits = mCurrentAutoModeProbeHits;
         const uint8_t quickTapProbeHits = mCurrentQuickTapProbeHits;
         FinalizeAlignedSubtitleDraws();
@@ -1238,6 +1265,9 @@ bool CtrWidescreenFilter::SubmitMemoryFill(const Sm3dlPicaMemoryFillCommand& com
                     }
                     return true;
                 }
+                if (!mSkippingRightEye) {
+                    TrackMemoryFillBlackout(filteredCmd);
+                }
                 bool deferred = false;
                 const bool submitted = mQueue.SubmitMemoryFill(filteredCmd, &deferred, error);
                 if (deferredToGpu != nullptr) *deferredToGpu = deferred;
@@ -1269,6 +1299,9 @@ bool CtrWidescreenFilter::SubmitMemoryFill(const Sm3dlPicaMemoryFillCommand& com
                 break;
             }
         }
+    }
+    if (!mSkippingRightEye) {
+        TrackMemoryFillBlackout(command, holdForRightEyeSkip ? mRightEyeSkipInputAddr : 0U);
     }
     bool deferred = false;
     const bool submitted = mQueue.SubmitMemoryFill(command, &deferred, error);
@@ -1722,6 +1755,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
             ++mCurrentLowerTexturedDraws;
         }
         mLowerPassColorPhys = colorPhys;
+        ClearBlackFilledUpperPhys(colorPhys);
         if (vpHalfW >= 118.0F && vpHalfW <= 122.0F && vpHalfH >= 158.0F && vpHalfH <= 162.0F) {
             mLowerBaseCornerX = vpCornerX;
             mLowerBaseCornerY = vpCornerY;
@@ -1730,7 +1764,8 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
         const bool composeStillActive =
             (mLowerHudComposeEnabled.load(std::memory_order_relaxed) &&
              !mLowerHudSuppressed.load(std::memory_order_relaxed)) ||
-            ((ActiveSubtitleStripRule() != nullptr) && SubtitleComposeAllowed());
+            ((ActiveSubtitleStripRule() != nullptr) && SubtitleComposeAllowed()) ||
+            HasEligibleLatchedLowerMenuLift();
         if (mWithheldUpperTransfer.has_value() && colorPhys == mComposedColorPhys && !composeStillActive) {
             // Host disabled or suppressed lower HUD composition mid-frame after
             // withholding the upper transfer (e.g. pause transition on a shared
@@ -1994,6 +2029,51 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 }
             }
 
+            const LowerMenuLiftSpec* matchedMenuLift = nullptr;
+            int32_t matchedMenuLiftIdx = -1;
+            if (mLatchedLowerMenuLiftCount > 0U &&
+                mLowerMenuLiftComposeEnabled.load(std::memory_order_relaxed) &&
+                textured && measured && drawW > 0.0F && drawH > 0.0F) {
+                const bool hideHudNow = mHideHud.load(std::memory_order_relaxed);
+                const bool lowerHudSuppressedNow = mLowerHudSuppressed.load(std::memory_order_relaxed);
+                const uint32_t lowerTex0Dim = registers[0x082U];
+                const uint16_t lowerTex0W = static_cast<uint16_t>((lowerTex0Dim >> 16U) & 0x7FFU);
+                const uint16_t lowerTex0H = static_cast<uint16_t>(lowerTex0Dim & 0x7FFU);
+                constexpr float kMenuTol = 2.5F;
+                for (uint8_t li = 0U; li < mLatchedLowerMenuLiftCount; ++li) {
+                    const auto& lift = mLatchedLowerMenuLifts[li];
+                    if (!lift.Valid()) {
+                        continue;
+                    }
+                    if (lift.HideWithHud &&
+                        (hideHudNow || lowerHudSuppressedNow || mUpperPauseDimStreak >= 2U)) {
+                        continue;
+                    }
+                    if (lift.RequireUpper3dScene && !mCurrentUpper3dSceneSeen) {
+                        continue;
+                    }
+                    if ((lift.RequiredTextureWidth != 0U && lowerTex0W != lift.RequiredTextureWidth) ||
+                        (lift.RequiredTextureHeight != 0U && lowerTex0H != lift.RequiredTextureHeight)) {
+                        continue;
+                    }
+                    const bool withinBounds = lift.ClipToSourceRegion
+                        ? (right > lift.SrcLeft - kMenuTol && left < lift.SrcRight + kMenuTol &&
+                           bottom > lift.SrcTop - kMenuTol && top < lift.SrcBottom + kMenuTol)
+                        : (left >= lift.SrcLeft - kMenuTol && right <= lift.SrcRight + kMenuTol &&
+                           top >= lift.SrcTop - kMenuTol && bottom <= lift.SrcBottom + kMenuTol);
+                    if (withinBounds &&
+                        drawW <= lift.MaxDrawWidth && drawH <= lift.MaxDrawHeight &&
+                        drawW >= lift.MinDrawWidth && drawH >= lift.MinDrawHeight) {
+                        if (lift.CountsForHudPresence) {
+                            mCurrentLowerHudPresenceMask |= static_cast<uint16_t>(1U << (8U + li));
+                        }
+                        matchedMenuLift = &lift;
+                        matchedMenuLiftIdx = static_cast<int32_t>(li);
+                        break;
+                    }
+                }
+            }
+
             if (mDebugLog && mDebugDumpThisPass) {
                 const uint32_t tex0 = registers[0x085U];
                 const uint32_t tex0Dim = registers[0x082U];
@@ -2143,6 +2223,104 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                                        left, top, right, bottom, false);
                     }
                     ++mStats.LiftedSubtitleDraws;
+                    ++mStats.LiftedLowerHudDraws;
+                    return true;
+                }
+                if (matchedMenuLift != nullptr) {
+                    const float effHudScale = matchedMenuLift->ApplyHudScale ? HudScale() : 1.0F;
+                    const CtrScreenPoint target = matchedMenuLift->ApplyHudScale
+                        ? ScaleCtrHudCornerTarget(matchedMenuLift->TargetX, matchedMenuLift->TargetY,
+                                                  matchedMenuLift->WideSide, effHudScale)
+                        : CtrScreenPoint{matchedMenuLift->TargetX, matchedMenuLift->TargetY};
+                    CtrSingleScreenPlacement placement{};
+                    placement.Scale = matchedMenuLift->Scale * effHudScale;
+                    placement.AnchorX = matchedMenuLift->AnchorX;
+                    placement.AnchorY = matchedMenuLift->AnchorY;
+                    placement.TargetX = target.X;
+                    placement.TargetY = target.Y;
+                    placement.WideSide = matchedMenuLift->WideSide;
+                    const auto placed = CtrSingleScreenViewportFor(placement);
+                    const float scale = placed.Scale;
+                    (void)EnsureScratchGroupsDecoded(
+                        CtrWidescreenMeasureDetail::kDirtyViewportScissor,
+                        registers, indexed, pagedRegisters);
+                    Sm3dlPicaViewportState viewport = mDecodedTracker.State().Viewport;
+                    const float xScale = mLastUpperXScale;
+                    viewport.CornerX = static_cast<int16_t>(std::lround(
+                        static_cast<float>(mUpperBaseCornerX) +
+                        (static_cast<float>(placed.CornerX) +
+                         scale * static_cast<float>(vpCornerX - mLowerBaseCornerX)) *
+                            xScale));
+                    viewport.CornerY = static_cast<int16_t>(std::lround(
+                        static_cast<float>(mUpperBaseCornerY + placed.CornerY) +
+                        scale * static_cast<float>(vpCornerY - mLowerBaseCornerY)));
+                    viewport.HalfWidth = vpHalfW * scale * xScale;
+                    viewport.HalfHeight = vpHalfH * scale;
+                    mQueue.SetNextDrawViewport(viewport);
+                    if (fbH == static_cast<uint32_t>(kCtrLowerScreenWidth)) {
+                        mQueue.SetNextDrawFramebufferHeight(mLastUpperFramebufferHeight);
+                    }
+                    if (matchedMenuLift->ApplyHudScale || matchedMenuLift->HideWithHud) {
+                        const auto liftFloatAt = [&](float s) noexcept {
+                            const float scFactor = matchedMenuLift->ApplyHudScale ? s : 1.0F;
+                            const CtrScreenPoint t = matchedMenuLift->ApplyHudScale
+                                ? ScaleCtrHudCornerTarget(matchedMenuLift->TargetX, matchedMenuLift->TargetY,
+                                                          matchedMenuLift->WideSide, scFactor)
+                                : CtrScreenPoint{matchedMenuLift->TargetX, matchedMenuLift->TargetY};
+                            const float sc = matchedMenuLift->Scale * scFactor;
+                            const float cx = static_cast<float>(mUpperBaseCornerX) +
+                                             (kCtrUpperScreenHeight - kCtrLowerScreenHeight * sc - t.Y +
+                                              sc * matchedMenuLift->AnchorY +
+                                              sc * static_cast<float>(vpCornerX - mLowerBaseCornerX)) *
+                                                 xScale;
+                            const float cy = static_cast<float>(mUpperBaseCornerY) +
+                                             kCtrUpperScreenWidth - kCtrLowerScreenWidth * sc - t.X +
+                                             sc * matchedMenuLift->AnchorX +
+                                             sc * static_cast<float>(vpCornerY - mLowerBaseCornerY);
+                            return std::array<float, 4>{vpHalfW * sc * xScale, vpHalfH * sc, cx, cy};
+                        };
+                        StageHudViewportLinear(viewport, liftFloatAt(1.0F), liftFloatAt(0.75F),
+                                               matchedMenuLift->HideWithHud);
+                    }
+                    if (matchedMenuLift->ClipToSourceRegion) {
+                        const auto clampPx = [](float v, float limit) -> uint16_t {
+                            return static_cast<uint16_t>(std::clamp(v, 0.0F, limit));
+                        };
+                        const float clipL = matchedMenuLift->HasClipRect() ? matchedMenuLift->ClipLeft : matchedMenuLift->SrcLeft;
+                        const float clipT = matchedMenuLift->HasClipRect() ? matchedMenuLift->ClipTop : matchedMenuLift->SrcTop;
+                        const float clipR = matchedMenuLift->HasClipRect() ? matchedMenuLift->ClipRight : matchedMenuLift->SrcRight;
+                        const float clipB = matchedMenuLift->HasClipRect() ? matchedMenuLift->ClipBottom : matchedMenuLift->SrcBottom;
+                        const float maxX = static_cast<float>(fbW > 0U ? fbW - 1U : 239U);
+                        const float maxY = static_cast<float>(fbH > 0U ? fbH - 1U : 319U);
+                        Sm3dlPicaScissorState clip{};
+                        clip.Mode = Sm3dlPicaScissorMode::Include;
+                        clip.X1 = clampPx(static_cast<float>(mLowerBaseCornerX) +
+                                              std::floor(kCtrLowerScreenHeight - clipB),
+                                          maxX);
+                        clip.X2 = clampPx(static_cast<float>(mLowerBaseCornerX) +
+                                              std::ceil(kCtrLowerScreenHeight - clipT),
+                                          maxX);
+                        clip.Y1 = clampPx(static_cast<float>(mLowerBaseCornerY) +
+                                              std::floor(kCtrLowerScreenWidth - clipR),
+                                          maxY);
+                        clip.Y2 = clampPx(static_cast<float>(mLowerBaseCornerY) +
+                                              std::ceil(kCtrLowerScreenWidth - clipL),
+                                          maxY);
+                        mQueue.SetNextDrawSourceClip(clip, matchedMenuLift->HasClipRect());
+                    }
+                    if (mWideFactor > 1.0F) {
+                        mQueue.SetNextDrawWidescreen(2U, -matchedMenuLift->WideSide);
+                    }
+                    if (mUiDrawDumper.FrameActive()) {
+                        const float dL = target.X + (left - matchedMenuLift->AnchorX) * scale;
+                        const float dT = target.Y + (top - matchedMenuLift->AnchorY) * scale;
+                        const float dR = target.X + (right - matchedMenuLift->AnchorX) * scale;
+                        const float dB = target.Y + (bottom - matchedMenuLift->AnchorY) * scale;
+                        EmitUiDrawDump(registers, "lower", "menu_lift", matchedMenuLiftIdx,
+                                       left, top, right, bottom, true,
+                                       dL, dT, dR, dB, matchedMenuLift->WideSide, false);
+                    }
+                    ++mStats.LiftedLowerMenuDraws;
                     ++mStats.LiftedLowerHudDraws;
                     return true;
                 }
@@ -2468,7 +2646,11 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
         return true;
     };
     const auto clearBlackoutOnVisibleDraw = [&]() {
-        if (!mUpperSolidBlackoutSeenThisPass || !isVisibleUpperRgbDraw()) {
+        if (!isVisibleUpperRgbDraw()) {
+            return;
+        }
+        ClearBlackFilledUpperPhys(colorPhys);
+        if (!mUpperSolidBlackoutSeenThisPass) {
             return;
         }
         mUpperSolidBlackoutSeenThisPass = false;
@@ -4111,7 +4293,7 @@ void CtrWidescreenFilter::NoteUpperUiBounds(float left, float right, float top, 
     }
 }
 
-void CtrWidescreenFilter::UpdateLowerClassifiers(uint32_t draws, uint8_t matchedHudMask,
+void CtrWidescreenFilter::UpdateLowerClassifiers(uint32_t draws, uint16_t matchedHudMask,
                                 uint8_t autoProbeHits, uint8_t quickTapProbeHits) noexcept {
     if (mLowerAutoModeRuleCount > 0U) {
         int rawWinner = -1;

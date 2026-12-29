@@ -7,6 +7,7 @@
 // both host unit tests (sm3dl_deko3d_backend_tests) and Switch aarch64.
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -886,6 +887,8 @@ inline void BuildNonZeroProgressiveBandSourceRects(uint8_t nativeFormat, uint32_
 
 // ---- Title-agnostic sub-tile HD texture-pack compositing API --------------
 
+#define STARBOARD_HAS_SUBTILE_FALLBACK_RECOLOR 1
+
 struct DynamicAtlasSubTileReplacement {
     uint32_t AtlasWidth = 0U;        // e.g. 1024
     uint32_t AtlasHeight = 0U;       // e.g. 1024
@@ -903,9 +906,93 @@ struct DynamicAtlasSubTileReplacement {
     uint16_t PackSrcY = 0U;
     uint16_t PackSrcW = 0U;          // crop size in native coordinates (scaled automatically to decoded PNG size)
     uint16_t PackSrcH = 0U;
+    // Optional title-agnostic fallback pack source + HSV recolor transform
+    // applied ONLY when PackSourceHash has no dedicated pack replacement (e.g.
+    // palette-variant animated strips that share bit-exact alpha/geometry with
+    // an installed HD pack sheet).
+    uint64_t FallbackPackSourceHash = 0U;
+    float FallbackHueShiftDeg = 0.0F;
+    float FallbackSatScale = 1.0F;
+    float FallbackValScale = 1.0F;
 
     constexpr bool operator==(const DynamicAtlasSubTileReplacement&) const noexcept = default;
 };
+
+// In-place HSV recolor transform for RGBA8 sub-tile pack images. Preserves
+// alpha bit-for-bit and leaves neutral white/gray highlights unshifted when
+// saturation is near zero.
+inline void ApplySubTileHsvRecolorRgba8(std::span<uint8_t> rgba8,
+                                        float hueShiftDeg,
+                                        float satScale,
+                                        float valScale) noexcept {
+    if (rgba8.size() < 4U) {
+        return;
+    }
+    const bool identity = (std::fabs(hueShiftDeg) < 1.0e-4F) &&
+                          (std::fabs(satScale - 1.0F) < 1.0e-4F) &&
+                          (std::fabs(valScale - 1.0F) < 1.0e-4F);
+    if (identity) {
+        return;
+    }
+    const float dh = std::fmod(hueShiftDeg / 360.0F, 1.0F);
+    const float sMul = std::max(0.0F, satScale);
+    const float vMul = std::max(0.0F, valScale);
+    const size_t count = rgba8.size() & ~size_t{3U};
+    for (size_t i = 0U; i < count; i += 4U) {
+        if (rgba8[i + 3U] == 0U) {
+            continue;
+        }
+        const float r = static_cast<float>(rgba8[i + 0U]) * (1.0F / 255.0F);
+        const float g = static_cast<float>(rgba8[i + 1U]) * (1.0F / 255.0F);
+        const float b = static_cast<float>(rgba8[i + 2U]) * (1.0F / 255.0F);
+        const float cMax = std::max(r, std::max(g, b));
+        const float cMin = std::min(r, std::min(g, b));
+        const float delta = cMax - cMin;
+
+        float h = 0.0F;
+        if (delta > 1.0e-6F) {
+            if (cMax == r) {
+                h = (g - b) / delta;
+                if (h < 0.0F) h += 6.0F;
+            } else if (cMax == g) {
+                h = ((b - r) / delta) + 2.0F;
+            } else {
+                h = ((r - g) / delta) + 4.0F;
+            }
+            h *= (1.0F / 6.0F);
+        }
+        const float s = (cMax > 1.0e-6F) ? (delta / cMax) : 0.0F;
+        const float v = cMax;
+
+        float outH = h + dh;
+        outH -= std::floor(outH);
+        const float outS = std::clamp(s * sMul, 0.0F, 1.0F);
+        const float outV = std::clamp(v * vMul, 0.0F, 1.0F);
+
+        float nr = outV;
+        float ng = outV;
+        float nb = outV;
+        if (outS > 1.0e-6F) {
+            const float sector = outH * 6.0F;
+            const int idx = static_cast<int>(std::floor(sector)) % 6;
+            const float frac = sector - std::floor(sector);
+            const float p = outV * (1.0F - outS);
+            const float q = outV * (1.0F - outS * frac);
+            const float t = outV * (1.0F - outS * (1.0F - frac));
+            switch (idx) {
+                case 0: nr = outV; ng = t;    nb = p;    break;
+                case 1: nr = q;    ng = outV; nb = p;    break;
+                case 2: nr = p;    ng = outV; nb = t;    break;
+                case 3: nr = p;    ng = q;    nb = outV; break;
+                case 4: nr = t;    ng = p;    nb = outV; break;
+                default: nr = outV; ng = p;   nb = q;    break;
+            }
+        }
+        rgba8[i + 0U] = static_cast<uint8_t>(std::clamp(std::lround(nr * 255.0F), 0L, 255L));
+        rgba8[i + 1U] = static_cast<uint8_t>(std::clamp(std::lround(ng * 255.0F), 0L, 255L));
+        rgba8[i + 2U] = static_cast<uint8_t>(std::clamp(std::lround(nb * 255.0F), 0L, 255L));
+    }
+}
 
 inline constexpr uint64_t kSubTileFnv1aOffset = 14695981039346656037ULL;
 inline constexpr uint64_t kSubTileFnv1aPrime = 1099511628211ULL;

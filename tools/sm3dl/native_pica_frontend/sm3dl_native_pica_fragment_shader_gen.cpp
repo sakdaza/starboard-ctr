@@ -645,12 +645,11 @@ bool Sm3dlPicaFragmentDepthCanFoldToViewport(
     if (nearZ >= 0.0F && nearZ <= 1.0F && farZ >= 0.0F && farZ <= 1.0F) {
         return true;
     }
-    const uint32_t fogMode = packet.Registers[0x0E0U] & 7U;
-    if (fogMode != 0U) {
-        return false;
-    }
-    return state.Viewport.DepthRange == -1.0F &&
-           std::fabs(nearZ) <= kSm3dlPicaMaxFoldedDepthBiasNearPlane;
+    // Keep out-of-[0, 1] polygon-offset draws (DepthRange == -1, NearPlane != 0)
+    // on explicit gl_FragDepth until GM20B hardware depth-bias scaling is
+    // calibrated 1:1 against PICA depth offsets.
+    (void)packet;
+    return false;
 }
 
 bool Sm3dlPicaFragmentOutputAlphaDead(

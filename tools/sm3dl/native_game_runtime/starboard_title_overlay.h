@@ -149,6 +149,60 @@ struct TitleOverlayInput {
     float LowerPopupDstBottom = 0.0F;
 };
 
+// Optional dynamic lower-screen draw lift supplied per frame by a native title
+// overlay. Lifts matching textured lower-screen draws directly onto the upper
+// screen while dropping full-screen backdrops (> MaxDrawWidth x MaxDrawHeight).
+// Runs independently of gameplay HideHud / HudScale / LowerHudRequiresUpper3dScene
+// unless the corresponding opt-in flags are set.
+struct TitleOverlayLowerLiftSpec {
+    bool Active = false;
+    // Source bounds in lower-screen pixels (320x240, origin top-left).
+    float SrcLeft = 0.0F;
+    float SrcTop = 0.0F;
+    float SrcRight = 320.0F;
+    float SrcBottom = 240.0F;
+    // Draw size bounds in lower-screen pixels (excludes full-screen backdrops).
+    float MinDrawWidth = 0.0F;
+    float MinDrawHeight = 0.0F;
+    float MaxDrawWidth = 316.0F;
+    float MaxDrawHeight = 230.0F;
+    // Lower-screen anchor (AnchorX, AnchorY) lands on upper-screen
+    // (TargetX, TargetY) at Scale, anchored to WideSide (-1 left, 0 center, +1 right).
+    float AnchorX = 160.0F;
+    float AnchorY = 120.0F;
+    float TargetX = 200.0F;
+    float TargetY = 120.0F;
+    float Scale = 1.0F;
+    float WideSide = 0.0F;
+    // Optional scissor clip in lower-screen pixels applied before relocation.
+    bool ClipToSourceRegion = true;
+    float ClipLeft = 0.0F;
+    float ClipTop = 0.0F;
+    float ClipRight = 320.0F;
+    float ClipBottom = 240.0F;
+    // Optional texture0 dimension filter (0 = any).
+    uint16_t RequiredTextureWidth = 0U;
+    uint16_t RequiredTextureHeight = 0U;
+    // Optional gameplay-HUD integration flags (false by default for 2D menus):
+    //   - RequireUpper3dScene: only compose when an upper 3D perspective draw was seen.
+    //   - HideWithHud: respect runtime HideHud and LowerHudSuppressed state.
+    //   - ApplyHudScale: scale Target/Scale by runtime HudScale preset.
+    //   - CountsForHudPresence: matching draws count toward lower-screen HUD presence
+    //     so upper-screen HUD rules gated on RequireLowerHudPresent stay active.
+    bool RequireUpper3dScene = false;
+    bool HideWithHud = false;
+    bool ApplyHudScale = false;
+    bool CountsForHudPresence = false;
+
+    [[nodiscard]] constexpr bool Valid() const noexcept {
+        return Active && SrcRight > SrcLeft && SrcBottom > SrcTop && Scale > 0.0F &&
+               MaxDrawWidth > 0.0F && MaxDrawHeight > 0.0F;
+    }
+    [[nodiscard]] constexpr bool HasClipRect() const noexcept {
+        return ClipRight > ClipLeft && ClipBottom > ClipTop;
+    }
+};
+
 struct TitleOverlayInputResult {
     // Guest frames are not run while true (the picture under the overlay
     // stays, audio fades out, the guest sees no input).
@@ -231,6 +285,11 @@ struct TitleOverlayInputResult {
     // letting the backend skip hidden 3D Bloom/AO/Post passes underneath
     // with zero visual loss.
     bool OpaqueFullscreen = false;
+    // Optional dynamic lower-screen draw lifts (up to 2 independent regions per
+    // frame) for single-screen presentation of dual-screen 2D menus or
+    // mode-specific HUD elements without consuming static LowerHudRegion slots.
+    static constexpr size_t kMaxLowerMenuLifts = 2U;
+    std::array<TitleOverlayLowerLiftSpec, kMaxLowerMenuLifts> LowerMenuLifts{};
 };
 
 // The left stick of a guest pad as TitleOverlayInput::StickX / StickY (the

@@ -1,5 +1,6 @@
 #include <cstdlib>
 #include "sm3dl_game_language.h"
+#include <algorithm>
 #include <array>
 #include <exception>
 #include <cstdio>
@@ -138,8 +139,163 @@ struct ScopedSwitchApm {
     }
 };
 
+struct ScopedSwitchBenchAutoSleepGuard {
+    bool Active = false;
+    bool ReturningToWaiter = false;
+
+    void Enable() noexcept {
+        if (!Active) {
+            (void)appletSetAutoSleepDisabled(true);
+            Active = true;
+        }
+    }
+
+    void MarkReturningToWaiter() noexcept {
+        ReturningToWaiter = true;
+    }
+
+    void Restore() noexcept {
+        if (Active && !ReturningToWaiter) {
+            (void)appletSetAutoSleepDisabled(false);
+            Active = false;
+        }
+    }
+
+    ~ScopedSwitchBenchAutoSleepGuard() {
+        Restore();
+    }
+};
+
+uint32_t ReadSwitchBenchTimeoutSeconds(const StarboardCtr::TitleIdentity& titleId) noexcept {
+    constexpr uint32_t kDefaultTimeoutSec = 180U;
+    constexpr uint32_t kMinTimeoutSec = 30U;
+    constexpr uint32_t kMaxTimeoutSec = 600U;
+    if (!Sm3dlNativeGame::SwitchBootConfigFilePresent("bench_timeout_sec")) {
+        return kDefaultTimeoutSec;
+    }
+    std::ifstream in(titleId.SwitchConfigPath("bench_timeout_sec"));
+    std::string raw;
+    if (!in || !std::getline(in, raw)) {
+        return kDefaultTimeoutSec;
+    }
+    size_t pos = 0U;
+    while (pos < raw.size() &&
+           (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == '\r' || raw[pos] == '\n')) {
+        ++pos;
+    }
+    uint64_t parsed = 0U;
+    bool sawDigit = false;
+    while (pos < raw.size() && raw[pos] >= '0' && raw[pos] <= '9') {
+        sawDigit = true;
+        parsed = parsed * 10ULL + static_cast<uint64_t>(raw[pos] - '0');
+        if (parsed > kMaxTimeoutSec) {
+            parsed = kMaxTimeoutSec;
+            break;
+        }
+        ++pos;
+    }
+    if (!sawDigit) {
+        return kDefaultTimeoutSec;
+    }
+    return static_cast<uint32_t>(std::clamp<uint64_t>(parsed, kMinTimeoutSec, kMaxTimeoutSec));
+}
+
+struct ScopedSwitchBenchWallWatchdog {
+    std::mutex Mutex;
+    std::condition_variable Wake;
+    bool StopRequested = false;
+    std::thread Thread;
+    std::string ReturnNro;
+    std::string JobId;
+    std::string AppSlug;
+    std::string ReturnCfgPath;
+    std::string JobIdCfgPath;
+    uint32_t TimeoutSeconds = 180U;
+
+    void Start(std::string returnNro,
+               std::string jobId,
+               std::string appSlug,
+               std::string returnCfgPath,
+               std::string jobIdCfgPath,
+               uint32_t timeoutSeconds) {
+        const std::lock_guard<std::mutex> lock(Mutex);
+        if (Thread.joinable() || StopRequested || returnNro.empty()) {
+            return;
+        }
+        ReturnNro = std::move(returnNro);
+        JobId = std::move(jobId);
+        AppSlug = std::move(appSlug);
+        ReturnCfgPath = std::move(returnCfgPath);
+        JobIdCfgPath = std::move(jobIdCfgPath);
+        TimeoutSeconds = std::clamp<uint32_t>(timeoutSeconds, 30U, 600U);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(TimeoutSeconds);
+        Thread = std::thread([this, deadline] {
+            std::unique_lock<std::mutex> innerLock(Mutex);
+            while (!StopRequested) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    const std::string retNro = ReturnNro;
+                    const std::string job = JobId;
+                    const std::string slug = AppSlug;
+                    const std::string retCfg = ReturnCfgPath;
+                    const std::string idCfg = JobIdCfgPath;
+                    const uint32_t secs = TimeoutSeconds;
+                    innerLock.unlock();
+                    std::fprintf(
+                        stderr,
+                        "SM3DL_SWITCH_BENCH_WATCHDOG_TIMEOUT timeout_s=%u id=%s app=%s\n",
+                        static_cast<unsigned>(secs), job.c_str(), slug.c_str());
+                    std::fflush(stderr);
+                    const char* tmp = "sdmc:/switch/starboard_bench/status.txt.tmp";
+                    const char* dst = "sdmc:/switch/starboard_bench/status.txt";
+                    if (std::ofstream out(tmp, std::ios::trunc); out) {
+                        out << "state=done\nid=" << job << "\napp=" << slug
+                            << "\nexit=timeout\n";
+                        out.flush();
+                    }
+                    std::remove(dst);
+                    std::rename(tmp, dst);
+                    if (!retCfg.empty()) {
+                        std::remove(retCfg.c_str());
+                    }
+                    if (!idCfg.empty()) {
+                        std::remove(idCfg.c_str());
+                    }
+                    if (envHasNextLoad()) {
+                        (void)envSetNextLoad(retNro.c_str(), "");
+                    }
+                    std::exit(0);
+                }
+                (void)Wake.wait_for(innerLock, std::chrono::milliseconds(500),
+                                    [this] { return StopRequested; });
+            }
+        });
+    }
+
+    void Stop() noexcept {
+        std::thread toJoin;
+        {
+            const std::lock_guard<std::mutex> lock(Mutex);
+            StopRequested = true;
+            toJoin = std::move(Thread);
+        }
+        Wake.notify_all();
+        if (toJoin.joinable()) {
+            try {
+                toJoin.join();
+            } catch (...) {
+            }
+        }
+    }
+
+    ~ScopedSwitchBenchWallWatchdog() {
+        Stop();
+    }
+};
+
 struct ScopedSwitchExitTeardown {
     ScopedStderrFlushThread* StderrFlush = nullptr;
+    ScopedSwitchBenchWallWatchdog* BenchWatchdog = nullptr;
     bool VideoCaptureActive = false;
     bool Completed = false;
     size_t LeakedWorkerThreads = 0U;
@@ -190,6 +346,9 @@ struct ScopedSwitchExitTeardown {
 #if defined(SM3DL_REQUIRE_WHOLE_AOT_PLUGIN_V2)
         Sm3dlNativeGame::UnloadTitlePlugin();
 #endif
+        if (BenchWatchdog != nullptr) {
+            BenchWatchdog->Stop();
+        }
         if (StderrFlush != nullptr) {
             StderrFlush->Stop();
         }
@@ -256,7 +415,8 @@ void WriteSwitchBootStatus(const char* status, const std::string& detail = {}) {
 bool MaybeReturnToBenchWaiter(const StarboardCtr::TitleIdentity& titleId,
                               const char* exitState,
                               const std::string& detail = {},
-                              size_t leakedThreads = 0U) {
+                              size_t leakedThreads = 0U,
+                              ScopedSwitchBenchAutoSleepGuard* autoSleepGuard = nullptr) {
     const std::string cfgPath = titleId.SwitchConfigPath("bench_return_nro");
     std::string returnNro;
     {
@@ -306,6 +466,9 @@ bool MaybeReturnToBenchWaiter(const StarboardCtr::TitleIdentity& titleId,
     std::rename(tmp, dst);
     if (envHasNextLoad()) {
         (void)envSetNextLoad(returnNro.c_str(), "");
+    }
+    if (autoSleepGuard != nullptr) {
+        autoSleepGuard->MarkReturningToWaiter();
     }
     return true;
 }
@@ -439,6 +602,10 @@ int main(int argc, char** argv) {
                     r.PackSrcY,
                     r.PackSrcW,
                     r.PackSrcH,
+                    r.FallbackPackSourceHash,
+                    r.FallbackHueShiftDeg,
+                    r.FallbackSatScale,
+                    r.FallbackValScale,
                 });
             }
             Fast::Deko3d::SetDynamicAtlasSubTileReplacements(rules);
@@ -472,13 +639,27 @@ int main(int argc, char** argv) {
 #if defined(__SWITCH__)
     ScopedStderrFlushThread stderrFlushThread;
     ScopedSwitchApm apmGuard;
-    ScopedSwitchExitTeardown switchExitTeardown{&stderrFlushThread};
+    ScopedSwitchBenchAutoSleepGuard benchAutoSleepGuard;
+    ScopedSwitchBenchWallWatchdog benchWallWatchdog;
+    ScopedSwitchExitTeardown switchExitTeardown{&stderrFlushThread, &benchWallWatchdog};
     const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
     const std::string benchReturnNroCfgPath = titleId.SwitchConfigPath("bench_return_nro");
-    const bool switchBenchMode =
-        Sm3dlNativeGame::SwitchBootConfigFilePresent("bench_return_nro") &&
-        std::ifstream(benchReturnNroCfgPath).good();
+    std::string benchReturnNro;
+    if (Sm3dlNativeGame::SwitchBootConfigFilePresent("bench_return_nro")) {
+        if (std::ifstream retIn(benchReturnNroCfgPath); retIn && std::getline(retIn, benchReturnNro)) {
+            while (!benchReturnNro.empty() &&
+                   (benchReturnNro.back() == '\r' || benchReturnNro.back() == '\n' ||
+                    benchReturnNro.back() == ' ' || benchReturnNro.back() == '\t')) {
+                benchReturnNro.pop_back();
+            }
+        }
+    }
+    const bool switchBenchMode = !benchReturnNro.empty();
     if (switchBenchMode) {
+        if (benchReturnNro.front() == '/') {
+            benchReturnNro.insert(0, "sdmc:");
+        }
+        benchAutoSleepGuard.Enable();
         std::string benchJobId;
         const std::string benchJobIdCfgPath = titleId.SwitchConfigPath("bench_job_id");
         if (std::ifstream idIn(benchJobIdCfgPath); idIn && std::getline(idIn, benchJobId)) {
@@ -492,6 +673,10 @@ int main(int argc, char** argv) {
         Sm3dlNativeGame::GuardAlloc::ArmBenchCrashReport(
             benchJobId.c_str(), appSlug.c_str(),
             benchReturnNroCfgPath.c_str(), benchJobIdCfgPath.c_str());
+        const uint32_t benchTimeoutSec = ReadSwitchBenchTimeoutSeconds(titleId);
+        benchWallWatchdog.Start(
+            benchReturnNro, benchJobId, appSlug,
+            benchReturnNroCfgPath, benchJobIdCfgPath, benchTimeoutSec);
     }
     const bool switchInteractiveLaunch =
         argc <= 1 &&
@@ -664,7 +849,7 @@ int main(int argc, char** argv) {
             switchExitTeardown.Run();
             (void)MaybeReturnToBenchWaiter(
                 titleId, "failed", "launched in applet mode; title override required",
-                switchExitTeardown.LeakedWorkerThreads);
+                switchExitTeardown.LeakedWorkerThreads, &benchAutoSleepGuard);
             return 0;
         }
         Sm3dlNativeGame::SwitchLoadingScreen::Instance().Start();
@@ -1314,7 +1499,7 @@ int main(int argc, char** argv) {
                 switchExitTeardown.Run();
                 (void)MaybeReturnToBenchWaiter(
                     titleId, "cancelled", "closed during shader setup",
-                    switchExitTeardown.LeakedWorkerThreads);
+                    switchExitTeardown.LeakedWorkerThreads, &benchAutoSleepGuard);
                 return 0;
             }
         }
@@ -1335,7 +1520,8 @@ int main(int argc, char** argv) {
         WriteSwitchBootStatus("completed");
         switchExitTeardown.Run();
         (void)MaybeReturnToBenchWaiter(titleId, "completed", {},
-                                       switchExitTeardown.LeakedWorkerThreads);
+                                       switchExitTeardown.LeakedWorkerThreads,
+                                       &benchAutoSleepGuard);
 #endif
         return 0;
 #else
@@ -1357,7 +1543,8 @@ int main(int argc, char** argv) {
 #if defined(__SWITCH__)
         switchExitTeardown.Run();
         if (MaybeReturnToBenchWaiter(titleId, "failed", message,
-                                     switchExitTeardown.LeakedWorkerThreads)) {
+                                     switchExitTeardown.LeakedWorkerThreads,
+                                     &benchAutoSleepGuard)) {
             return 1;
         }
         if (switchInteractiveLaunch) {
@@ -1384,7 +1571,8 @@ int main(int argc, char** argv) {
 #if defined(__SWITCH__)
         switchExitTeardown.Run();
         if (MaybeReturnToBenchWaiter(titleId, "failed", kUnknownMessage,
-                                     switchExitTeardown.LeakedWorkerThreads)) {
+                                     switchExitTeardown.LeakedWorkerThreads,
+                                     &benchAutoSleepGuard)) {
             return 1;
         }
         if (switchInteractiveLaunch) {

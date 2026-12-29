@@ -776,9 +776,10 @@ class PicaResources {
     DkResHandle UploadReplacement(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                                   std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement>& replacement,
                                   bool is2dUi, bool alreadyTimed = false, bool upgradePending = false,
-                                  Texture** storedOut = nullptr);
+                                  Texture** storedOut = nullptr, bool alphaTestCutout = false);
     DkResHandle UploadUpscaledResult(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
-                                     const Sm3dl::PicaUiUpscaleResult& upscaled, Texture** storedOut = nullptr);
+                                     const Sm3dl::PicaUiUpscaleResult& upscaled, Texture** storedOut = nullptr,
+                                     bool alphaTestCutout = false);
     bool CreateScaleForceTarget(ScaleForceTarget& target, uint32_t dstWidth, uint32_t dstHeight,
                                 uint32_t mipLevels = 1U);
     void DestroyScaleForceTarget(ScaleForceTarget& target) noexcept;

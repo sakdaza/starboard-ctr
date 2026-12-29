@@ -3154,10 +3154,9 @@ int main(int argc, char** argv) {
                     "v8 dialect must preserve shader discard for read-only-Z/S alpha-tested draws");
         }
 
-        // Polygon-offset NearPlane with DepthRange == -1.0F and
-        // |NearPlane| <= kSm3dlPicaMaxFoldedDepthBiasNearPlane folds to
-        // fixed-function raster depth (hardware depth bias), matching the
-        // precompiled raster-depth StateKey and keeping early_fragment_tests.
+        // Out-of-[0, 1] polygon-offset NearPlane draws (DepthRange == -1.0F,
+        // NearPlane != 0.0F) stay on explicit gl_FragDepth until GM20B hardware
+        // depth-bias scaling is calibrated 1:1 against PICA depth offsets.
         pkt->Registers[0x104U] = 0U;
         {
             auto polyBiasNegSt = st;
@@ -3165,10 +3164,10 @@ int main(int argc, char** argv) {
             polyBiasNegSt.Viewport.NearPlane = -3.0517578125e-05F;
             Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsPolyBiasNeg;
             Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, polyBiasNegSt, fsPolyBiasNeg, &err), err);
-            Require(fsPolyBiasNeg.Source.find("layout(early_fragment_tests) in;") != std::string::npos &&
-                        fsPolyBiasNeg.Source.find("gl_FragDepth") == std::string::npos &&
-                        fsPolyBiasNeg.StateKey == fsFast.StateKey,
-                    "polygon-offset NearPlane=-3.05e-5 with DepthRange=-1 must fold to viewport/depth-bias and share raster-depth key");
+            Require(fsPolyBiasNeg.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
+                        fsPolyBiasNeg.Source.find("gl_FragDepth") != std::string::npos &&
+                        fsPolyBiasNeg.StateKey != fsFast.StateKey,
+                    "out-of-[0, 1] polygon-offset NearPlane=-3.05e-5 with DepthRange=-1 must keep explicit gl_FragDepth");
 
             auto polyBiasBoundPosSt = st;
             polyBiasBoundPosSt.Viewport.DepthRange = -1.0F;
@@ -3176,9 +3175,9 @@ int main(int argc, char** argv) {
             auto polyBiasBoundNegSt = st;
             polyBiasBoundNegSt.Viewport.DepthRange = -1.0F;
             polyBiasBoundNegSt.Viewport.NearPlane = -Sm3dlNativeGame::kSm3dlPicaMaxFoldedDepthBiasNearPlane;
-            Require(Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, polyBiasBoundPosSt) &&
-                        Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, polyBiasBoundNegSt),
-                    "polygon-offset boundary +/-kSm3dlPicaMaxFoldedDepthBiasNearPlane must fold");
+            Require(!Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, polyBiasBoundPosSt) &&
+                        !Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, polyBiasBoundNegSt),
+                    "out-of-[0, 1] polygon-offset boundary +/-kSm3dlPicaMaxFoldedDepthBiasNearPlane must stay explicit");
 
             // Out-of-range explicit depth writes MUST keep gl_FragDepth and omit early_fragment_tests.
             auto explicitNegSt = st;

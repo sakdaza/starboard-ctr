@@ -82,6 +82,7 @@ struct CtrWidescreenFilterStats {
     uint64_t HiddenUpperHudDraws = 0;
     uint64_t DroppedRightEyeDraws = 0;
     uint64_t LiftedSubtitleDraws = 0;
+    uint64_t LiftedLowerMenuDraws = 0;
     uint64_t TransformedUpperDialogDraws = 0;
 };
 
@@ -291,6 +292,72 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
 
     [[nodiscard]] bool UpperCenterDialogActive() const noexcept {
         return mUpperCenterDialogActive.load(std::memory_order_relaxed);
+    }
+
+    static constexpr size_t kMaxLowerMenuLifts = 2U;
+
+    // Dynamic per-frame lower-screen draw lift supplied by a native title
+    // overlay (drops full-screen backdrops exceeding MaxDrawWidth x MaxDrawHeight
+    // and composes matching foreground UI draws onto the upper screen).
+    struct LowerMenuLiftSpec {
+        bool Active = false;
+        float SrcLeft = 0.0F;
+        float SrcTop = 0.0F;
+        float SrcRight = 320.0F;
+        float SrcBottom = 240.0F;
+        float MinDrawWidth = 0.0F;
+        float MinDrawHeight = 0.0F;
+        float MaxDrawWidth = 316.0F;
+        float MaxDrawHeight = 230.0F;
+        float AnchorX = 160.0F;
+        float AnchorY = 120.0F;
+        float TargetX = 200.0F;
+        float TargetY = 120.0F;
+        float Scale = 1.0F;
+        float WideSide = 0.0F;
+        bool ClipToSourceRegion = true;
+        float ClipLeft = 0.0F;
+        float ClipTop = 0.0F;
+        float ClipRight = 320.0F;
+        float ClipBottom = 240.0F;
+        uint16_t RequiredTextureWidth = 0U;
+        uint16_t RequiredTextureHeight = 0U;
+        bool RequireUpper3dScene = false;
+        bool HideWithHud = false;
+        bool ApplyHudScale = false;
+        bool CountsForHudPresence = false;
+
+        [[nodiscard]] constexpr bool Valid() const noexcept {
+            return Active && SrcRight > SrcLeft && SrcBottom > SrcTop && Scale > 0.0F &&
+                   MaxDrawWidth > 0.0F && MaxDrawHeight > 0.0F;
+        }
+        [[nodiscard]] constexpr bool HasClipRect() const noexcept {
+            return ClipRight > ClipLeft && ClipBottom > ClipTop;
+        }
+    };
+
+    // Safe to call from the host thread every frame; latched on the guest
+    // thread at each first upper display transfer so frames never half-compose.
+    void SetLowerMenuLifts(const LowerMenuLiftSpec* lifts, size_t count) noexcept {
+        std::array<LowerMenuLiftSpec, kMaxLowerMenuLifts> validLifts{};
+        uint8_t validCount = 0U;
+        if (lifts != nullptr) {
+            for (size_t i = 0U; i < count && validCount < kMaxLowerMenuLifts; ++i) {
+                if (lifts[i].Valid()) {
+                    validLifts[validCount++] = lifts[i];
+                }
+            }
+        }
+        {
+            std::lock_guard guard(mLowerMenuLiftsMutex);
+            mStagedLowerMenuLifts = validLifts;
+            mStagedLowerMenuLiftCount = validCount;
+        }
+        mHasStagedLowerMenuLifts.store(validCount > 0U, std::memory_order_release);
+    }
+
+    void SetLowerMenuLiftComposeEnabled(bool enabled) noexcept {
+        mLowerMenuLiftComposeEnabled.store(enabled, std::memory_order_relaxed);
     }
 
     void SetLowerSubtitleComposeEnabled(bool enabled) noexcept {
@@ -1282,7 +1349,31 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     void NoteUpperUiBounds(float left, float right, float top, float bottom,
                            float upperWideSide = 0.0F) noexcept;
 
-    void UpdateLowerClassifiers(uint32_t draws, uint8_t matchedHudMask,
+    [[nodiscard]] bool HasEligibleLatchedLowerMenuLift() const noexcept {
+        if (mLatchedLowerMenuLiftCount == 0U ||
+            !mLowerMenuLiftComposeEnabled.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        const bool hideHudNow = mHideHud.load(std::memory_order_relaxed);
+        const bool lowerHudSuppressedNow = mLowerHudSuppressed.load(std::memory_order_relaxed);
+        for (uint8_t li = 0U; li < mLatchedLowerMenuLiftCount; ++li) {
+            const auto& lift = mLatchedLowerMenuLifts[li];
+            if (!lift.Valid()) {
+                continue;
+            }
+            if (lift.HideWithHud &&
+                (hideHudNow || lowerHudSuppressedNow || mUpperPauseDimStreak >= 2U)) {
+                continue;
+            }
+            if (lift.RequireUpper3dScene && !mCurrentUpper3dSceneSeen) {
+                continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    void UpdateLowerClassifiers(uint32_t draws, uint16_t matchedHudMask,
                                 uint8_t autoProbeHits, uint8_t quickTapProbeHits) noexcept;
 
     void StageHudViewportLinear(const Sm3dlPicaViewportState& expectedViewport,
@@ -1427,6 +1518,13 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::atomic<uint8_t> mActiveModalTab{0xFFU};
     std::atomic<bool> mLowerSubtitleComposeExplicit{false};
     std::atomic<bool> mLowerSubtitleComposeEnabled{true};
+    std::atomic<bool> mLowerMenuLiftComposeEnabled{true};
+    std::atomic<bool> mHasStagedLowerMenuLifts{false};
+    mutable std::mutex mLowerMenuLiftsMutex;
+    std::array<LowerMenuLiftSpec, kMaxLowerMenuLifts> mStagedLowerMenuLifts{};
+    uint8_t mStagedLowerMenuLiftCount = 0U;
+    std::array<LowerMenuLiftSpec, kMaxLowerMenuLifts> mLatchedLowerMenuLifts{};
+    uint8_t mLatchedLowerMenuLiftCount = 0U;
     std::atomic<bool> mHideHud{false};
     std::atomic<bool> mModalHideUpperHud{false};
     std::array<CtrTitleProfile::LowerScreenAutoModeRule, CtrTitleProfile::kMaxLowerAutoModeRules> mLowerAutoModeRules{};
@@ -2041,7 +2139,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     uint32_t mCurrentLowerTexturedDraws = 0U;
     uint32_t mCurrentLowerNonBackdropDraws = 0U;
     uint8_t mCurrentLowerMatchedHudMask = 0U;
-    uint8_t mCurrentLowerHudPresenceMask = 0U;
+    uint16_t mCurrentLowerHudPresenceMask = 0U;
     std::array<float, CtrTitleProfile::kMaxLowerHudRegions> mCurrentLowerRegionLeft{};
     std::array<float, CtrTitleProfile::kMaxLowerHudRegions> mLastLowerRegionLeft{};
     uint8_t mCurrentLowerRegionLeftValid = 0U;
@@ -2059,7 +2157,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::atomic<uint32_t> mLastLowerTexturedDraws{0U};
     std::atomic<uint32_t> mLastLowerNonBackdropDraws{0U};
     std::atomic<uint8_t> mLastMatchedLowerHudMask{0U};
-    std::atomic<uint8_t> mLastLowerHudPresenceMask{0U};
+    std::atomic<uint16_t> mLastLowerHudPresenceMask{0U};
     std::atomic<bool> mLastLowerHudComposedActive{false};
     bool mHasIgnoreLowerDimOverlayRegion = false;
     std::array<uint8_t, CtrTitleProfile::kMaxLowerAutoModeRules> mAutoModeEnterStreaks{};
@@ -2075,6 +2173,100 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::atomic<bool> mSawNonEmptyLowerTransfer{false};
     std::atomic<bool> mSawUpper3dSceneDraw{false};
     std::atomic<bool> mUpper3dSceneActive{false};
+    static constexpr uint32_t kMinUpperColorFillBytes = 240U * 400U * 2U;
+
+    [[nodiscard]] static bool IsPureBlackUpperColorFill(
+        const Sm3dlPicaMemoryFill& fill) noexcept {
+        if (fill.StartAddress == 0U || fill.EndAddress <= fill.StartAddress ||
+            (fill.Control & 1U) == 0U) {
+            return false;
+        }
+        const uint32_t fillBytes = fill.EndAddress - fill.StartAddress;
+        if (fillBytes < kMinUpperColorFillBytes) {
+            return false;
+        }
+        const uint32_t elemBytes =
+            (fill.Control & (1U << 9U)) != 0U
+                ? 4U
+                : ((fill.Control & (1U << 8U)) != 0U ? 3U : 2U);
+        if (elemBytes == 4U) {
+            // PICA RGBA8 fill word has R/G/B in bits [31:8] and A in [7:0].
+            // Pure black matches A=0 or A=255 while rejecting depth clears
+            // (0x00FFFFFF / 0xFFFFFF00) and non-black color clears.
+            return (fill.Value & 0xFFFFFF00U) == 0U;
+        }
+        if (elemBytes == 3U) {
+            return (fill.Value & 0x00FFFFFFU) == 0U;
+        }
+        // RGB565 (0x0000) or RGB5A1 (0x0000 / 0x0001).
+        return (fill.Value & 0xFFFEU) == 0U;
+    }
+
+    void RecordBlackFilledUpperPhys(uint32_t phys) noexcept {
+        if (phys == 0U) {
+            return;
+        }
+        for (uint8_t i = 0U; i < mBlackFilledUpperPhysCount; ++i) {
+            if (mBlackFilledUpperPhys[i] == phys) {
+                return;
+            }
+        }
+        if (mBlackFilledUpperPhysCount < mBlackFilledUpperPhys.size()) {
+            mBlackFilledUpperPhys[mBlackFilledUpperPhysCount++] = phys;
+        } else {
+            for (size_t i = 1U; i < mBlackFilledUpperPhys.size(); ++i) {
+                mBlackFilledUpperPhys[i - 1U] = mBlackFilledUpperPhys[i];
+            }
+            mBlackFilledUpperPhys.back() = phys;
+        }
+    }
+
+    void ClearBlackFilledUpperPhys(uint32_t phys) noexcept {
+        if (phys == 0U) {
+            return;
+        }
+        for (uint8_t i = 0U; i < mBlackFilledUpperPhysCount; ++i) {
+            if (mBlackFilledUpperPhys[i] == phys) {
+                mBlackFilledUpperPhys[i] =
+                    mBlackFilledUpperPhys[--mBlackFilledUpperPhysCount];
+                return;
+            }
+        }
+    }
+
+    [[nodiscard]] bool HasBlackFilledUpperPhys(uint32_t phys) const noexcept {
+        if (phys == 0U) {
+            return false;
+        }
+        for (uint8_t i = 0U; i < mBlackFilledUpperPhysCount; ++i) {
+            if (mBlackFilledUpperPhys[i] == phys) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void TrackMemoryFillBlackout(const Sm3dlPicaMemoryFillCommand& command,
+                                 uint32_t skipStartAddr = 0U) noexcept {
+        for (const auto& fill : command.Fills) {
+            if (fill.StartAddress == 0U || fill.EndAddress <= fill.StartAddress ||
+                (fill.Control & 1U) == 0U || fill.StartAddress == skipStartAddr) {
+                continue;
+            }
+            const auto phys = mMemory.TranslateGuest(fill.StartAddress, 1U);
+            if (!phys.has_value()) {
+                continue;
+            }
+            if (IsPureBlackUpperColorFill(fill)) {
+                RecordBlackFilledUpperPhys(*phys);
+            } else {
+                ClearBlackFilledUpperPhys(*phys);
+            }
+        }
+    }
+
+    std::array<uint32_t, 4> mBlackFilledUpperPhys{};
+    uint8_t mBlackFilledUpperPhysCount = 0U;
     std::array<uint32_t, 16> mOffscreenRttAddrsThisPass{};
     uint8_t mOffscreenRttAddrCount = 0U;
     bool mCurrentUpper3dSceneSeen = false;

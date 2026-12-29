@@ -61,15 +61,28 @@ class GpuVariantTuner {
         uint32_t CheckPictures = 4U; // at most 16
         double ConfirmGain = 0.075;
         uint32_t MaximumHoldFactor = 12U;
-        // Safety guards (0 disables, preserving legacy unit-test defaults):
+        // Safety guards (0 / false disables, preserving legacy unit-test defaults):
         // - TrialAbortRegressFraction: abort a trial early to Hold(A) once A has
-        //   BlockPictures and B has >= 2 pictures if B is already slower by this
-        //   fraction (prevents 6-24 slow trial frames on vertex-heavy scenes).
-        // - HoldBSpikeMs: while holding B, if two consecutive frames spike at or
-        //   above this GPU ms (and >= 1.25x hold baseline), revert immediately to
-        //   plain A (Idle) instead of holding a hurting prepass for 600+ frames.
+        //   BlockPictures and B has >= 2 pictures if B is slower by this fraction,
+        //   or symmetrically to Hold(B) once B has BlockPictures and A has >= 2
+        //   pictures if A is slower by this fraction (prevents slow trial frames).
+        // - HoldBSpikeMs: while holding an unproven B, if two consecutive frames
+        //   spike at or above this GPU ms (and >= 1.25x hold baseline), revert
+        //   immediately to plain A (Idle) instead of holding a hurting prepass.
+        // - LockProvenB: once a Trial or Check proves B faster by at least
+        //   ProvenBGain (relative) or ProvenBGainMs (absolute), lock Hold(B) for
+        //   the rest of the stage (until mMeanMs drops under ExitMs or a scene
+        //   transition clears the lock), skipping HoldBSpikeMs, drift retrials,
+        //   and hold-expiry off-probes.
+        // - ProbeOffMaxMeanMs: while holding B, never probe plain A (Trial/Check)
+        //   when mMeanMs exceeds this threshold so heavy scenes do not miss frame
+        //   budget during an off-probe.
         double TrialAbortRegressFraction = 0.0;
         double HoldBSpikeMs = 0.0;
+        bool LockProvenB = false;
+        double ProvenBGain = 0.10;
+        double ProvenBGainMs = 1.5;
+        double ProbeOffMaxMeanMs = 0.0;
         // Start in Hold(B) from frame 0 (e.g. fillrate-heavy docked scenes) so
         // cold-boot frames never suffer a burst of plain-A GPU overruns before
         // the first trial. After the initial hold (MinimumHoldPictures), the
@@ -154,6 +167,7 @@ class GpuVariantTuner {
                 mLastMeanB = 0.0;
                 mChosenB = false;
                 mChoiceClear = false;
+                mProvenB = false;
                 mHoldTarget = mConfig.HoldPictures;
                 mHoldMeanMs = meanA;
                 mState = State::Hold;
@@ -170,11 +184,31 @@ class GpuVariantTuner {
                     mLastMeanB = meanB;
                     mChosenB = false;
                     mChoiceClear = true;
+                    mProvenB = false;
                     mHoldTarget = mConfig.HoldPictures * mConfig.LongHoldFactor;
                     mHoldMeanMs = meanA;
                     mState = State::Hold;
                     mHeld = 0U;
                     ++mTrials;
+                    break;
+                }
+            }
+            if (mConfig.TrialAbortRegressFraction > 0.0 &&
+                mCountB >= mConfig.BlockPictures && mCountA >= 2U) {
+                const double meanA = mSumA / static_cast<double>(mCountA);
+                const double meanB = mSumB / static_cast<double>(mCountB);
+                if (meanA >= meanB * (1.0 + mConfig.TrialAbortRegressFraction)) {
+                    mLastMeanA = meanA;
+                    mLastMeanB = meanB;
+                    mChosenB = true;
+                    mChoiceClear = true;
+                    mProvenB = mConfig.LockProvenB && IsProvenBWin(meanA, meanB);
+                    mHoldTarget = mConfig.HoldPictures * mConfig.LongHoldFactor;
+                    mHoldMeanMs = meanB;
+                    mState = State::Hold;
+                    mHeld = 0U;
+                    ++mTrials;
+                    ++mChoicesB;
                     break;
                 }
             }
@@ -187,9 +221,10 @@ class GpuVariantTuner {
                     mLastMeanA = meanA;
                     mLastMeanB = meanB;
                     mChosenB = mLastMeanB < mLastMeanA * (1.0 - mConfig.MinGain);
+                    mProvenB = mChosenB && mConfig.LockProvenB && IsProvenBWin(meanA, meanB);
                     mHoldTarget = mConfig.HoldPictures;
-                    mChoiceClear = clear;
-                    if (clear) mHoldTarget *= mConfig.LongHoldFactor;
+                    mChoiceClear = clear || mProvenB;
+                    if (mChoiceClear) mHoldTarget *= mConfig.LongHoldFactor;
                     mHoldMeanMs = mChosenB ? meanB : meanA;
                     mState = State::Hold;
                     mHeld = 0U;
@@ -198,24 +233,29 @@ class GpuVariantTuner {
                 }
             }
             break;
-        case State::Hold:
+        case State::Hold: {
             if (usedB != mChosenB) break; // a late result of the trial
             ++mHeld;
             if (mChosenB && mHoldMeanMs <= 0.0 && mHeld == 12U && mHaveMean) {
                 mHoldMeanMs = mMeanMs;
             }
+            const bool holdBProtected = mChosenB && mConfig.LockProvenB && mProvenB;
+            const bool blockProbeOff =
+                mChosenB && (holdBProtected ||
+                             (mConfig.ProbeOffMaxMeanMs > 0.0 && mMeanMs > mConfig.ProbeOffMaxMeanMs));
             if (!mChosenB && mHeld >= 24U && gpuMs >= 12.5 &&
                 (mLastMeanA <= 0.0 || gpuMs >= mLastMeanA * 1.15 || gpuMs >= 15.0)) {
                 if (++mOverBudgetStreak >= 2U) {
                     StartTrial();
                     break;
                 }
-            } else if (mChosenB && mConfig.HoldBSpikeMs > 0.0 && mHeld >= 24U &&
+            } else if (mChosenB && !holdBProtected && mConfig.HoldBSpikeMs > 0.0 && mHeld >= 24U &&
                        gpuMs >= mConfig.HoldBSpikeMs &&
                        (mHoldMeanMs <= 0.0 || gpuMs >= mHoldMeanMs * 1.25)) {
                 if (++mOverBudgetStreak >= 2U) {
                     mState = State::Idle;
                     mChosenB = false;
+                    mProvenB = false;
                     mHeld = 0U;
                     mOverBudgetStreak = 0U;
                     break;
@@ -224,7 +264,7 @@ class GpuVariantTuner {
                 mOverBudgetStreak = 0U;
             }
             if (mHeld >= mConfig.MinimumHoldPictures && mHoldMeanMs > 0.0 &&
-                mMeanMs > mConfig.ExitMs) {
+                mMeanMs > mConfig.ExitMs && !blockProbeOff) {
                 const bool driftedSlower =
                     mMeanMs >= mHoldMeanMs * (1.0 + mConfig.DriftRetrial);
                 // Only re-probe on a faster-GPU drift when B (prepass) is active
@@ -243,6 +283,10 @@ class GpuVariantTuner {
                 if (mMeanMs < mConfig.ExitMs) {
                     mState = State::Idle;
                     mChosenB = false;
+                    mProvenB = false;
+                } else if (blockProbeOff) {
+                    mHeld = 0U;
+                    mHoldMeanMs = mMeanMs;
                 } else if (mChoiceClear && mConfig.CheckPictures != 0U) {
                     mState = State::Check;
                     mCheckIssued = 0U;
@@ -253,6 +297,7 @@ class GpuVariantTuner {
                 }
             }
             break;
+        }
         case State::Check: {
             // The block's pictures and the chosen way's pictures around it,
             // compared by their medians: one hitch among four pictures (a
@@ -285,6 +330,9 @@ class GpuVariantTuner {
                 ++mChecksConfirmed;
                 (mChosenB ? mLastMeanB : mLastMeanA) = chosenMean;
                 (mChosenB ? mLastMeanA : mLastMeanB) = otherMean;
+                if (mChosenB && mConfig.LockProvenB && IsProvenBWin(otherMean, chosenMean)) {
+                    mProvenB = true;
+                }
                 // The drift rule compares with the running mean as it was
                 // before the block (the block's own pictures raise it for a
                 // while, and four pictures are a narrow sample).
@@ -306,9 +354,12 @@ class GpuVariantTuner {
     // GPU time is already near or above EnterMs; light/medium stages (e.g.
     // seamless 9-11 ms overworld tiles) keep their Hold(off) instead of
     // re-entering prepass trials on every tile boundary. Keeps Hold(on) active
-    // across heavy stage transitions so already-protected scenes never drop frames.
+    // across heavy stage transitions so already-protected scenes never drop frames,
+    // while clearing the prior stage's ProvenB lock so a new stage can re-evaluate
+    // if its workload changes.
     void NotifySceneTransition() noexcept {
         mOverBudgetStreak = 0U;
+        mProvenB = false;
         if (mState == State::Check ||
             (mState == State::Hold && !mChosenB && (!mHaveMean || mMeanMs >= mConfig.EnterMs))) {
             mState = State::Idle;
@@ -321,6 +372,7 @@ class GpuVariantTuner {
 
     [[nodiscard]] State CurrentState() const noexcept { return mState; }
     [[nodiscard]] bool ChosenB() const noexcept { return mChosenB; }
+    [[nodiscard]] bool ProvenB() const noexcept { return mProvenB; }
     [[nodiscard]] uint64_t Trials() const noexcept { return mTrials; }
     [[nodiscard]] uint64_t ChoicesB() const noexcept { return mChoicesB; }
     // Checks made at the end of a hold, and those that kept the choice.
@@ -338,11 +390,20 @@ class GpuVariantTuner {
         std::sort(values.begin(), values.begin() + count);
         return (count & 1U) != 0U ? values[count / 2U] : 0.5 * (values[count / 2U - 1U] + values[count / 2U]);
     }
+    [[nodiscard]] bool IsProvenBWin(double meanA, double meanB) const noexcept {
+        if (!(meanA > meanB)) {
+            return false;
+        }
+        const bool msWin = mConfig.ProvenBGainMs > 0.0 && (meanA - meanB) >= mConfig.ProvenBGainMs;
+        const bool relWin = mConfig.ProvenBGain > 0.0 && meanB <= meanA * (1.0 - mConfig.ProvenBGain);
+        return msWin || relWin;
+    }
     void StartTrial() noexcept {
         mState = State::Trial;
         mSumA = mSumB = 0.0;
         mCountA = mCountB = 0U;
         mOverBudgetStreak = 0U;
+        mProvenB = false;
     }
 
     Config mConfig{};
@@ -355,6 +416,7 @@ class GpuVariantTuner {
     uint32_t mCountA = 0U;
     uint32_t mCountB = 0U;
     bool mChosenB = false;
+    bool mProvenB = false;
     uint32_t mHeld = 0U;
     uint32_t mHoldTarget = 1800U;
     double mHoldMeanMs = 0.0;

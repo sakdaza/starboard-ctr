@@ -288,6 +288,7 @@ void GfxRenderingAPIDeko3d::Shutdown() {
         mVertexStages.Clear();
         mFragmentStages.Clear();
         mNoDiscardFragmentCache.clear();
+        mCutoutStageCache.clear();
         mLastProgramCache.Valid = false;
         for (auto& slot : mProgramL1) {
             slot.Valid = false;
@@ -932,7 +933,9 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                             const size_t fallbackBytes = prewarmedFallbackUsed != 0U
                                                              ? static_cast<size_t>(prewarmedFallbackUsed)
                                                              : static_cast<size_t>(-1);
-                            return {fallbackShader, fallbackBytes, false, 0U};
+                            const bool fallbackPreCanon = Deko3d::IsPreCanonVertexFallback(
+                                stage, dialectFlags, canonical, fallbackCanonical);
+                            return {fallbackShader, fallbackBytes, false, 0U, fallbackPreCanon};
                         }
                     }
                     return {};
@@ -974,6 +977,7 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
             const bool optionalReadyOnly = Deko3d::IsOptionalReadyOnlyVertexVariant(stage, dialectFlags);
             uint64_t fallbackKey = 0U;
             size_t fallbackUsedBytes = static_cast<size_t>(-1);
+            bool fallbackIsPreCanon = false;
             std::string translatedFallback;
             if (stage == Deko3d::ShaderStage::Vertex) {
                 const uint64_t primaryKey = Deko3d::ShaderTextKey(stage, translated);
@@ -984,6 +988,8 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                         fallbackUsedBytes = prewarmedFallbackUsed != 0U
                                                 ? static_cast<size_t>(prewarmedFallbackUsed)
                                                 : static_cast<size_t>(-1);
+                        fallbackIsPreCanon =
+                            Deko3d::IsPreCanonVertexFallback(stage, dialectFlags, canonical, fallbackCanonical);
                     } else if (!fallbackCanonical.empty()) {
                         std::string fallbackError;
                         if (Renderer3ds::TranslatePicaShaderToOpenGl43(fallbackCanonical, translatedFallback,
@@ -992,6 +998,8 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                             if (candidateKey != primaryKey && mShaders.HasReadyKey(stage, candidateKey)) {
                                 fallbackKey = candidateKey;
                                 fallbackUsedBytes = PicaGlUniformTrim::VertexUsedBytes(translatedFallback);
+                                fallbackIsPreCanon = Deko3d::IsPreCanonVertexFallback(
+                                    stage, dialectFlags, canonical, fallbackCanonical);
                             }
                         }
                     }
@@ -1014,6 +1022,8 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                     // only the generic fallback so we never compile the optional
                     // variant.
                     fallbackUsedBytes = PicaGlUniformTrim::VertexUsedBytes(translatedFallback);
+                    fallbackIsPreCanon =
+                        Deko3d::IsPreCanonVertexFallback(stage, dialectFlags, canonical, fallbackCanonical);
                     shader = mShaders.Find(stage, translatedFallback, block, &pending, &key, waitLimitNs);
                     usedFallback = true;
                 }
@@ -1065,19 +1075,20 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                         stage, stateKey, dialectFlags, key, usedBytes, canonicalStageFlags);
                 }
             }
+            const bool entryUsedPreCanonFallback = usedFallback && fallbackIsPreCanon;
             if (pending) {
                 if (resolvedFromOptionalFallback) {
-                    pendingInfo = {key, fallbackUsedBytes, nullptr, static_cast<size_t>(-1), 0U, 0U};
-                    return {nullptr, fallbackUsedBytes, true, 0U};
+                    pendingInfo = {key, fallbackUsedBytes, nullptr, static_cast<size_t>(-1), 0U, 0U, false};
+                    return {nullptr, fallbackUsedBytes, true, 0U, false};
                 }
                 pendingInfo = {key, usedBytes, usedFallback ? shader : nullptr,
                                usedFallback ? fallbackUsedBytes : static_cast<size_t>(-1),
-                               canonicalStageFlags, 0U};
+                               canonicalStageFlags, 0U, entryUsedPreCanonFallback};
                 return {usedFallback ? shader : nullptr, usedFallback ? fallbackUsedBytes : usedBytes, true,
-                        usedFallback ? uint8_t{0U} : canonicalStageFlags};
+                        usedFallback ? uint8_t{0U} : canonicalStageFlags, entryUsedPreCanonFallback};
             }
             return {shader, usedFallback ? fallbackUsedBytes : usedBytes, false,
-                    usedFallback ? uint8_t{0U} : canonicalStageFlags};
+                    usedFallback ? uint8_t{0U} : canonicalStageFlags, entryUsedPreCanonFallback};
         });
     if (pendingStages.size() != pendingBefore) {
         InvalidateProgramCaches();
@@ -1242,6 +1253,81 @@ bool GfxRenderingAPIDeko3d::TryResolveNoDiscardFragment(const GfxNativePicaDrawV
     return cachePositive(shader, usedBytes, canonicalStageFlags);
 }
 
+void GfxRenderingAPIDeko3d::ResolvePicaCutoutStages(const GfxNativePicaDrawView& draw, const PicaProgram& program,
+                                                    PicaCutoutStages& stages) {
+    stages = {};
+    const Renderer3ds::PicaShaderSourceIdentity identity = draw.FragmentShaderSourceIdentity;
+    if (!identity.Available() || program.Fragment == nullptr || draw.NoDiscardFragmentShaderKey == 0U) {
+        return;
+    }
+    auto found = mCutoutStageCache.find(identity);
+    if (found == mCutoutStageCache.end()) {
+        if (mCutoutStageCache.size() >= 4096U) {
+            return;
+        }
+        CutoutStageCacheEntry entry;
+        // Pass 2 needs the alpha the test looks at on the color output; pass 1
+        // is the draw's own canonical stage cut after its hoisted alpha kill.
+        if (Deko3d::PicaNoDiscardFragmentKeepsTestAlpha(draw.NoDiscardFragmentShaderSource) &&
+            !draw.FragmentShaderSource.empty() &&
+            Deko3d::BuildPicaAlphaOnlyDiscardFragmentSource(draw.FragmentShaderSource, entry.AlphaOnlyCanonical)) {
+            entry.AlphaOnlyIdentity = Renderer3ds::IdentifyPicaShaderSource(entry.AlphaOnlyCanonical);
+            entry.AlphaOnlyStageFlags = Deko3d::ComputeCanonicalShaderStageFlags(
+                Deko3d::ShaderStage::Fragment, entry.AlphaOnlyCanonical);
+        } else {
+            entry.Unavailable = true;
+            entry.AlphaOnlyCanonical.clear();
+        }
+        found = mCutoutStageCache.emplace(identity, std::move(entry)).first;
+    }
+    CutoutStageCacheEntry& entry = found->second;
+    if (entry.Unavailable) {
+        return;
+    }
+    if (entry.AlphaOnly == nullptr) {
+        // Never in the DKP1 pack: the console compiler builds it once in the
+        // background (then the DKSH cache has it); single pass until then.
+        const Deko3d::PicaStageEntry<DkShader> stage = ResolvePicaStage(
+            Deko3d::ShaderStage::Fragment, entry.AlphaOnlyCanonical, entry.AlphaOnlyIdentity, /*block=*/false);
+        if (stage.Pending) {
+            return;
+        }
+        if (stage.Shader == nullptr) {
+            entry.Unavailable = true;
+            return;
+        }
+        entry.AlphaOnly = stage.Shader;
+        entry.AlphaOnlyUsedBytes = stage.UsedUniformBytes;
+    }
+    // Both stages run on the resources prepared for the draw's own stage: same
+    // lighting LUT kind, same uniform block layout, no uniform past the
+    // prepared bytes.
+    constexpr uint8_t kLayoutFlags =
+        Deko3d::kShaderStageFlagFloatLut | Deko3d::kShaderStageFlagCompactFragmentUbo;
+    constexpr size_t kAllBytes = static_cast<size_t>(-1);
+    const size_t preparedBytes = static_cast<size_t>(mDrawResources.FragmentUniformBytes);
+    const auto fitsPreparedDraw = [&](size_t usedBytes, uint8_t stageFlags) noexcept {
+        if ((stageFlags & kLayoutFlags) != (program.FragmentStageFlags & kLayoutFlags)) {
+            return false;
+        }
+        if (preparedBytes == 0U) {
+            return true;
+        }
+        return usedBytes == kAllBytes ? program.FragmentUsedBytes == kAllBytes : usedBytes <= preparedBytes;
+    };
+    PicaProgram color = program;
+    if (!TryResolveNoDiscardFragment(draw, color) || color.Fragment == nullptr ||
+        color.Fragment == program.Fragment ||
+        (color.FragmentStageFlags & Deko3d::kShaderStageFlagPlainNoSideEffect) !=
+            Deko3d::kShaderStageFlagPlainNoSideEffect ||
+        !fitsPreparedDraw(color.FragmentUsedBytes, color.FragmentStageFlags) ||
+        !fitsPreparedDraw(entry.AlphaOnlyUsedBytes, entry.AlphaOnlyStageFlags)) {
+        return;
+    }
+    stages.AlphaOnly = entry.AlphaOnly;
+    stages.Color = color.Fragment;
+}
+
 GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(const GfxNativePicaDrawView& draw,
                                                                              bool noColorShader,
                                                                              bool preferNoDiscard) {
@@ -1328,6 +1414,7 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
         }
         program.Vertex = vertex.Shader;
         program.VertexUsedBytes = vertex.UsedUniformBytes;
+        program.VertexStageUsedPreCanonFallback = vertex.UsedPreCanonFallback;
         // Depth-only copy (config/depth_prepass) or colour-mask-zero
         // stencil/depth pass without discard/gl_FragDepth: bind the empty
         // embedded fragment shader so Maxwell rasterises depth/stencil without
@@ -1423,6 +1510,7 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
     }
     program.Vertex = vertex.Shader;
     program.VertexUsedBytes = vertex.UsedUniformBytes;
+    program.VertexStageUsedPreCanonFallback = vertex.UsedPreCanonFallback;
     Deko3d::PicaStageEntry<DkShader> uber;
     if (program.Vertex != nullptr) {
         // Not blocking (except coupled stencil draws or transition sync above):
@@ -1587,7 +1675,9 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 "zcull_barriers=%llu(clear=%llu target=%llu pending=%llu frag_depth=%llu stencil=%llu "
                 "flip=%llu elided=%llu) clear_quads_promoted=%llu "
                 "smaa_post(fast_gi1=%llu fast_gi2=%llu fast_nogi=%llu no_ao=%llu other=%llu) "
-                "normquat_gs=%llu",
+                "normquat_gs=%llu(bump=%llu uncanon=%llu forced=%llu skipped_canon=%llu) "
+                "cutout_twopass=%llu(v=%llu off=%llu unlit=%llu program=%llu state=%llu depth_func=%llu "
+                "alpha_func=%llu no_shader=%llu)",
                 when,
                 static_cast<unsigned long long>(mCounters.PicaDrawsAlphaZeroDrop),
                 static_cast<unsigned long long>(mCounters.PicaDrawsAlphaZeroDropVertices),
@@ -1622,7 +1712,20 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(mCounters.PicaFusedSmaaPostFastNoGiPasses),
                 static_cast<unsigned long long>(mCounters.PicaFusedSmaaPostNoAoPasses),
                 static_cast<unsigned long long>(smaaOtherPasses),
-                static_cast<unsigned long long>(mCounters.PicaNormquatGsDraws));
+                static_cast<unsigned long long>(mCounters.PicaNormquatGs.Bound()),
+                static_cast<unsigned long long>(mCounters.PicaNormquatGs.Bump),
+                static_cast<unsigned long long>(mCounters.PicaNormquatGs.Uncanon),
+                static_cast<unsigned long long>(mCounters.PicaNormquatGs.Forced),
+                static_cast<unsigned long long>(mCounters.PicaNormquatGs.SkippedCanon),
+                static_cast<unsigned long long>(mCounters.PicaCutoutTwoPass.TwoPass),
+                static_cast<unsigned long long>(mCounters.PicaCutoutTwoPass.TwoPassVertices),
+                static_cast<unsigned long long>(mCounters.PicaCutoutTwoPass.SkippedOff),
+                static_cast<unsigned long long>(mCounters.PicaCutoutTwoPass.SkippedUnlit),
+                static_cast<unsigned long long>(mCounters.PicaCutoutTwoPass.SkippedProgram),
+                static_cast<unsigned long long>(mCounters.PicaCutoutTwoPass.SkippedState),
+                static_cast<unsigned long long>(mCounters.PicaCutoutTwoPass.SkippedDepthFunc),
+                static_cast<unsigned long long>(mCounters.PicaCutoutTwoPass.SkippedAlphaFunc),
+                static_cast<unsigned long long>(mCounters.PicaCutoutTwoPass.SkippedNoShader));
     const Deko3d::DepthPrepassCensusSnapshot pre = Deko3d::ReadDepthPrepassCensus();
     if (pre.Pictures != 0U || pre.EligibleDraws != 0U || pre.AfterStencilDraws != 0U) {
         Deko3d::Log("pica prepass_census (%s): pics=%llu segs=%llu post_stencil_segs=%llu post_stencil_draws=%llu "

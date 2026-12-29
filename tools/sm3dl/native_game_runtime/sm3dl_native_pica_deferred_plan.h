@@ -105,9 +105,7 @@ class Sm3dlPicaDeferredPlanBuilder final {
     // The worker also decodes the new textures of each plan it builds into
     // Fast::Sm3dl::SharedPicaPredecodeCache(), which the GL backend uploads
     // from instead of decoding on the render thread (pica_texture_predecode.h).
-    void SetPredecodeTextures(bool enabled) noexcept {
-        mPredecodeTextures.store(enabled, std::memory_order_relaxed);
-    }
+    void SetPredecodeTextures(bool enabled);
     // Controls whether worker/consumer plan builds compute per-draw strict
     // correspondence identities (only needed while visual interpolation is
     // enabled). Disabling skips ComputeSm3dlPicaVisualDrawIdentity and

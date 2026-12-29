@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <future>
@@ -146,6 +147,13 @@ inline constexpr uint32_t kAzaharSwitchUiStreamHardMaxDim = 4096U;
     return nativeFormat == 5U || nativeFormat == 8U || nativeFormat == 9U || nativeFormat == 11U;
 }
 
+// PICA color+alpha formats whose 3D textures may carry material masks or
+// translucent alpha channels alongside RGB color:
+// 0 = RGBA8, 2 = RGB5A1, 4 = RGBA4, 13 = ETC1A4.
+[[nodiscard]] constexpr bool IsColorAlphaNativeFormat(uint8_t nativeFormat) noexcept {
+    return nativeFormat == 0U || nativeFormat == 2U || nativeFormat == 4U || nativeFormat == 13U;
+}
+
 // Parses config/hd_pack_fonts ("0"/"off"/"false" skips Azahar pack replacement
 // for .bcfnt alpha-atlas font formats so Starboard's gutter-clamped native
 // contour upscaler handles all fonts while keeping 100% of world/UI pack art;
@@ -277,6 +285,12 @@ struct AzaharTextureRequest {
     // named by the legacy hash next to modern ones although their pack.json
     // says use_new_hash; the caller sets this only after a modern-hash miss.
     bool LegacyHashFallback = false;
+    // Opt-in for ResolveOverlayRgba8: when true on a small non-alpha 2D UI
+    // texture (native <= kAzaharOverlayCacheMaxNativeDim), also cache the
+    // decoded replacement in the runtime's renderer cache (within bounded byte
+    // limits) so the first live GPU draw resolves synchronously with zero
+    // disk I/O or native-to-HD pop-in.
+    bool CacheForRenderer = false;
 };
 
 struct AzaharTextureReplacement {
@@ -289,6 +303,10 @@ struct AzaharTextureReplacement {
     // True when an alpha/LA atlas was boot-prewarmed before guest VRAM bytes
     // were available, so the first live Resolve() applies missing-glyph patching.
     bool PendingAlphaGlyphPatch = false;
+    // True when a 3D color+alpha replacement was prewarmed without native guest
+    // bytes and contained near-black zero-alpha pixels that require
+    // premultiplied-alpha RGB inspection/repair on first live bind.
+    bool PendingNativeAlphaRgbRepair = false;
     bool GenerateMipmaps = false;
     bool CompactFormats = false;
     // Decoded with the 2D UI policy (see AzaharTextureRequest::UiTexture).
@@ -614,6 +632,14 @@ void DownscaleRg8HalfAlphaWeighted(const uint8_t* src, uint32_t srcW, uint32_t s
 // colour of invisible texels into the edges of UI art. Alpha is unchanged.
 // Returns true when any texel changed.
 bool BleedTransparentRgba8(uint8_t* rgba8, uint32_t width, uint32_t height, uint32_t passes = 2U);
+// Repairs premultiplied-alpha RGB wiping (A == 0 zeroed to black and low-alpha
+// quantization spikes) in 3D color+alpha HD replacements using the native PICA
+// base texture's RGB while preserving HD alpha verbatim and leaving A >= 96
+// high-resolution detail untouched. Operates in native top-down row layout.
+[[nodiscard]] bool RepairPremultipliedAlphaRgb(
+    uint8_t* hdRgba, uint32_t hdW, uint32_t hdH,
+    uint8_t nativeFormat, uint16_t nativeW, uint16_t nativeH,
+    std::span<const uint8_t> nativeBytes) noexcept;
 
 // Classifies an RGBA8 buffer for lossless compact GPU storage (early-exits on
 // the first coloured pixel).
@@ -645,6 +671,9 @@ inline constexpr uint64_t kAzaharProactivePrewarmBudgetBytes = 48ULL << 20;
 inline constexpr uint64_t kAzaharProactivePrewarmBudgetBytes = 64ULL << 20;
 #endif
 inline constexpr uint16_t kAzaharProactiveSmallMaxDimension = 512U;
+inline constexpr uint16_t kAzaharOverlayCacheMaxNativeDim = 128U;
+inline constexpr uint64_t kAzaharOverlayCacheMaxSingleBytes = 2ULL << 20;
+inline constexpr uint64_t kAzaharOverlayCacheBudgetBytes = 16ULL << 20;
 
 // Matches HD texture pack paths belonging to UI/HUD/menu/font/icon/title/file
 // folders or filenames (word-boundary aware so world names like "fluid" or
@@ -744,10 +773,12 @@ class AzaharTexturePackRuntime final {
     ResolveAndMaybeDump(const AzaharTextureRequest& request);
     // Synchronous RGBA8 lookup for title-overlay icons and UI atlases: resolves
     // directly from the active pack index without queueing worker loads or
-    // compacting formats. Returns nullptr when packs are disabled, indexing, or
-    // have no replacement for this texture.
+    // compacting formats. When request.CacheForRenderer is set on a small
+    // non-alpha 2D UI icon, the decoded entry is also cached for ResolveOrQueue
+    // within kAzaharOverlayCacheBudgetBytes. Returns nullptr when packs are
+    // disabled, indexing, or have no replacement for this texture.
     [[nodiscard]] std::shared_ptr<const AzaharTextureReplacement>
-    ResolveOverlayRgba8(const AzaharTextureRequest& request) const;
+    ResolveOverlayRgba8(const AzaharTextureRequest& request);
     // The renderer uses the non-blocking path: native SM3DL pixels remain
     // valid while a matching replacement is decoded by the pack worker.
     [[nodiscard]] AzaharTextureResolveResult
@@ -828,6 +859,120 @@ class AzaharTexturePackRuntime final {
   private:
     class Impl;
     std::unique_ptr<Impl> mImpl;
+};
+
+// Two-tier FIFO job queue for async texture-pack decode requests:
+// high-priority requests (transitions, UI, blocking boot prewarm) drain in
+// FIFO submission order ahead of normal-priority requests instead of reversing
+// into LIFO order via push_front.
+template <typename T>
+class AzaharTwoTierPriorityQueue {
+  public:
+    void PushPriority(T&& item) {
+        mPriority.push_back(std::move(item));
+    }
+
+    void PushUrgentFront(T&& item) {
+        mPriority.push_front(std::move(item));
+    }
+
+    void PushNormal(T&& item) {
+        mNormal.push_back(std::move(item));
+    }
+
+    [[nodiscard]] bool Empty() const noexcept {
+        return mPriority.empty() && mNormal.empty();
+    }
+
+    [[nodiscard]] size_t Size() const noexcept {
+        return mPriority.size() + mNormal.size();
+    }
+
+    [[nodiscard]] size_t PrioritySize() const noexcept {
+        return mPriority.size();
+    }
+
+    [[nodiscard]] size_t NormalSize() const noexcept {
+        return mNormal.size();
+    }
+
+    bool Pop(T& out) {
+        if (!mPriority.empty()) {
+            out = std::move(mPriority.front());
+            mPriority.pop_front();
+            return true;
+        }
+        if (!mNormal.empty()) {
+            out = std::move(mNormal.front());
+            mNormal.pop_front();
+            return true;
+        }
+        return false;
+    }
+
+    template <typename Pred>
+    bool PromoteFront(Pred&& pred) {
+        for (auto it = mPriority.begin(); it != mPriority.end(); ++it) {
+            if (pred(*it)) {
+                if (it != mPriority.begin()) {
+                    T item = std::move(*it);
+                    mPriority.erase(it);
+                    mPriority.push_front(std::move(item));
+                }
+                return true;
+            }
+        }
+        for (auto it = mNormal.begin(); it != mNormal.end(); ++it) {
+            if (pred(*it)) {
+                T item = std::move(*it);
+                mNormal.erase(it);
+                mPriority.push_front(std::move(item));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    template <typename Pred>
+    bool PromoteToPriority(Pred&& pred) {
+        for (const auto& item : mPriority) {
+            if (pred(item)) {
+                return true;
+            }
+        }
+        for (auto it = mNormal.begin(); it != mNormal.end(); ++it) {
+            if (pred(*it)) {
+                T item = std::move(*it);
+                mNormal.erase(it);
+                mPriority.push_back(std::move(item));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    template <typename Fn>
+    void ForEach(Fn&& fn) {
+        for (auto& item : mPriority) {
+            if (!fn(item)) {
+                return;
+            }
+        }
+        for (auto& item : mNormal) {
+            if (!fn(item)) {
+                return;
+            }
+        }
+    }
+
+    void Clear() noexcept {
+        mPriority.clear();
+        mNormal.clear();
+    }
+
+  private:
+    std::deque<T> mPriority;
+    std::deque<T> mNormal;
 };
 
 } // namespace Sm3dl::Renderer

@@ -82,6 +82,57 @@ inline bool TranscodePicaEtc1ToEtc2(std::span<const uint8_t> bytes,
     return true;
 }
 
+// Fast zero-allocation pre-check mirroring TranscodePicaEtc1ToEtc2 across all
+// mip levels: returns true when hardware RGB_ETC2 upload will handle the
+// texture directly so background RGBA8 predecoding can be skipped.
+[[nodiscard]] inline bool CanPredecodeSkipForHardwareEtc2(
+    uint8_t format, uint32_t width, uint32_t height, uint32_t levels,
+    std::span<const uint8_t> bytes) noexcept {
+    if ((format != 12U && format != 13U) || levels == 0U || width == 0U || height == 0U) {
+        return false;
+    }
+    const bool hasAlpha = (format == 13U);
+    const size_t blockBytes = hasAlpha ? 16U : 8U;
+    size_t offset = 0U;
+    for (uint32_t level = 0U; level < levels; ++level) {
+        const uint32_t mw = (width >> level) > 0U ? (width >> level) : 1U;
+        const uint32_t mh = (height >> level) > 0U ? (height >> level) : 1U;
+        if ((mw % 8U) != 0U || (mh % 8U) != 0U) {
+            return false;
+        }
+        const size_t blockCount = (static_cast<size_t>(mw) / 4U) * (static_cast<size_t>(mh) / 4U);
+        const size_t levelBytes = blockCount * blockBytes;
+        if (offset + levelBytes > bytes.size()) {
+            return false;
+        }
+        const uint8_t* ptr = bytes.data() + offset;
+        for (size_t b = 0U; b < blockCount; ++b) {
+            const uint8_t* block = ptr + b * blockBytes;
+            if (hasAlpha) {
+                for (size_t i = 0U; i < 8U; ++i) {
+                    if (block[i] != 0xFFU) {
+                        return false;
+                    }
+                }
+                block += 8U;
+            }
+            if ((block[4] & 0x02U) != 0U) {
+                for (uint32_t channel = 0U; channel < 3U; ++channel) {
+                    const uint8_t packed = block[7U - channel];
+                    const int base = packed >> 3U;
+                    const int delta = static_cast<int>(packed & 0x07U) -
+                                      ((packed & 0x04U) != 0U ? 8 : 0);
+                    if (base + delta < 0 || base + delta > 31) {
+                        return false;
+                    }
+                }
+            }
+        }
+        offset += levelBytes;
+    }
+    return true;
+}
+
 // config/gl_etc2: "1" sends ETC1 textures as ETC2 (a886ca69). Off by default
 // since 2026-10-23 (pgo5l): Mesa 20.1's nvc0 accepts ETC/ASTC only on GK20A
 // (class 0xA297), not on the Switch's GM20B, so every ETC2 upload went through

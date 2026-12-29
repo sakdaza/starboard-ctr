@@ -2698,22 +2698,30 @@ TEST_F(Sm3dlAzaharTexturePackTest, UiTextureRequestsDecodeWithBleedAndUpgradeCac
     EXPECT_EQ(ui.Replacement->MipLevelCount(), 3U);
     EXPECT_EQ(ui.Replacement->CompactExtraMips, nullptr);
 
-    // With GenerateMipmaps=true, a world request does not share the UI cache slot
-    // via allowUiCacheForWorld, so LoadedSourceId re-returns Ready with the cached
-    // replacement (which already carries 3 mips) and a fresh world request reuses it.
+    // A non-UI world request against a UI-cached replacement (even when the UI
+    // decode carries 3 mips) must trigger worldNeedsUpgradeFromUi so the world
+    // draw does not inherit UI edge bleed, 3-mip truncation, or skipped repair;
+    // while the re-decode runs, ResolveOrQueue stays non-blocking (Ready +
+    // UpgradePending=true) and settles to a full-mip UiTexture=false decode.
     const auto again = runtime.ResolveOrQueue({
         .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U,
         .NativeBytes = nativeBytes, .LoadedSourceId = ui.Replacement->SourceId,
     });
     ASSERT_EQ(again.State, AzaharTextureResolveState::Ready);
     EXPECT_EQ(again.Replacement, ui.Replacement);
-    // And a fresh world request accepts the cached UI decode as is.
-    const auto reuse = runtime.ResolveOrQueue({
+    EXPECT_TRUE(again.UpgradePending);
+    runtime.WaitForPendingLoads();
+    const auto upgradedWorld = runtime.ResolveOrQueue({
         .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U,
         .NativeBytes = nativeBytes,
     });
-    ASSERT_EQ(reuse.State, AzaharTextureResolveState::Ready);
-    EXPECT_EQ(reuse.Replacement, ui.Replacement);
+    ASSERT_EQ(upgradedWorld.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(upgradedWorld.Replacement, nullptr);
+    EXPECT_FALSE(upgradedWorld.Replacement->UiTexture);
+    EXPECT_FALSE(upgradedWorld.UpgradePending);
+    EXPECT_EQ(upgradedWorld.Replacement->MipLevelCount(), 6U);
+    EXPECT_EQ(texel(*upgradedWorld.Replacement, 16U, 5U)[0], 255U);
+    EXPECT_EQ(texel(*upgradedWorld.Replacement, 16U, 5U)[1], 255U);
 }
 
 TEST_F(Sm3dlAzaharTexturePackTest, ResolveOverlayRgba8SupportsLegacyFallbackUiBleedAndShapeFilter) {
@@ -2794,6 +2802,156 @@ TEST_F(Sm3dlAzaharTexturePackTest, ResolveOverlayRgba8SupportsLegacyFallbackUiBl
     EXPECT_EQ(bledPx[0], 210U);
     EXPECT_EQ(bledPx[1], 30U);
     EXPECT_EQ(bledPx[3], 0U);
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, ResolveOverlayRgba8CacheForRendererWarmsResolveOrQueueWithStrictCaps) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "overlay_cache_for_renderer_pack";
+    std::filesystem::create_directories(packDir);
+    {
+        std::ofstream packJson(packDir / "pack.json");
+        packJson << nlohmann::json{{"options", {{"use_new_hash", true}, {"flip_png_files", true}}}};
+    }
+
+    auto makeSolidRgba = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        std::vector<uint8_t> px(static_cast<size_t>(w) * h * 4U, 0U);
+        for (size_t i = 0U; i < px.size(); i += 4U) {
+            px[i + 0U] = r;
+            px[i + 1U] = g;
+            px[i + 2U] = b;
+            px[i + 3U] = a;
+        }
+        return px;
+    };
+
+    // 1. Small 32x32 RGBA8 icon (eligible for CacheForRenderer).
+    std::vector<uint8_t> smallNative(32U * 32U * 4U, 0x21U);
+    const uint64_t smallHash = ComputeAzaharTextureHash({32U, 32U, 0U, 0U, smallNative, {}}, true);
+    const auto smallHd = makeSolidRgba(64U, 64U, 180U, 60U, 45U, 255U);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(32U, 32U, smallHash, 0U, 0U), 64U, 64U, smallHd);
+
+    // 2. Small 32x32 RGBA8 icon tested with CacheForRenderer=false (must NOT cache).
+    std::vector<uint8_t> uncachedNative(32U * 32U * 4U, 0x54U);
+    const uint64_t uncachedHash = ComputeAzaharTextureHash({32U, 32U, 0U, 0U, uncachedNative, {}}, true);
+    const auto uncachedHd = makeSolidRgba(64U, 64U, 40U, 120U, 210U, 255U);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(32U, 32U, uncachedHash, 0U, 0U), 64U, 64U, uncachedHd);
+
+    // 3. Large 256x256 RGBA8 backdrop (> 128x128: must NOT cache even when CacheForRenderer=true).
+    std::vector<uint8_t> largeNative(256U * 256U * 4U, 0x67U);
+    const uint64_t largeHash = ComputeAzaharTextureHash({256U, 256U, 0U, 0U, largeNative, {}}, true);
+    const auto largeHd = makeSolidRgba(64U, 64U, 90U, 170U, 110U, 255U);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(256U, 256U, largeHash, 0U, 0U), 64U, 64U, largeHd);
+
+    // 4. Small 32x32 A4 alpha-atlas format (format 11: must NOT cache).
+    std::vector<uint8_t> alphaNative((32U * 32U) / 2U, 0x88U);
+    const uint64_t alphaHash = ComputeAzaharTextureHash({32U, 32U, 11U, 0U, alphaNative, {}}, true);
+    const auto alphaHd = makeSolidRgba(64U, 64U, 255U, 255U, 255U, 190U);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(32U, 32U, alphaHash, 11U, 0U), 64U, 64U, alphaHd);
+
+    // 5. Legacy-named 64x64 ETC1 icon inside a use_new_hash pack (eligible via LegacyHashFallback).
+    std::vector<uint8_t> legacyEtc1Native((64U * 64U) / 2U, 0x4DU);
+    std::vector<uint8_t> legacyEtc1Rgba(64U * 64U * 4U, 0x66U);
+    const AzaharTextureRequest legacySeedReq{64U, 64U, 12U, 0U, legacyEtc1Native, legacyEtc1Rgba};
+    const uint64_t legacyEtc1Hash = ComputeAzaharTextureHash(legacySeedReq, false);
+    const auto legacyEtc1Hd = makeSolidRgba(64U, 64U, 220U, 185U, 40U, 255U);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(64U, 64U, legacyEtc1Hash, 12U, 0U), 64U, 64U,
+                          legacyEtc1Hd);
+
+    AzaharTexturePackRuntime runtime;
+    runtime.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = true,
+        .CompactFormats = true,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+    });
+    runtime.WaitForPendingLoads();
+    ASSERT_EQ(runtime.Snapshot().LoadedTextures, 0U);
+
+    // CacheForRenderer=false leaves mReplacementCache untouched.
+    AzaharTextureRequest uncachedReq{32U, 32U, 0U, 0U, uncachedNative, {}};
+    uncachedReq.UiTexture = true;
+    uncachedReq.CacheForRenderer = false;
+    const auto uncachedRep = runtime.ResolveOverlayRgba8(uncachedReq);
+    ASSERT_NE(uncachedRep, nullptr);
+    EXPECT_EQ(*uncachedRep->Rgba8, uncachedHd);
+    EXPECT_EQ(runtime.Snapshot().LoadedTextures, 0U);
+
+    // Textures larger than kAzaharOverlayCacheMaxNativeDim are never cached.
+    AzaharTextureRequest largeReq{256U, 256U, 0U, 0U, largeNative, {}};
+    largeReq.UiTexture = true;
+    largeReq.CacheForRenderer = true;
+    const auto largeRep = runtime.ResolveOverlayRgba8(largeReq);
+    ASSERT_NE(largeRep, nullptr);
+    EXPECT_EQ(*largeRep->Rgba8, largeHd);
+    EXPECT_EQ(runtime.Snapshot().LoadedTextures, 0U);
+
+    // Alpha-atlas formats (A4/A8/LA4/LA8) are never cached via overlay path.
+    AzaharTextureRequest alphaReq{32U, 32U, 11U, 0U, alphaNative, {}};
+    alphaReq.UiTexture = true;
+    alphaReq.CacheForRenderer = true;
+    const auto alphaRep = runtime.ResolveOverlayRgba8(alphaReq);
+    ASSERT_NE(alphaRep, nullptr);
+    EXPECT_EQ(runtime.Snapshot().LoadedTextures, 0U);
+
+    // Small non-alpha 2D UI icon with CacheForRenderer=true warms mReplacementCache.
+    AzaharTextureRequest smallReq{32U, 32U, 0U, 0U, smallNative, {}};
+    smallReq.UiTexture = true;
+    smallReq.CacheForRenderer = true;
+    const auto smallRep = runtime.ResolveOverlayRgba8(smallReq);
+    ASSERT_NE(smallRep, nullptr);
+    EXPECT_TRUE(smallRep->UiTexture);
+    EXPECT_TRUE(smallRep->UseNewHash);
+    EXPECT_NE(smallRep->SourceId, 0U);
+    EXPECT_EQ(smallRep->MipLevelCount(), 3U);
+    EXPECT_EQ(*smallRep->Rgba8, smallHd);
+    EXPECT_EQ(runtime.Snapshot().LoadedTextures, 1U);
+
+    // Subsequent ResolveOrQueue with SyncWaitMs=0 hits Ready synchronously on call #1.
+    AzaharTextureRequest drawReq{32U, 32U, 0U, 0U, smallNative, {}};
+    drawReq.UiTexture = true;
+    drawReq.SyncWaitMs = 0U;
+    const auto hit = runtime.ResolveOrQueue(drawReq);
+    EXPECT_EQ(hit.State, AzaharTextureResolveState::Ready);
+    EXPECT_FALSE(hit.UpgradePending);
+    EXPECT_EQ(hit.NativeHash, smallHash);
+    EXPECT_EQ(hit.Replacement, smallRep);
+    EXPECT_EQ(runtime.Snapshot().PendingLoads, 0U);
+
+    // SourceId matches ResolveOrQueue's Unchanged check on pack reorder/re-check.
+    drawReq.LoadedSourceId = smallRep->SourceId;
+    const auto unchanged = runtime.ResolveOrQueue(drawReq);
+    EXPECT_EQ(unchanged.State, AzaharTextureResolveState::Unchanged);
+
+    // Second ResolveOverlayRgba8 hits the same cached shared_ptr directly.
+    const auto smallRepAgain = runtime.ResolveOverlayRgba8(smallReq);
+    EXPECT_EQ(smallRepAgain, smallRep);
+
+    // Retiring after GPU upload clears cache entry and overlay resident accounting cleanly.
+    runtime.RetireReplacement(hit.NativeHash, hit.Replacement);
+    EXPECT_EQ(runtime.Snapshot().LoadedTextures, 0U);
+
+    // Legacy-named small ETC1 icon inside a use_new_hash pack also warms synchronously.
+    AzaharTextureRequest legacyReq{64U, 64U, 12U, 0U, legacyEtc1Native, legacyEtc1Rgba};
+    legacyReq.UiTexture = true;
+    legacyReq.LegacyHashFallback = true;
+    legacyReq.CacheForRenderer = true;
+    const auto legacyRep = runtime.ResolveOverlayRgba8(legacyReq);
+    ASSERT_NE(legacyRep, nullptr);
+    EXPECT_TRUE(legacyRep->UiTexture);
+    EXPECT_TRUE(legacyRep->UseNewHash);
+    EXPECT_EQ(runtime.Snapshot().LoadedTextures, 1U);
+
+    AzaharTextureRequest legacyDrawReq{64U, 64U, 12U, 0U, legacyEtc1Native, legacyEtc1Rgba};
+    legacyDrawReq.UiTexture = true;
+    legacyDrawReq.LegacyHashFallback = true;
+    legacyDrawReq.SyncWaitMs = 0U;
+    const auto legacyHit = runtime.ResolveOrQueue(legacyDrawReq);
+    EXPECT_EQ(legacyHit.State, AzaharTextureResolveState::Ready);
+    EXPECT_FALSE(legacyHit.UpgradePending);
+    EXPECT_EQ(legacyHit.NativeHash, legacyEtc1Hash);
+    EXPECT_EQ(legacyHit.Replacement, legacyRep);
+    EXPECT_EQ(runtime.Snapshot().PendingLoads, 0U);
 }
 
 TEST_F(Sm3dlAzaharTexturePackTest, SkipMipmapAndMip0PriorityAndDeepNestedPackJson) {
@@ -4377,7 +4535,7 @@ TEST_F(Sm3dlAzaharTexturePackTest, PersistentTextureCacheEncodesWorldTexturesAnd
             EXPECT_EQ(hdr.Magic, kSbtMagic);
             EXPECT_EQ(hdr.Format, kSbtFormatBc7Rgba);
             EXPECT_NE(hdr.EncodeFlags & kSbtFlagAutoCodecBc7, 0U);
-            EXPECT_NE(hdr.EncodeFlags & kSbtFlagCrispWorldMips, 0U);
+            EXPECT_EQ(hdr.EncodeFlags & kSbtFlagCrispWorldMips, 0U);
             ++sbtCount;
         }
         EXPECT_EQ(sbtCount, 2U);
@@ -5814,16 +5972,17 @@ TEST(Sm3dlAzaharTexturePack, DownscaleRgba8HalfCrispFilterAndPremulAlpha) {
 TEST_F(Sm3dlAzaharTexturePackTest, Wave24bCrispWorldMipsSbtFlagAndTexCache2048Limit) {
     using namespace Sm3dl::Renderer;
 
-    // 1. SBT flag invalidation: legacy box-filtered flags (crispWorldMips=false)
-    //    must differ from default Wave 24B flags (kSbtFlagCrispWorldMips set).
-    const uint32_t legacySbtFlags = MakeSbtEncodeFlags(true, 0U, 1024U, false, true, false);
-    const uint32_t crispSbtFlags = MakeSbtEncodeFlags(true, 0U, 1024U);
-    EXPECT_EQ(legacySbtFlags & kSbtFlagCrispWorldMips, 0U);
+    // 1. SBT flag invalidation: older crisp-ringing flags (crispWorldMips=true)
+    //    must differ from default clean box-mip flags (kSbtFlagCrispWorldMips clear).
+    const uint32_t crispSbtFlags = MakeSbtEncodeFlags(true, 0U, 1024U, false, true, true);
+    const uint32_t cleanSbtFlags = MakeSbtEncodeFlags(true, 0U, 1024U);
     EXPECT_NE(crispSbtFlags & kSbtFlagCrispWorldMips, 0U);
-    EXPECT_NE(legacySbtFlags, crispSbtFlags);
+    EXPECT_EQ(cleanSbtFlags & kSbtFlagCrispWorldMips, 0U);
+    EXPECT_NE(crispSbtFlags, cleanSbtFlags);
 
-    // 2. End-to-end mip chain check: world Mip 1 & Mip 2 use DownscaleRgba8HalfCrisp,
-    //    Mip 3+ uses plain 2x2 box DownscaleRgba8Half, and UI keeps alpha-weighted.
+    // 2. End-to-end mip chain check: world Mip 1+ all use non-overshooting 2x2
+    //    box DownscaleRgba8Half (no negative-lobe ringing on fine foliage/grass),
+    //    and UI keeps alpha-weighted mips.
     const auto packDir = Root / "wave24b_crisp_mips_pack";
     const auto cacheDir = Root / "wave24b_texcache";
     std::filesystem::create_directories(packDir);
@@ -5885,17 +6044,17 @@ TEST_F(Sm3dlAzaharTexturePackTest, Wave24bCrispWorldMipsSbtFlagAndTexCache2048Li
         ASSERT_NE(repl->ExtraMipsRgba8, nullptr);
         ASSERT_GE(repl->ExtraMipsRgba8->size(), 3U);
 
+        std::vector<uint8_t> crispMip1(16U * 16U * 4U);
         std::vector<uint8_t> expectedMip1(16U * 16U * 4U);
-        std::vector<uint8_t> boxMip1(16U * 16U * 4U);
         std::vector<uint8_t> expectedMip2(8U * 8U * 4U);
         std::vector<uint8_t> expectedMip3(4U * 4U * 4U);
-        DownscaleRgba8HalfCrisp(striped.data(), 32U, 32U, expectedMip1.data());
-        DownscaleRgba8Half(striped.data(), 32U, 32U, boxMip1.data());
-        DownscaleRgba8HalfCrisp(expectedMip1.data(), 16U, 16U, expectedMip2.data());
+        DownscaleRgba8HalfCrisp(striped.data(), 32U, 32U, crispMip1.data());
+        DownscaleRgba8Half(striped.data(), 32U, 32U, expectedMip1.data());
+        DownscaleRgba8Half(expectedMip1.data(), 16U, 16U, expectedMip2.data());
         DownscaleRgba8Half(expectedMip2.data(), 8U, 8U, expectedMip3.data());
 
         EXPECT_EQ((*repl->ExtraMipsRgba8)[0U], expectedMip1);
-        EXPECT_NE((*repl->ExtraMipsRgba8)[0U], boxMip1);
+        EXPECT_NE((*repl->ExtraMipsRgba8)[0U], crispMip1);
         EXPECT_EQ((*repl->ExtraMipsRgba8)[1U], expectedMip2);
         EXPECT_EQ((*repl->ExtraMipsRgba8)[2U], expectedMip3);
     }
@@ -5953,5 +6112,491 @@ TEST_F(Sm3dlAzaharTexturePackTest, Wave24bCrispWorldMipsSbtFlagAndTexCache2048Li
         EXPECT_EQ(repl2k->Height, 2048U);
         rtCache.WaitForPendingTexCacheEncodes();
         EXPECT_EQ(rtCache.Snapshot().TexCacheEncoded, 1U);
+    }
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, TwoTierPriorityQueuePreservesFifoAndSupportsPromotion) {
+    using namespace Sm3dl::Renderer;
+    AzaharTwoTierPriorityQueue<int> queue;
+    EXPECT_TRUE(queue.Empty());
+    EXPECT_EQ(queue.Size(), 0U);
+
+    // Enqueue normal items first, then multiple priority items, then another normal item.
+    // Priority tier must drain ahead of normal tier in strict FIFO order (10, 20, 30),
+    // NOT LIFO reversed (30, 20, 10), followed by normal items in FIFO order (1, 2, 3).
+    queue.PushNormal(1);
+    queue.PushNormal(2);
+    queue.PushPriority(10);
+    queue.PushPriority(20);
+    queue.PushPriority(30);
+    queue.PushNormal(3);
+    EXPECT_EQ(queue.PrioritySize(), 3U);
+    EXPECT_EQ(queue.NormalSize(), 3U);
+    EXPECT_EQ(queue.Size(), 6U);
+
+    // Urgent front jumps ahead of priority FIFO without disturbing existing FIFO order.
+    queue.PushUrgentFront(99);
+    EXPECT_EQ(queue.PrioritySize(), 4U);
+
+    // PromoteToPriority moves a normal item to the FIFO tail of priority.
+    EXPECT_TRUE(queue.PromoteToPriority([](int v) noexcept { return v == 2; }));
+    EXPECT_EQ(queue.PrioritySize(), 5U);
+    EXPECT_EQ(queue.NormalSize(), 2U);
+
+    // PromoteFront pulls a matching item (from normal or priority) to the very front.
+    EXPECT_TRUE(queue.PromoteFront([](int v) noexcept { return v == 3; }));
+    EXPECT_EQ(queue.PrioritySize(), 6U);
+    EXPECT_EQ(queue.NormalSize(), 1U);
+
+    // ForEach iterates priority tier first, then normal tier, stopping early on false.
+    std::vector<int> visited;
+    queue.ForEach([&](int& v) {
+        visited.push_back(v);
+        return visited.size() < 3U;
+    });
+    const std::vector<int> expectedPrefix{3, 99, 10};
+    EXPECT_EQ(visited, expectedPrefix);
+
+    std::vector<int> popped;
+    int item = 0;
+    while (queue.Pop(item)) {
+        popped.push_back(item);
+    }
+    const std::vector<int> expectedOrder{3, 99, 10, 20, 30, 2, 1};
+    EXPECT_EQ(popped, expectedOrder);
+    EXPECT_TRUE(queue.Empty());
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, PrioritizeFrontDecodeQueueResolvesMixedPriorityRequestsCleanly) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "fifo_priority_pack";
+    std::filesystem::create_directories(packDir);
+    WriteTextFile(packDir / "pack.json", R"({"name":"FifoPriorityPack","options":{"use_new_hash":true,"flip_png_files":true}})");
+
+    const std::vector<uint8_t> nativeA(16U * 16U * 4U, 0x11U);
+    const std::vector<uint8_t> nativeB(16U * 16U * 4U, 0x22U);
+    const std::vector<uint8_t> nativeC(16U * 16U * 4U, 0x33U);
+    const std::vector<uint8_t> nativeN(16U * 16U * 4U, 0x44U);
+    const uint64_t hashA = AzaharCityHash64(nativeA);
+    const uint64_t hashB = AzaharCityHash64(nativeB);
+    const uint64_t hashC = AzaharCityHash64(nativeC);
+    const uint64_t hashN = AzaharCityHash64(nativeN);
+    const std::vector<uint8_t> hdA(32U * 32U * 4U, 0xA1U);
+    const std::vector<uint8_t> hdB(32U * 32U * 4U, 0xB2U);
+    const std::vector<uint8_t> hdC(32U * 32U * 4U, 0xC3U);
+    const std::vector<uint8_t> hdN(32U * 32U * 4U, 0xD4U);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, hashA, 0U, 0U), 32U, 32U, hdA);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, hashB, 0U, 0U), 32U, 32U, hdB);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, hashC, 0U, 0U), 32U, 32U, hdC);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, hashN, 0U, 0U), 32U, 32U, hdN);
+
+    AzaharTexturePackRuntime rt;
+    rt.SetProactivePrewarmBudgetBytesForTest(0U);
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = false,
+        .CompactFormats = false,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+    });
+    rt.WaitForPendingLoads();
+
+    (void)rt.ResolveOrQueue({
+        .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = nativeN, .PrioritizeFront = false, .UiTexture = false, .SyncWaitMs = 0U,
+    });
+    // Re-requesting a normal-queued hash with PrioritizeFront=true promotes it cleanly.
+    (void)rt.ResolveOrQueue({
+        .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = nativeN, .PrioritizeFront = true, .UiTexture = true, .SyncWaitMs = 0U,
+    });
+    (void)rt.ResolveOrQueue({
+        .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = nativeA, .PrioritizeFront = true, .UiTexture = false, .SyncWaitMs = 0U,
+    });
+    (void)rt.ResolveOrQueue({
+        .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = nativeB, .PrioritizeFront = true, .UiTexture = false, .SyncWaitMs = 0U,
+    });
+    (void)rt.ResolveOrQueue({
+        .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = nativeC, .PrioritizeFront = true, .UiTexture = false, .SyncWaitMs = 0U,
+    });
+    rt.WaitForPendingLoads();
+
+    const auto resA = rt.PollQueued(hashA);
+    const auto resB = rt.PollQueued(hashB);
+    const auto resC = rt.PollQueued(hashC);
+    const auto resN = rt.PollQueued(hashN);
+    ASSERT_EQ(resA.State, AzaharTextureResolveState::Ready);
+    ASSERT_EQ(resB.State, AzaharTextureResolveState::Ready);
+    ASSERT_EQ(resC.State, AzaharTextureResolveState::Ready);
+    ASSERT_EQ(resN.State, AzaharTextureResolveState::Ready);
+    EXPECT_TRUE(resN.Replacement->UiTexture);
+    EXPECT_EQ(rt.PendingLoadsCount(), 0U);
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, PremulAlphaRgbRepairFixesMaterialMasksImmediateDeferredCutoutsAndStalePrewarm) {
+    using namespace Sm3dl::Renderer;
+
+    // Helper: build a 16x16 PICA ETC1A4 (format 13) texture from 4x4 subblock
+    // RGB555 colors and 4-bit alpha nibbles (16 subblocks across 2x2 8x8 tiles).
+    const auto makeEtc1A4SolidSubblock = [](uint8_t r5, uint8_t g5, uint8_t b5, uint8_t alphaNib,
+                                            uint8_t out16[16]) {
+        uint64_t alphaWord = 0ULL;
+        const uint64_t nib = static_cast<uint64_t>(alphaNib & 0x0FU);
+        for (uint32_t i = 0U; i < 16U; ++i) {
+            alphaWord |= nib << (i * 4U);
+        }
+        // Differential ETC1 block with delta=0, table1=table2=0, pixel indices=0 (+2 modifier).
+        const uint64_t colorWord = (static_cast<uint64_t>(r5 & 0x1FU) << 59U) |
+                                   (static_cast<uint64_t>(g5 & 0x1FU) << 51U) |
+                                   (static_cast<uint64_t>(b5 & 0x1FU) << 43U) |
+                                   (1ULL << 33U);
+        for (uint32_t i = 0U; i < 8U; ++i) {
+            out16[i] = static_cast<uint8_t>((alphaWord >> (i * 8U)) & 0xFFU);
+            out16[8U + i] = static_cast<uint8_t>((colorWord >> (i * 8U)) & 0xFFU);
+        }
+    };
+    const auto buildEtc1A4_16x16 = [&](const std::array<uint8_t, 4>& rowAlphaNibs,
+                                       uint8_t r5, uint8_t g5, uint8_t b5) {
+        // 16x16 ETC1A4 = 2x2 tiles * 4 subblocks * 16 bytes = 256 bytes.
+        std::vector<uint8_t> bytes(256U, 0U);
+        for (uint32_t ty = 0U; ty < 2U; ++ty) {
+            for (uint32_t tx = 0U; tx < 2U; ++tx) {
+                const size_t tileBase = (static_cast<size_t>(ty) * 2U + tx) * 64U;
+                for (uint32_t sy = 0U; sy < 2U; ++sy) {
+                    const uint8_t nib = rowAlphaNibs[ty * 2U + sy];
+                    for (uint32_t sx = 0U; sx < 2U; ++sx) {
+                        const size_t sbIdx = sy * 2U + sx;
+                        makeEtc1A4SolidSubblock(r5, g5, b5, nib, bytes.data() + tileBase + sbIdx * 16U);
+                    }
+                }
+            }
+        }
+        return bytes;
+    };
+
+    // Native stone base color: r5=18 -> Expand5To8(18)=148 +2 = 150,
+    // g5=17 -> 140 +2 = 142, b5=15 -> 123 +2 = 125.
+    constexpr uint8_t kR5 = 18U;
+    constexpr uint8_t kG5 = 17U;
+    constexpr uint8_t kB5 = 15U;
+    // Material-mask native ETC1A4: 50% A=0 visible stone, 25% A=68 (midA=25% >= 15%), 25% A=255.
+    const std::vector<uint8_t> matNative = buildEtc1A4_16x16({0U, 0U, 4U, 15U}, kR5, kG5, kB5);
+    // Binary-cutout native ETC1A4: 50% A=0 visible stone, 50% A=255 (midA=0% < 15%).
+    const std::vector<uint8_t> cutNative = buildEtc1A4_16x16({0U, 0U, 15U, 15U}, kR5, kG5, kB5);
+
+    // 1. SBT flag invalidation check: kSbtFlagNativeAlphaRgbRepair is set by default.
+    const uint32_t oldSbtFlags = MakeSbtEncodeFlags(true, 0U, 1024U, false, true, false, false);
+    const uint32_t newSbtFlags = MakeSbtEncodeFlags(true, 0U, 1024U);
+    EXPECT_EQ(oldSbtFlags & kSbtFlagNativeAlphaRgbRepair, 0U);
+    EXPECT_NE(newSbtFlags & kSbtFlagNativeAlphaRgbRepair, 0U);
+    EXPECT_NE(oldSbtFlags, newSbtFlags);
+
+    // 2. Direct unit check of RepairPremultipliedAlphaRgb on a binary cutout (midA < 15%).
+    {
+        constexpr uint32_t kHd = 64U;
+        std::vector<uint8_t> hd(static_cast<size_t>(kHd) * kHd * 4U, 0U);
+        for (uint32_t y = 0U; y < kHd; ++y) {
+            for (uint32_t x = 0U; x < kHd; ++x) {
+                uint8_t* p = hd.data() + (static_cast<size_t>(y) * kHd + x) * 4U;
+                if (y < 32U) {
+                    p[0] = 0U; p[1] = 0U; p[2] = 0U; p[3] = 0U; // premul-wiped A=0
+                } else if (y < 40U) {
+                    p[0] = 0U; p[1] = 255U; p[2] = 255U; p[3] = 4U; // extreme A<=8 neon cyan spike
+                } else if (y < 48U) {
+                    p[0] = 200U; p[1] = 100U; p[2] = 50U; p[3] = 32U; // normal A=32 cutout edge
+                } else {
+                    p[0] = 215U; p[1] = 55U; p[2] = 35U; p[3] = 220U; // A>=96 4K detail
+                }
+            }
+        }
+        EXPECT_TRUE(RepairPremultipliedAlphaRgb(hd.data(), kHd, kHd, 13U, 16U, 16U, cutNative));
+        const auto px = [&](uint32_t x, uint32_t y) {
+            return hd.data() + (static_cast<size_t>(y) * kHd + x) * 4U;
+        };
+        // A==0 restored to native RGB, alpha preserved verbatim.
+        EXPECT_NEAR(px(8U, 8U)[0], 150, 2);
+        EXPECT_NEAR(px(8U, 8U)[1], 142, 2);
+        EXPECT_NEAR(px(8U, 8U)[2], 125, 2);
+        EXPECT_EQ(px(8U, 8U)[3], 0U);
+        // Extreme A<=8 neon spike clamped to native RGB.
+        EXPECT_NEAR(px(8U, 34U)[0], 150, 2);
+        EXPECT_NEAR(px(8U, 34U)[1], 142, 2);
+        EXPECT_NEAR(px(8U, 34U)[2], 125, 2);
+        EXPECT_EQ(px(8U, 34U)[3], 4U);
+        // Binary cutout A=32 normal edge untouched.
+        EXPECT_EQ(px(8U, 44U)[0], 200U);
+        EXPECT_EQ(px(8U, 44U)[1], 100U);
+        EXPECT_EQ(px(8U, 44U)[2], 50U);
+        EXPECT_EQ(px(8U, 44U)[3], 32U);
+        // A>=96 4K detail 100% untouched.
+        EXPECT_EQ(px(8U, 56U)[0], 215U);
+        EXPECT_EQ(px(8U, 56U)[1], 55U);
+        EXPECT_EQ(px(8U, 56U)[2], 35U);
+        EXPECT_EQ(px(8U, 56U)[3], 220U);
+        // Idempotent fast zero-alloc reject on clean/already-repaired buffer.
+        EXPECT_FALSE(RepairPremultipliedAlphaRgb(hd.data(), kHd, kHd, 13U, 16U, 16U, cutNative));
+    }
+
+    // 3. End-to-end runtime test: immediate material-mask repair, deferred
+    //    boot-prewarm repair + .sbt write, and stale pack_boot_prewarm.txt ui=1 cure.
+    const auto packDir = Root / "premul_repair_pack";
+    const auto cacheDir = Root / "premul_repair_sbt";
+    std::filesystem::create_directories(packDir);
+    WriteTextFile(packDir / "pack.json",
+                  R"({"name":"PremulRepairPack","options":{"use_new_hash":true,"flip_png_files":true}})");
+
+    const auto makeWipedMaterialPng = []() {
+        constexpr uint32_t kDim = 256U;
+        std::vector<uint8_t> rgba(static_cast<size_t>(kDim) * kDim * 4U, 0U);
+        for (uint32_t y = 0U; y < kDim; ++y) {
+            for (uint32_t x = 0U; x < kDim; ++x) {
+                uint8_t* p = rgba.data() + (static_cast<size_t>(y) * kDim + x) * 4U;
+                if (y < 128U) {
+                    p[0] = 0U; p[1] = 0U; p[2] = 0U; p[3] = 0U; // A=0 wiped to black
+                } else if (y < 160U) {
+                    p[0] = 210U; p[1] = 210U; p[2] = 210U; p[3] = 3U; // A<=4 washed spike
+                } else if (y < 192U) {
+                    if (x < 128U) {
+                        p[0] = 255U; p[1] = 0U; p[2] = 255U; p[3] = 40U; // neon magenta spike
+                    } else {
+                        p[0] = 138U; p[1] = 132U; p[2] = 118U; p[3] = 40U; // subtle HD detail
+                    }
+                } else {
+                    p[0] = 220U; p[1] = 60U; p[2] = 40U; p[3] = 255U; // A>=96 4K detail
+                }
+            }
+        }
+        return rgba;
+    };
+
+    const std::vector<uint8_t> wipedPng = makeWipedMaterialPng();
+    const std::vector<uint8_t> matNativeB = buildEtc1A4_16x16({0U, 0U, 4U, 15U}, kR5, kG5, static_cast<uint8_t>(kB5 + 1U));
+    const std::vector<uint8_t> matNativeC = buildEtc1A4_16x16({0U, 0U, 4U, 15U}, kR5, static_cast<uint8_t>(kG5 + 1U), kB5);
+    const uint64_t hashImmediate = AzaharCityHash64(matNative);
+    const uint64_t hashDeferred = AzaharCityHash64(matNativeB);
+    const uint64_t hashPoisonedUi = AzaharCityHash64(matNativeC);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, hashImmediate, 13U, 0U), 256U, 256U, wipedPng);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, hashDeferred, 13U, 0U), 256U, 256U, wipedPng);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, hashPoisonedUi, 13U, 0U), 256U, 256U, wipedPng);
+
+    // Pre-populate manifest with hashPoisonedUi wrongly marked ui=1, and
+    // hashDeferred marked ui=0 (boot-prewarmed without nativeBytes).
+    const auto manifestPath = Root / "pack_boot_prewarm_repair.txt";
+    {
+        std::ofstream mf(manifestPath);
+        mf << "v1\n"
+           << std::hex << std::nouppercase << std::setw(16) << std::setfill('0') << hashDeferred
+           << " 1 16 16 13 0\n"
+           << std::hex << std::nouppercase << std::setw(16) << std::setfill('0') << hashPoisonedUi
+           << " 1 16 16 13 1\n";
+    }
+
+    const auto checkRepairedMaterial = [](const AzaharTextureReplacement& repl, int expG, int expB) {
+        ASSERT_EQ(repl.Format, AzaharTexturePixelFormat::Rgba8);
+        ASSERT_NE(repl.Rgba8, nullptr);
+        ASSERT_EQ(repl.Width, 256U);
+        ASSERT_EQ(repl.Height, 256U);
+        EXPECT_FALSE(repl.UiTexture);
+        EXPECT_FALSE(repl.PendingNativeAlphaRgbRepair);
+        EXPECT_EQ(repl.MipLevelCount(), 9U);
+        const auto px = [&](uint32_t x, uint32_t y) {
+            return repl.Rgba8->data() + (static_cast<size_t>(y) * 256U + x) * 4U;
+        };
+        EXPECT_NEAR(px(32U, 32U)[0], 150, 2);
+        EXPECT_NEAR(px(32U, 32U)[1], expG, 2);
+        EXPECT_NEAR(px(32U, 32U)[2], expB, 2);
+        EXPECT_EQ(px(32U, 32U)[3], 0U);
+        EXPECT_NEAR(px(32U, 144U)[0], 150, 2);
+        EXPECT_NEAR(px(32U, 144U)[1], expG, 2);
+        EXPECT_NEAR(px(32U, 144U)[2], expB, 2);
+        EXPECT_EQ(px(32U, 144U)[3], 3U);
+        EXPECT_NEAR(px(32U, 176U)[0], 150, 2);
+        EXPECT_NEAR(px(32U, 176U)[1], expG, 2);
+        EXPECT_NEAR(px(32U, 176U)[2], expB, 2);
+        EXPECT_EQ(px(32U, 176U)[3], 40U);
+        EXPECT_EQ(px(200U, 176U)[0], 138U);
+        EXPECT_EQ(px(200U, 176U)[1], 132U);
+        EXPECT_EQ(px(200U, 176U)[2], 118U);
+        EXPECT_EQ(px(200U, 176U)[3], 40U);
+        EXPECT_EQ(px(32U, 224U)[0], 220U);
+        EXPECT_EQ(px(32U, 224U)[1], 60U);
+        EXPECT_EQ(px(32U, 224U)[2], 40U);
+        EXPECT_EQ(px(32U, 224U)[3], 255U);
+    };
+
+    AzaharTexturePackRuntime rt;
+    rt.SetProactivePrewarmBudgetBytesForTest(0U);
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = true,
+        .CompactFormats = true,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+        .PrewarmCachePath = manifestPath,
+        .TextureCacheEnabled = true,
+        .TextureCacheDirectory = cacheDir,
+        .TextureCacheMaxBytes = 64ULL << 20,
+    });
+    rt.WaitForPendingLoads();
+    rt.WaitForPendingTexCacheEncodes();
+
+    // Deferred boot-prewarm entry must be flagged PendingNativeAlphaRgbRepair,
+    // withheld from pre-upload collection, and NOT yet written to .sbt cache.
+    const auto prewarmDeferred = rt.PollQueued(hashDeferred);
+    ASSERT_EQ(prewarmDeferred.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(prewarmDeferred.Replacement, nullptr);
+    EXPECT_TRUE(prewarmDeferred.Replacement->PendingNativeAlphaRgbRepair);
+    EXPECT_EQ(rt.Snapshot().TexCacheEncoded, 0U);
+    {
+        std::vector<std::shared_ptr<const AzaharTextureReplacement>> preupload;
+        rt.CollectReadyBootPrewarmReplacements(rt.PackGeneration(), preupload, 64U);
+        for (const auto& r : preupload) {
+            EXPECT_NE(r->NativeHash, hashDeferred);
+        }
+    }
+
+    // (a) Immediate decode with NativeBytes repairs RGB on first decode and writes .sbt.
+    const auto immRepl = rt.ResolveAndMaybeDump({
+        .Width = 16U, .Height = 16U, .NativeFormat = 13U, .MipLevel = 0U,
+        .NativeBytes = matNative, .UiTexture = false,
+    });
+    ASSERT_NE(immRepl, nullptr);
+    checkRepairedMaterial(*immRepl, 142, 125);
+    rt.WaitForPendingTexCacheEncodes();
+    EXPECT_EQ(rt.Snapshot().TexCacheEncoded, 1U);
+
+    // (b) First live bind of deferred prewarm entry queues urgent repair and writes .sbt.
+    const auto defFirst = rt.ResolveOrQueue({
+        .Width = 16U, .Height = 16U, .NativeFormat = 13U, .MipLevel = 0U,
+        .NativeBytes = matNativeB, .UiTexture = false, .SyncWaitMs = 0U,
+    });
+    ASSERT_EQ(defFirst.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(defFirst.Replacement, nullptr);
+    EXPECT_TRUE(defFirst.Replacement->PendingNativeAlphaRgbRepair);
+    rt.WaitForPendingLoads();
+    rt.WaitForPendingTexCacheEncodes();
+    const auto defAfter = rt.PollQueued(hashDeferred);
+    ASSERT_EQ(defAfter.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(defAfter.Replacement, nullptr);
+    EXPECT_NE(defAfter.Replacement->SourceId, defFirst.Replacement->SourceId);
+    checkRepairedMaterial(*defAfter.Replacement, 142, 134);
+    EXPECT_EQ(rt.Snapshot().TexCacheEncoded, 2U);
+
+    // (c) Stale ui=1 prewarm entry initially has UiTexture=true and 3 UI mips;
+    //     world bind triggers worldNeedsUpgradeFromUi, produces 9 world mips +
+    //     repaired premul RGB, and cures pack_boot_prewarm.txt back to ui=0!
+    const auto poisonedPre = rt.PollQueued(hashPoisonedUi);
+    ASSERT_EQ(poisonedPre.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(poisonedPre.Replacement, nullptr);
+    EXPECT_TRUE(poisonedPre.Replacement->UiTexture);
+    EXPECT_EQ(poisonedPre.Replacement->MipLevelCount(), 3U);
+
+    const auto worldUpgrade = rt.ResolveOrQueue({
+        .Width = 16U, .Height = 16U, .NativeFormat = 13U, .MipLevel = 0U,
+        .NativeBytes = matNativeC, .UiTexture = false, .SyncWaitMs = 0U,
+    });
+    ASSERT_EQ(worldUpgrade.State, AzaharTextureResolveState::Ready);
+    EXPECT_TRUE(worldUpgrade.UpgradePending);
+    rt.WaitForPendingLoads();
+    rt.WaitForPendingTexCacheEncodes();
+    const auto worldAfter = rt.PollQueued(hashPoisonedUi);
+    ASSERT_EQ(worldAfter.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(worldAfter.Replacement, nullptr);
+    checkRepairedMaterial(*worldAfter.Replacement, 150, 125);
+    EXPECT_EQ(rt.Snapshot().TexCacheEncoded, 3U);
+
+    // Shutdown persists the cured ui=0 entry back to pack_boot_prewarm.txt.
+    rt.Shutdown();
+    {
+        std::ifstream mfIn(manifestPath);
+        std::string line;
+        bool sawCuredWorld = false;
+        std::ostringstream wantHex;
+        wantHex << std::hex << std::nouppercase << std::setw(16) << std::setfill('0') << hashPoisonedUi;
+        while (std::getline(mfIn, line)) {
+            if (line.find(wantHex.str()) != std::string::npos) {
+                sawCuredWorld = line.ends_with(" 0") || line.ends_with(" 0\r");
+            }
+        }
+        EXPECT_TRUE(sawCuredWorld);
+    }
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, EagerTexCachePrecleanRunsAtStartupWithoutEncodeJob) {
+    using namespace Sm3dl::Renderer;
+
+    const auto packDir = Root / "eager_preclean_pack";
+    const auto cacheDirA = Root / "eager_preclean_cache_a";
+    const auto cacheDirB = Root / "eager_preclean_cache_b";
+    std::filesystem::create_directories(packDir);
+    std::filesystem::create_directories(cacheDirA);
+    std::filesystem::create_directories(cacheDirB);
+
+    {
+        std::ofstream packJson(packDir / "pack.json");
+        packJson << nlohmann::json{
+            {"name", "Eager Preclean Pack"},
+            {"options", {{"use_new_hash", true}, {"flip_png_files", true}}},
+        };
+    }
+
+    const auto orphanA = cacheDirA / "0123456789abcdef.sbt.tmp";
+    const auto keepA = cacheDirA / "0123456789abcdef.sbt";
+    {
+        std::ofstream f1(orphanA, std::ios::binary);
+        f1 << "partial";
+        std::ofstream f2(keepA, std::ios::binary);
+        f2 << "valid";
+    }
+
+    // 1. Configure() with TextureCacheEnabled=true schedules preclean on the background
+    //    worker right at startup before any encode job is queued.
+    {
+        AzaharTexturePackRuntime rt;
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .TextureCacheEnabled = true,
+            .TextureCacheDirectory = cacheDirA,
+            .TextureCacheMaxBytes = 64ULL << 20,
+        });
+        rt.WaitForPendingLoads();
+        rt.WaitForPendingTexCacheEncodes();
+        EXPECT_FALSE(std::filesystem::exists(orphanA));
+        EXPECT_TRUE(std::filesystem::exists(keepA));
+        EXPECT_EQ(rt.Snapshot().TexCacheEncoded, 0U);
+        rt.Shutdown();
+    }
+
+    // 2. Starting with TextureCacheEnabled=false preserves cacheDirB until
+    //    SetTextureCacheEnabled(true) schedules preclean eagerly.
+    const auto orphanB = cacheDirB / "fedcba9876543210.sbt.tmp";
+    {
+        std::ofstream f(orphanB, std::ios::binary);
+        f << "stale";
+    }
+    {
+        AzaharTexturePackRuntime rt;
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .TextureCacheEnabled = false,
+            .TextureCacheDirectory = cacheDirB,
+            .TextureCacheMaxBytes = 64ULL << 20,
+        });
+        rt.WaitForPendingLoads();
+        rt.WaitForPendingTexCacheEncodes();
+        EXPECT_TRUE(std::filesystem::exists(orphanB));
+
+        rt.SetTextureCacheEnabled(true);
+        rt.WaitForPendingTexCacheEncodes();
+        EXPECT_FALSE(std::filesystem::exists(orphanB));
+        EXPECT_EQ(rt.Snapshot().TexCacheEncoded, 0U);
+        rt.Shutdown();
     }
 }

@@ -52,7 +52,7 @@ float TapLuma(vec4 c, float alphaFloor) {
     const vec3 K = vec3(0.2627, 0.6780, 0.0593);
     float a = max(c.a, alphaFloor);
     float lum = dot(c.rgb, K) * a;
-    return (alphaFloor > 0.5) ? lum : (0.75 * lum + 0.25 * c.a);
+    return (alphaFloor > 0.5) ? lum : (0.50 * lum + 0.50 * c.a);
 }
 
 void AccumStructureTensor(float w, float center, float up, float lt, float rt, float dn,
@@ -263,30 +263,32 @@ void main() {
             uint pBase = packUnorm4x8(vec4(baseRgb, 1.0));
 
             // Directional alpha cutout steepening (continuous soft gradients
-            // with alphaContrast <= 0.18 remain completely untouched).
+            // with alphaContrast <= 0.14 remain completely untouched).
             vec4 av = vec4(unpackUnorm4x8(pf).a, unpackUnorm4x8(pg).a,
                            unpackUnorm4x8(pj).a, unpackUnorm4x8(pk).a);
             float aMin = min(min(av.x, av.y), min(av.z, av.w));
             float aMax = max(max(av.x, av.y), max(av.z, av.w));
             float alphaContrast = aMax - aMin;
-            if (alphaContrast > 0.18) {
+            if (alphaContrast > 0.14) {
                 vec2 aGrad = vec2((av.y - av.x) + (av.w - av.z),
                                   (av.z - av.x) + (av.w - av.y));
                 float aGradLen = length(aGrad);
                 if (aGradLen > 1.0e-4) {
                     vec2 aN = aGrad / aGradLen;
-                    float aTighten = smoothstep(0.18, 0.36, alphaContrast);
-                    float aCoherence = smoothstep(0.25, 0.60, aGradLen / max(2.0 * alphaContrast, 1.0e-4));
+                    float aTighten = smoothstep(0.14, 0.30, alphaContrast);
+                    float aCoherence = max(
+                        smoothstep(0.25, 0.60, aGradLen / max(2.0 * alphaContrast, 1.0e-4)),
+                        0.55 * smoothstep(0.24, 0.32, alphaContrast));
                     float aMean = 0.25 * (av.x + av.y + av.z + av.w);
                     float aMid = 0.5 * (aMin + aMax);
                     float aDn0 = clamp((aMid - aMean) / max(0.5 * aGradLen, 1.0e-4), -0.35, 0.35);
                     vec2 ad = unpackHalf2x16(pFp) - vec2(0.5);
                     float aDn = dot(ad, aN);
                     float aDt = -ad.x * aN.y + ad.y * aN.x;
-                    float aDnSharp = aDn0 + (aDn - aDn0) * mix(1.0, 2.8, aTighten);
+                    float aDnSharp = aDn0 + (aDn - aDn0) * mix(1.0, 3.6, aTighten);
                     vec2 aFs = clamp(vec2(0.5) + aN * aDnSharp + vec2(-aN.y, aN.x) * aDt, vec2(0.0), vec2(1.0));
                     float sharpA = mix(mix(av.x, av.y, aFs.x), mix(av.z, av.w, aFs.x), aFs.y);
-                    outA = clamp(mix(outA, sharpA, 0.78 * aTighten * aCoherence), aMin, aMax);
+                    outA = clamp(mix(outA, sharpA, 0.88 * aTighten * aCoherence), aMin, aMax);
                 }
             }
             // Exclude transparent inner 2x2 corners from RGB bounds so cutout
@@ -328,7 +330,7 @@ void main() {
 
         vec3 span = rgbMax - rgbMin;
         float contrast = max(span.r, max(span.g, span.b));
-        float tighten = smoothstep(0.07, 0.24, contrast) * smoothstep(0.32, 0.72, len);
+        float tighten = smoothstep(0.055, 0.20, contrast) * smoothstep(0.28, 0.68, len);
         if (tighten > 0.001) {
             vec2 edgeN = unpackHalf2x16(pEdgeN);
             vec3 edgeColorDir = vec3(0.0);
@@ -356,12 +358,12 @@ void main() {
                 vec2 d = fp - vec2(0.5);
                 float dn = dot(d, edgeN);
                 float dt = -d.x * edgeN.y + d.y * edgeN.x;
-                float dnSharp = dn0 + (dn - dn0) * mix(1.0, 2.2, tighten);
+                float dnSharp = dn0 + (dn - dn0) * mix(1.0, 2.5, tighten);
                 vec2 fs = clamp(vec2(0.5) + edgeN * dnSharp + vec2(-edgeN.y, edgeN.x) * dt, vec2(0.0), vec2(1.0));
                 vec3 sharpRgb = BilinPackedLoop(pf, pg, pj, pk, fs, n4);
                 // Both resPm.rgb (already clamped to [rgbMin, rgbMax]) and sharpRgb
                 // (convex bilinear combination of pf..pk) lie inside [rgbMin, rgbMax].
-                resPm.rgb = mix(resPm.rgb, sharpRgb, 0.50 * tighten);
+                resPm.rgb = mix(resPm.rgb, sharpRgb, 0.58 * tighten);
             }
         }
     }

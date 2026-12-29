@@ -123,12 +123,13 @@ void DownscaleOverlayRgba8ToMaxExtent(std::vector<uint8_t>& rgba, uint32_t& widt
 }
 
 std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement> ResolveTitleOverlayPackTexture(
-    const ::Sm3dl::Renderer::AzaharTexturePackRuntime& pack,
+    ::Sm3dl::Renderer::AzaharTexturePackRuntime& pack,
     uint32_t width,
     uint32_t height,
     uint8_t picaFormat,
     std::span<const uint8_t> nativeBytes,
-    std::vector<uint8_t>* decodedPicaRgba8 = nullptr) {
+    std::vector<uint8_t>* decodedPicaRgba8 = nullptr,
+    bool cacheForRenderer = false) {
     if (!pack.IsIndexReady() || !pack.HasIndexedTextures() ||
         width == 0U || height == 0U || width > 4096U || height > 4096U ||
         picaFormat > 13U || nativeBytes.empty()) {
@@ -141,6 +142,7 @@ std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement> ResolveTitleO
     req.MipLevel = 0U;
     req.NativeBytes = nativeBytes;
     req.UiTexture = true;
+    req.CacheForRenderer = cacheForRenderer;
 
     std::vector<uint8_t> localRgba8;
     std::vector<uint8_t>& rgbaStorage = decodedPicaRgba8 != nullptr ? *decodedPicaRgba8 : localRgba8;
@@ -201,12 +203,15 @@ std::optional<TitleOverlayPixels> ReadTitleLayoutImage(std::string_view archiveP
     }
     if (maxExtent > 0U) {
         if (const auto header = Sm3dlNativeGame::ParseCtrLayoutImageHeader(*file); header.has_value()) {
-            const auto& pack = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+            auto& pack = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
             std::optional<Sm3dlNativeGame::CtrLayoutImage> storedNative;
             if (header->StoredBytes <= file->size()) {
+                const bool cacheSmallUiIcon =
+                    header->StoredWidth <= ::Sm3dl::Renderer::kAzaharOverlayCacheMaxNativeDim &&
+                    header->StoredHeight <= ::Sm3dl::Renderer::kAzaharOverlayCacheMaxNativeDim;
                 if (const auto rep = ResolveTitleOverlayPackTexture(
                         pack, header->StoredWidth, header->StoredHeight, header->PicaFormat,
-                        std::span<const uint8_t>(file->data(), header->StoredBytes));
+                        std::span<const uint8_t>(file->data(), header->StoredBytes), nullptr, cacheSmallUiIcon);
                     rep != nullptr) {
                     if (auto extracted = Sm3dlNativeGame::ExtractCtrLayoutImageFromStoredRgba8(
                             *header, *rep->Rgba8, rep->Width, rep->Height, maxExtent);
@@ -281,7 +286,7 @@ std::optional<TitleOverlayPixels> ReadTitleFontGlyph(std::string_view archivePat
     if (maxExtent > 0U) {
         if (const auto sheetInfo = Sm3dlNativeGame::ParseCtrFontGlyphSheet(*file, charCode);
             sheetInfo.has_value()) {
-            const auto& pack = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+            auto& pack = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
             if (sheetInfo->PicaFormat <= 13U &&
                 sheetInfo->SheetDataOffset + sheetInfo->SheetByteSize <= file->size()) {
                 if (const auto rep = ResolveTitleOverlayPackTexture(
@@ -367,9 +372,12 @@ std::optional<TitleOverlayPixels> DecodeTitlePicaTexture(std::span<const uint8_t
                nativeRgba8.size() >= static_cast<size_t>(width) * height * 4U;
     };
 
-    const auto& pack = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+    auto& pack = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+    const bool cacheSmallUiIcon =
+        width <= ::Sm3dl::Renderer::kAzaharOverlayCacheMaxNativeDim &&
+        height <= ::Sm3dl::Renderer::kAzaharOverlayCacheMaxNativeDim;
     if (const auto rep = ResolveTitleOverlayPackTexture(
-            pack, width, height, picaFormat, baseBytes, &nativeRgba8);
+            pack, width, height, picaFormat, baseBytes, &nativeRgba8, cacheSmallUiIcon);
         rep != nullptr) {
         TitleOverlayPixels pixels;
         pixels.Width = rep->Width;

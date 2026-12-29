@@ -223,20 +223,21 @@ inline constexpr int8_t kPicaNativeBumpMapMipLodBiasQuarters = -2;
 // [-1.0, 4.0] clamp) for multi-mip alpha-atlas font sheets so 720p dialogue and
 // intro text samples crisp Mip0 instead of 2x2 box-blurred Mip1/Mip2.
 inline constexpr int8_t kPicaAlphaAtlasMipLodBiasQuarters = -3;
-// Moderate negative LOD bias (-0.50 = -2 quarters) for multi-mip upscaled HD
-// pack world textures so 720p handheld and oblique surfaces retain sharp Mip0/
-// Mip1 detail instead of dropping early into over-blurred lower mips.
-inline constexpr int8_t kPicaReplacementWorldMipLodBiasQuarters = -2;
+// Neutral LOD bias (0.00 = 0 quarters) for multi-mip upscaled HD pack world
+// textures so 4x-8x foliage, grass, and oblique detail sample cleanly under
+// trilinear + anisotropic filtering without Nyquist shimmer.
+inline constexpr int8_t kPicaReplacementWorldMipLodBiasQuarters = 0;
 
 // Custom texture-pack replacements upload either a single level or a full
 // pre-generated mip chain. Upscaled HD sheets promote Nearest to Linear so
 // non-integer scaling does not skip texels, and multi-level replacements
-// enable linear mip filtering with non-positive LOD bias for sharp 3D sampling.
+// enable linear mip filtering with neutral (or cutout-safe 0) world LOD bias.
 [[nodiscard]] constexpr PicaSamplerKey MakePicaReplacementSamplerKey(const Renderer3ds::PicaTextureView& texture,
                                                                      uint32_t replacementWidth,
                                                                      uint32_t replacementHeight,
                                                                      uint32_t replacementMipLevels = 1U,
-                                                                     int8_t drsLodBiasQuarters = 0) noexcept {
+                                                                     int8_t drsLodBiasQuarters = 0,
+                                                                     bool alphaTestCutout = false) noexcept {
     const uint32_t mipLevels = std::clamp<uint32_t>(replacementMipLevels, 1U, kMaxPicaMipLevels);
     PicaSamplerKey key = MakePicaSamplerKey(texture, mipLevels);
     const bool isUpscaledReplacement =
@@ -253,13 +254,13 @@ inline constexpr int8_t kPicaReplacementWorldMipLodBiasQuarters = -2;
         // authored for tiny native 3DS textures) to 0 on multi-level HD pack
         // replacements. Multi-mip alpha-atlas font sheets apply -0.75 LOD bias
         // (-3 quarters), while upscaled multi-mip world HD pack replacements
-        // apply -0.50 LOD bias (-2 quarters) for crisp 720p/oblique sampling.
+        // stay neutral (0.00, and unconditionally 0 on alpha-test cutouts).
         key.LodBiasRaw = 0;
         (void)drsLodBiasQuarters;
         if (IsPicaAlphaAtlasFormat(texture.NativeFormat)) {
             key.DrsLodBiasQuarters = kPicaAlphaAtlasMipLodBiasQuarters;
         } else if (isUpscaledReplacement) {
-            key.DrsLodBiasQuarters = kPicaReplacementWorldMipLodBiasQuarters;
+            key.DrsLodBiasQuarters = alphaTestCutout ? int8_t{0} : kPicaReplacementWorldMipLodBiasQuarters;
         } else {
             key.DrsLodBiasQuarters = 0;
         }
@@ -2423,20 +2424,20 @@ struct PicaViewportDepthPlan {
 
 // Folds PICA affine Z-buffer transform (pica_depth = -u * depthRange + nearPlane,
 // u = -z/w in [0, 1]) into DkViewport::near = nearPlane, far = nearPlane - depthRange
-// (or hardware Z24S8 depth bias when depthRange == -1.0 and |nearPlane| <= 1/64)
 // strictly when:
 //   1. zBuffering is true (never W-buffering) and fragmentOperationMode != 3
 //   2. Default (-1.0, 0.0) always folds to [0, 1] (bit-identical to gl_FragCoord.z)
-//   3. Non-default folds ONLY when allowNonDefaultFold is true and
-//      !usesBeforeDepthHook:
-//      (a) both near and far are finite and in [0.0, 1.0] -> DkViewport [near, far], OR
-//      (b) !fogEnabled, z24DepthFormat, depthRange == -1.0 and
-//          0 < |nearPlane| <= kPicaMaxFoldedDepthBiasNearPlane
-//          -> DkViewport [0, 1] + hardware depth bias (nearPlane * 2^24 units).
+//   3. Non-default folds ONLY when allowNonDefaultFold is true,
+//      !usesBeforeDepthHook, and both near and far are finite and in [0.0, 1.0].
+// Out-of-[0, 1] polygon-offset draws (DepthRange == -1.0, NearPlane != 0.0)
+// stay on explicit gl_FragDepth until GM20B NV9097_SET_DEPTH_BIAS scaling is
+// hardware-calibrated against exact PICA depth offsets.
 [[nodiscard]] inline PicaViewportDepthPlan PlanPicaViewportDepth(
     float depthRange, float nearPlane, bool zBuffering, uint8_t fragmentOperationMode,
     bool fogEnabled, bool usesBeforeDepthHook, bool allowNonDefaultFold,
     bool z24DepthFormat = true) noexcept {
+    (void)fogEnabled;
+    (void)z24DepthFormat;
     if (fragmentOperationMode == 3U || !zBuffering) {
         return {false, 0.0F, 1.0F, false, 0.0F};
     }
@@ -2453,10 +2454,6 @@ struct PicaViewportDepthPlan {
     const float farZ = nearPlane - depthRange;
     if (std::isfinite(farZ) && nearZ >= 0.0F && nearZ <= 1.0F && farZ >= 0.0F && farZ <= 1.0F) {
         return {true, nearZ, farZ, false, 0.0F};
-    }
-    if (!fogEnabled && z24DepthFormat && depthRange == -1.0F && nearPlane != 0.0F &&
-        std::fabs(nearPlane) <= kPicaMaxFoldedDepthBiasNearPlane) {
-        return {true, 0.0F, 1.0F, true, nearPlane * kPicaZ24DepthBiasUnitsPerUnit};
     }
     return {false, 0.0F, 1.0F, false, 0.0F};
 }
@@ -4036,6 +4033,20 @@ constexpr uint32_t kMaxConsecutiveOptionalUploadDefers = 2U;
            geometryUploadBytesThisFrame >= kDeferOptionalUploadGeometryBytes;
 }
 
+// Defer static-world GPU ScaleForce passes on visible handheld frames that
+// already spent >= kDeferOptionalUploadNativeTexNs creating mandatory native
+// textures (or uploaded a large geometry burst), so cold scene-entry frames
+// do not stack ScaleForce + mip pyramids on top of native texture uploads.
+[[nodiscard]] constexpr bool ShouldDeferVisibleStaticScaleForce(
+    bool docked, bool hiddenTransition, uint64_t nativeTexCreateNsThisFrame,
+    uint64_t geometryUploadBytesThisFrame = 0U) noexcept {
+    if (docked || hiddenTransition) {
+        return false;
+    }
+    return nativeTexCreateNsThisFrame >= kDeferOptionalUploadNativeTexNs ||
+           geometryUploadBytesThisFrame >= kDeferOptionalUploadGeometryBytes;
+}
+
 // ---- reusable large staging pool policy -----------------------------------
 
 constexpr uint64_t kLargeStagingIdleFrames = 3600U;
@@ -4546,11 +4557,11 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
 // and 0% crisp Mip0. Biasing by -0.75 keeps ~75% Mip0 sharpness at 720p while
 // still transitioning smoothly to Mip1/Mip2 on zoomed-out cameras.
 inline constexpr int8_t kScaleForceDynamicAtlasLodBiasQuarters = -3;
-// Moderate negative sampler LOD bias (-0.50 = -2 quarters) for multi-mip
-// opaque static 4x ScaleForce 3D world textures: keeps crisp grain/strata
-// detail on 720p handheld and oblique surfaces without oversampling past
-// Nyquist or inflating texture cache footprint.
-inline constexpr int8_t kScaleForceStaticWorldLodBiasQuarters = -2;
+// Gentle negative sampler LOD bias (-0.25 = -1 quarter) for multi-mip
+// opaque static 4x ScaleForce 3D world textures: preserves crisp grain/strata
+// detail on 720p handheld and oblique surfaces while preventing Nyquist shimmer
+// on fine ground foliage and grass.
+inline constexpr int8_t kScaleForceStaticWorldLodBiasQuarters = -1;
 // Neutral sampler LOD bias (0.00 = 0 quarters) for multi-mip alpha-tested
 // cutout textures so pure trilinear mip selection avoids binary cutout shimmer.
 inline constexpr int8_t kScaleForceStaticWorldAlphaTestLodBiasQuarters = 0;
@@ -4914,9 +4925,12 @@ inline constexpr uint64_t kPicaScaleForceMaxPixelsDocked = 384ULL * 1024ULL;
 inline constexpr uint64_t kPicaScaleForceMaxPixelsBlackoutHandheld = 256ULL * 1024ULL;
 inline constexpr uint64_t kPicaScaleForceMaxPixelsBlackoutDocked = 512ULL * 1024ULL;
 // Tight visible-gameplay cap for new static 3D world ScaleForce textures so
-// level-start bursts stream smoothly (~1-1.5 ms GPU/frame max) without 18-21 ms
-// hitches, while hidden transitions keep full blackout speed and dynamic-atlas
-// dirty updates + smooth 2D artwork panels keep full per-frame responsiveness.
+// level-start bursts stream smoothly (~1-1.5 ms GPU/frame max) without 18-23 ms
+// hitches (1 pass / 128 Kpx on visible handheld, 2 passes / 256 Kpx on docked),
+// while hidden transitions keep full blackout speed and dynamic-atlas dirty
+// updates + smooth 2D artwork panels keep full per-frame responsiveness.
+inline constexpr uint32_t kPicaScaleForceVisibleStaticMaxPassesHandheld = 1U;
+inline constexpr uint64_t kPicaScaleForceVisibleStaticMaxPixelsHandheld = 128ULL * 1024ULL;
 inline constexpr uint32_t kPicaScaleForceVisibleStaticMaxPasses = 2U;
 inline constexpr uint64_t kPicaScaleForceVisibleStaticMaxPixels = 256ULL * 1024ULL;
 // Reserved single-pass static-world allowance admitted alongside an active
@@ -5008,8 +5022,11 @@ class PicaScaleForceFrameBudget {
         } else {
             mMaxPasses = docked ? kPicaScaleForceMaxPassesDocked : kPicaScaleForceMaxPassesHandheld;
             mMaxPixels = docked ? kPicaScaleForceMaxPixelsDocked : kPicaScaleForceMaxPixelsHandheld;
-            mMaxStaticWorldPasses = kPicaScaleForceVisibleStaticMaxPasses;
-            mMaxStaticWorldPixels = std::min(mMaxPixels, kPicaScaleForceVisibleStaticMaxPixels);
+            mMaxStaticWorldPasses =
+                docked ? kPicaScaleForceVisibleStaticMaxPasses : kPicaScaleForceVisibleStaticMaxPassesHandheld;
+            mMaxStaticWorldPixels =
+                std::min(mMaxPixels, docked ? kPicaScaleForceVisibleStaticMaxPixels
+                                            : kPicaScaleForceVisibleStaticMaxPixelsHandheld);
         }
     }
 
@@ -6762,26 +6779,382 @@ inline constexpr uint8_t kDeko3dNormquatGsModeAllLit = 3U;
 //   - 2 (BumpOnly): bind only on lit bump-mapped triangle draws
 //   - 3 (AllLit): bind on all lit triangle draws
 // Requires a real color-shaded non-UI non-outline lit triangle draw.
+//
+// Why a lit PICA draw bound (or skipped) that geometry shader. One reason per
+// lit draw; None for draws that never rasterize a lit pica_normquat (no color
+// shader / position-only vertex stage, depth-only, 2D UI, unlit, glyph
+// outline).
+enum class PicaNormquatGsReason : uint8_t {
+    None = 0,
+    // Geometry shader bound:
+    Forced,  // AllLit mode put it on a canonicalized non-bump draw that Auto would have skipped
+    Bump,    // bump/tangent-mapped lit draw (bumpTextureSlotMask != 0); kept by Auto, BumpOnly and AllLit
+    Uncanon, // non-bump lit draw whose vertex shader did not canonicalize pica_normquat
+    // Geometry shader skipped:
+    SkippedCanon,       // non-bump lit draw whose vertex shader canonicalized pica_normquat
+    SkippedOff,         // the configured mode suppressed it: Off (or no GS loaded), an unknown mode, or
+                        // BumpOnly on an uncanonicalized non-bump draw that Auto would have bound
+    SkippedNonTriangle, // topology the geometry shader cannot consume
+};
+
+[[nodiscard]] constexpr bool PicaNormquatGsReasonBindsShader(PicaNormquatGsReason reason) noexcept {
+    return reason == PicaNormquatGsReason::Forced || reason == PicaNormquatGsReason::Bump ||
+           reason == PicaNormquatGsReason::Uncanon;
+}
+
+// Classifies one draw. The single source of truth behind
+// ShouldUsePicaNormquatAlignGeometryShader() and PicaNormquatGsCensus.
+//
+// Audit of the Auto-mode Uncanon class, i.e. non-bump lit draws that still pay
+// for the geometry shader although the title enables
+// CanonicalizeVertexNormalQuaternion (the default):
+//   1. normquatCanonicalized is GfxNativePicaDrawView::NormquatCanonicalized:
+//      the per-draw canonicalize_normquat vertex uniform the bridge packs from
+//      ShouldCanonicalizePicaVertexNormalQuaternion(). There is no separate
+//      per-shader "vertex shader canonicalizes" flag that could fall out of
+//      sync with it. Under the title flag the frontend keys and builds every
+//      full vertex stage with kShaderDialectCanonicalizeNormquat (runtime
+//      generation, warm DKSH lookup, blueprint, PICA-GS passthrough stage; the
+//      Switch precompiler follows the title flag and host packs emit both
+//      dialects), and the uniform alone gates the canonicalization per draw.
+//      No draw lands in Uncanon because of a runtime/precompiled shader-variant
+//      mismatch.
+//   2. With the title flag on, a non-bump lit draw is Uncanon only when:
+//      (a) its lighting consumes the interpolated tangent (environment config
+//          8 with an enabled CosinePhi LUT sampler, see
+//          PicaLightingProgramNeedsTangent()). The canonical quaternion keeps
+//          the normal only, so canonicalizing would corrupt the tangent;
+//      (b) the lighting program selects a bump mode but no bump texture slot
+//          0..2 is reported (procedural unit 3, or no lighting detail): really
+//          a bump draw, counted here because bumpTextureSlotMask == 0;
+//      (c) neither a lighting program revision nor lighting feature detail is
+//          available, so tangent use cannot be disproved.
+//      Each needs the hemisphere alignment that fixed the real-hardware
+//      bump-map crease seams, and (a)/(c) could only shed the geometry shader
+//      through a new tangent-preserving vertex variant, which would force a
+//      shader-cache rebuild. So there is no safe zero-rebuild reduction of
+//      Uncanon; the census exists to show on device how much it costs.
+//   3. Upgrader pre-canonicalization fallback (older v2..v11 shader packs):
+//      when a canonicalizing vertex stage is missing from the pack,
+//      ResolvePicaStage() binds the pre-canonicalization fallback vertex stage
+//      (until the primary finishes compiling, or permanently if compiling is
+//      disabled/fails). That stage ignores canonicalize_normquat while
+//      NormquatCanonicalized stays true, so PicaStageEntry propagates
+//      UsedPreCanonFallback through PicaProgram into
+//      vertexStageUsedPreCanonFallback here, treating the draw as
+//      uncanonicalized (Uncanon) so the alignment GS stays bound with zero
+//      lighting seams and no shader-pack rebuild.
+[[nodiscard]] constexpr PicaNormquatGsReason ClassifyPicaNormquatAlignGeometryShader(
+    uint8_t mode, bool noColorShader, bool depthOnly, bool is2dUi,
+    bool fragmentLightingEnabled, bool normquatCanonicalized,
+    uint8_t bumpTextureSlotMask, Renderer3ds::PicaTopology topology,
+    float glyphOutline = 0.0F,
+    bool vertexStageUsedPreCanonFallback = false) noexcept {
+    if (noColorShader || depthOnly || is2dUi || !fragmentLightingEnabled || !(glyphOutline == 0.0F)) {
+        return PicaNormquatGsReason::None;
+    }
+    if (mode == kDeko3dNormquatGsModeOff) {
+        return PicaNormquatGsReason::SkippedOff;
+    }
+    if (!IsPicaTriangleTopologyForNormquatGs(topology)) {
+        return PicaNormquatGsReason::SkippedNonTriangle;
+    }
+    // Bump-mapped draws keep the alignment in every enabled mode.
+    if ((bumpTextureSlotMask & 0x07U) != 0U) {
+        return (mode == kDeko3dNormquatGsModeAuto || mode == kDeko3dNormquatGsModeBumpOnly ||
+                mode == kDeko3dNormquatGsModeAllLit)
+                   ? PicaNormquatGsReason::Bump
+                   : PicaNormquatGsReason::SkippedOff;
+    }
+    const bool effectiveNormquatCanonicalized =
+        normquatCanonicalized && !vertexStageUsedPreCanonFallback;
+    switch (mode) {
+        case kDeko3dNormquatGsModeAuto:
+            return effectiveNormquatCanonicalized ? PicaNormquatGsReason::SkippedCanon : PicaNormquatGsReason::Uncanon;
+        case kDeko3dNormquatGsModeBumpOnly:
+            return effectiveNormquatCanonicalized ? PicaNormquatGsReason::SkippedCanon
+                                                  : PicaNormquatGsReason::SkippedOff;
+        case kDeko3dNormquatGsModeAllLit:
+            return effectiveNormquatCanonicalized ? PicaNormquatGsReason::Forced : PicaNormquatGsReason::Uncanon;
+        default:
+            return PicaNormquatGsReason::SkippedOff;
+    }
+}
+
 [[nodiscard]] constexpr bool ShouldUsePicaNormquatAlignGeometryShader(
     uint8_t mode, bool noColorShader, bool depthOnly, bool is2dUi,
     bool fragmentLightingEnabled, bool normquatCanonicalized,
     uint8_t bumpTextureSlotMask, Renderer3ds::PicaTopology topology,
-    float glyphOutline = 0.0F) noexcept {
-    if (mode == kDeko3dNormquatGsModeOff || noColorShader || depthOnly || is2dUi ||
-        !fragmentLightingEnabled || !IsPicaTriangleTopologyForNormquatGs(topology) ||
-        !(glyphOutline == 0.0F)) {
+    float glyphOutline = 0.0F,
+    bool vertexStageUsedPreCanonFallback = false) noexcept {
+    return PicaNormquatGsReasonBindsShader(ClassifyPicaNormquatAlignGeometryShader(
+        mode, noColorShader, depthOnly, is2dUi, fragmentLightingEnabled, normquatCanonicalized,
+        bumpTextureSlotMask, topology, glyphOutline, vertexStageUsedPreCanonFallback));
+}
+
+// Per-reason census of the normquat-alignment geometry shader decision on lit
+// draws (deko3d.txt "pica census").
+struct PicaNormquatGsCensus {
+    uint64_t Forced = 0U;
+    uint64_t Bump = 0U;
+    uint64_t Uncanon = 0U;
+    uint64_t SkippedCanon = 0U;
+    uint64_t SkippedOff = 0U;
+    uint64_t SkippedNonTriangle = 0U;
+
+    // Draws that bound the geometry shader.
+    [[nodiscard]] constexpr uint64_t Bound() const noexcept { return Forced + Bump + Uncanon; }
+
+    // Lit draws that went without it.
+    [[nodiscard]] constexpr uint64_t Skipped() const noexcept {
+        return SkippedCanon + SkippedOff + SkippedNonTriangle;
+    }
+
+    // Accounts for one ClassifyPicaNormquatAlignGeometryShader() result.
+    constexpr void NoteDraw(PicaNormquatGsReason reason) noexcept {
+        switch (reason) {
+        case PicaNormquatGsReason::Forced: ++Forced; break;
+        case PicaNormquatGsReason::Bump: ++Bump; break;
+        case PicaNormquatGsReason::Uncanon: ++Uncanon; break;
+        case PicaNormquatGsReason::SkippedCanon: ++SkippedCanon; break;
+        case PicaNormquatGsReason::SkippedOff: ++SkippedOff; break;
+        case PicaNormquatGsReason::SkippedNonTriangle: ++SkippedNonTriangle; break;
+        case PicaNormquatGsReason::None: break;
+        }
+    }
+};
+
+// ---- two-pass early-Z alpha-cutout prepass (config/deko3d_cutout_prepass) ---
+//
+// A lit, depth-writing alpha cutout runs its whole fragment stage (lighting
+// and every TEV stage) late-Z, because its `discard` must come before the
+// depth write. The two-pass prepass splits such a draw:
+//   pass 1: the AlphaOnlyDiscard stage (BuildPicaAlphaOnlyDiscardFragmentSource,
+//           gfx_deko3d_shader_pack.h), color mask 0, the draw's own depth
+//           test and depth write. Cheap: alpha only, no lighting.
+//   pass 2: the draw's precompiled no-discard early-Z color stage, depth write
+//           off, depth compare EQUAL, and the exact 256-entry ROP alpha test
+//           (PlanPicaRopAlphaTest) standing in for the `discard`.
+// Both passes use the same vertex stage, geometry stage, viewport and depth
+// bias, so they rasterize bit-identical depth.
+//
+// Off by default. The file opts in: empty, "1", "on", "true", "yes",
+// "enable", "enabled" (first line, case-insensitive). Anything else, and a
+// missing file, keeps every draw single-pass.
+[[nodiscard]] constexpr bool ResolveDeko3dCutoutPrepass(bool filePresent, std::string_view text) noexcept {
+    if (!filePresent) {
         return false;
     }
-    switch (mode) {
-        case kDeko3dNormquatGsModeAuto:
-            return !normquatCanonicalized || (bumpTextureSlotMask & 0x07U) != 0U;
-        case kDeko3dNormquatGsModeBumpOnly:
-            return (bumpTextureSlotMask & 0x07U) != 0U;
-        case kDeko3dNormquatGsModeAllLit:
-            return true;
-        default:
-            return false;
+    std::string_view line = TrimAsciiWhitespace(text);
+    const size_t newline = line.find_first_of("\r\n");
+    if (newline != std::string_view::npos) {
+        line = TrimAsciiWhitespace(line.substr(0U, newline));
     }
+    if (line.empty()) {
+        return true;
+    }
+    const auto is = [&](std::string_view token) noexcept -> bool {
+        if (line.size() != token.size()) {
+            return false;
+        }
+        for (size_t i = 0U; i < token.size(); ++i) {
+            const char c = line[i];
+            const char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+            if (lower != token[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    return is("1") || is("on") || is("true") || is("yes") || is("enable") || is("enabled");
 }
+
+// Whether a canonical no-discard fragment stage writes the alpha the PICA
+// alpha test looks at (combiner_output.a, unrounded) to the color output, so
+// the ROP alpha test of pass 2 kills what the `discard` of pass 1 killed. A
+// stage that forces alpha to 1.0 or byte-rounds it does not qualify, and
+// neither does an unknown (empty) text.
+[[nodiscard]] constexpr bool PicaNoDiscardFragmentKeepsTestAlpha(std::string_view canonical) noexcept {
+    constexpr size_t npos = std::string_view::npos;
+    if (canonical.empty() || canonical.find("discard") != npos || canonical.find("gl_FragDepth") != npos) {
+        return false;
+    }
+    return canonical.find("    pica_color = vec4(combiner_output.rgb, combiner_output.a);\n") != npos ||
+           canonical.find("    pica_color = vec4(byteround3(combiner_output.rgb), combiner_output.a);\n") != npos;
+}
+
+// Why a depth-writing alpha cutout was split in two passes (or was not). One
+// reason per candidate draw; None for a draw that is no candidate: no color
+// shader, no effective alpha test (off, Always, or proven always-pass), no
+// depth buffer, or no depth write.
+enum class PicaCutoutTwoPassReason : uint8_t {
+    None = 0,
+    TwoPass,          // split: depth-only alpha pass, then early-Z color pass
+    SkippedOff,       // config/deko3d_cutout_prepass is off (the default)
+    SkippedUnlit,     // no fragment lighting: the single pass is already cheap
+    SkippedProgram,   // uber/unspecialized program, or a stage without discard, with gl_FragDepth or an image store
+    SkippedState,     // stencil, blending, a logic op, color mask 0, a fragment operation mode, glyph outline,
+                      // or MSAA alpha-to-coverage
+    SkippedDepthFunc, // depth compare is not LessOrEqual / GreaterOrEqual (or the depth test is off)
+    SkippedAlphaFunc, // alpha compare has no exact ROP threshold (Equal, NotEqual, Never, degenerate references)
+    SkippedNoShader,  // the AlphaOnlyDiscard stage or the no-discard color stage is not ready (yet)
+};
+
+struct PicaCutoutTwoPassInfo {
+    bool Enabled = false;       // config/deko3d_cutout_prepass
+    bool NoColorShader = false; // depth-only copy or the empty depth-only fragment stage
+    bool HasDepth = false;      // the draw is bound with a depth buffer
+    bool DepthTestEnabled = false;
+    bool DepthWriteEnabled = false;
+    Renderer3ds::PicaCompareFunction DepthCompare = Renderer3ds::PicaCompareFunction::Always;
+    bool AlphaTestEnabled = false;
+    Renderer3ds::PicaCompareFunction AlphaCompare = Renderer3ds::PicaCompareFunction::Always;
+    uint8_t AlphaReference = 0U;
+    bool AlphaAlwaysPass = false; // the alpha test is proven always-pass for this draw
+    bool FragmentLightingEnabled = false;
+    bool ProgramSpecialized = false; // PicaProgramPick::Specialized (not the uber fallback)
+    // The draw's own single-pass fragment stage:
+    bool ShaderHasDiscard = false;
+    bool ShaderWritesFragDepth = false;
+    bool ShaderStoresImage = false;
+    bool StencilEnabled = false;
+    bool BlendEnable = false;
+    bool LogicOpIsCopy = false;
+    uint8_t ColorMask = 0U;
+    uint8_t FragmentOperationMode = 0U;
+    bool GlyphOutlineActive = false;
+    bool AlphaToCoverage = false;
+    bool AlphaOnlyStageReady = false; // pass 1 stage loaded and compatible with the prepared draw resources
+    bool ColorStageReady = false;     // pass 2 stage loaded, alpha-preserving and compatible
+};
+
+inline constexpr uint8_t kPicaCutoutPass2DkDepthCompareOp = 3U; // DkCompareOp_Equal
+
+struct PicaCutoutTwoPassPlan {
+    bool Use = false;
+    PicaCutoutTwoPassReason Reason = PicaCutoutTwoPassReason::None;
+    // Pass 1: color mask 0, depth test + write with the draw's own compare.
+    uint8_t Pass1DkDepthCompareOp = 8U; // DkCompareOp_Always
+    // Pass 2: the draw's color mask, depth write off.
+    uint8_t Pass2DkDepthCompareOp = 8U;
+    uint8_t Pass2DkAlphaCompareOp = 8U;
+    float Pass2AlphaRef = 0.0F;
+
+    bool operator==(const PicaCutoutTwoPassPlan&) const = default;
+};
+
+// Plans one draw. The split is taken only where it is exact:
+//   - Depth compare LessOrEqual / GreaterOrEqual. Per pixel, the single pass
+//     ends with the depth m = the extreme of the old depth and of the
+//     surviving fragments, and with the color of the last surviving fragment
+//     at depth m. Pass 1 leaves the same m, and pass 2 (EQUAL, alpha test)
+//     passes exactly the surviving fragments at depth m, in the same order.
+//     With a strict compare an equal depth that was already in the buffer
+//     would pass EQUAL although the single pass rejects it: not split.
+//   - Pass 2 keeps an alpha test. A killed fragment that is coplanar with a
+//     surviving one (or with an earlier pass of the same mesh) would pass
+//     EQUAL otherwise. Only compares with an exact ROP threshold are split.
+//   - No stencil (its ops would run twice), no blending or logic op (the
+//     single pass blends every passing fragment, pass 2 only the last), no
+//     alpha-to-coverage (pass 1 writes alpha 0), no fragment operation mode,
+//     no gl_FragDepth, no image store.
+[[nodiscard]] inline PicaCutoutTwoPassPlan PlanPicaCutoutTwoPass(const PicaCutoutTwoPassInfo& info) noexcept {
+    using C = Renderer3ds::PicaCompareFunction;
+    using R = PicaCutoutTwoPassReason;
+    const auto skipped = [](R reason) noexcept {
+        PicaCutoutTwoPassPlan plan;
+        plan.Reason = reason;
+        return plan;
+    };
+    const bool effectiveAlphaTest =
+        info.AlphaTestEnabled && info.AlphaCompare != C::Always && !info.AlphaAlwaysPass;
+    if (info.NoColorShader || !effectiveAlphaTest || !info.HasDepth || !info.DepthWriteEnabled) {
+        return skipped(R::None);
+    }
+    if (!info.Enabled) {
+        return skipped(R::SkippedOff);
+    }
+    if (!info.FragmentLightingEnabled) {
+        return skipped(R::SkippedUnlit);
+    }
+    if (!info.ProgramSpecialized || !info.ShaderHasDiscard || info.ShaderWritesFragDepth ||
+        info.ShaderStoresImage) {
+        return skipped(R::SkippedProgram);
+    }
+    if (info.StencilEnabled || info.BlendEnable || !info.LogicOpIsCopy || info.ColorMask == 0U ||
+        info.FragmentOperationMode != 0U || info.GlyphOutlineActive || info.AlphaToCoverage) {
+        return skipped(R::SkippedState);
+    }
+    uint8_t pass1DepthCompare = 8U;
+    if (info.DepthTestEnabled && info.DepthCompare == C::LessOrEqual) {
+        pass1DepthCompare = 4U; // DkCompareOp_Lequal
+    } else if (info.DepthTestEnabled && info.DepthCompare == C::GreaterOrEqual) {
+        pass1DepthCompare = 7U; // DkCompareOp_Gequal
+    } else {
+        return skipped(R::SkippedDepthFunc);
+    }
+    // Pass 2 is a read-only-Z draw of a no-discard stage: the ROP alpha test.
+    const PicaRopAlphaTestPlan rop = PlanPicaRopAlphaTest(
+        /*shaderHasNoDiscard=*/true, /*alphaTestEnabled=*/true, info.AlphaCompare, info.AlphaReference,
+        /*depthWriteEnabled=*/false, /*stencilWrites=*/false, /*fragmentOperationMode=*/0U,
+        /*alphaZeroDropActive=*/false);
+    if (!rop.HandledByRop ||
+        (rop.DkAlphaCompareOp != 2U /* Less */ && rop.DkAlphaCompareOp != 7U /* Gequal */)) {
+        return skipped(R::SkippedAlphaFunc);
+    }
+    if (!info.AlphaOnlyStageReady || !info.ColorStageReady) {
+        return skipped(R::SkippedNoShader);
+    }
+    PicaCutoutTwoPassPlan plan;
+    plan.Use = true;
+    plan.Reason = R::TwoPass;
+    plan.Pass1DkDepthCompareOp = pass1DepthCompare;
+    plan.Pass2DkDepthCompareOp = kPicaCutoutPass2DkDepthCompareOp;
+    plan.Pass2DkAlphaCompareOp = rop.DkAlphaCompareOp;
+    plan.Pass2AlphaRef = rop.AlphaRef;
+    return plan;
+}
+
+// Per-reason census of the two-pass cutout decision on depth-writing alpha
+// cutouts (deko3d.txt "pica census"). With the config off every candidate
+// counts as SkippedOff, which shows on device how many draws it could reach.
+struct PicaCutoutTwoPassCensus {
+    uint64_t TwoPass = 0U;
+    uint64_t TwoPassVertices = 0U;
+    uint64_t SkippedOff = 0U;
+    uint64_t SkippedUnlit = 0U;
+    uint64_t SkippedProgram = 0U;
+    uint64_t SkippedState = 0U;
+    uint64_t SkippedDepthFunc = 0U;
+    uint64_t SkippedAlphaFunc = 0U;
+    uint64_t SkippedNoShader = 0U;
+
+    // Candidates that stayed single-pass.
+    [[nodiscard]] constexpr uint64_t Skipped() const noexcept {
+        return SkippedOff + SkippedUnlit + SkippedProgram + SkippedState + SkippedDepthFunc + SkippedAlphaFunc +
+               SkippedNoShader;
+    }
+
+    // Depth-writing alpha cutouts seen.
+    [[nodiscard]] constexpr uint64_t Candidates() const noexcept { return TwoPass + Skipped(); }
+
+    // Accounts for one PlanPicaCutoutTwoPass() result.
+    constexpr void NoteDraw(PicaCutoutTwoPassReason reason, uint64_t vertexCount = 0U) noexcept {
+        switch (reason) {
+        case PicaCutoutTwoPassReason::TwoPass:
+            ++TwoPass;
+            TwoPassVertices += vertexCount;
+            break;
+        case PicaCutoutTwoPassReason::SkippedOff: ++SkippedOff; break;
+        case PicaCutoutTwoPassReason::SkippedUnlit: ++SkippedUnlit; break;
+        case PicaCutoutTwoPassReason::SkippedProgram: ++SkippedProgram; break;
+        case PicaCutoutTwoPassReason::SkippedState: ++SkippedState; break;
+        case PicaCutoutTwoPassReason::SkippedDepthFunc: ++SkippedDepthFunc; break;
+        case PicaCutoutTwoPassReason::SkippedAlphaFunc: ++SkippedAlphaFunc; break;
+        case PicaCutoutTwoPassReason::SkippedNoShader: ++SkippedNoShader; break;
+        case PicaCutoutTwoPassReason::None: break;
+        }
+    }
+};
 
 } // namespace Fast::Deko3d

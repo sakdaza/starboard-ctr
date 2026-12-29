@@ -3,6 +3,7 @@
 
 #include "fast/backends/gfx_deko3d.h"
 #include "fast/backends/gfx_deko3d_dirty_atlas_plan.h"
+#include "fast/sm3dl/pica_etc1_transcode.h"
 #include "fast/sm3dl/pica_texture_predecode.h"
 
 #include <array>
@@ -64,13 +65,20 @@ void Sm3dlPicaDeferredPlanBuilder::CollectPredecodeJobs(
             texture.SharedNativeBytes == nullptr) {
             continue;
         }
-        // ETC1 is decoded here also with config/gl_etc2: the texture pack's
-        // lookup hashes the decoded pixels before a backend uploads ETC2, and
-        // a level the transcoder refuses takes the RGBA8 path.
         const uint32_t levels = ::Fast::Sm3dl::PicaTextureMipCount(
             texture.State.Width, texture.State.Height,
             texture.State.MaxMipLevel);
         if (levels == 0U) {
+            continue;
+        }
+        // When hardware RGB_ETC2 upload handles ETC1 / opaque ETC1A4 directly
+        // without a legacy texture-pack or color-transform RGBA8 decode, skip
+        // CPU predecoding those textures so PredecodeRunner focuses 100% on
+        // textures that actually need CPU RGBA8 decoding.
+        if (::Fast::Deko3d::HardwareEtc2PredecodeBypassActive() &&
+            ::Fast::Sm3dl::CanPredecodeSkipForHardwareEtc2(
+                texture.State.Format, texture.State.Width,
+                texture.State.Height, levels, *texture.SharedNativeBytes)) {
             continue;
         }
         // When Deko3D's incremental dirty-tile dynamic atlas path is active,
@@ -132,6 +140,14 @@ class Sm3dlPicaDeferredPlanBuilder::PredecodeRunner {
     void Reset() {
         std::lock_guard lock(mMutex);
         mStop = false;
+    }
+
+    void EnsureStarted() {
+        std::lock_guard lock(mMutex);
+        if (mStop || mThread.joinable()) {
+            return;
+        }
+        mThread = std::thread([this] { WorkerMain(); });
     }
 
     void Enqueue(std::vector<PredecodeJob>& jobs) {
@@ -199,11 +215,12 @@ class Sm3dlPicaDeferredPlanBuilder::PredecodeRunner {
   private:
     void WorkerMain() {
 #if defined(__SWITCH__)
-        // Prefer core 1 (mask 1|2) at service priority (0x3B), strictly below
-        // PicaPlan (0x2E), Render (0x2D), Game (0x2C), and Audio (0x2B), so
-        // background texture predecodes never preempt plan builds or rendering.
+        // Prefer core 1 (mask 1|2) at predecode priority (0x30), strictly below
+        // PicaPlan (0x2F), StepPrePrepare (0x2E), PicaFrontend (0x2D),
+        // Render/Game (0x2C), and Audio (0x2B), while staying above 0x3B
+        // service/RomFS/pack threads so cold scene decodes finish promptly.
         (void)svcSetThreadCoreMask(threadGetCurHandle(), 1, 0x6U);
-        (void)svcSetThreadPriority(threadGetCurHandle(), kSwitchServicePriority);
+        (void)svcSetThreadPriority(threadGetCurHandle(), kSwitchPredecodePriority);
 #endif
         for (;;) {
             PredecodeJob job;
@@ -248,6 +265,14 @@ Sm3dlPicaDeferredPlanBuilder::~Sm3dlPicaDeferredPlanBuilder() {
     StopWorker();
 }
 
+void Sm3dlPicaDeferredPlanBuilder::SetPredecodeTextures(bool enabled) {
+    mPredecodeTextures.store(enabled, std::memory_order_relaxed);
+    if (enabled && mDeferred && !mStopRequested.load(std::memory_order_relaxed) &&
+        mPredecodeRunner != nullptr) {
+        mPredecodeRunner->EnsureStarted();
+    }
+}
+
 void Sm3dlPicaDeferredPlanBuilder::Configure(bool deferred, bool worker) {
     mDeferred = deferred;
     mWorker = deferred && worker;
@@ -259,14 +284,25 @@ void Sm3dlPicaDeferredPlanBuilder::Configure(bool deferred, bool worker) {
         }
         if (mPredecodeRunner != nullptr) {
             mPredecodeRunner->Reset();
+            if (mPredecodeTextures.load(std::memory_order_relaxed)) {
+                mPredecodeRunner->EnsureStarted();
+            }
         }
         mThread = std::thread([this] { WorkerLoop(); });
+    } else if (mWorker) {
+        if (mPredecodeRunner != nullptr &&
+            mPredecodeTextures.load(std::memory_order_relaxed)) {
+            mPredecodeRunner->EnsureStarted();
+        }
     } else if (!mWorker) {
         StopWorker();
         if (mDeferred) {
             mStopRequested.store(false, std::memory_order_relaxed);
             if (mPredecodeRunner != nullptr) {
                 mPredecodeRunner->Reset();
+                if (mPredecodeTextures.load(std::memory_order_relaxed)) {
+                    mPredecodeRunner->EnsureStarted();
+                }
             }
         }
     }
@@ -599,7 +635,7 @@ void Sm3dlPicaDeferredPlanBuilder::WorkerLoop() {
 #if defined(__SWITCH__)
             if (!loweredForSteal) {
                 (void)svcSetThreadPriority(threadGetCurHandle(),
-                                           kSwitchServicePriority);
+                                           kSwitchPredecodePriority);
                 loweredForSteal = true;
             }
 #else

@@ -12512,6 +12512,81 @@ int main() {
                             "0-draw upper loading pass must immediately publish Upper3dSceneActive == false");
                     finishLowerPass();
                 }
+
+                // (e) Pure-black MemoryFill + 0-draw upper pass publishes
+                //     UpperSolidBlackoutActive == true (and UpperFadeAlpha == 1.0)
+                //     across RGBA8/RGB8/RGB565 black fills, while non-black fills,
+                //     depth clears, visible draws, and TextureCopy writes clear it.
+                {
+                    auto makeUpperFill = [&](uint32_t value, uint32_t control) {
+                        Sm3dlPicaMemoryFillCommand cmd{};
+                        cmd.Fills[0].StartAddress = upperXfer.InputAddress;
+                        cmd.Fills[0].EndAddress = upperXfer.InputAddress + 240U * 400U * 4U;
+                        cmd.Fills[0].Value = value;
+                        cmd.Fills[0].Control = control | 1U;
+                        return cmd;
+                    };
+
+                    // RGBA8 black (A=0 and A=255), RGB8 black, RGB565 black:
+                    const std::array<std::pair<uint32_t, uint32_t>, 4> blackFills{{
+                        {0x00000000U, 1U << 9U}, // 32-bit RGBA8 (0,0,0,0)
+                        {0x000000FFU, 1U << 9U}, // 32-bit RGBA8 (0,0,0,255)
+                        {0x00000000U, 1U << 8U}, // 24-bit RGB8 (0,0,0)
+                        {0x00000000U, 0U},       // 16-bit RGB565 (0,0,0)
+                    }};
+                    for (const auto& [val, ctrl] : blackFills) {
+                        Require(wf.SubmitMemoryFill(makeUpperFill(val, ctrl), nullptr, &err), err);
+                        Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                        Require(wf.UpperSolidBlackoutActive() &&
+                                    wf.UpperOpaqueFullscreenFadeActive() &&
+                                    std::fabs(wf.UpperFadeAlpha() - 1.0F) < 0.001F &&
+                                    !wf.Upper3dSceneActive(),
+                                "pure-black MemoryFill + 0-draw upper pass must publish UpperSolidBlackoutActive and fade=1");
+                        finishLowerPass();
+                    }
+
+                    // Non-black fills & depth clears must NOT trigger blackout:
+                    const std::array<std::pair<uint32_t, uint32_t>, 4> nonBlackFills{{
+                        {0x0000FF00U, 1U << 9U}, // 32-bit RGBA8 blue
+                        {0x00FFFFFFU, 1U << 9U}, // 32-bit depth clear / non-black RGB
+                        {0x00FFFFFFU, 1U << 8U}, // 24-bit RGB8 white
+                        {0x00000020U, 0U},       // 16-bit RGB565 non-black
+                    }};
+                    for (const auto& [val, ctrl] : nonBlackFills) {
+                        Require(wf.SubmitMemoryFill(makeUpperFill(val, ctrl), nullptr, &err), err);
+                        Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                        Require(!wf.UpperSolidBlackoutActive() &&
+                                    wf.UpperFadeAlpha() == 0.0F,
+                                "non-black MemoryFill + 0-draw upper pass must NOT trigger blackout");
+                        finishLowerPass();
+                    }
+
+                    // Pure-black MemoryFill followed by a visible 3D draw clears blackout,
+                    // and a subsequent 0-draw pass without a new black fill stays cleared:
+                    Require(wf.SubmitMemoryFill(makeUpperFill(0x000000FFU, 1U << 9U), nullptr, &err), err);
+                    Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(!wf.UpperSolidBlackoutActive() && wf.Upper3dSceneActive(),
+                            "visible 3D draw after pure-black MemoryFill must clear blackout");
+                    finishLowerPass();
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(!wf.UpperSolidBlackoutActive(),
+                            "0-draw upper pass without a preceding pure-black MemoryFill must stay cleared");
+                    finishLowerPass();
+
+                    // Pure-black MemoryFill followed by a TextureCopy writing into the
+                    // upper color buffer invalidates blackout status:
+                    Require(wf.SubmitMemoryFill(makeUpperFill(0x00000000U, 1U << 9U), nullptr, &err), err);
+                    Sm3dlPicaDisplayTransfer texCopy{};
+                    texCopy.InputAddress = upperXfer.OutputAddress;
+                    texCopy.OutputAddress = upperXfer.InputAddress;
+                    texCopy.TextureCopyBytes = 240U * 400U * 4U;
+                    Require(wf.SubmitDisplayTransfer(texCopy, nullptr, &err, nullptr), err);
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(!wf.UpperSolidBlackoutActive(),
+                            "TextureCopy overwriting black-filled upper buffer must clear blackout");
+                    finishLowerPass();
+                }
             }
 
             // 5i) Fullscreen post-process quads after 3D draws (live offscreen RTT bloom/blur
@@ -12703,6 +12778,181 @@ int main() {
                                 pure2dDraws[0].Packet.CompositionDomain == Sm3dlPicaCompositionDomain::Ui,
                             "pure-2D fullscreen menu without 3D draws must keep Ui domain and never tag Atmosphere");
                     finishLowerPass();
+                }
+
+                // Dynamic LowerMenuLifts: transparent 2D menu draw lifting (drops
+                // fullscreen backdrops > MaxDrawWidth x MaxDrawHeight, runs on 2D
+                // upper scenes independently of HideHud / HudScale / LowerHudSuppressed,
+                // supports dual-band lifts, respects upperFullscreenFadeCover, and
+                // optional CountsForHudPresence latches LowerHudPresent on 3D scenes).
+                {
+                    CtrWidescreenFilter liftWf(q, view, 16.0F / 15.0F);
+                    liftWf.SetLowerHudRequiresUpper3dScene(true);
+                    liftWf.SetLowerHudSuppressOnFullscreenFade(true);
+                    liftWf.SetLowerHudSuppressed(true);
+                    liftWf.SetHideHud(true);
+                    liftWf.SetHudScale(1.25F);
+                    liftWf.SetLowerHudComposeEnabled(false);
+
+                    // Upper 2D background draw (non-3D textured full-screen backdrop, 256x256).
+                    auto upper2dBg = makeUpperFullQuad(false, 255U);
+                    upper2dBg.Registers[0x080U] = 0x01U;
+                    upper2dBg.Registers[0x082U] = (256U << 16U) | 256U;
+                    upper2dBg.Registers[0x102U] = 3U; // LogicOp::Copy
+                    setTevConstantOnly(upper2dBg, 0xFFFFE040U, true);
+
+                    // Lower draws:
+                    //   - fullscreen 320x240 backdrop (MUST be dropped!)
+                    //   - upper band button pill [12..308, 44..108] (matched by lift 0)
+                    //   - bottom-left back button [-2..85, 206..270] (overlaps lift 1, clipped)
+                    //   - offscreen button [40..280, 286..340] (MUST be dropped!)
+                    const auto lowerFullBg = makeLowerQuads({{0.0F, 0.0F, 320.0F, 240.0F}}, 256U, 256U);
+                    const auto lowerBtnPill = makeLowerQuads({{12.0F, 44.0F, 308.0F, 108.0F}}, 32U, 64U);
+                    const auto lowerBackBtn = makeLowerQuads({{-2.0F, 206.0F, 85.0F, 270.0F}}, 8U, 64U);
+                    const auto lowerOffscreenBtn = makeLowerQuads({{40.0F, 286.0F, 280.0F, 340.0F}}, 32U, 64U);
+
+                    std::array<CtrWidescreenFilter::LowerMenuLiftSpec, 2> lifts{};
+                    lifts[0].Active = true;
+                    lifts[0].SrcLeft = 0.0F;
+                    lifts[0].SrcTop = 36.0F;
+                    lifts[0].SrcRight = 320.0F;
+                    lifts[0].SrcBottom = 192.0F;
+                    lifts[0].MaxDrawWidth = 316.0F;
+                    lifts[0].MaxDrawHeight = 230.0F;
+                    lifts[0].AnchorX = 160.0F;
+                    lifts[0].AnchorY = 113.0F;
+                    lifts[0].TargetX = 200.0F;
+                    lifts[0].TargetY = 174.5F;
+                    lifts[0].Scale = 0.45F;
+                    lifts[0].WideSide = 0.0F;
+                    lifts[0].ClipToSourceRegion = true;
+                    lifts[0].ClipLeft = 0.0F;
+                    lifts[0].ClipTop = 36.0F;
+                    lifts[0].ClipRight = 320.0F;
+                    lifts[0].ClipBottom = 192.0F;
+
+                    lifts[1].Active = true;
+                    lifts[1].SrcLeft = 0.0F;
+                    lifts[1].SrcTop = 204.0F;
+                    lifts[1].SrcRight = 86.0F;
+                    lifts[1].SrcBottom = 240.0F;
+                    lifts[1].MaxDrawWidth = 92.0F;
+                    lifts[1].MaxDrawHeight = 70.0F;
+                    lifts[1].AnchorX = 43.0F;
+                    lifts[1].AnchorY = 222.0F;
+                    lifts[1].TargetX = 36.0F;
+                    lifts[1].TargetY = 194.0F;
+                    lifts[1].Scale = 0.50F;
+                    lifts[1].WideSide = 0.0F;
+                    lifts[1].ClipToSourceRegion = true;
+                    lifts[1].ClipLeft = 0.0F;
+                    lifts[1].ClipTop = 204.0F;
+                    lifts[1].ClipRight = 86.0F;
+                    lifts[1].ClipBottom = 240.0F;
+                    liftWf.SetLowerMenuLifts(lifts.data(), lifts.size());
+
+                    auto runMenuFrame = [&](bool withFade) {
+                        (void)q.TakePendingDraws();
+                        (void)q.TakePendingDisplayTransfers();
+                        Require(liftWf.SubmitDrawPacket(upper2dBg, &err), err);
+                        if (withFade) {
+                            Require(liftWf.SubmitDrawPacket(opaqueAlpha, &err), err);
+                        }
+                        Require(liftWf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                        Require(liftWf.SubmitDrawPacket(lowerFullBg, &err), err);
+                        Require(liftWf.SubmitDrawPacket(lowerBtnPill, &err), err);
+                        Require(liftWf.SubmitDrawPacket(lowerBackBtn, &err), err);
+                        Require(liftWf.SubmitDrawPacket(lowerOffscreenBtn, &err), err);
+                        Require(liftWf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+                        return q.TakePendingDraws();
+                    };
+
+                    // Frame 1 calibrates upper/lower same-target; Frame 2 composes on pure 2D upper scene!
+                    (void)runMenuFrame(false);
+                    const uint64_t liftedBefore = liftWf.Stats().LiftedLowerMenuDraws;
+                    const auto f2 = runMenuFrame(false);
+                    Require(f2.size() == 3U &&
+                                liftWf.Stats().LiftedLowerMenuDraws == liftedBefore + 2U,
+                            "LowerMenuLifts must compose on 2D upper scenes independently of HideHud/LowerHudSuppressed, drop 320x240 backdrop and offscreen draws, and lift both bands");
+                    // Verify scale ignores HudScale=1.25F (exact 0.45 and 0.50 scale viewports!).
+                    Require(std::fabs(f2[1].State.Viewport.HalfHeight - 160.0F * 0.45F) < 0.5F &&
+                                std::fabs(f2[2].State.Viewport.HalfHeight - 160.0F * 0.50F) < 0.5F,
+                            "LowerMenuLifts with ApplyHudScale=false must stay immune to HudScale=1.25F");
+
+                    // Fullscreen fade on upper screen must suppress LowerMenuLifts composition cleanly.
+                    const uint64_t liftedBeforeFade = liftWf.Stats().LiftedLowerMenuDraws;
+                    (void)runMenuFrame(true);
+                    Require(liftWf.Stats().LiftedLowerMenuDraws == liftedBeforeFade,
+                            "LowerMenuLifts must not compose during an upper fullscreen fade cover");
+
+                    // Disabling LowerMenuLiftComposeEnabled (manual bottom modal open) must suppress lifting.
+                    liftWf.SetLowerMenuLiftComposeEnabled(false);
+                    const uint64_t liftedBeforeModal = liftWf.Stats().LiftedLowerMenuDraws;
+                    (void)runMenuFrame(false);
+                    Require(liftWf.Stats().LiftedLowerMenuDraws == liftedBeforeModal,
+                            "SetLowerMenuLiftComposeEnabled(false) must suppress LowerMenuLifts");
+                    liftWf.SetLowerMenuLiftComposeEnabled(true);
+
+                    // CountsForHudPresence + RequireUpper3dScene + HideWithHud integration:
+                    // lifts a mode-specific HUD element on 3D upper scene and latches LowerHudPresent().
+                    liftWf.SetHideHud(false);
+                    liftWf.SetLowerHudSuppressed(false);
+                    liftWf.SetHudScale(1.0F);
+                    CtrWidescreenFilter::LowerMenuLiftSpec hudLift{};
+                    hudLift.Active = true;
+                    hudLift.SrcLeft = 8.0F;
+                    hudLift.SrcTop = 2.0F;
+                    hudLift.SrcRight = 260.0F;
+                    hudLift.SrcBottom = 40.0F;
+                    hudLift.MinDrawWidth = 30.0F;
+                    hudLift.MinDrawHeight = 14.0F;
+                    hudLift.MaxDrawWidth = 252.0F;
+                    hudLift.MaxDrawHeight = 38.0F;
+                    hudLift.AnchorX = 13.0F;
+                    hudLift.AnchorY = 5.0F;
+                    hudLift.TargetX = 10.0F;
+                    hudLift.TargetY = 6.5F;
+                    hudLift.Scale = 0.68F;
+                    hudLift.WideSide = -1.0F;
+                    hudLift.ClipToSourceRegion = false;
+                    hudLift.RequiredTextureWidth = 256U;
+                    hudLift.RequiredTextureHeight = 512U;
+                    hudLift.RequireUpper3dScene = true;
+                    hudLift.HideWithHud = true;
+                    hudLift.ApplyHudScale = true;
+                    hudLift.CountsForHudPresence = true;
+                    liftWf.SetLowerMenuLifts(&hudLift, 1U);
+
+                    const auto courseLabel = makeLowerQuads({{13.0F, 5.0F, 130.0F, 35.0F}}, 256U, 512U);
+                    // On 2D upper scene (no 3D), RequireUpper3dScene prevents presence latch.
+                    (void)q.TakePendingDraws();
+                    Require(liftWf.SubmitDrawPacket(upper2dBg, &err), err);
+                    Require(liftWf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(liftWf.SubmitDrawPacket(lowerFullBg, &err), err);
+                    Require(liftWf.SubmitDrawPacket(courseLabel, &err), err);
+                    Require(liftWf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+                    Require(!liftWf.LowerHudPresent(),
+                            "RequireUpper3dScene LowerMenuLift must not latch LowerHudPresent on pure 2D upper scene");
+
+                    // On 3D upper scene, lifts course label AND latches LowerHudPresent() == true!
+                    (void)q.TakePendingDraws();
+                    Require(liftWf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(liftWf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(liftWf.SubmitDrawPacket(lowerFullBg, &err), err);
+                    Require(liftWf.SubmitDrawPacket(courseLabel, &err), err);
+                    Require(liftWf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+                    const auto f3d = q.TakePendingDraws();
+                    Require(f3d.size() == 2U && liftWf.LowerHudPresent(),
+                            "CountsForHudPresence LowerMenuLift on 3D upper scene must lift draw and latch LowerHudPresent");
+
+                    // Clearing LowerMenuLifts drops LowerHudPresent on next frame.
+                    liftWf.SetLowerMenuLifts(nullptr, 0U);
+                    Require(liftWf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(liftWf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(liftWf.SubmitDrawPacket(lowerFullBg, &err), err);
+                    Require(liftWf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+                    Require(!liftWf.LowerHudPresent(),
+                            "clearing LowerMenuLifts must clear LowerHudPresent on next frame");
                 }
 
                 // Wave 2B: descending stage fade-in curtain vs Pause dim scrim + LastUpperProbeMask().

@@ -1,7 +1,9 @@
 // Deferred PICA planning must produce exactly the plans of the serial build,
 // whoever builds them (plan worker, render thread, dependency flush).
 #include "sm3dl_native_pica_deferred_plan.h"
+#include "fast/backends/gfx_deko3d.h"
 #include "fast/backends/pica_ab_cycle.h"
+#include "fast/sm3dl/pica_etc1_transcode.h"
 #include "fast/sm3dl/pica_texture_predecode.h"
 
 #include <algorithm>
@@ -1471,6 +1473,112 @@ void TestPredecodeBurstAndIncrementalPromptness() {
                     "consumer-resolved texture missing from SharedPicaPredecodeCache");
         }
         builder.StopWorker();
+    }
+
+    // 6. Hardware ETC2 predecode bypass: when HardwareEtc2PredecodeBypassActive()
+    // is enabled, pure ETC1 (12U) and fully-opaque ETC1A4 (13U) textures with
+    // multiple-of-8 mip dimensions are skipped by PredecodeRunner, while
+    // translucent ETC1A4, ETC1 with a 4x4 mip level, and RGBA8 textures are still
+    // predecoded promptly.
+    {
+        const auto makeFmtSub = [](uint64_t id, uint64_t textureHash, uint8_t format,
+                                   uint16_t width, uint16_t height, uint8_t maxMip,
+                                   std::vector<uint8_t> raw) {
+            auto sub = MakeSubmission(id, static_cast<uint32_t>(id % 5U), 0x1F000000U, false);
+            sub.State.Textures[0].Enabled = true;
+            sub.State.Textures[0].Width = width;
+            sub.State.Textures[0].Height = height;
+            sub.State.Textures[0].Format = format;
+            sub.State.Textures[0].Type = 0U;
+            sub.State.Textures[0].MaxMipLevel = maxMip;
+            sub.State.Textures[0].PhysicalAddress =
+                0x18200000U + static_cast<uint32_t>((id & 0xFFU) * 0x400U);
+            auto bytes = std::make_shared<std::vector<uint8_t>>(std::move(raw));
+            Sm3dlPicaResourceSnapshot texture(
+                Sm3dlPicaResourceKind::Texture, 0U,
+                sub.State.Textures[0].PhysicalAddress, bytes, textureHash, textureHash);
+            sub.Resources.push_back(std::move(texture));
+            return sub;
+        };
+
+        // 16x16 ETC1 = 16 blocks * 8 bytes = 128 bytes (all-zero individual blocks: valid ETC2).
+        std::vector<uint8_t> etc1Valid(128U, 0x00U);
+        // 16x16 opaque ETC1A4 = 16 blocks * 16 bytes (8 alpha 0xFF + 8 color 0x00).
+        std::vector<uint8_t> etc1a4Opaque(256U, 0x00U);
+        for (size_t b = 0U; b < 16U; ++b) {
+            for (size_t i = 0U; i < 8U; ++i) {
+                etc1a4Opaque[b * 16U + i] = 0xFFU;
+            }
+        }
+        // 16x16 translucent ETC1A4 (alpha byte 0 = 0x88 -> hardware RGB_ETC2 refuses -> must predecode).
+        std::vector<uint8_t> etc1a4Alpha = etc1a4Opaque;
+        etc1a4Alpha[0] = 0x88U;
+        // 16x16 ETC1 with an undefined differential overflow block (base=0, delta=-4 ->
+        // hardware RGB_ETC2 refuses -> must predecode).
+        std::vector<uint8_t> etc1DiffOverflow = etc1Valid;
+        etc1DiffOverflow[4] = 0x02U;
+        etc1DiffOverflow[7] = 0x04U;
+        // 8x8 ETC1 with 2 mip levels (8x8 + 4x4 -> 4x4 mip is not mult of 8).
+        std::vector<uint8_t> etc1SmallMip(32U + 8U, 0x00U);
+        // 16x16 RGBA8 = 1024 bytes -> must predecode.
+        std::vector<uint8_t> rgba8Raw(1024U, 0x42U);
+
+        Require(Fast::Sm3dl::CanPredecodeSkipForHardwareEtc2(12U, 16U, 16U, 1U, etc1Valid) &&
+                    Fast::Sm3dl::CanPredecodeSkipForHardwareEtc2(13U, 16U, 16U, 1U, etc1a4Opaque) &&
+                    !Fast::Sm3dl::CanPredecodeSkipForHardwareEtc2(13U, 16U, 16U, 1U, etc1a4Alpha) &&
+                    !Fast::Sm3dl::CanPredecodeSkipForHardwareEtc2(12U, 16U, 16U, 1U, etc1DiffOverflow) &&
+                    !Fast::Sm3dl::CanPredecodeSkipForHardwareEtc2(12U, 8U, 8U, 2U, etc1SmallMip) &&
+                    !Fast::Sm3dl::CanPredecodeSkipForHardwareEtc2(0U, 16U, 16U, 1U, rgba8Raw),
+                "CanPredecodeSkipForHardwareEtc2 classification mismatch");
+
+        Fast::Deko3d::SetHardwareEtc2PredecodeBypassActive(true);
+        constexpr uint64_t kEtcHashBase = 0x9600000000000000ULL;
+        Sm3dlPicaVulkanShaderSourceCache shaderCache;
+        Sm3dlPicaDeferredPlanBuilder builder(shaderCache);
+        builder.SetPredecodeTextures(true);
+        builder.Configure(true, true);
+
+        const size_t beforeEntries = cache.Snapshot().Entries;
+        std::vector<Sm3dlPicaDrawSubmission> subs;
+        subs.push_back(makeFmtSub(5900U, kEtcHashBase + 0U, 12U, 16U, 16U, 0U, etc1Valid));
+        subs.push_back(makeFmtSub(5901U, kEtcHashBase + 1U, 13U, 16U, 16U, 0U, etc1a4Opaque));
+        subs.push_back(makeFmtSub(5902U, kEtcHashBase + 2U, 13U, 16U, 16U, 0U, etc1a4Alpha));
+        subs.push_back(makeFmtSub(5903U, kEtcHashBase + 3U, 12U, 16U, 16U, 0U, etc1DiffOverflow));
+        subs.push_back(makeFmtSub(5904U, kEtcHashBase + 4U, 0U, 16U, 16U, 0U, rgba8Raw));
+
+        const size_t subCount = subs.size();
+        auto batch = builder.BeginBatch(subs);
+        std::vector<Sm3dlPicaVulkanDrawPlan> plans;
+        plans.reserve(subCount);
+        for (size_t i = 0; i < subCount; ++i) {
+            plans.push_back(builder.MakeDeferredPlan(batch, i));
+        }
+        builder.Publish(std::move(batch));
+
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (cache.Snapshot().Entries < beforeEntries + 3U &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        builder.StopWorker();
+        Fast::Deko3d::SetHardwareEtc2PredecodeBypassActive(false);
+
+        const Fast::Sm3dl::PicaPredecodeKey kEtc1Key{kEtcHashBase + 0U, 16U, 16U, 12U, 1U};
+        const Fast::Sm3dl::PicaPredecodeKey kOpaqueA4Key{kEtcHashBase + 1U, 16U, 16U, 13U, 1U};
+        const Fast::Sm3dl::PicaPredecodeKey kAlphaA4Key{kEtcHashBase + 2U, 16U, 16U, 13U, 1U};
+        const Fast::Sm3dl::PicaPredecodeKey kDiffOverflowKey{kEtcHashBase + 3U, 16U, 16U, 12U, 1U};
+        const Fast::Sm3dl::PicaPredecodeKey kRgbaKey{kEtcHashBase + 4U, 16U, 16U, 0U, 1U};
+        Require(cache.Take(kEtc1Key) == nullptr,
+                "valid ETC1 texture should be skipped when hardware ETC2 predecode bypass is active");
+        Require(cache.Take(kOpaqueA4Key) == nullptr,
+                "opaque ETC1A4 texture should be skipped when hardware ETC2 predecode bypass is active");
+        Require(cache.Take(kAlphaA4Key) != nullptr,
+                "translucent ETC1A4 texture must still be predecoded");
+        Require(cache.Take(kDiffOverflowKey) != nullptr,
+                "ETC1 texture with differential overflow block must still be predecoded");
+        Require(cache.Take(kRgbaKey) != nullptr,
+                "RGBA8 texture must still be predecoded");
     }
 }
 

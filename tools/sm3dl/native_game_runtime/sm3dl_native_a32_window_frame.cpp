@@ -1189,12 +1189,21 @@ bool NativeA32WindowSession::RunFrame() {
         sceneTransitionPrevMode.assign(modeView);
       }
       stageOrModeChangedPre = stageChanged || modeChanged;
+      const bool lcdForceBlackPre =
+          hostServicesStorage.has_value() &&
+          hostServicesStorage->LcdForceBlack();
+      const float guestFadeAlphaPre =
+          transitionCheats.GuestFadeAlpha != nullptr
+              ? transitionCheats.GuestFadeAlpha()
+              : 0.0F;
       const bool upperFadeActive =
           (singleScreenComposerStorage.has_value() &&
            singleScreenComposerStorage->UpperFadeAlpha() >= 0.85F) ||
           (widescreenFilterStorage.has_value() &&
-           widescreenFilterStorage->UpperOpaqueFullscreenFadeActive());
+           widescreenFilterStorage->UpperOpaqueFullscreenFadeActive()) ||
+          guestFadeAlphaPre >= 0.85F;
       const bool solidBlackoutActive =
+          lcdForceBlackPre ||
           (singleScreenComposerStorage.has_value() &&
            singleScreenComposerStorage->UpperFadeAlpha() >= 0.99F) ||
           (widescreenFilterStorage.has_value() &&
@@ -2578,6 +2587,43 @@ bool NativeA32WindowSession::RunFrame() {
           overlayResult.SuppressLowerPopupTransform);
       widescreenFilterStorage->SetLowerHudSuppressed(
           overlayResult.SuppressLowerHud);
+      std::array<Sm3dlNativeGame::CtrWidescreenFilter::LowerMenuLiftSpec,
+                 Sm3dlNativeGame::CtrWidescreenFilter::kMaxLowerMenuLifts>
+          menuLifts{};
+      size_t menuLiftCount = 0U;
+      for (const auto &srcLift : overlayResult.LowerMenuLifts) {
+        if (!srcLift.Valid() || menuLiftCount >= menuLifts.size()) {
+          continue;
+        }
+        auto &dst = menuLifts[menuLiftCount++];
+        dst.Active = srcLift.Active;
+        dst.SrcLeft = srcLift.SrcLeft;
+        dst.SrcTop = srcLift.SrcTop;
+        dst.SrcRight = srcLift.SrcRight;
+        dst.SrcBottom = srcLift.SrcBottom;
+        dst.MinDrawWidth = srcLift.MinDrawWidth;
+        dst.MinDrawHeight = srcLift.MinDrawHeight;
+        dst.MaxDrawWidth = srcLift.MaxDrawWidth;
+        dst.MaxDrawHeight = srcLift.MaxDrawHeight;
+        dst.AnchorX = srcLift.AnchorX;
+        dst.AnchorY = srcLift.AnchorY;
+        dst.TargetX = srcLift.TargetX;
+        dst.TargetY = srcLift.TargetY;
+        dst.Scale = srcLift.Scale;
+        dst.WideSide = srcLift.WideSide;
+        dst.ClipToSourceRegion = srcLift.ClipToSourceRegion;
+        dst.ClipLeft = srcLift.ClipLeft;
+        dst.ClipTop = srcLift.ClipTop;
+        dst.ClipRight = srcLift.ClipRight;
+        dst.ClipBottom = srcLift.ClipBottom;
+        dst.RequiredTextureWidth = srcLift.RequiredTextureWidth;
+        dst.RequiredTextureHeight = srcLift.RequiredTextureHeight;
+        dst.RequireUpper3dScene = srcLift.RequireUpper3dScene;
+        dst.HideWithHud = srcLift.HideWithHud;
+        dst.ApplyHudScale = srcLift.ApplyHudScale;
+        dst.CountsForHudPresence = srcLift.CountsForHudPresence;
+      }
+      widescreenFilterStorage->SetLowerMenuLifts(menuLifts.data(), menuLiftCount);
       if (overlayResult.SuppressSubtitleStrip) {
         widescreenFilterStorage->SetLowerSubtitleComposeEnabled(false);
       }
@@ -2588,6 +2634,9 @@ bool NativeA32WindowSession::RunFrame() {
     }
   } else {
     titleOverlayLastResult = {};
+    if (widescreenFilterStorage.has_value()) {
+      widescreenFilterStorage->SetLowerMenuLifts(nullptr, 0U);
+    }
     Fast::SetDeko3dOpaqueBlackoutActive(lastFrameOpaqueBlackout);
   }
   const auto &cutsceneSkipProvider = StarboardCtr::GetTitleHooks().CutsceneSkip;
@@ -2881,6 +2930,8 @@ bool NativeA32WindowSession::RunFrame() {
           titleNativeOverlay.Enabled() || (composeLowerHud && cornerMinimapCoexistPost));
       widescreenFilterStorage->SetLowerSubtitleComposeEnabled(
           !ovPostInput.ModalOpen && !titleOverlayLastResult.SuppressSubtitleStrip);
+      widescreenFilterStorage->SetLowerMenuLiftComposeEnabled(
+          !ovPostInput.ModalOpen);
     }
     // Consume Minus/Select when overlay toggle is owned by BottomScreenCenteredOverlay.
     physicalInputFrame.Hid.Buttons &=
@@ -3499,9 +3550,18 @@ bool NativeA32WindowSession::RunFrame() {
       {
         auto &packRuntime =
             ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+        const auto &transitionCheatsPrePresent =
+            StarboardCtr::GetTitleHooks().Cheats;
         const bool lcdForceBlack =
             hostServicesStorage.has_value() &&
             hostServicesStorage->LcdForceBlack();
+        const float guestFadeAlphaPrePresent =
+            transitionCheatsPrePresent.GuestFadeAlpha != nullptr
+                ? transitionCheatsPrePresent.GuestFadeAlpha()
+                : 0.0F;
+        const bool guestBlackoutArmedPrePresent =
+            guestFadeAlphaPrePresent >=
+            Fast::Deko3d::TransitionCurtainDrainState::kBlackoutFadeAlphaThreshold;
         const bool opaqueBlackoutNow =
             lcdForceBlack ||
             transitionCurtainDrain.Holding() ||
@@ -3531,7 +3591,7 @@ bool NativeA32WindowSession::RunFrame() {
               static_cast<double>(Fast::Deko3d::CurtainHdDrainRemainingUs()) /
               1000.0);
           const bool upperFadeNow =
-              opaqueBlackoutNow ||
+              opaqueBlackoutNow || guestBlackoutArmedPrePresent ||
               (singleScreenComposerStorage.has_value() &&
                (singleScreenComposerStorage->UpperFadeAlpha() >= 0.85F ||
                 singleScreenComposerStorage->UpperCurtainActive())) ||
@@ -3569,6 +3629,25 @@ bool NativeA32WindowSession::RunFrame() {
               curtainHdReadiness.ConsumeMs(static_cast<double>(elapsedUs) /
                                            1000.0);
             }
+          }
+          // Pre-enable transition curtain drain boost BEFORE PresentVisualFrame()
+          // on Frame 1 exiting a blackout (or during an active curtain hold) so
+          // the render thread's PICA Prepare / ResolveTexture pass immediately
+          // uses the full synchronous transition drain budget for new room
+          // textures instead of missing Frame 1 and falling back to native art.
+          const bool upperBlackoutForCurtainPre =
+              lcdForceBlack ||
+              (singleScreenComposerStorage.has_value() &&
+               singleScreenComposerStorage->UpperFadeAlpha() >=
+                   Fast::Deko3d::TransitionCurtainDrainState::kBlackoutFadeAlphaThreshold) ||
+              (widescreenFilterStorage.has_value() &&
+               widescreenFilterStorage->UpperSolidBlackoutActive()) ||
+              guestBlackoutArmedPrePresent;
+          if (titleProfile.BottomScreenPictureInPicture &&
+              !upperBlackoutForCurtainPre &&
+              (transitionCurtainDrain.PendingBlackoutExit() ||
+               transitionCurtainDrain.Holding())) {
+            packRuntime.SetTransitionCurtainDrainActive(true);
           }
         } else {
           curtainHdReadiness.Reset();
@@ -4007,29 +4086,46 @@ bool NativeA32WindowSession::RunFrame() {
     if (!modeViewPost.empty()) {
       sceneTransitionPrevMode.assign(modeViewPost);
     }
+    const bool lcdForceBlackPost =
+        hostServicesStorage.has_value() &&
+        hostServicesStorage->LcdForceBlack();
+    const float guestFadeAlphaPost =
+        transitionCheatsPost.GuestFadeAlpha != nullptr
+            ? transitionCheatsPost.GuestFadeAlpha()
+            : 0.0F;
+    const bool guestBlackoutArmedPost =
+        guestFadeAlphaPost >=
+        Fast::Deko3d::TransitionCurtainDrainState::kBlackoutFadeAlphaThreshold;
     const bool upperFadeActiveNow =
         (singleScreenComposerStorage.has_value() &&
          singleScreenComposerStorage->UpperFadeAlpha() >= 0.85F) ||
         (widescreenFilterStorage.has_value() &&
-         widescreenFilterStorage->UpperOpaqueFullscreenFadeActive());
+         widescreenFilterStorage->UpperOpaqueFullscreenFadeActive()) ||
+        guestFadeAlphaPost >= 0.85F;
     const bool solidBlackoutNow =
+        lcdForceBlackPost ||
         (singleScreenComposerStorage.has_value() &&
          singleScreenComposerStorage->UpperFadeAlpha() >=
              Fast::Deko3d::TransitionCurtainDrainState::kBlackoutFadeAlphaThreshold) ||
         (widescreenFilterStorage.has_value() &&
          widescreenFilterStorage->UpperSolidBlackoutActive());
     const float upperFadeAlphaNow =
-        singleScreenComposerStorage.has_value()
-            ? singleScreenComposerStorage->UpperFadeAlpha()
-            : (widescreenFilterStorage.has_value()
-                   ? widescreenFilterStorage->UpperFadeAlpha()
-                   : 0.0F);
-    // Only genuine opaque dark blackouts qualify for the black transition
-    // curtain. Do NOT OR in upperFadeAlphaNow >= 0.99F when widescreenFilter
-    // is active, because textured fullscreen 256x512 capture/menu quads set
+        std::max(
+            singleScreenComposerStorage.has_value()
+                ? singleScreenComposerStorage->UpperFadeAlpha()
+                : (widescreenFilterStorage.has_value()
+                       ? widescreenFilterStorage->UpperFadeAlpha()
+                       : 0.0F),
+            guestFadeAlphaPost);
+    // Only genuine opaque dark blackouts (or an explicit guest fader blackout
+    // signal) qualify for arming the transition curtain. While UpperBlackout is
+    // true, Observe() draws CurtainAlpha=0 so 3D corner loading indicators stay
+    // visible, and Deko3dOpaqueBlackoutActive remains gated on solidBlackoutNow.
+    // Do NOT OR in PICA upperFadeAlphaNow >= 0.99F when widescreenFilter is
+    // active, because textured fullscreen 256x512 capture/menu quads set
     // UpperFadeAlpha=1.0 while intentionally keeping UpperSolidBlackoutActive
     // false; treating them as blackouts flashes solid black over File Select.
-    const bool upperBlackoutNow = solidBlackoutNow;
+    const bool upperBlackoutNow = solidBlackoutNow || guestBlackoutArmedPost;
     const bool upper3dSceneSeenNow =
         widescreenFilterStorage.has_value()
             ? widescreenFilterStorage->Upper3dSceneActive()
