@@ -740,6 +740,42 @@ void TestSingleScreenInput() {
                 Require(prePrep.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
                             std::fabs(prePrep.Stage1DelayMs(Bucket::SingleStep) - 3.5) < 1e-9,
                         "StepPrePrepare starvation with DeadlineMissed immediately trims Stage 1 by PrePrepareWaitMs");
+                // Proactive PrePrepare pressure BEFORE any deadline miss:
+                // - PrePrepareWaitMs > 0.5 with DeadlineMissed == false blocks
+                //   Stage 1 penalty unwind and subtracts wait time from headroom.
+                // - PrePrepareWaitMs = 3.0 (> 1.0) with DeadlineMissed == false
+                //   stops Stage 1 unwind, zeroes Stage 2, and steps Stage 1 down
+                //   proactively before Game ratchets into a deadline miss.
+                for (uint32_t i = 0U; i + 1U < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
+                    prePrep.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
+                }
+                const Headroom prePrepMildPressure{0.0, 10.0, 9.5, true, false, 0.75};
+                for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
+                    prePrep.ObserveRenderHeadroom(Bucket::SingleStep, prePrepMildPressure);
+                }
+                Require(std::fabs(prePrep.Stage1DelayMs(Bucket::SingleStep) - 3.5) < 1e-9 &&
+                            prePrep.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
+                        "PrePrepareWaitMs > 0.5 with DeadlineMissed == false blocks Stage 1 unwind");
+                const Headroom prePrepOnTimeStall{0.0, 8.0, 8.0, true, false, 3.0};
+                prePrep.ObserveRenderHeadroom(Bucket::SingleStep, prePrepOnTimeStall);
+                Require(std::fabs(prePrep.Stage1DelayMs(Bucket::SingleStep) - 2.0) < 1e-9 &&
+                            prePrep.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
+                        "PrePrepareWaitMs = 3.0 with DeadlineMissed == false stops unwind and backs off Stage 1");
+                for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
+                    prePrep.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
+                }
+                Require(std::fabs(prePrep.Stage1DelayMs(Bucket::SingleStep) - 3.0) < 1e-9,
+                        "Stage 1 recovers smoothly once PrePrepareWaitMs returns to zero");
+                InputFrameDelay prePrepEarly = cross;
+                prePrepEarly.ObserveRenderHeadroom(Bucket::SingleStep, prePrepOnTimeStall);
+                Require(prePrepEarly.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
+                            std::fabs(prePrepEarly.Stage1DelayMs(Bucket::SingleStep) - 7.5) < 1e-9,
+                        "PrePrepareWaitMs = 3.0 on an otherwise clean frame drops Stage 2 and backs off Stage 1 before a deadline miss");
+                InputFrameDelay prePrepTrim = cross;
+                prePrepTrim.ObserveRenderHeadroom(Bucket::SingleStep, {0.0, 5.0, 5.0, true, false, 0.75});
+                Require(std::fabs(prePrepTrim.CrossBoundaryDelayMs(Bucket::SingleStep) - 1.75) < 1e-9 &&
+                            std::fabs(prePrepTrim.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
+                        "PrePrepareWaitMs in (0.5, 1.0] subtracts pre-prepare wait from Stage 2 headroom without trimming Stage 1");
                 // CoolForSceneTransition clears accumulated slack and cools both stages.
                 InputFrameDelay cooled = cross;
                 cooled.CoolForSceneTransition();

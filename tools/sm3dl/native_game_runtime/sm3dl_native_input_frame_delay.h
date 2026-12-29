@@ -121,6 +121,9 @@ class InputFrameDelay {
     static constexpr double kStage1RenderStepDownMs = 1.0;
     static constexpr double kStage1RenderRecoveryStepMs = 1.0;
     static constexpr uint32_t kStage1RenderRecoveryPasses = 6U;
+    static constexpr double kPrePreparePressureMs = 0.5;
+    static constexpr double kPrePrepareBackoffMs = 1.0;
+    static constexpr double kPrePrepareBackoffMaxStepMs = 2.0;
     // Stage 1 pre-boundary delay finishes before D_{K-1} and does not consume
     // frame K's GPU window; only taper Stage 1 when GPU headroom drops below
     // 3.5 ms (>13.17 ms at 60 Hz) down to a 1.5 ms floor (>15.17 ms at 60 Hz).
@@ -344,6 +347,8 @@ class InputFrameDelay {
             state.GpuFreeCount = std::min(state.GpuFreeCount + 1U, kWindow);
         }
         const bool prePrepareStarved = sample.DeadlineMissed && prePrepareWaitMs > 0.25;
+        const bool prePreparePressure = !invalid && prePrepareWaitMs > kPrePreparePressureMs;
+        const bool prePrepareBackoff = !invalid && prePrepareWaitMs > kPrePrepareBackoffMs;
         const bool gpuOrDeadlineLate =
             invalid || !sample.GpuFinishedBeforeSwap || sample.DeadlineMissed;
         const bool gpuTightLate =
@@ -354,7 +359,7 @@ class InputFrameDelay {
             invalid ||
             ((sample.DeadlineMissed || !sample.GpuFinishedBeforeSwap) &&
              sample.RenderIdleMs > 0.25) ||
-            prePrepareStarved || gpuTightLate;
+            prePrepareStarved || prePrepareBackoff || gpuTightLate;
         const bool tightSlack =
             !invalid && (sample.PacerWaitMs < kRenderMinSafeSlackMs ||
                          sample.GpuWallSlackMs < kRenderMinSafeSlackMs);
@@ -365,19 +370,24 @@ class InputFrameDelay {
             state.RenderCount = 0U;
             if (stage1CausalLate) {
                 state.Stage1RenderCleanStreak = 0U;
-                if (stage2AlreadyOff || prePrepareStarved || gpuTightLate) {
-                    const double stepDown = prePrepareStarved
-                        ? std::max(kStage1RenderStepDownMs, prePrepareWaitMs)
-                        : kStage1RenderStepDownMs;
+                if (stage2AlreadyOff || prePrepareStarved || prePrepareBackoff || gpuTightLate) {
+                    const double stepDown =
+                        prePrepareStarved
+                            ? std::max(kStage1RenderStepDownMs, prePrepareWaitMs)
+                            : prePrepareBackoff
+                                  ? std::clamp(prePrepareWaitMs * 0.5, 0.5,
+                                               kPrePrepareBackoffMaxStepMs)
+                                  : kStage1RenderStepDownMs;
                     state.Stage1RenderPenaltyMs = std::min(
                         ActiveCapMsForBucket(bucket),
                         state.Stage1RenderPenaltyMs + stepDown);
                 }
-            } else if (!sample.DeadlineMissed) {
+            } else if (!sample.DeadlineMissed && !prePreparePressure) {
                 // Pure GPU-bound or transient FIFO-2 !GpuFinishedBeforeSwap
                 // where Stage 1 did not starve the render thread
-                // (RenderIdleMs <= 0.25): keep Stage 2 off, but allow any
-                // prior Stage 1 penalty to unwind instead of deadlocking.
+                // (RenderIdleMs <= 0.25) and StepPrePrepare did not stall:
+                // keep Stage 2 off, but allow any prior Stage 1 penalty to
+                // unwind instead of deadlocking.
                 if (state.Stage1RenderPenaltyMs > 0.0) {
                     ++state.Stage1RenderCleanStreak;
                     if (state.Stage1RenderCleanStreak >= kStage1RenderRecoveryPasses) {
@@ -392,13 +402,28 @@ class InputFrameDelay {
             return;
         }
         const double idle = std::max(0.0, sample.RenderIdleMs);
-        const double totalHeadroom =
-            std::min(sample.PacerWaitMs, sample.GpuWallSlackMs) + idle;
-        if (tightSlack) {
+        const double prePrepHeadroomCost = prePreparePressure ? prePrepareWaitMs : 0.0;
+        const double effectiveMinSlack = std::max(
+            0.0, std::min(sample.PacerWaitMs, sample.GpuWallSlackMs) - prePrepHeadroomCost);
+        const double totalHeadroom = std::max(
+            0.0, std::min(sample.PacerWaitMs, sample.GpuWallSlackMs) + idle - prePrepHeadroomCost);
+        const bool effectiveTightSlack =
+            tightSlack || prePrepareBackoff ||
+            (prePreparePressure && effectiveMinSlack < kRenderMinSafeSlackMs);
+        if (effectiveTightSlack) {
             // Proportional Stage 2 step-down on tight (but on-time) render
-            // slack: clamp the render headroom window down so Stage 2 settles
-            // smoothly at the safe ceiling instead of sawtoothing 0 <-> +6 ms.
+            // slack, and proactive Stage 1 backoff when StepPrePrepare stalls
+            // Core 2 before an actual deadline miss occurs.
             state.Stage1RenderCleanStreak = 0U;
+            if (prePrepareBackoff) {
+                const double stepDown = std::clamp(
+                    prePrepareWaitMs * 0.5, 0.5, kPrePrepareBackoffMaxStepMs);
+                state.Stage1RenderPenaltyMs = std::min(
+                    ActiveCapMsForBucket(bucket),
+                    state.Stage1RenderPenaltyMs + stepDown);
+                state.RenderCooldown =
+                    std::max(state.RenderCooldown, kSoftRenderCooldownPasses);
+            }
             for (size_t index = 0U; index < state.RenderCount; ++index) {
                 state.RenderHeadroom[index] =
                     std::min(state.RenderHeadroom[index], totalHeadroom);
@@ -408,15 +433,21 @@ class InputFrameDelay {
             state.RenderCount = std::min(state.RenderCount + 1U, kWindow);
             return;
         }
-        if (state.Stage1RenderPenaltyMs > 0.0) {
-            ++state.Stage1RenderCleanStreak;
-            if (state.Stage1RenderCleanStreak >= kStage1RenderRecoveryPasses) {
-                state.Stage1RenderCleanStreak = 0U;
-                state.Stage1RenderPenaltyMs = std::max(
-                    0.0, state.Stage1RenderPenaltyMs - kStage1RenderRecoveryStepMs);
+        if (prePreparePressure) {
+            // Active StepPrePrepare pressure (>0.5 ms) must not unwind any
+            // Stage 1 backoff or decrement Stage 2 cooldown.
+            state.Stage1RenderCleanStreak = 0U;
+        } else {
+            if (state.Stage1RenderPenaltyMs > 0.0) {
+                ++state.Stage1RenderCleanStreak;
+                if (state.Stage1RenderCleanStreak >= kStage1RenderRecoveryPasses) {
+                    state.Stage1RenderCleanStreak = 0U;
+                    state.Stage1RenderPenaltyMs = std::max(
+                        0.0, state.Stage1RenderPenaltyMs - kStage1RenderRecoveryStepMs);
+                }
             }
+            if (state.RenderCooldown > 0U) --state.RenderCooldown;
         }
-        if (state.RenderCooldown > 0U) --state.RenderCooldown;
         state.RenderHeadroom[state.RenderNext] = totalHeadroom;
         state.RenderNext = (state.RenderNext + 1U) % kWindow;
         state.RenderCount = std::min(state.RenderCount + 1U, kWindow);

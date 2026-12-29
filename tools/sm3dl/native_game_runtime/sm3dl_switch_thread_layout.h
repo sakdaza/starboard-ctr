@@ -51,8 +51,9 @@ enum class SwitchThreadRole : uint8_t {
 
 inline constexpr int kSwitchGamePriority = 0x2C;
 inline constexpr int kSwitchRenderPriority = 0x2C;
-inline constexpr int kSwitchPicaFrontendPriority = 0x2D;
-inline constexpr int kSwitchPicaPlanPriority = 0x2E;
+inline constexpr int kSwitchStepPrePreparePriority = 0x2D;
+inline constexpr int kSwitchPicaFrontendPriority = 0x2E;
+inline constexpr int kSwitchPicaPlanPriority = 0x2F;
 inline constexpr int kSwitchAudioPriority = 0x2B;
 // The only priority with time slicing; below all the others.
 inline constexpr int kSwitchServicePriority = 0x3B;
@@ -188,30 +189,33 @@ struct SwitchThreadLayoutConfig {
     case SwitchThreadRole::PicaPlan:
         // fixed: ideal core 2, with the render thread it feeds (which is idle
         // most of a frame), and free to move to core 1. Core 1 alone left it
-        // behind the GX worker (0x2D, about half a core): no time slicing at
+        // behind the GX worker (0x2E, about half a core): no time slicing at
         // these priorities, so it only ran when the worker waited.
         // plan0: widens the mask to cores 0|1|2 with ideal core 0; the game
-        // thread keeps its higher priority (0x2C vs 0x2E), so the plan worker
+        // thread keeps its higher priority (0x2C vs 0x2F), so the plan worker
         // runs on core 0 only while the game thread waits or sleeps.
         placement = planCore0 ? SwitchThreadPlacement{kSwitchPicaPlanPriority, 0, 0x7U}
                   : floating  ? SwitchThreadPlacement{kSwitchPicaPlanPriority, 1, 0x6U}
                               : SwitchThreadPlacement{kSwitchPicaPlanPriority, 2, 0x6U};
         break;
     case SwitchThreadRole::PicaFrontend:
-        // Runs at 0x2D: strictly below Render (0x2C) so it can never starve
-        // Core 2 when preempted off Core 1 by audio, above the plan worker
-        // (0x2E), and free to move to core 2 while the render thread waits.
+        // Runs at 0x2E: strictly below Render (0x2C) and StepPrePrepare (0x2D)
+        // so it can never starve Core 2 or Frame N+1 pre-preparation when
+        // preempted off Core 1 by audio, above the plan worker (0x2F), and
+        // free to move to core 2 while the render thread waits.
         placement = legacy ? SwitchThreadPlacement{kSwitchGamePriority, -2, 0U}
                            : SwitchThreadPlacement{kSwitchPicaFrontendPriority, 1, 0x6U};
         break;
     case SwitchThreadRole::StepPrePrepare:
-        // Async visual transition worker (Resolve + Prepare + Sample): runs at
-        // 0x2E (strictly below Audio 0x2B, Game/Render 0x2C, GX 0x2D) across
-        // cores 0|1|2 (ideal core 0) so Render always preempts it immediately,
-        // while StepPrePrepare can run on Core 2 during Render's idle pacer
-        // wait and immediately finish when Render blocks on prePrepareDoneCv.
+        // Async visual transition worker (Resolve + Prepare + Sample): on the
+        // critical path of Frame N+1, so it runs at 0x2D -- strictly below
+        // Audio (0x2B) and Game/Render (0x2C), and strictly above PicaFrontend
+        // (0x2E), PicaPlan (0x2F), and Service (0x3B). Ideal core 2 with mask
+        // 0|1|2 lets it land on Core 2 during Render's idle pacer wait instead
+        // of competing with Audio+GX on Core 1, while still floating to any
+        // idle core.
         placement = legacy ? SwitchThreadPlacement{kSwitchGamePriority, -2, 0U}
-                           : SwitchThreadPlacement{kSwitchPicaPlanPriority, 0, 0x7U};
+                           : SwitchThreadPlacement{kSwitchStepPrePreparePriority, 2, 0x7U};
         break;
     case SwitchThreadRole::HostAudio:
         placement = {kSwitchAudioPriority, 1, 0x2U};

@@ -1530,6 +1530,12 @@ void NativeA32WindowSession::PresentVisualFrame(
           Fast::Deko3d::SetTexturePackLivePreviewBoost(
               shouldReplayLivePreview || packAsyncInFlight);
           if (shouldReplayLivePreview) {
+            if (asyncPrePrepareThread.joinable()) {
+              std::unique_lock lock(prePrepareMutex);
+              prePrepareDoneCv.wait(lock, [&] {
+                return !asyncPrePrepareRunning || prePrepareClosed;
+              });
+            }
             static std::vector<std::pair<Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan *,
                                          Sm3dlNativeGame::Sm3dlPicaScissorState>>
                 savedPreviewScissors;

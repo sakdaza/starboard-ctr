@@ -157,6 +157,7 @@ class NativeRealtimeRefreshPacer final {
     bool mVsyncGridLocked = false;
     bool mDrainArmed = true;
     bool mBacklogDrainPending = false;
+    uint32_t mConsecutiveCarriedDebt = 0U;
     std::atomic<uint64_t> mVsyncLockDrains{0};
     std::atomic<uint64_t> mVsyncAnchoredWaits{0};
     std::atomic<uint64_t> mVsyncMaximumSnapNanoseconds{0};

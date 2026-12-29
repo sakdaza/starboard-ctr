@@ -226,11 +226,31 @@ void BoostSwitchStepPrePreparePriority(uint32_t threadHandle, bool boost) noexce
     if (threadHandle == INVALID_HANDLE) {
         return;
     }
-    if (Layout().Layout == SwitchThreadLayout::Legacy) {
+    const SwitchThreadLayout layout = Layout().Layout;
+    if (layout == SwitchThreadLayout::Legacy) {
         return;
     }
-    svcSetThreadPriority(static_cast<Handle>(threadHandle),
-                         boost ? kSwitchRenderPriority : kSwitchPicaPlanPriority);
+    const Handle handle = static_cast<Handle>(threadHandle);
+    const uint32_t processMask = ApplicationCoreMask();
+    if (boost) {
+        // Render (Core 2, 0x2C) is blocked on prePrepareDoneCv, leaving Core 2
+        // idle. Pin StepPrePrepare to Core 2 before raising its priority to
+        // 0x2C so Horizon migrates it off Core 1 (Audio+GX) immediately and it
+        // never shares 0x2C with Game on Core 0.
+        if ((processMask & 0x4U) != 0U) {
+            svcSetThreadCoreMask(handle, 2, 0x4U);
+        }
+        svcSetThreadPriority(handle, kSwitchRenderPriority);
+    } else {
+        const SwitchThreadPlacement normal = ResolveSwitchThreadPlacement(
+            layout, SwitchThreadRole::StepPrePrepare, processMask);
+        // Restore normal priority (0x2D) before widening the core mask back to
+        // 0|1|2 so StepPrePrepare never runs at 0x2C alongside Game on Core 0.
+        svcSetThreadPriority(handle, normal.Priority);
+        if (normal.IdealCore >= 0 && normal.CoreMask != 0U) {
+            svcSetThreadCoreMask(handle, normal.IdealCore, normal.CoreMask);
+        }
+    }
 }
 
 void NoteSwitchThreadCore() {

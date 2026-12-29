@@ -4209,9 +4209,13 @@ bool NativeA32WindowSession::RunFrame() {
         bool ReleaseSlot;
         bool PrePrepare;
       } ctx{this, presentationSerial, earlyFrameSlot, allowStepPrePrepare};
+      const bool stepPictureNow =
+          presentedKind ==
+          static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Step);
       const bool resyncLateRefresh =
           thirtyStep ||
-          (!guestInterpolationEnabled && realtimePacer.TargetRateHz() >= 60U);
+          (!guestInterpolationEnabled && realtimePacer.TargetRateHz() >= 60U) ||
+          (stepPictureNow && lastStepPrePrepareWaitMs > 2.0);
       realtimePacer.WaitForNextRefresh(
           thirtyStep ? 2U : 1U, resyncLateRefresh,
           [](void* user, std::chrono::steady_clock::time_point deadline) {

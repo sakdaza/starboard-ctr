@@ -104,17 +104,18 @@ void TestInvariants() {
                     (render.CoreMask & (1U << render.IdealCore)) != 0U,
                 "render ideal core inside its mask");
         if (layout != SwitchThreadLayout::Legacy) {
-            Require(render.Priority < gx.Priority && gx.Priority < plan.Priority,
-                    "render must preempt GX worker on core 2, and GX must stay above plan worker");
-            Require(preprep.Priority == kSwitchPicaPlanPriority &&
-                        preprep.Priority > render.Priority &&
-                        preprep.Priority > gx.Priority &&
-                        preprep.Priority > game.Priority &&
-                        preprep.Priority > audio.Priority &&
-                        preprep.Priority < service.Priority,
-                    "StepPrePrepare runs at 0x2E, strictly below render/gx/game/audio and above service");
-            Require(preprep.CoreMask == 0x7U && preprep.IdealCore == 0,
-                    "StepPrePrepare floats across cores 0|1|2 with ideal core 0");
+            Require(audio.Priority < game.Priority &&
+                        game.Priority == render.Priority &&
+                        render.Priority < preprep.Priority &&
+                        preprep.Priority < gx.Priority &&
+                        gx.Priority < plan.Priority &&
+                        plan.Priority < service.Priority,
+                    "priority order must be Audio < Game == Render < StepPrePrepare < PicaFrontend < PicaPlan < Service");
+            Require(preprep.Priority == kSwitchStepPrePreparePriority &&
+                        preprep.Priority == 0x2D,
+                    "StepPrePrepare runs at 0x2D, strictly below audio/game/render and above gx/plan/service");
+            Require(preprep.CoreMask == 0x7U && preprep.IdealCore == 2,
+                    "StepPrePrepare floats across cores 0|1|2 with ideal core 2");
             Require(service.Priority == kSwitchServicePriority &&
                         service.Priority > plan.Priority,
                     "service threads below every thread that matters");
@@ -131,15 +132,19 @@ void TestLayouts() {
                 render.Priority == 0x2C,
             "fixed: render pinned to core 2 at 0x2C");
     auto plan = Place(SwitchThreadLayout::Fixed, SwitchThreadRole::PicaPlan);
-    Require(plan.CoreMask == 0x6U && plan.IdealCore == 2 && plan.Priority == 0x2E,
-            "fixed: plan worker on cores 1|2, ideal 2 (beside the render thread)");
+    Require(plan.CoreMask == 0x6U && plan.IdealCore == 2 && plan.Priority == 0x2F,
+            "fixed: plan worker on cores 1|2, ideal 2 at 0x2F (beside the render thread)");
     const auto gx = Place(SwitchThreadLayout::Fixed, SwitchThreadRole::PicaFrontend);
-    Require(gx.CoreMask == 0x6U && gx.IdealCore == 1 && gx.Priority == 0x2D,
-            "fixed: GX worker on cores 1|2, ideal 1 at 0x2D");
+    Require(gx.CoreMask == 0x6U && gx.IdealCore == 1 && gx.Priority == 0x2E,
+            "fixed: GX worker on cores 1|2, ideal 1 at 0x2E");
+    const auto preprep = Place(SwitchThreadLayout::Fixed, SwitchThreadRole::StepPrePrepare);
+    Require(preprep.CoreMask == 0x7U && preprep.IdealCore == 2 && preprep.Priority == 0x2D,
+            "fixed: StepPrePrepare on cores 0|1|2, ideal 2 at 0x2D");
     for (const auto role :
          {SwitchThreadRole::Game, SwitchThreadRole::Render,
-          SwitchThreadRole::PicaFrontend, SwitchThreadRole::HostAudio,
-          SwitchThreadRole::SdlAudio, SwitchThreadRole::Service}) {
+          SwitchThreadRole::StepPrePrepare, SwitchThreadRole::PicaFrontend,
+          SwitchThreadRole::HostAudio, SwitchThreadRole::SdlAudio,
+          SwitchThreadRole::Service}) {
         const auto a = Place(SwitchThreadLayout::Fixed, role);
         const auto b = Place(SwitchThreadLayout::PlanCore0, role);
         Require(a.Priority == b.Priority && a.IdealCore == b.IdealCore &&
@@ -147,8 +152,8 @@ void TestLayouts() {
                 "plan0 must match fixed on every role except PicaPlan");
     }
     plan = Place(SwitchThreadLayout::PlanCore0, SwitchThreadRole::PicaPlan);
-    Require(plan.CoreMask == 0x7U && plan.IdealCore == 0 && plan.Priority == 0x2E,
-            "plan0: plan worker on cores 0|1|2, ideal 0 at 0x2E");
+    Require(plan.CoreMask == 0x7U && plan.IdealCore == 0 && plan.Priority == 0x2F,
+            "plan0: plan worker on cores 0|1|2, ideal 0 at 0x2F");
     render = Place(SwitchThreadLayout::Float, SwitchThreadRole::Render);
     Require(render.CoreMask == 0x6U && render.IdealCore == 2,
             "float: render may run on cores 1|2, ideal 2");
@@ -181,6 +186,9 @@ void TestProcessMask() {
     const auto planNoCore0 = Place(SwitchThreadLayout::PlanCore0, SwitchThreadRole::PicaPlan, 0x6U);
     Require(planNoCore0.CoreMask == 0x6U && planNoCore0.IdealCore == 1,
             "plan0 without core 0 falls back to cores 1|2 with ideal core 1");
+    const auto preprepNoCore2 = Place(SwitchThreadLayout::Fixed, SwitchThreadRole::StepPrePrepare, 0x3U);
+    Require(preprepNoCore2.CoreMask == 0x3U && preprepNoCore2.IdealCore == 0,
+            "StepPrePrepare without core 2 falls back to cores 0|1 with ideal core 0");
 }
 
 void TestAbCyclePlan0() {

@@ -248,14 +248,26 @@ void NativeRealtimeRefreshPacer::WaitForNextRefresh(
         mStats.MaximumLatenessSeconds =
             std::max(mStats.MaximumLatenessSeconds, lateness);
         ++mStats.DeadlineMisses;
+        const uint32_t requestedPeriods = std::max(periods, 1U);
+        const auto singleRefreshPeriod =
+            effectivePeriods > 1U ? (period / effectivePeriods) : period;
         // Presentation debt is bounded in refresh periods, not wall seconds:
         // a 250 ms window allowed 23 catch-up presentations at 90 Hz. Guest
         // simulation has its own elapsed-time clock and must not be rebased here.
-        if (resyncWhenLate ||
+        // On single-refresh 60 Hz pacing, resync immediately once lateness
+        // already exceeds one full refresh (carrying >=1 refresh of debt only
+        // creates a sawtooth and starves async StepPrePrepare) or on the
+        // second consecutive carried-debt miss (breaks pacer_ms=0.00 spirals).
+        const bool exceededSingleRefresh =
+            requestedPeriods == 1U && singleRefreshPeriod.count() > 0 &&
+            latenessDuration >= singleRefreshPeriod;
+        const bool repeatedCarriedDebt = mConsecutiveCarriedDebt >= 1U;
+        if (resyncWhenLate || exceededSingleRefresh || repeatedCarriedDebt ||
             ResolveNativePacerDeadlineAction(
                 latenessDuration, period) ==
             NativePacerDeadlineAction::Resync) {
             ++mStats.DeadlineResyncs;
+            mConsecutiveCarriedDebt = 0U;
             if (anchored) {
                 const int64_t nowNs =
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -273,10 +285,12 @@ void NativeRealtimeRefreshPacer::WaitForNextRefresh(
             mNanosecondRemainder = 0;
         } else {
             ++mStats.CarriedDeadlineDebt;
+            ++mConsecutiveCarriedDebt;
         }
         announce(anchored ? mNextDeadline : now);
         return;
     }
+    mConsecutiveCarriedDebt = 0U;
     announce(mNextDeadline);
     now = std::chrono::steady_clock::now();
 
@@ -358,6 +372,7 @@ void NativeRealtimeRefreshPacer::ResetDeadline() noexcept {
     mVsyncGridLocked = false;
     mDrainArmed = true;
     mBacklogDrainPending = false;
+    mConsecutiveCarriedDebt = 0U;
 }
 
 void NativeRealtimeRefreshPacer::SetMaximumSpin(

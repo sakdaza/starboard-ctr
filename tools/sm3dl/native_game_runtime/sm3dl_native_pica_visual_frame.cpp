@@ -1781,17 +1781,18 @@ bool FlatPerVertexPositionOnly(const Sm3dlPicaVulkanDrawPlan& previous,
     }
     bool anyPerVertexDiff = false;
     bool anyPerInstanceDiff = false;
+    uint16_t bindingDiffMask = 0U;
     for (size_t idx = 0; idx < current.VertexBindings.size(); ++idx) {
         const auto& right = current.VertexBindings[idx];
         const auto* left = FindVertexBindingHint(previous, right.Binding, idx);
         if (left == nullptr || left->InputRate != right.InputRate || left->ByteStride != right.ByteStride) {
             return false;
         }
-        const auto leftBytes = left->ResolvedBytes();
-        const auto rightBytes = right.ResolvedBytes();
-        if (leftBytes.size() != rightBytes.size()) return false;
-        const bool same = leftBytes.empty() || std::memcmp(leftBytes.data(), rightBytes.data(), leftBytes.size()) == 0;
-        if (!same) {
+        if (!EqualBindingBytes(*left, right)) {
+            if (left->ResolvedBytes().size() != right.ResolvedBytes().size()) return false;
+            if (right.Binding < 16U) {
+                bindingDiffMask |= static_cast<uint16_t>(1U << right.Binding);
+            }
             if (right.InputRate == Sm3dlPicaVertexInputRate::PerVertex) {
                 anyPerVertexDiff = true;
             } else {
@@ -1824,10 +1825,14 @@ bool FlatPerVertexPositionOnly(const Sm3dlPicaVulkanDrawPlan& previous,
             return false;
         }
         bool attrDiff = false;
-        for (size_t off = attr.ByteOffset; off + attrBytes <= leftBytes.size(); off += left->ByteStride) {
-            if (std::memcmp(leftBytes.data() + off, rightBytes.data() + off, attrBytes) != 0) {
-                attrDiff = true;
-                break;
+        const bool bindingMayDiff =
+            attr.Binding >= 16U || ((bindingDiffMask & static_cast<uint16_t>(1U << attr.Binding)) != 0U);
+        if (bindingMayDiff) {
+            for (size_t off = attr.ByteOffset; off + attrBytes <= leftBytes.size(); off += left->ByteStride) {
+                if (std::memcmp(leftBytes.data() + off, rightBytes.data() + off, attrBytes) != 0) {
+                    attrDiff = true;
+                    break;
+                }
             }
         }
         if (attr.Location == 0U) {
@@ -2526,7 +2531,7 @@ struct VisualLightingDiffMemo {
         uint64_t CurRev = 0U;
         bool Differ = false;
     };
-    std::array<Entry, 8U> Entries{};
+    std::array<Entry, 32U> Entries{};
     uint8_t Count = 0U;
     uint8_t NextEvict = 0U;
 };
@@ -2539,7 +2544,7 @@ struct VisualLightingSampleMemo {
         bool SameAsCurrent = false;
         Sm3dlPicaFragmentLightingUniformState Lighting{Sm3dlPicaUninitializedTag{}};
     };
-    std::array<Entry, 8U> Entries{};
+    std::array<Entry, 32U> Entries{};
     uint8_t Count = 0U;
     uint8_t NextEvict = 0U;
 };
@@ -2591,7 +2596,7 @@ bool ContinuousFragmentUniformValuesDiffer(
                 const uint8_t slot =
                     lightingMemo->Count < lightingMemo->Entries.size()
                         ? lightingMemo->Count++
-                        : static_cast<uint8_t>(lightingMemo->NextEvict++ & 7U);
+                        : static_cast<uint8_t>(lightingMemo->NextEvict++ & 31U);
                 lightingMemo->Entries[slot] = {
                     prev.LightingRevision, cur.LightingRevision, lightingDiffers};
             }
@@ -3359,6 +3364,9 @@ struct VisualDrawDeltaFlags {
     bool LightBinding = false;
     bool PerInstanceVertex = false;
     bool PerVertex = false;
+    // True when ChangedVertexFloatRows stores the precomputed FlatPositionRows
+    // mask from Analysis for a VertexUniformsPositionOnly draw.
+    bool FlatPositionRowsValid = false;
     uint32_t ChangedVertexFloatPageMask = 0x00FFFFFFU;
     std::array<uint64_t, 2> ChangedVertexFloatRows{{~0ULL, ~0ULL}};
 };
@@ -3386,8 +3394,50 @@ template <typename Identity> struct VisualIdentityValues {
 };
 
 struct VisualIdentityStorage {
+    uint64_t CachedSequence = 0U;
+    size_t CachedDrawCount = 0U;
+    const Sm3dlPicaVulkanDrawPlan* CachedDrawsData = nullptr;
+    uint64_t CachedFirstSubmissionId = 0U;
+    uint64_t CachedLastSubmissionId = 0U;
+    uint64_t CachedFirstVertexKey = 0U;
+    uint64_t CachedLastVertexKey = 0U;
     std::vector<uint64_t> Values;
     std::vector<uint8_t> Ready;
+
+    [[nodiscard]] bool MatchesFrame(const Sm3dlPicaVisualFrame& frame) const noexcept {
+        if (CachedSequence == 0U || CachedSequence != frame.Sequence ||
+            CachedDrawCount != frame.Draws.size() ||
+            CachedDrawsData != frame.Draws.data() ||
+            Values.size() != frame.Draws.size() ||
+            Ready.size() != frame.Draws.size()) {
+            return false;
+        }
+        const uint64_t firstId = frame.Draws.empty() ? 0U : frame.Draws.front().SubmissionId;
+        const uint64_t lastId = frame.Draws.empty() ? 0U : frame.Draws.back().SubmissionId;
+        const uint64_t firstVk = frame.Draws.empty() ? 0U : frame.Draws.front().VertexShader.StateKey;
+        const uint64_t lastVk = frame.Draws.empty() ? 0U : frame.Draws.back().VertexShader.StateKey;
+        return CachedFirstSubmissionId == firstId && CachedLastSubmissionId == lastId &&
+               CachedFirstVertexKey == firstVk && CachedLastVertexKey == lastVk;
+    }
+
+    void PrepareForFrame(const Sm3dlPicaVisualFrame& frame) {
+        if (MatchesFrame(frame)) return;
+        CachedSequence = frame.Sequence;
+        CachedDrawCount = frame.Draws.size();
+        CachedDrawsData = frame.Draws.data();
+        CachedFirstSubmissionId = frame.Draws.empty() ? 0U : frame.Draws.front().SubmissionId;
+        CachedLastSubmissionId = frame.Draws.empty() ? 0U : frame.Draws.back().SubmissionId;
+        CachedFirstVertexKey = frame.Draws.empty() ? 0U : frame.Draws.front().VertexShader.StateKey;
+        CachedLastVertexKey = frame.Draws.empty() ? 0U : frame.Draws.back().VertexShader.StateKey;
+        Values.resize(frame.Draws.size());
+        Ready.assign(frame.Draws.size(), 0U);
+    }
+
+    void InvalidateCache() noexcept {
+        CachedSequence = 0U;
+        CachedDrawCount = 0U;
+        CachedDrawsData = nullptr;
+    }
 };
 
 template <typename Identity>
@@ -3399,8 +3449,21 @@ VisualIdentityValues<Identity> ResolveVisualIdentities(const std::vector<uint64_
         values.Existing = existing.data();
         return values;
     }
+    storage.InvalidateCache();
     storage.Values.resize(draws.size());
     storage.Ready.assign(draws.size(), 0U);
+    values.Draws = draws.data();
+    values.Owned = storage.Values.data();
+    values.Ready = storage.Ready.data();
+    values.Compute = identity;
+    return values;
+}
+
+template <typename Identity>
+VisualIdentityValues<Identity> ResolveVisualIdentitiesPrepared(
+    const std::vector<Sm3dlPicaVulkanDrawPlan>& draws,
+    Identity identity, VisualIdentityStorage& storage) noexcept {
+    VisualIdentityValues<Identity> values;
     values.Draws = draws.data();
     values.Owned = storage.Values.data();
     values.Ready = storage.Ready.data();
@@ -4048,14 +4111,14 @@ DrawUniformReads UniformReadsByDraw(const Sm3dlPicaVulkanDrawPlan& draw) {
         DrawUniformReads Reads{};
     };
     static thread_local std::vector<Entry> memo;
-    static thread_local std::array<L1Slot, 16> l1{};
+    static thread_local std::array<L1Slot, 64> l1{};
     const auto* wordsPtr = program->ProgramWords.get();
     const uint32_t mainOffset = program->MainOffset;
     const uint32_t booleans = draw.VertexShader.Uniforms.BooleanMask;
     const size_t l1Idx =
         ((reinterpret_cast<uintptr_t>(wordsPtr) >> 4U) ^
          (static_cast<uintptr_t>(mainOffset) * 31U) ^
-         static_cast<uintptr_t>(booleans)) & 15U;
+         static_cast<uintptr_t>(booleans)) & 63U;
     auto& slot = l1[l1Idx];
     if (slot.Words == wordsPtr && slot.MainOffset == mainOffset &&
         slot.Booleans == booleans) [[likely]] {
@@ -4068,7 +4131,7 @@ DrawUniformReads UniformReadsByDraw(const Sm3dlPicaVulkanDrawPlan& draw) {
             return entry.Reads;
         }
     }
-    if (memo.size() >= 96U) {
+    if (memo.size() >= 192U) {
         memo.clear();
         l1 = {};
     }
@@ -4093,6 +4156,69 @@ bool DrawExecutesIndexedReads(const Sm3dlPicaVulkanDrawPlan& draw) {
     const bool known = (reads.Direct[0] | reads.Direct[1] |
                         reads.Indexed[0] | reads.Indexed[1]) != 0ULL;
     return !known || (reads.Indexed[0] | reads.Indexed[1]) != 0ULL;
+}
+
+bool ResolveConstantIndexedUniformReads(
+    const Sm3dlPicaVulkanDrawPlan& previous,
+    const Sm3dlPicaVulkanDrawPlan& current,
+    const DrawUniformReads& currentReads,
+    RowMask& exactReadsOut);
+
+// Conservative non-camera [0, 0x56) uniform read mask for a matched NW4C draw
+// pair. Direct reads stay exact; MOVA-indexed draws narrow to exact constant
+// indexed reads when ResolveConstantIndexedUniformReads succeeds, and
+// otherwise expand to [minIndexed, 0x56). Unknown programs (no ProgramWords)
+// return all non-camera bits set.
+RowMask EffectiveNonCameraReadMaskForPair(
+    const Sm3dlPicaVulkanDrawPlan& previous,
+    const Sm3dlPicaVulkanDrawPlan& current,
+    DrawUniformReads* outReads = nullptr,
+    int* outExactIndexedState = nullptr,
+    RowMask* outExactIndexedReads = nullptr,
+    const RowMask* changedNonCamMask = nullptr) {
+    constexpr uint64_t kNonCameraHighMask = (uint64_t{1} << (0x56U - 64U)) - 1ULL;
+    const DrawUniformReads reads = UniformReadsByDraw(current);
+    if (outReads != nullptr) *outReads = reads;
+    if (outExactIndexedState != nullptr) *outExactIndexedState = 0;
+    const bool known = (reads.Direct[0] | reads.Direct[1] |
+                        reads.Indexed[0] | reads.Indexed[1]) != 0ULL;
+    if (!known) {
+        return {~0ULL, kNonCameraHighMask};
+    }
+    uint64_t m0 = reads.Direct[0];
+    uint64_t m1 = reads.Direct[1] & kNonCameraHighMask;
+    const uint64_t idx0 = reads.Indexed[0];
+    const uint64_t idx1 = reads.Indexed[1] & kNonCameraHighMask;
+    if ((idx0 | idx1) != 0ULL) {
+        const size_t minIndexed =
+            idx0 != 0ULL ? static_cast<size_t>(std::countr_zero(idx0))
+                         : 64U + static_cast<size_t>(std::countr_zero(idx1));
+        const uint64_t idxRange0 = minIndexed < 64U ? (~0ULL << minIndexed) : 0ULL;
+        const uint64_t idxRange1 =
+            minIndexed < 64U
+                ? kNonCameraHighMask
+                : (minIndexed < 0x56U ? (kNonCameraHighMask & (~0ULL << (minIndexed - 64U))) : 0ULL);
+        const bool anyChangedInIdxRange =
+            changedNonCamMask == nullptr ||
+            (((*changedNonCamMask)[0] & idxRange0) | ((*changedNonCamMask)[1] & idxRange1)) != 0ULL;
+        if (anyChangedInIdxRange) {
+            RowMask exactReads{};
+            const bool resolved =
+                ResolveConstantIndexedUniformReads(previous, current, reads, exactReads);
+            if (outExactIndexedState != nullptr) {
+                *outExactIndexedState = resolved ? 1 : -1;
+            }
+            if (resolved) {
+                if (outExactIndexedReads != nullptr) *outExactIndexedReads = exactReads;
+                m0 |= exactReads[0];
+                m1 |= exactReads[1] & kNonCameraHighMask;
+            } else {
+                m0 |= idxRange0;
+                m1 |= idxRange1;
+            }
+        }
+    }
+    return {m0, m1};
 }
 
 // One vertex attribute of a draw, located and bounds-checked once: shared by
@@ -6627,13 +6753,22 @@ void BuildVisualDrawMatching(
 
     matchDynamicFlat(/*uniqueOnly=*/true);
 
-    bool haveStructuralIdentities = false;
+    bool structuralPrepared = false;
+    const auto ensureStructuralPrepared = [&]() {
+        if (structuralPrepared) return;
+        structuralPrepared = true;
+        if (scratch.CurrentStructural.MatchesFrame(previous)) {
+            std::swap(scratch.PreviousStructural, scratch.CurrentStructural);
+        }
+        scratch.PreviousStructural.PrepareForFrame(previous);
+        scratch.CurrentStructural.PrepareForFrame(current);
+    };
     if (hasUnmatched(scratch.PreviousMatched) && hasUnmatched(scratch.CurrentMatched)) {
+        ensureStructuralPrepared();
         const auto previousStructural =
-            ResolveVisualIdentities(none, previous.Draws, ComputeStructuralDrawIdentity, scratch.PreviousStructural);
+            ResolveVisualIdentitiesPrepared(previous.Draws, ComputeStructuralDrawIdentity, scratch.PreviousStructural);
         const auto currentStructural =
-            ResolveVisualIdentities(none, current.Draws, ComputeStructuralDrawIdentity, scratch.CurrentStructural);
-        haveStructuralIdentities = true;
+            ResolveVisualIdentitiesPrepared(current.Draws, ComputeStructuralDrawIdentity, scratch.CurrentStructural);
 
         size_t unusedStructuralUniqueMatches = 0;
         MatchEqualCardinalityGroups(
@@ -6658,10 +6793,15 @@ void BuildVisualDrawMatching(
     matchDynamicFlat(/*uniqueOnly=*/false);
 
     if (hasUnmatched(scratch.PreviousMatched) && hasUnmatched(scratch.CurrentMatched)) {
+        if (scratch.CurrentPipeline.MatchesFrame(previous)) {
+            std::swap(scratch.PreviousPipeline, scratch.CurrentPipeline);
+        }
+        scratch.PreviousPipeline.PrepareForFrame(previous);
+        scratch.CurrentPipeline.PrepareForFrame(current);
         const auto previousPipeline =
-            ResolveVisualIdentities(none, previous.Draws, ComputePipelineDrawIdentity, scratch.PreviousPipeline);
+            ResolveVisualIdentitiesPrepared(previous.Draws, ComputePipelineDrawIdentity, scratch.PreviousPipeline);
         const auto currentPipeline =
-            ResolveVisualIdentities(none, current.Draws, ComputePipelineDrawIdentity, scratch.CurrentPipeline);
+            ResolveVisualIdentitiesPrepared(current.Draws, ComputePipelineDrawIdentity, scratch.CurrentPipeline);
         MatchMonotonicGroups(
             previous, current, scratch, matching.PreviousByCurrent,
             previousPipeline, currentPipeline,
@@ -6689,6 +6829,7 @@ void BuildVisualDrawMatching(
             else ++unpaired;
         }
         if (unpaired != 0U && std::find(previousTaken.begin(), previousTaken.end(), 0U) != previousTaken.end()) {
+            ensureStructuralPrepared();
             struct Keyed {
                 uint64_t Key;
                 uint32_t Index;
@@ -6699,20 +6840,24 @@ void BuildVisualDrawMatching(
             static thread_local std::vector<Keyed> freePrevious, openCurrent;
             freePrevious.clear();
             openCurrent.clear();
-            for (size_t p = 0; p < previous.Draws.size(); ++p)
-                if (previousTaken[p] == 0U)
-                    freePrevious.push_back(
-                        {(haveStructuralIdentities && scratch.PreviousStructural.Ready[p] != 0U)
-                             ? scratch.PreviousStructural.Values[p]
-                             : ComputeStructuralDrawIdentity(previous.Draws[p]),
-                         static_cast<uint32_t>(p)});
-            for (size_t c = 0; c < current.Draws.size(); ++c)
-                if (!matching.PreviousByCurrent[c].has_value())
-                    openCurrent.push_back(
-                        {(haveStructuralIdentities && scratch.CurrentStructural.Ready[c] != 0U)
-                             ? scratch.CurrentStructural.Values[c]
-                             : ComputeStructuralDrawIdentity(current.Draws[c]),
-                         static_cast<uint32_t>(c)});
+            for (size_t p = 0; p < previous.Draws.size(); ++p) {
+                if (previousTaken[p] == 0U) {
+                    if (scratch.PreviousStructural.Ready[p] == 0U) {
+                        scratch.PreviousStructural.Values[p] = ComputeStructuralDrawIdentity(previous.Draws[p]);
+                        scratch.PreviousStructural.Ready[p] = 1U;
+                    }
+                    freePrevious.push_back({scratch.PreviousStructural.Values[p], static_cast<uint32_t>(p)});
+                }
+            }
+            for (size_t c = 0; c < current.Draws.size(); ++c) {
+                if (!matching.PreviousByCurrent[c].has_value()) {
+                    if (scratch.CurrentStructural.Ready[c] == 0U) {
+                        scratch.CurrentStructural.Values[c] = ComputeStructuralDrawIdentity(current.Draws[c]);
+                        scratch.CurrentStructural.Ready[c] = 1U;
+                    }
+                    openCurrent.push_back({scratch.CurrentStructural.Values[c], static_cast<uint32_t>(c)});
+                }
+            }
             std::sort(freePrevious.begin(), freePrevious.end());
             struct FinalPair {
                 double Delta;
@@ -7199,12 +7344,24 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
         [nw4cView](const Sm3dlPicaVulkanDrawPlan& previousDraw,
                    const Sm3dlPicaVulkanDrawPlan& currentDraw,
                    bool needQuiet,
-                   bool needDelta) noexcept -> ContinuousVertexUniformAnalysis {
+                   bool needDelta) -> ContinuousVertexUniformAnalysis {
         ContinuousVertexUniformAnalysis result;
         const auto& before = previousDraw.VertexShader.Uniforms.Floats;
         const auto& after = currentDraw.VertexShader.Uniforms.Floats;
         static_assert(std::tuple_size_v<std::remove_cvref_t<decltype(before)>> == 96U);
         const uint32_t activePages = ActiveVertexFloatPageMask(previousDraw, currentDraw);
+        bool quietReadMaskLoaded = false;
+        RowMask quietReadMask{{~0ULL, (uint64_t{1} << (0x56U - 64U)) - 1ULL}};
+        const auto rowMayBeRead = [&](size_t rowIdx) -> bool {
+            if (!quietReadMaskLoaded) {
+                quietReadMaskLoaded = true;
+                if (nw4cView && currentDraw.VertexShader.TemporalProgram &&
+                    currentDraw.VertexShader.TemporalProgram->UsesWorldProjectionRows) {
+                    quietReadMask = EffectiveNonCameraReadMaskForPair(previousDraw, currentDraw);
+                }
+            }
+            return ((quietReadMask[rowIdx >> 6U] >> (rowIdx & 63U)) & 1ULL) != 0ULL;
+        };
         if (!needDelta) {
             result.Differ = ContinuousVertexUniformValuesDiffer(previousDraw, currentDraw);
             if (result.Differ && needQuiet) {
@@ -7214,7 +7371,8 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                     const size_t base = static_cast<size_t>(std::countr_zero(pages)) * 4U;
                     const size_t end = std::min<size_t>(base + 4U, rows);
                     for (size_t row = base; row < end; ++row) {
-                        if (!(std::abs(before[row][3] - after[row][3]) < kPlaceQuietMove)) {
+                        if (!(std::abs(before[row][3] - after[row][3]) < kPlaceQuietMove) &&
+                            rowMayBeRead(row)) {
                             result.Quiet = false;
                             break;
                         }
@@ -7242,13 +7400,14 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
             result.ChangedPageMask |= (uint32_t{1U} << (rowIdx >> 2U));
             result.ChangedRowMask[rowIdx >> 6U] |= (uint64_t{1U} << (rowIdx & 63U));
         };
-        const auto handleDifferingRow = [&](size_t rowIdx) noexcept {
+        const auto handleDifferingRow = [&](size_t rowIdx) {
             recordChangedRow(rowIdx);
             if (!result.Differ && before[rowIdx] != after[rowIdx]) {
                 result.Differ = true;
             }
             if (rowIdx < quietEnd && result.Quiet &&
-                !(std::abs(before[rowIdx][3] - after[rowIdx][3]) < kPlaceQuietMove)) {
+                !(std::abs(before[rowIdx][3] - after[rowIdx][3]) < kPlaceQuietMove) &&
+                rowMayBeRead(rowIdx)) {
                 result.Quiet = false;
             }
             UpdateRowNormalizedDelta(before[rowIdx], after[rowIdx], result.MaxDelta);
@@ -7365,7 +7524,8 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
             if (needQuiet && result.Quiet) {
                 const size_t rows = std::min<size_t>({before.size(), after.size(), 0x56U});
                 for (size_t row = 0; row < rows; ++row) {
-                    if (!(std::abs(before[row][3] - after[row][3]) < kPlaceQuietMove)) {
+                    if (!(std::abs(before[row][3] - after[row][3]) < kPlaceQuietMove) &&
+                        rowMayBeRead(row)) {
                         result.Quiet = false;
                         break;
                     }
@@ -7629,6 +7789,10 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                 delta.VertexUniforms = cameraRows || positionRows;
                 delta.VertexUniformsCameraOnly = cameraRows;
                 delta.VertexUniformsPositionOnly = positionRows;
+                delta.FlatPositionRowsValid = positionRows;
+                if (positionRows) {
+                    delta.ChangedVertexFloatRows = flatRows;
+                }
                 delta.FragmentUniforms = keepFrag;
                 delta.BlendConstantColor = keepBlend;
                 delta.Viewport = keepViewport;
@@ -10499,13 +10663,40 @@ inline bool InterpolateRigidTransform3x4Cached(
     const std::array<float, 4>* after,
     float alpha, uint32_t alphaBits,
     std::array<float, 4>* output) noexcept {
+    // Pure-translation fast path before touching TLS or hashing 3x3 bits:
+    // matches InterpolateRigidTransform3x4 bit-for-bit without polluting the
+    // rotating-matrix memo table.
+    const bool same3x3 = Matrix3x3RowsEqual(before, after);
+    if (same3x3) {
+        const float n0 = before[0][0] * before[0][0] + before[1][0] * before[1][0] + before[2][0] * before[2][0];
+        const float n1 = before[0][1] * before[0][1] + before[1][1] * before[1][1] + before[2][1] * before[2][1];
+        const float n2 = before[0][2] * before[0][2] + before[1][2] * before[1][2] + before[2][2] * before[2][2];
+        const float tSqA = before[0][3] * before[0][3] + before[1][3] * before[1][3] + before[2][3] * before[2][3];
+        const float tSqB = after[0][3] * after[0][3] + after[1][3] * after[1][3] + after[2][3] * after[2][3];
+        if (n0 > 1.0e-12F && n1 > 1.0e-12F && n2 > 1.0e-12F &&
+            (n0 + n1 + n2 + tSqA + tSqB) < 1.0e36F) [[likely]] {
+            const float d01 = before[0][0] * before[0][1] + before[1][0] * before[1][1] + before[2][0] * before[2][1];
+            const float d02 = before[0][0] * before[0][2] + before[1][0] * before[1][2] + before[2][0] * before[2][2];
+            const float d12 = before[0][1] * before[0][2] + before[1][1] * before[1][2] + before[2][1] * before[2][2];
+            if (d01 * d01 <= 1.0e-4F * n0 * n1 &&
+                d02 * d02 <= 1.0e-4F * n0 * n2 &&
+                d12 * d12 <= 1.0e-4F * n1 * n2) [[likely]] {
+                for (int r = 0; r < 3; ++r) {
+                    output[r][0] = before[r][0];
+                    output[r][1] = before[r][1];
+                    output[r][2] = before[r][2];
+                    output[r][3] = before[r][3] + (after[r][3] - before[r][3]) * alpha;
+                }
+                return true;
+            }
+        }
+    }
     thread_local std::unique_ptr<DirectRigidMemoTable> table;
     if (!table) [[unlikely]] table = std::make_unique<DirectRigidMemoTable>();
     uint32_t beforeBits[9];
     uint32_t afterBits[9];
     LoadMatrix3x3Bits(before, beforeBits);
     LoadMatrix3x3Bits(after, afterBits);
-    const bool same3x3 = Matrix3x3BitsEqual(beforeBits, afterBits);
     const uint64_t hA = HashMatrix3x3Bits(beforeBits);
     const uint64_t hB = same3x3 ? hA : HashMatrix3x3Bits(afterBits);
     const uint64_t tag =
@@ -10582,6 +10773,8 @@ inline bool InterpolateRigidTransform3x4Cached(
     }
     return ok;
 }
+
+} // namespace
 
 // When every MOVA and dynamic branch controlling indexed uniform reads depends
 // only on uniforms and PerInstance (fixed) vertex attributes -- never on any
@@ -10917,15 +11110,59 @@ bool ResolveConstantIndexedUniformReads(
     // `curEntry` without hashing or scanning the cache a second time.
     if (sameVariant && curEntry != nullptr &&
         previous.VertexShader.Uniforms.Integers == current.VertexShader.Uniforms.Integers) {
-        std::array<std::array<float, 4>, 16> prevDiscrete;
-        if (!collectDiscreteAttrs(previous, prevReads.MovaAttrMask, curEntry->DiscreteAttrMask, prevDiscrete)) {
-            return false;
+        bool discreteAttrsIdentical =
+            previous.VertexAttributes.size() == current.VertexAttributes.size() &&
+            previous.VertexBindings.size() == current.VertexBindings.size();
+        uint32_t checkedBindingsMask = 0U;
+        bool bindingOverflow = false;
+        if (discreteAttrsIdentical) {
+            const uint16_t discMask = curEntry->DiscreteAttrMask;
+            for (size_t i = 0U; i < current.VertexAttributes.size(); ++i) {
+                const auto& pa = previous.VertexAttributes[i];
+                const auto& ca = current.VertexAttributes[i];
+                if (pa.Location != ca.Location || pa.Binding != ca.Binding ||
+                    pa.Format != ca.Format || pa.ComponentCount != ca.ComponentCount ||
+                    pa.ByteOffset != ca.ByteOffset) {
+                    discreteAttrsIdentical = false;
+                    break;
+                }
+                if (ca.Location < 16U && ((discMask & static_cast<uint16_t>(1U << ca.Location)) != 0U)) {
+                    if (ca.Binding < 32U) {
+                        checkedBindingsMask |= (uint32_t{1U} << ca.Binding);
+                    } else {
+                        bindingOverflow = true;
+                    }
+                }
+            }
+        }
+        if (discreteAttrsIdentical) {
+            for (size_t i = 0U; i < current.VertexBindings.size(); ++i) {
+                const auto& pb = previous.VertexBindings[i];
+                const auto& cb = current.VertexBindings[i];
+                if (pb.Binding != cb.Binding || pb.InputRate != cb.InputRate) {
+                    discreteAttrsIdentical = false;
+                    break;
+                }
+                if (cb.InputRate == Sm3dlPicaVertexInputRate::PerInstance &&
+                    (bindingOverflow ||
+                     (cb.Binding < 32U && (checkedBindingsMask & (uint32_t{1U} << cb.Binding)) != 0U)) &&
+                    !EqualBindingBytes(pb, cb)) {
+                    discreteAttrsIdentical = false;
+                    break;
+                }
+            }
         }
         bool sameAsCur = true;
-        for (uint8_t i = 0U; i < curEntry->AttrCount; ++i) {
-            if (!SameFloatRowBits(prevDiscrete[curEntry->AttrIdx[i]], curEntry->AttrVal[i])) {
-                sameAsCur = false;
-                break;
+        if (!discreteAttrsIdentical) {
+            std::array<std::array<float, 4>, 16> prevDiscrete;
+            if (!collectDiscreteAttrs(previous, prevReads.MovaAttrMask, curEntry->DiscreteAttrMask, prevDiscrete)) {
+                return false;
+            }
+            for (uint8_t i = 0U; i < curEntry->AttrCount; ++i) {
+                if (!SameFloatRowBits(prevDiscrete[curEntry->AttrIdx[i]], curEntry->AttrVal[i])) {
+                    sameAsCur = false;
+                    break;
+                }
             }
         }
         if (sameAsCur) {
@@ -10950,6 +11187,8 @@ bool ResolveConstantIndexedUniformReads(
     exactReadsOut = curExact;
     return true;
 }
+
+namespace {
 
 // Exact bitmask of 3-row bone palette slots actually referenced by the draw's
 // vertices when the vertex program exposes typed Hooks.Skeleton + Surface
@@ -11179,7 +11418,10 @@ void ApplyRigidUniformMatrixGroups(
     const Sm3dlPicaVulkanDrawPlan& current, float alpha,
     Sm3dlPicaVertexUniformState& vertexUniforms,
     const std::array<bool, 96>* leadMoves,
-    const std::array<uint64_t, 2>* changedRows = nullptr) {
+    const std::array<uint64_t, 2>* changedRows = nullptr,
+    const DrawUniformReads* precomputedReads = nullptr,
+    int precomputedExactIndexedState = 0,
+    const RowMask* precomputedExactIndexedReads = nullptr) {
     if (!RigidMatrixBlendEnabled()) return;
     if (!(alpha > 0.0F) || alpha == 1.0F) return;
     const auto& program = current.VertexShader.TemporalProgram;
@@ -11208,7 +11450,8 @@ void ApplyRigidUniformMatrixGroups(
         return;
     }
 
-    const DrawUniformReads reads = UniformReadsByDraw(current);
+    const DrawUniformReads reads =
+        precomputedReads != nullptr ? *precomputedReads : UniformReadsByDraw(current);
     // Restrict masks to rows [0, kRows): word 0 holds [0..63], word 1 holds [64..kRows-1].
     const uint64_t kHighMask =
         (kRows >= 96U) ? uint64_t{0xFFFFFFFFULL}
@@ -12044,7 +12287,12 @@ void ApplyRigidUniformMatrixGroups(
             (((*changedRows)[0] & idxRange0) | ((*changedRows)[1] & idxRange1)) != 0ULL;
         if (anyChangedInIndexedRange) {
         RowMask exactReads{};
-        if (ResolveConstantIndexedUniformReads(previous, current, reads, exactReads)) {
+        const bool hasExactReads =
+            (precomputedExactIndexedState != 0 &&
+             (precomputedExactIndexedState < 0 || precomputedExactIndexedReads != nullptr))
+                ? (precomputedExactIndexedState > 0 && ((exactReads = *precomputedExactIndexedReads), true))
+                : ResolveConstantIndexedUniformReads(previous, current, reads, exactReads);
+        if (hasExactReads) {
             const uint64_t ex0 = exactReads[0] & ~directOnly0;
             const uint64_t ex1 = (exactReads[1] & kHighMask) & ~directOnly1;
             const auto blendExactSlots = [&](const std::array<size_t, 32>& slots, size_t slotCount) noexcept {
@@ -12963,18 +13211,35 @@ void InterpolateVisualVertexUniforms(
         return;
     }
     if (!(alpha > 0.0F && alpha < 1.0F)) return;
-    // Fast-out for static NW4C world chunks where only the camera rows (c86..c92)
-    // changed: zero model, bone, or texture-scroll uniforms moved, so skip both
-    // the texture-unwrap L1/taint probe and rigid matrix decomposition completely.
-    if (nw4cView && changedRows != nullptr) {
-        constexpr uint64_t kNonCameraHighMask = (uint64_t{1} << (0x56U - 64U)) - 1U;
-        if (((*changedRows)[0] | ((*changedRows)[1] & kNonCameraHighMask)) == 0U &&
-            !CmbAffineLayouts(previous, current)) {
-            return;
-        }
-    }
     const auto& previousProgram = previous.VertexShader.TemporalProgram;
     const auto& currentProgram = current.VertexShader.TemporalProgram;
+    DrawUniformReads precomputedReads{};
+    bool hasPrecomputedReads = false;
+    int precomputedExactIndexedState = 0;
+    RowMask precomputedExactIndexedReads{};
+    // Fast-out for static NW4C world chunks where only the camera rows (c86..c92)
+    // or unread stale uniform registers changed: skip both the texture-unwrap
+    // L1/taint probe and rigid matrix decomposition completely.
+    if (nw4cView && changedRows != nullptr && !CmbAffineLayouts(previous, current)) {
+        constexpr uint64_t kNonCameraHighMask = (uint64_t{1} << (0x56U - 64U)) - 1U;
+        const uint64_t rawNonCam0 = (*changedRows)[0];
+        const uint64_t rawNonCam1 = (*changedRows)[1] & kNonCameraHighMask;
+        if ((rawNonCam0 | rawNonCam1) == 0ULL) {
+            return;
+        }
+        if (currentProgram && currentProgram->UsesWorldProjectionRows &&
+            !(currentProgram->CmbTextureCoordinates[0] || currentProgram->CmbTextureCoordinates[1] ||
+              currentProgram->CmbTextureCoordinates[2])) {
+            const RowMask changedNonCam{rawNonCam0, rawNonCam1};
+            const RowMask readMask = EffectiveNonCameraReadMaskForPair(
+                previous, current, &precomputedReads, &precomputedExactIndexedState,
+                &precomputedExactIndexedReads, &changedNonCam);
+            hasPrecomputedReads = true;
+            if (((rawNonCam0 & readMask[0]) | (rawNonCam1 & readMask[1])) == 0ULL) {
+                return;
+            }
+        }
+    }
     if (previousProgram && currentProgram) {
         if (currentProgram->CmbTextureCoordinates[0] || currentProgram->CmbTextureCoordinates[1] ||
             currentProgram->CmbTextureCoordinates[2]) {
@@ -13079,7 +13344,7 @@ void InterpolateVisualVertexUniforms(
                     bool AnyTexMapped = false;
                 };
                 static thread_local std::vector<TexTaintEntry> taintMemo;
-                static thread_local std::array<TexTaintL1Slot, 32> taintL1{};
+                static thread_local std::array<TexTaintL1Slot, 64> taintL1{};
 
                 std::array<uint64_t, 2> pureRows{};
                 std::array<uint64_t, 2> texRowsMask{};
@@ -13095,7 +13360,7 @@ void InterpolateVisualVertexUniforms(
                 const size_t l1Idx =
                     ((reinterpret_cast<uintptr_t>(progPtr) >> 4U) ^
                      (static_cast<uintptr_t>(currentProgram->MainOffset) * 31U) ^
-                     static_cast<uintptr_t>(current.VertexShader.Uniforms.BooleanMask)) & 31U;
+                     static_cast<uintptr_t>(current.VertexShader.Uniforms.BooleanMask)) & 63U;
                 auto& l1Slot = taintL1[l1Idx];
                 static_assert(sizeof(rawInts) == 64U && sizeof(outSem) == 48U);
                 bool l1Matched = false;
@@ -13234,7 +13499,10 @@ void InterpolateVisualVertexUniforms(
                                 pureRows[1] = (texRows[1] & ~nonTexRows[1]) & kHighRowMask;
                             }
                         }
-                        if (taintMemo.size() >= 64U) taintMemo.clear();
+                        if (taintMemo.size() >= 128U) {
+                            taintMemo.clear();
+                            taintL1 = {};
+                        }
                         taintMemo.push_back({currentProgram->ProgramWords, currentProgram->SwizzleWords,
                                              currentProgram->MainOffset, current.VertexShader.Uniforms.BooleanMask,
                                              ints, outSem, pureRows, texRowsMask, texCoordRows, texAliased,
@@ -13468,10 +13736,20 @@ void InterpolateVisualVertexUniforms(
                             bool Valid = false;
                             std::array<ProvenTranslation, 16> Proven{};
                         };
-                        static thread_local std::array<TexProbeMemoEntry, 32> probeMemo{};
-                        static thread_local std::array<uint64_t, 32> probeMemoHashes{};
-                        static thread_local uint32_t probeMemoValidMask = 0U;
-                        static thread_local uint32_t probeMemoCursor = 0U;
+                        struct TexProbeMemoTable {
+                            std::array<TexProbeMemoEntry, 64> Entries{};
+                            std::array<uint64_t, 64> Hashes{};
+                            uint64_t ValidMask = 0ULL;
+                            uint32_t Cursor = 0U;
+                        };
+                        static thread_local std::unique_ptr<TexProbeMemoTable> probeMemoTable;
+                        if (!probeMemoTable) [[unlikely]] {
+                            probeMemoTable = std::make_unique<TexProbeMemoTable>();
+                        }
+                        auto& probeMemo = probeMemoTable->Entries;
+                        auto& probeMemoHashes = probeMemoTable->Hashes;
+                        auto& probeMemoValidMask = probeMemoTable->ValidMask;
+                        auto& probeMemoCursor = probeMemoTable->Cursor;
 
                         // Fingerprint unchanged components of only the texcoords
                         // reached by `activePure` so unrelated changing rows on
@@ -13539,9 +13817,9 @@ void InterpolateVisualVertexUniforms(
                         size_t provenCount = 0U;
                         bool probeMemoVerified = false;
                         const auto baseBA = useTexSlice ? evalSlice(&texScratchBefore, vA) : evalAt(before, vA);
-                        if (canMemoProbe && baseBA.Completed && probeMemoValidMask != 0U) {
-                            for (uint32_t validBits = probeMemoValidMask; validBits != 0U;
-                                 validBits &= validBits - 1U) {
+                        if (canMemoProbe && baseBA.Completed && probeMemoValidMask != 0ULL) {
+                            for (uint64_t validBits = probeMemoValidMask; validBits != 0ULL;
+                                 validBits &= validBits - 1ULL) {
                                 const size_t memoIdx = static_cast<size_t>(std::countr_zero(validBits));
                                 if (probeMemoHashes[memoIdx] != probeKeyHash) {
                                     continue;
@@ -13853,10 +14131,10 @@ void InterpolateVisualVertexUniforms(
                                 }
                                 if (!afterBaseFailed) {
                                     if (canMemoProbe && provenCount > 0U && provenCount == changedCount) {
-                                        const size_t memoSlot = (probeMemoCursor++) & 31U;
+                                        const size_t memoSlot = (probeMemoCursor++) & 63U;
                                         auto& dst = probeMemo[memoSlot];
                                         probeMemoHashes[memoSlot] = probeKeyHash;
-                                        probeMemoValidMask |= (uint32_t{1U} << memoSlot);
+                                        probeMemoValidMask |= (uint64_t{1ULL} << memoSlot);
                                         dst.KeyHash = probeKeyHash;
                                         dst.ProgId = progId;
                                         dst.MainOffset = currentProgram->MainOffset;
@@ -13968,7 +14246,11 @@ void InterpolateVisualVertexUniforms(
             nw4cRows ? ((uint64_t{1} << (0x56U - 64U)) - 1U) : uint64_t{0xFFFFFFFFULL};
         if (changedRows == nullptr ||
             ((*changedRows)[0] | ((*changedRows)[1] & rigidHighMask)) != 0U) {
-            ApplyRigidUniformMatrixGroups(previous, current, alpha, vertexUniforms, nullptr, changedRows);
+            ApplyRigidUniformMatrixGroups(
+                previous, current, alpha, vertexUniforms, nullptr, changedRows,
+                hasPrecomputedReads ? &precomputedReads : nullptr,
+                precomputedExactIndexedState,
+                precomputedExactIndexedState > 0 ? &precomputedExactIndexedReads : nullptr);
         }
         return;
     }
@@ -14174,7 +14456,7 @@ void InterpolateVisualFragmentUniforms(
                     const uint8_t slot =
                         lightingMemo->Count < lightingMemo->Entries.size()
                             ? lightingMemo->Count++
-                            : static_cast<uint8_t>(lightingMemo->NextEvict++ & 7U);
+                            : static_cast<uint8_t>(lightingMemo->NextEvict++ & 31U);
                     auto& e = lightingMemo->Entries[slot];
                     e.PrevRev = prev.LightingRevision;
                     e.CurRev = cur.LightingRevision;
@@ -14221,7 +14503,7 @@ void InterpolateVisualFragmentUniforms(
                     const uint8_t slot =
                         lightingMemo->Count < lightingMemo->Entries.size()
                             ? lightingMemo->Count++
-                            : static_cast<uint8_t>(lightingMemo->NextEvict++ & 7U);
+                            : static_cast<uint8_t>(lightingMemo->NextEvict++ & 31U);
                     auto& e = lightingMemo->Entries[slot];
                     e.PrevRev = prev.LightingRevision;
                     e.CurRev = cur.LightingRevision;
@@ -14598,6 +14880,10 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
                     delta.VertexUniforms = cameraRows || positionRows;
                     delta.VertexUniformsCameraOnly = cameraRows;
                     delta.VertexUniformsPositionOnly = positionRows;
+                    delta.FlatPositionRowsValid = positionRows;
+                    if (positionRows) {
+                        delta.ChangedVertexFloatRows = flatRows;
+                    }
                     delta.FragmentUniforms = keepFrag;
                     delta.BlendConstantColor = keepBlend;
                     delta.Viewport = keepViewport;
@@ -14681,7 +14967,13 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
         }
     }
     const auto& palettes = *palettesSource;
-    VisualLightingSampleMemo lightingSampleMemo;
+    thread_local std::unique_ptr<VisualLightingSampleMemo> lightingSampleMemoStorage;
+    if (!lightingSampleMemoStorage) [[unlikely]] {
+        lightingSampleMemoStorage = std::make_unique<VisualLightingSampleMemo>();
+    }
+    auto& lightingSampleMemo = *lightingSampleMemoStorage;
+    lightingSampleMemo.Count = 0U;
+    lightingSampleMemo.NextEvict = 0U;
 
     for (size_t currentIndex = 0; currentIndex < current.Draws.size(); ++currentIndex) {
         const auto& currentDraw = current.Draws[currentIndex];
@@ -14757,22 +15049,29 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
                 const uint32_t dstDirtyMask =
                     reused ? sampled.VertexUniformNonZeroPageMask : 0x00FFFFFFU;
                 CopyVertexUniformsSparse(vu, currentDraw.VertexShader.Uniforms, curMask, dstDirtyMask);
+                const std::array<uint64_t, 2>* positionRowsPtr = nullptr;
                 std::array<uint64_t, 2> flatRows{};
-                const bool flatUnique =
-                    match->Kind == VisualDrawMatchKind::StrictUnique ||
-                    IsDynamicFlatWipePair(previousDraw, currentDraw, *match);
-                const bool flatPerVertexAllowed = flatUnique || match->EqualCardinality;
-                const bool flatPerVertexPos =
-                    delta.PerVertex && flatPerVertexAllowed &&
-                    FlatPerVertexPositionOnly(previousDraw, currentDraw, nullptr, nullptr, flatUnique);
-                const bool flatPosition =
-                    delta.VertexUniformsPositionOnly &&
-                    FlatPositionRows(previousDraw, currentDraw, flatRows, flatUnique, flatPerVertexPos,
-                                     nullptr, match->EqualCardinality);
+                if (delta.VertexUniformsPositionOnly) {
+                    if (delta.FlatPositionRowsValid) {
+                        positionRowsPtr = &delta.ChangedVertexFloatRows;
+                    } else {
+                        const bool flatUnique =
+                            match->Kind == VisualDrawMatchKind::StrictUnique ||
+                            IsDynamicFlatWipePair(previousDraw, currentDraw, *match);
+                        const bool flatPerVertexAllowed = flatUnique || match->EqualCardinality;
+                        const bool flatPerVertexPos =
+                            delta.PerVertex && flatPerVertexAllowed &&
+                            FlatPerVertexPositionOnly(previousDraw, currentDraw, nullptr, nullptr, flatUnique);
+                        if (FlatPositionRows(previousDraw, currentDraw, flatRows, flatUnique, flatPerVertexPos,
+                                             nullptr, match->EqualCardinality)) {
+                            positionRowsPtr = &flatRows;
+                        }
+                    }
+                }
                 InterpolateVisualVertexUniforms(
                     previousDraw, currentDraw, alpha, vu,
                     palette, sharedMotion, delta.VertexUniformsCameraOnly,
-                    flatPosition ? &flatRows : nullptr, true, motionCachePtr);
+                    positionRowsPtr, true, motionCachePtr);
                 sampled.VertexUniformNonZeroPageMask =
                     ActiveVertexFloatPageMask(previousDraw, currentDraw);
             }
@@ -15198,6 +15497,49 @@ uint64_t CollectParticleMatrixBases(const Sm3dlPicaVulkanDrawPlan& draw) {
     }
     if (perVertexCount == 0U) { gParticleReject = 9; return 0ULL; }
 
+    // Partition per-vertex attributes into discrete attributes (those feeding
+    // MOVA or dynamic branches via reads.DiscreteAttrMask) vs. non-discrete
+    // attributes. When !reads.HasLoop, vertex uniform read masks depend solely
+    // on the discrete attributes, so all 4-6 quad vertices of each particle
+    // sharing the same bone/slot index evaluate the CPU shader only once.
+    std::array<uint8_t, 4> discreteAttrIdx{};
+    size_t discreteAttrCount = 0U;
+    std::array<uint8_t, 16> otherAttrIdx{};
+    size_t otherAttrCount = 0U;
+    std::array<uint8_t, 16> otherFloatAttrIdx{};
+    size_t otherFloatAttrCount = 0U;
+    bool canDedup = !reads.HasLoop;
+    uint32_t maxValidVIndex = 0xFFFFFFFFU;
+    bool anyAttrOutOfBounds = false;
+    for (size_t a = 0U; a < perVertexCount; ++a) {
+        const auto& attr = perVertexAttrs[a];
+        const size_t elemSize = VertexFormatByteSize(attr.Format);
+        const size_t count = std::min<size_t>(attr.ComponentCount, 4U);
+        if (elemSize == 0U || attr.ByteOffset > attr.Bytes.size() ||
+            count * elemSize > attr.Bytes.size() - attr.ByteOffset) {
+            anyAttrOutOfBounds = true;
+        } else if (attr.ByteStride != 0U) {
+            const size_t maxV = (attr.Bytes.size() - attr.ByteOffset - count * elemSize) / attr.ByteStride;
+            if (maxV < maxValidVIndex) {
+                maxValidVIndex = static_cast<uint32_t>(maxV);
+            }
+        }
+        const bool isDiscrete =
+            (reads.DiscreteAttrMask & static_cast<uint16_t>(1U << attr.Location)) != 0U;
+        if (isDiscrete) {
+            if (discreteAttrCount < discreteAttrIdx.size()) {
+                discreteAttrIdx[discreteAttrCount++] = static_cast<uint8_t>(a);
+            } else {
+                canDedup = false;
+            }
+        } else {
+            otherAttrIdx[otherAttrCount++] = static_cast<uint8_t>(a);
+            if (attr.Format == Sm3dlPicaVertexFormat::Float) {
+                otherFloatAttrIdx[otherFloatAttrCount++] = static_cast<uint8_t>(a);
+            }
+        }
+    }
+
     const auto indexBytes = draw.ResolvedIndexBytes();
     const size_t indexElemBytes = draw.IndicesAre16Bit ? 2U : 1U;
     if (draw.Indexed && indexBytes.size() < static_cast<size_t>(draw.VertexCount) * indexElemBytes) {
@@ -15232,6 +15574,14 @@ uint64_t CollectParticleMatrixBases(const Sm3dlPicaVulkanDrawPlan& draw) {
     std::array<uint64_t, 24> seenVertices{};
     std::array<std::array<float, 4>, 16> attrs{};
 
+    constexpr size_t kMaxSeenParticleKeys = 64U;
+    constexpr size_t kParticleHashBuckets = 128U;
+    std::array<uint8_t, kParticleHashBuckets> seenBuckets{};
+    std::array<std::array<uint32_t, 16>, kMaxSeenParticleKeys> seenKeys;
+    std::array<uint64_t, kMaxSeenParticleKeys> seenHashes;
+    size_t seenKeyCount = 0U;
+    const size_t keyWords = discreteAttrCount * 4U;
+
     for (uint32_t i = 0; i < draw.VertexCount; ++i) {
         uint32_t vIndex = i;
         if (draw.Indexed) {
@@ -15252,13 +15602,88 @@ uint64_t CollectParticleMatrixBases(const Sm3dlPicaVulkanDrawPlan& draw) {
                 seenVertices[vIndex >> 6U] |= bit;
             }
         }
-        attrs = baseAttrs;
-        for (size_t a = 0; a < perVertexCount; ++a) {
-            const auto& attr = perVertexAttrs[a];
-            const size_t offset = static_cast<size_t>(vIndex) * attr.ByteStride + attr.ByteOffset;
-            if (!DecodeParticleVertexAttribute(attr.Format, attr.Bytes, offset, attr.ComponentCount,
-                                               attrs[attr.Location])) {
-                { gParticleReject = 12; return 0ULL; }
+        if (anyAttrOutOfBounds || vIndex > maxValidVIndex) {
+            gParticleReject = 12;
+            return 0ULL;
+        }
+        bool keySeen = false;
+        size_t keyBucket = 0U;
+        uint64_t keyHash = 1ULL;
+        std::array<uint32_t, 16> curKey{};
+        if (canDedup) {
+            std::array<std::array<float, 4>, 4> decodedDiscrete{};
+            uint64_t h = kFnvOffset;
+            for (size_t k = 0U; k < discreteAttrCount; ++k) {
+                const auto& attr = perVertexAttrs[discreteAttrIdx[k]];
+                const size_t offset = static_cast<size_t>(vIndex) * attr.ByteStride + attr.ByteOffset;
+                if (!DecodeParticleVertexAttribute(attr.Format, attr.Bytes, offset, attr.ComponentCount,
+                                                   decodedDiscrete[k])) {
+                    gParticleReject = 12;
+                    return 0ULL;
+                }
+                std::memcpy(curKey.data() + k * 4U, decodedDiscrete[k].data(), 16U);
+                uint64_t w0 = 0ULL, w1 = 0ULL;
+                std::memcpy(&w0, curKey.data() + k * 4U, 8U);
+                std::memcpy(&w1, curKey.data() + k * 4U + 2U, 8U);
+                h = (h ^ w0) * kFnvPrime;
+                h = (h ^ w1) * kFnvPrime;
+            }
+            keyHash = h ^ (h >> 32U);
+            keyBucket = static_cast<size_t>(keyHash & (kParticleHashBuckets - 1U));
+            while (seenBuckets[keyBucket] != 0U) {
+                const size_t idx = static_cast<size_t>(seenBuckets[keyBucket] - 1U);
+                if (seenHashes[idx] == keyHash &&
+                    (keyWords == 0U ||
+                     std::memcmp(seenKeys[idx].data(), curKey.data(), keyWords * sizeof(uint32_t)) == 0)) {
+                    keySeen = true;
+                    break;
+                }
+                keyBucket = (keyBucket + 1U) & (kParticleHashBuckets - 1U);
+            }
+            if (keySeen && perspective) {
+                bool otherFloatsFinite = true;
+                if (clipWKnown) {
+                    for (size_t k = 0U; k < otherFloatAttrCount; ++k) {
+                        const auto& attr = perVertexAttrs[otherFloatAttrIdx[k]];
+                        const size_t off = static_cast<size_t>(vIndex) * attr.ByteStride + attr.ByteOffset;
+                        const size_t cnt = std::min<size_t>(attr.ComponentCount, 4U);
+                        for (size_t c = 0U; c < cnt; ++c) {
+                            uint32_t bits = 0U;
+                            std::memcpy(&bits, attr.Bytes.data() + off + c * 4U, 4U);
+                            if ((bits & 0x7F800000U) == 0x7F800000U) {
+                                otherFloatsFinite = false;
+                                break;
+                            }
+                        }
+                        if (!otherFloatsFinite) break;
+                    }
+                }
+                if (otherFloatsFinite) [[likely]] {
+                    continue;
+                }
+            }
+            attrs = baseAttrs;
+            for (size_t k = 0U; k < discreteAttrCount; ++k) {
+                attrs[perVertexAttrs[discreteAttrIdx[k]].Location] = decodedDiscrete[k];
+            }
+            for (size_t k = 0U; k < otherAttrCount; ++k) {
+                const auto& attr = perVertexAttrs[otherAttrIdx[k]];
+                const size_t offset = static_cast<size_t>(vIndex) * attr.ByteStride + attr.ByteOffset;
+                if (!DecodeParticleVertexAttribute(attr.Format, attr.Bytes, offset, attr.ComponentCount,
+                                                   attrs[attr.Location])) {
+                    gParticleReject = 12;
+                    return 0ULL;
+                }
+            }
+        } else {
+            attrs = baseAttrs;
+            for (size_t a = 0; a < perVertexCount; ++a) {
+                const auto& attr = perVertexAttrs[a];
+                const size_t offset = static_cast<size_t>(vIndex) * attr.ByteStride + attr.ByteOffset;
+                if (!DecodeParticleVertexAttribute(attr.Format, attr.Bytes, offset, attr.ComponentCount,
+                                                   attrs[attr.Location])) {
+                    { gParticleReject = 12; return 0ULL; }
+                }
             }
         }
         std::array<uint64_t, 2> vertexReads{0ULL, 0ULL};
@@ -15293,6 +15718,14 @@ uint64_t CollectParticleMatrixBases(const Sm3dlPicaVulkanDrawPlan& draw) {
         usedBases |= (uint64_t{1} << relBase);
         matrixRows |= 0x7ULL << relBase;
         extraRows |= relMask & ~(0x7ULL << relBase);
+        if (canDedup && !keySeen && seenKeyCount < kMaxSeenParticleKeys) {
+            if (keyWords != 0U) {
+                std::memcpy(seenKeys[seenKeyCount].data(), curKey.data(), keyWords * sizeof(uint32_t));
+            }
+            seenHashes[seenKeyCount] = keyHash;
+            seenBuckets[keyBucket] = static_cast<uint8_t>(seenKeyCount + 1U);
+            ++seenKeyCount;
+        }
     }
     // Refuse when a row one particle reads beside its matrix is another particle's matrix row.
     if ((matrixRows & extraRows) != 0ULL) { gParticleReject = 22; return 0ULL; }
@@ -15519,6 +15952,7 @@ struct VisualUnmatchedCarry {
     struct Candidate {
         VisualAffine Delta{};
         uint32_t Current = 0;
+        uint32_t Weight = 1;
     };
     std::vector<Candidate> Candidates;
     std::vector<uint64_t> CurrentUnpairedPrograms;
@@ -15896,9 +16330,91 @@ bool IsMatchedParticleCarryCandidate(const Sm3dlPicaVulkanDrawPlan& draw, uint32
     return knownWorld || (CarryUnknownWorldLayer(draw) && !NonNw4cFlatOrthoDraw(draw));
 }
 
+struct FrameParticleBasesCache {
+    uint64_t Sequence = 0U;
+    size_t DrawCount = 0U;
+    const Sm3dlPicaVulkanDrawPlan* DrawsData = nullptr;
+    uint64_t FirstSubmissionId = 0U;
+    uint64_t LastSubmissionId = 0U;
+    uint64_t FirstVertexKey = 0U;
+    uint64_t LastVertexKey = 0U;
+    uint8_t ModeFlags = 0U;
+    std::vector<uint8_t> Computed;
+    std::vector<uint64_t> Bases;
+
+    [[nodiscard]] bool MatchesFrame(const Sm3dlPicaVisualFrame& frame, uint8_t modeFlags) const noexcept {
+        if (Sequence == 0U || Sequence != frame.Sequence ||
+            DrawCount != frame.Draws.size() ||
+            DrawsData != frame.Draws.data() ||
+            ModeFlags != modeFlags ||
+            Computed.size() != frame.Draws.size() ||
+            Bases.size() != frame.Draws.size()) {
+            return false;
+        }
+        const uint64_t firstId = frame.Draws.empty() ? 0U : frame.Draws.front().SubmissionId;
+        const uint64_t lastId = frame.Draws.empty() ? 0U : frame.Draws.back().SubmissionId;
+        const uint64_t firstVk = frame.Draws.empty() ? 0U : frame.Draws.front().VertexShader.StateKey;
+        const uint64_t lastVk = frame.Draws.empty() ? 0U : frame.Draws.back().VertexShader.StateKey;
+        return FirstSubmissionId == firstId && LastSubmissionId == lastId &&
+               FirstVertexKey == firstVk && LastVertexKey == lastVk;
+    }
+
+    void PrepareForFrame(const Sm3dlPicaVisualFrame& frame, uint8_t modeFlags) {
+        if (MatchesFrame(frame, modeFlags)) return;
+        Sequence = frame.Sequence;
+        DrawCount = frame.Draws.size();
+        DrawsData = frame.Draws.data();
+        FirstSubmissionId = frame.Draws.empty() ? 0U : frame.Draws.front().SubmissionId;
+        LastSubmissionId = frame.Draws.empty() ? 0U : frame.Draws.back().SubmissionId;
+        FirstVertexKey = frame.Draws.empty() ? 0U : frame.Draws.front().VertexShader.StateKey;
+        LastVertexKey = frame.Draws.empty() ? 0U : frame.Draws.back().VertexShader.StateKey;
+        ModeFlags = modeFlags;
+        Computed.assign(frame.Draws.size(), 0U);
+        Bases.resize(frame.Draws.size());
+    }
+};
+
+struct VisualUnmatchedCarryScratch {
+    struct CurrentParticleDrawCandidate {
+        uint32_t Current = 0U;
+        uint64_t AllBasesMask = 0ULL;
+        std::array<uint8_t, 4> ProjectionPerm{0U, 1U, 2U, 3U};
+        ParticleBatchGroupKey Group{};
+        bool IsMatched = false;
+        bool HasMovedMatchedParticle = false;
+    };
+    struct PreviousParticleDrawCandidate {
+        uint32_t Previous = 0U;
+        uint64_t AllBasesMask = 0ULL;
+        size_t GroupIndex = 0U;
+    };
+    struct PairCandidate {
+        double Cost = 0.0;
+        uint32_t PrevIdx = 0U;
+        uint32_t CurIdx = 0U;
+    };
+    FrameParticleBasesCache PrevParticleCache;
+    FrameParticleBasesCache CurParticleCache;
+    std::vector<std::array<float, 3>> CurUnmatchedSkeletalPos;
+    std::vector<std::array<float, 3>> PrevUnmatchedSkeletalPos;
+    std::vector<CurrentParticleDrawCandidate> CurrentParticleDraws;
+    std::vector<uint8_t> PrevDrawUsedByParticleMatch;
+    std::vector<std::vector<VisualUnmatchedCarry::MatchedParticleSlot>> MatchedByDraw;
+    std::vector<ParticleBatchGroupKey> ActiveGroups;
+    std::vector<PreviousParticleDrawCandidate> PrevParticleDraws;
+    std::vector<ExtractedParticleSlot> PrevSlots;
+    std::vector<ExtractedParticleSlot> CurSlots;
+    std::vector<PairCandidate> Pairs;
+    std::vector<uint8_t> PrevUsed;
+    std::vector<uint8_t> CurUsed;
+    std::vector<size_t> CarryStencilWrites;
+    std::vector<uint8_t> CarryStencilPaired;
+};
+
 void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisualFrame& current,
                                const VisualDrawMatching& matching, VisualUnmatchedCarry& carry,
-                               const CarryBlinkHistory* blinkHistory = nullptr) {
+                               const CarryBlinkHistory* blinkHistory = nullptr,
+                               VisualUnmatchedCarryScratch* scratchPtr = nullptr) {
     carry.Clear();
     carry.Stats.UnmatchedPrevious = matching.UnmatchedPrevious;
     carry.Stats.UnmatchedCurrent = matching.UnmatchedCurrent;
@@ -15917,6 +16433,25 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         }
         if (!hasMatchedParticleCandidate) return;
     }
+    VisualUnmatchedCarryScratch localScratch;
+    VisualUnmatchedCarryScratch& scratch = scratchPtr != nullptr ? *scratchPtr : localScratch;
+    const uint8_t particleModeFlags =
+        static_cast<uint8_t>((carryParticles ? 1U : 0U) | (nw4cCarry ? 2U : 0U));
+    if (scratch.CurParticleCache.MatchesFrame(previous, particleModeFlags)) {
+        std::swap(scratch.PrevParticleCache, scratch.CurParticleCache);
+    }
+    scratch.PrevParticleCache.PrepareForFrame(previous, particleModeFlags);
+    scratch.CurParticleCache.PrepareForFrame(current, particleModeFlags);
+    const auto cachedParticleBases = [](const Sm3dlPicaVisualFrame& frame, size_t idx,
+                                        FrameParticleBasesCache& cache) -> uint64_t {
+        if (cache.Computed[idx] != 0U) {
+            return cache.Bases[idx];
+        }
+        const uint64_t bases = CollectParticleMatrixBases(frame.Draws[idx]);
+        cache.Bases[idx] = bases;
+        cache.Computed[idx] = 1U;
+        return bases;
+    };
     const bool sameTop = previous.TopTransfer.InputPhysicalAddress == topInput;
 
     // The camera motion: Delta = previous view-model x inverse(current) on
@@ -15931,6 +16466,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         uint8_t ModelFirst = 0xFFU;
         std::array<std::array<float, 4>, 3> PrevView{}, PrevModel{}, CurView{}, CurModel{};
         bool HasDelta = false;
+        size_t CandidateIndex = 0U;
         VisualAffine Delta{};
     } carryMemo;
     struct CameraRowsMemo {
@@ -15938,6 +16474,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         uint8_t ViewFirst = 0xFFU;
         std::array<std::array<float, 4>, 3> PrevView{}, CurView{};
         bool HasDelta = false;
+        size_t CandidateIndex = 0U;
         VisualAffine Delta{};
     } cameraRowsMemo;
     const bool cameraFromRows = gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) &&
@@ -15961,10 +16498,38 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         }
         return rows;
     };
+    const bool dumpActive = CarryDumpFile() != nullptr;
+    size_t totalCandidateWeight = 0U;
+    bool cameraSettled = false;
+    const auto pushWeightedCandidate = [&](const VisualAffine& delta, uint32_t drawIndex,
+                                           size_t& outIdx) {
+        if (!carry.Candidates.empty() &&
+            std::memcmp(&carry.Candidates.back().Delta, &delta, sizeof(VisualAffine)) == 0) {
+            outIdx = carry.Candidates.size() - 1U;
+            ++carry.Candidates.back().Weight;
+        } else {
+            outIdx = carry.Candidates.size();
+            carry.Candidates.push_back({delta, drawIndex, 1U});
+        }
+        ++totalCandidateWeight;
+        if (!dumpActive && carry.Candidates.size() == 1U && totalCandidateWeight >= 2U &&
+            totalCandidateWeight > (current.Draws.size() - 1U - drawIndex)) {
+            cameraSettled = true;
+        }
+    };
+    const auto addMemoCandidate = [&](size_t candidateIdx, uint32_t drawIndex) noexcept {
+        ++carry.Candidates[candidateIdx].Weight;
+        ++totalCandidateWeight;
+        if (!dumpActive && carry.Candidates.size() == 1U && totalCandidateWeight >= 2U &&
+            totalCandidateWeight > (current.Draws.size() - 1U - drawIndex)) {
+            cameraSettled = true;
+        }
+    };
     for (size_t c = 0; c < current.Draws.size(); ++c) {
         const auto& match = matching.PreviousByCurrent[c];
         if (!match) continue;
         carry.CurrentByPrevious[match->PreviousIndex] = static_cast<int64_t>(c);
+        if (cameraSettled) continue;
         const auto& cur = current.Draws[c];
         const auto& prev = previous.Draws[match->PreviousIndex];
         const auto* layout = CarryLayout(cur);
@@ -15984,7 +16549,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                 Sm3dlPicaBytesEqualFixed16<48U>(cameraRowsMemo.PrevView.data(), &prevFloats[0x5AU]) &&
                 Sm3dlPicaBytesEqualFixed16<48U>(cameraRowsMemo.CurView.data(), &curFloats[0x5AU])) {
                 if (cameraRowsMemo.HasDelta) {
-                    carry.Candidates.push_back({cameraRowsMemo.Delta, static_cast<uint32_t>(c)});
+                    addMemoCandidate(cameraRowsMemo.CandidateIndex, static_cast<uint32_t>(c));
                 }
                 continue;
             }
@@ -16002,7 +16567,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
             cameraRowsMemo.HasDelta = hasDelta;
             cameraRowsMemo.Delta = delta;
             if (hasDelta) {
-                carry.Candidates.push_back({delta, static_cast<uint32_t>(c)});
+                pushWeightedCandidate(delta, static_cast<uint32_t>(c), cameraRowsMemo.CandidateIndex);
             }
             continue;
         }
@@ -16028,7 +16593,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                         Sm3dlPicaBytesEqualFixed16<48U>(cameraRowsMemo.PrevView.data(), &prevFloats[vr]) &&
                         Sm3dlPicaBytesEqualFixed16<48U>(cameraRowsMemo.CurView.data(), &curFloats[vr])) {
                         if (cameraRowsMemo.HasDelta) {
-                            carry.Candidates.push_back({cameraRowsMemo.Delta, static_cast<uint32_t>(c)});
+                            addMemoCandidate(cameraRowsMemo.CandidateIndex, static_cast<uint32_t>(c));
                         }
                         continue;
                     }
@@ -16046,7 +16611,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                     cameraRowsMemo.HasDelta = hasDelta;
                     cameraRowsMemo.Delta = delta;
                     if (hasDelta) {
-                        carry.Candidates.push_back({delta, static_cast<uint32_t>(c)});
+                        pushWeightedCandidate(delta, static_cast<uint32_t>(c), cameraRowsMemo.CandidateIndex);
                     }
                     continue;
                 }
@@ -16074,7 +16639,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
             Sm3dlPicaBytesEqualFixed16<48U>(carryMemo.CurView.data(), &curFloats[layout->ViewFirstUniform]) &&
             Sm3dlPicaBytesEqualFixed16<48U>(carryMemo.CurModel.data(), &curFloats[layout->ModelFirstUniform])) {
             if (carryMemo.HasDelta) {
-                carry.Candidates.push_back({carryMemo.Delta, static_cast<uint32_t>(c)});
+                addMemoCandidate(carryMemo.CandidateIndex, static_cast<uint32_t>(c));
             }
             continue;
         }
@@ -16086,6 +16651,10 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
             delta = MultiplyAffine(ComposedViewModel(*layout, prevFloats), *inverse);
             hasDelta = FiniteAffine(delta);
         }
+        size_t candIdx = 0U;
+        if (hasDelta) {
+            pushWeightedCandidate(delta, static_cast<uint32_t>(c), candIdx);
+        }
         if (inBounds) {
             carryMemo.Valid = true;
             carryMemo.ViewFirst = layout->ViewFirstUniform;
@@ -16095,37 +16664,59 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
             std::memcpy(carryMemo.CurView.data(), &curFloats[layout->ViewFirstUniform], 3U * 16U);
             std::memcpy(carryMemo.CurModel.data(), &curFloats[layout->ModelFirstUniform], 3U * 16U);
             carryMemo.HasDelta = hasDelta;
+            carryMemo.CandidateIndex = candIdx;
             carryMemo.Delta = delta;
         }
-        if (hasDelta) {
-            carry.Candidates.push_back({delta, static_cast<uint32_t>(c)});
-        }
     }
-    // Vote over at most 48 evenly spaced candidates.
-    const size_t total = carry.Candidates.size();
+    // Vote over at most 48 evenly spaced virtual candidates across run-length
+    // weighted entries (mathematically identical to striding the uncompressed
+    // vector while avoiding O(draws) 104-byte copies on unanimous camera rows).
+    const size_t total = totalCandidateWeight;
     const size_t step = std::max<size_t>(1U, (total + 47U) / 48U);
     size_t bestVotes = 0, best = 0, voters = 0;
-    if (total > 0U) {
+    if (carry.Candidates.size() == 1U && total > 0U) {
+        voters = (total + step - 1U) / step;
+        best = 0U;
+        bestVotes = voters;
+    } else if (total > 0U) {
+        std::array<std::pair<size_t, size_t>, 48> sampled{};
+        size_t sampledCount = 0U;
+        size_t target = 0U;
+        size_t acc = 0U;
         bool unanimous = true;
-        const auto& firstDelta = carry.Candidates[0].Delta;
-        for (size_t i = 0; i < total; i += step) {
-            ++voters;
-            if (unanimous && i != 0U &&
-                std::memcmp(&carry.Candidates[i].Delta, &firstDelta, sizeof(VisualAffine)) != 0) {
-                unanimous = false;
+        const VisualAffine* firstDelta = nullptr;
+        for (size_t idx = 0U; idx < carry.Candidates.size() && target < total; ++idx) {
+            acc += carry.Candidates[idx].Weight;
+            if (target < acc) {
+                const size_t count = (acc - 1U - target) / step + 1U;
+                target += count * step;
+                voters += count;
+                if (firstDelta == nullptr) {
+                    firstDelta = &carry.Candidates[idx].Delta;
+                } else if (unanimous &&
+                           std::memcmp(&carry.Candidates[idx].Delta, firstDelta, sizeof(VisualAffine)) != 0) {
+                    unanimous = false;
+                }
+                if (sampledCount < sampled.size()) {
+                    sampled[sampledCount++] = {idx, count};
+                }
             }
         }
         if (unanimous) {
-            best = 0U;
+            best = sampledCount > 0U ? sampled[0].first : 0U;
             bestVotes = voters;
         } else {
-            for (size_t i = 0; i < total; i += step) {
-                size_t votes = 0;
-                for (size_t j = 0; j < total; j += step)
-                    if (NearAffine(carry.Candidates[i].Delta, carry.Candidates[j].Delta)) ++votes;
+            for (size_t si = 0U; si < sampledCount; ++si) {
+                size_t votes = 0U;
+                const auto& di = carry.Candidates[sampled[si].first].Delta;
+                for (size_t sj = 0U; sj < sampledCount; ++sj) {
+                    if (si == sj || NearAffine(di, carry.Candidates[sampled[sj].first].Delta)) {
+                        votes += sampled[sj].second;
+                    }
+                }
                 if (votes > bestVotes) {
                     bestVotes = votes;
-                    best = i;
+                    best = sampled[si].first;
                 }
             }
         }
@@ -16180,7 +16771,8 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
     constexpr float kBlinkAttachmentRadiusSq = 160.0F * 160.0F;
     std::optional<PlaceView> curViewInv;
     std::optional<PlaceView> prevViewInv;
-    std::vector<std::array<float, 3>> curUnmatchedSkeletalPos;
+    auto& curUnmatchedSkeletalPos = scratch.CurUnmatchedSkeletalPos;
+    curUnmatchedSkeletalPos.clear();
     if (nw4cCarry && matching.UnmatchedCurrent != 0U) {
         for (size_t c = 0; c < current.Draws.size(); ++c) {
             if (matching.PreviousByCurrent[c]) continue;
@@ -16199,15 +16791,8 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
     const bool particleCameraMoved =
         carry.Camera &&
         (CarryCameraMoved(carry.Forward) || carry.ProjectionCurrent != carry.ProjectionPrevious);
-    struct CurrentParticleDrawCandidate {
-        uint32_t Current = 0U;
-        uint64_t AllBasesMask = 0ULL;
-        std::array<uint8_t, 4> ProjectionPerm{0U, 1U, 2U, 3U};
-        ParticleBatchGroupKey Group{};
-        bool IsMatched = false;
-        bool HasMovedMatchedParticle = false;
-    };
-    std::vector<CurrentParticleDrawCandidate> currentParticleDraws;
+    auto& currentParticleDraws = scratch.CurrentParticleDraws;
+    currentParticleDraws.clear();
     carry.CarryCurrent.assign(current.Draws.size(), 0U);
     for (size_t c = 0; c < current.Draws.size(); ++c) {
         const auto& draw = current.Draws[c];
@@ -16223,7 +16808,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                 const auto projPerm =
                     MatchParticleSceneProjection(draw.VertexShader.Uniforms.Floats, carry.ProjectionCurrent);
                 if (projPerm) {
-                    const uint64_t bases = CollectParticleMatrixBases(draw);
+                    const uint64_t bases = cachedParticleBases(current, c, scratch.CurParticleCache);
                     if (bases != 0ULL) {
                         currentParticleDraws.push_back({
                             static_cast<uint32_t>(c),
@@ -16309,7 +16894,9 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         }
         if (carryParticles) {
             if (!carry.Camera) {
-                if (knownWorld && CollectParticleMatrixBases(draw) != 0ULL) ++carry.Stats.WithoutCamera;
+                if (knownWorld && cachedParticleBases(current, c, scratch.CurParticleCache) != 0ULL) {
+                    ++carry.Stats.WithoutCamera;
+                }
                 continue;
             }
             const auto projPerm = unmatchedParticleProjPerm.has_value()
@@ -16317,7 +16904,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                                       : MatchParticleSceneProjection(draw.VertexShader.Uniforms.Floats,
                                                                      carry.ProjectionCurrent);
             if (!projPerm) continue;
-            const uint64_t bases = CollectParticleMatrixBases(draw);
+            const uint64_t bases = cachedParticleBases(current, c, scratch.CurParticleCache);
             if (bases != 0ULL) {
                 carry.CarryCurrent[c] = 2U;
                 ++carry.Stats.CarriedCurrent;
@@ -16334,24 +16921,27 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
     }
     // Per-particle world-space matching across previous and current SPBD particle
     // batches (both matched and unmatched) grouped by (vkey, fkey, texture).
-    std::vector<uint8_t> prevDrawUsedByParticleMatch;
+    auto& prevDrawUsedByParticleMatch = scratch.PrevDrawUsedByParticleMatch;
+    prevDrawUsedByParticleMatch.clear();
     if (!currentParticleDraws.empty()) {
-        std::vector<std::vector<VisualUnmatchedCarry::MatchedParticleSlot>> matchedByDraw(
-            currentParticleDraws.size());
+        auto& matchedByDraw = scratch.MatchedByDraw;
+        if (matchedByDraw.size() < currentParticleDraws.size()) {
+            matchedByDraw.resize(currentParticleDraws.size());
+        }
+        for (size_t d = 0U; d < currentParticleDraws.size(); ++d) {
+            matchedByDraw[d].clear();
+        }
         if (carry.HasCameraViews) {
-            std::vector<ParticleBatchGroupKey> activeGroups;
+            auto& activeGroups = scratch.ActiveGroups;
+            activeGroups.clear();
             activeGroups.reserve(currentParticleDraws.size());
             for (const auto& entry : currentParticleDraws) {
                 if (std::find(activeGroups.begin(), activeGroups.end(), entry.Group) == activeGroups.end()) {
                     activeGroups.push_back(entry.Group);
                 }
             }
-            struct PreviousParticleDrawCandidate {
-                uint32_t Previous = 0U;
-                uint64_t AllBasesMask = 0ULL;
-                size_t GroupIndex = 0U;
-            };
-            std::vector<PreviousParticleDrawCandidate> prevParticleDraws;
+            auto& prevParticleDraws = scratch.PrevParticleDraws;
+            prevParticleDraws.clear();
             const uint32_t prevTopInput = previous.TopTransfer.InputPhysicalAddress;
             for (size_t p = 0U; p < previous.Draws.size(); ++p) {
                 const auto& prevDraw = previous.Draws[p];
@@ -16376,7 +16966,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                          .has_value()) {
                     continue;
                 }
-                const uint64_t bases = CollectParticleMatrixBases(prevDraw);
+                const uint64_t bases = cachedParticleBases(previous, p, scratch.PrevParticleCache);
                 if (bases == 0ULL) {
                     continue;
                 }
@@ -16389,16 +16979,11 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
             if (!prevParticleDraws.empty()) {
                 prevDrawUsedByParticleMatch.assign(previous.Draws.size(), 0U);
                 constexpr size_t kMaxParticlesPerGroup = 128U;
-                std::vector<ExtractedParticleSlot> prevSlots;
-                std::vector<ExtractedParticleSlot> curSlots;
-                struct PairCandidate {
-                    double Cost = 0.0;
-                    uint32_t PrevIdx = 0U;
-                    uint32_t CurIdx = 0U;
-                };
-                std::vector<PairCandidate> pairs;
-                std::vector<uint8_t> prevUsed;
-                std::vector<uint8_t> curUsed;
+                auto& prevSlots = scratch.PrevSlots;
+                auto& curSlots = scratch.CurSlots;
+                auto& pairs = scratch.Pairs;
+                auto& prevUsed = scratch.PrevUsed;
+                auto& curUsed = scratch.CurUsed;
                 for (size_t g = 0U; g < activeGroups.size(); ++g) {
                     prevSlots.clear();
                     curSlots.clear();
@@ -16475,7 +17060,9 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                         }
                     }
                     if (pairs.empty()) continue;
-                    std::sort(pairs.begin(), pairs.end(), [](const PairCandidate& a, const PairCandidate& b) {
+                    std::sort(pairs.begin(), pairs.end(),
+                              [](const VisualUnmatchedCarryScratch::PairCandidate& a,
+                                 const VisualUnmatchedCarryScratch::PairCandidate& b) {
                         if (a.Cost != b.Cost) return a.Cost < b.Cost;
                         if (a.CurIdx != b.CurIdx) return a.CurIdx < b.CurIdx;
                         return a.PrevIdx < b.PrevIdx;
@@ -16543,8 +17130,8 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
     // Keep CarryCurrent identical across complementary stencil shadow-volume
     // write pairs so one half never camera-carries while its partner snaps.
     {
-        static thread_local std::vector<size_t> carryStencilWrites;
-        static thread_local std::vector<uint8_t> carryStencilPaired;
+        auto& carryStencilWrites = scratch.CarryStencilWrites;
+        auto& carryStencilPaired = scratch.CarryStencilPaired;
         carryStencilWrites.clear();
         for (size_t c = 0U; c < current.Draws.size(); ++c) {
             if (!matching.PreviousByCurrent[c] && IsStencilShadowVolumeWriteDraw(current.Draws[c])) {
@@ -16642,7 +17229,8 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
     // gameplay (invincibility blinking, collected items, broken blocks), so
     // leave `current`'s exact visibility untouched.
     const bool allowPreviousInsert = carry.Camera && CarryCameraMoved(carry.Forward);
-    std::vector<std::array<float, 3>> prevUnmatchedSkeletalPos;
+    auto& prevUnmatchedSkeletalPos = scratch.PrevUnmatchedSkeletalPos;
+    prevUnmatchedSkeletalPos.clear();
     if (allowPreviousInsert && nw4cCarry) {
         for (size_t p = 0; p < previous.Draws.size(); ++p) {
             if (carry.CurrentByPrevious[p] >= 0) continue;
@@ -16723,13 +17311,15 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         if (!ResolveCarryLayoutUnpaired(draw).has_value()) {
             if (!carryParticles) continue;
             if (!carry.Camera) {
-                if (knownWorld && CollectParticleMatrixBases(draw) != 0ULL) ++carry.Stats.WithoutCamera;
+                if (knownWorld && cachedParticleBases(previous, p, scratch.PrevParticleCache) != 0ULL) {
+                    ++carry.Stats.WithoutCamera;
+                }
                 continue;
             }
             const auto projPerm =
                 MatchParticleSceneProjection(draw.VertexShader.Uniforms.Floats, carry.ProjectionPrevious);
             if (!projPerm) continue;
-            particleBases = CollectParticleMatrixBases(draw);
+            particleBases = cachedParticleBases(previous, p, scratch.PrevParticleCache);
             if (particleBases == 0ULL) continue;
             particleProjPerm = *projPerm;
         }
@@ -17083,6 +17673,7 @@ struct Sm3dlPicaPreparedVisualTransition::Impl {
     mutable bool PalettesReady = false;
     Sm3dlPicaVisualTransitionOptions Options;
     VisualUnmatchedCarry Carry;
+    VisualUnmatchedCarryScratch CarryScratch;
     // Lead (config/fps60_lead = 1): the view rows of the frames of the last
     // two transitions, for LeadFactor. Not touched by Reset.
     uint64_t HistoryPreviousSequence = 0U;
@@ -17530,7 +18121,8 @@ bool Sm3dlPicaPreparedVisualTransition::Prepare(
         std::fflush(stencilDump);
     }
     if (mImpl->Options.CarryUnmatched) {
-        BuildVisualUnmatchedCarry(previous, current, mImpl->Matching, mImpl->Carry, &mImpl->BlinkHistory);
+        BuildVisualUnmatchedCarry(previous, current, mImpl->Matching, mImpl->Carry,
+                                  &mImpl->BlinkHistory, &mImpl->CarryScratch);
         std::vector<uint64_t>* appeared = nullptr;
         std::vector<uint64_t>* vanished = nullptr;
         mImpl->BlinkHistory.BeginStep(appeared, vanished);
@@ -17673,6 +18265,9 @@ void Sm3dlPicaPreparedVisualTransition::SyncTemporalHistoryFrom(
     mImpl->BlinkHistory = other.mImpl->BlinkHistory;
     mImpl->MoveHistoryState.History = other.mImpl->MoveHistoryState.History;
     mImpl->MoveHistoryState.BuildingPrepared = false;
+    mImpl->MatchingScratch.CurrentStructural = other.mImpl->MatchingScratch.CurrentStructural;
+    mImpl->MatchingScratch.CurrentPipeline = other.mImpl->MatchingScratch.CurrentPipeline;
+    mImpl->CarryScratch.CurParticleCache = other.mImpl->CarryScratch.CurParticleCache;
 }
 
 void Sm3dlPicaPreparedVisualTransition::SetOptions(

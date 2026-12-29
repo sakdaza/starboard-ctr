@@ -32,9 +32,10 @@ std::string SwitchThreadPerfSummary();
 // Updates the registered PicaPlan worker thread's core mask at runtime when
 // the comparison cycle toggles `plan0`.
 void ApplySwitchPicaPlanAbToggle(bool toggled);
-// Priority inheritance for StepPrePrepare while Render (0x2C) blocks on its
-// completion: temporarily raises the worker from 0x2E to 0x2C so it preempts
-// PicaFrontend (0x2D) and background workers, then restores 0x2E on wake.
+// Priority inheritance and Core-2 pinning for StepPrePrepare while Render
+// (0x2C, Core 2) blocks on its completion: temporarily pins the worker to
+// Core 2 and raises it from 0x2D to 0x2C so it migrates off Core 1 (Audio+GX)
+// immediately, then restores its normal StepPrePrepare priority and core mask.
 void BoostSwitchStepPrePreparePriority(uint32_t threadHandle, bool boost) noexcept;
 // Hang watchdog: handles and roles of the registered threads, without
 // blocking (try_lock; 0 if the registry is busy) and without allocating.

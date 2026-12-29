@@ -1154,9 +1154,15 @@ bool NativeA32WindowSession::ConsumeAsyncPrePreparedStep(
     bool allowConsume,
     PrePreparedStepState& outStep) noexcept {
   if (!asyncPrePrepareThread.joinable()) return false;
+  // Non-step frames (completedFrame == nullptr, allowConsume == false) only
+  // sample immutable previousVisualFrame/latestVisualFrame using Render's own
+  // preparedVisualTransition, so return immediately without stalling Core 2 on
+  // an in-flight pre-prepare of a future step frame.
+  if (!allowConsume && completedFrame == nullptr) return false;
   std::unique_lock lock(prePrepareMutex);
-  // Wait for any in-flight Core-1 Resolve+Prepare+Sample to finish before Core 2
-  // accesses completedFrame, latestVisualFrame, or swaps transition scratch.
+  // Wait for any in-flight StepPrePrepare Resolve+Prepare+Sample to finish
+  // before Core 2 accesses completedFrame, latestVisualFrame, or swaps
+  // transition scratch.
   if (asyncPrePrepareRunning) {
     const auto waitStart = FastClockNow();
     const uint32_t handle =
