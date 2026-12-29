@@ -506,7 +506,7 @@ void PicaTargets::ReconfigureScale(float scale, float widescreenFactor, bool pre
 
 void PicaTargets::DestroyTarget(PicaTarget& target) noexcept {
     if (target.Memory != nullptr) {
-        dkMemBlockDestroy(target.Memory);
+        Device::DestroyBlock(target.Memory);
         target.Memory = nullptr;
     }
     if (mResources != nullptr) {
@@ -514,7 +514,7 @@ void PicaTargets::DestroyTarget(PicaTarget& target) noexcept {
     }
     target.ColorSlot = PicaResources::kMaxImages;
     if (target.FxaaAltMemory != nullptr) {
-        dkMemBlockDestroy(target.FxaaAltMemory);
+        Device::DestroyBlock(target.FxaaAltMemory);
         target.FxaaAltMemory = nullptr;
     }
     if (mResources != nullptr) {
@@ -522,7 +522,7 @@ void PicaTargets::DestroyTarget(PicaTarget& target) noexcept {
     }
     target.FxaaAltSlot = PicaResources::kMaxImages;
     if (target.MsaaMemory != nullptr) {
-        dkMemBlockDestroy(target.MsaaMemory);
+        Device::DestroyBlock(target.MsaaMemory);
         target.MsaaMemory = nullptr;
     }
     if (mResources != nullptr && target.MsaaSampleSlot < PicaResources::kMaxImages) {
@@ -595,11 +595,11 @@ void PicaTargets::DestroyDepthTarget(PicaDepthTarget& depth) noexcept {
     }
     depth.MsaaSampleSlot = PicaResources::kMaxImages;
     if (depth.Memory != nullptr) {
-        dkMemBlockDestroy(depth.Memory);
+        Device::DestroyBlock(depth.Memory);
         depth.Memory = nullptr;
     }
     if (depth.MsaaMemory != nullptr) {
-        dkMemBlockDestroy(depth.MsaaMemory);
+        Device::DestroyBlock(depth.MsaaMemory);
         depth.MsaaMemory = nullptr;
     }
     depth.Bytes = 0U;
@@ -1293,7 +1293,7 @@ void PicaTargets::DestroyBloomWideSlot(size_t frameSlot, bool retire) noexcept {
             }
         } else {
             if (bloom.WideMemory[i] != nullptr) {
-                dkMemBlockDestroy(bloom.WideMemory[i]);
+                Device::DestroyBlock(bloom.WideMemory[i]);
             }
             if (mResources != nullptr) {
                 mResources->FreeImageSlot(bloom.WideSlot[i]);
@@ -1317,7 +1317,7 @@ void PicaTargets::DestroyBloomSlot(size_t frameSlot, bool retire) noexcept {
             }
         } else {
             if (bloom.Memory[i] != nullptr) {
-                dkMemBlockDestroy(bloom.Memory[i]);
+                Device::DestroyBlock(bloom.Memory[i]);
             }
             if (mResources != nullptr) {
                 mResources->FreeImageSlot(bloom.Slot[i]);
@@ -1490,7 +1490,7 @@ void PicaTargets::DestroyAo(bool retire) noexcept {
         }
     } else {
         if (mAo.Memory != nullptr) {
-            dkMemBlockDestroy(mAo.Memory);
+            Device::DestroyBlock(mAo.Memory);
         }
         if (mResources != nullptr) {
             mResources->FreeImageSlot(mAo.Slot);
@@ -1571,10 +1571,10 @@ void PicaTargets::DestroySmaa(bool retire) noexcept {
         }
     } else {
         if (mSmaa.EdgesMemory != nullptr) {
-            dkMemBlockDestroy(mSmaa.EdgesMemory);
+            Device::DestroyBlock(mSmaa.EdgesMemory);
         }
         if (mSmaa.WeightsMemory != nullptr) {
-            dkMemBlockDestroy(mSmaa.WeightsMemory);
+            Device::DestroyBlock(mSmaa.WeightsMemory);
         }
         if (mResources != nullptr) {
             mResources->FreeImageSlot(mSmaa.EdgesSlot);
@@ -1630,10 +1630,10 @@ bool PicaTargets::EnsureSmaa(uint32_t width, uint32_t height) {
             : nullptr;
     if (edgesMem == nullptr || weightsMem == nullptr) {
         if (edgesMem != nullptr) {
-            dkMemBlockDestroy(edgesMem);
+            Device::DestroyBlock(edgesMem);
         }
         if (weightsMem != nullptr) {
-            dkMemBlockDestroy(weightsMem);
+            Device::DestroyBlock(weightsMem);
         }
         mResources->FreeImageSlot(edgesSlot);
         mResources->FreeImageSlot(weightsSlot);

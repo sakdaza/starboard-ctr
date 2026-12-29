@@ -232,6 +232,10 @@ void FreeAllocation(void* mem) noexcept {
 }
 
 std::atomic<uint32_t> gBlockFailures{0U};
+// Serializes dkMemBlockCreate / dkMemBlockDestroy across the render thread and
+// background slab prewarmer so libnx nvMapCreate / nvAddressSpaceMap never race
+// on the shared nvdrv handles and fail with DkResult_Fail (2359-0001).
+std::mutex gMemBlockMutex;
 
 DkMemBlock MakeDeviceBlock(DkDevice device, uint32_t size, uint32_t flags, const char* what) {
     static_assert(MemoryPolicy::kBlockStorageAlignment == DK_MEMBLOCK_ALIGNMENT);
@@ -253,7 +257,11 @@ DkMemBlock MakeDeviceBlock(DkDevice device, uint32_t size, uint32_t flags, const
     DkMemBlockMaker maker;
     dkMemBlockMakerDefaults(&maker, device, bytes);
     maker.flags = flags;
-    DkMemBlock block = dkMemBlockCreate(&maker);
+    DkMemBlock block = nullptr;
+    {
+        const std::lock_guard<std::mutex> lock(gMemBlockMutex);
+        block = dkMemBlockCreate(&maker);
+    }
     if (MemoryPolicy::ReleaseBlockAllocLeftovers(tBlockAllocHandoff, FreeAllocation)) {
         static std::atomic<bool> sLogged{false};
         if (!sLogged.exchange(true, std::memory_order_relaxed)) {
@@ -457,6 +465,14 @@ Device::~Device() {
 
 DkMemBlock Device::MakeBlock(uint32_t size, uint32_t flags, const char* what) {
     return MakeDeviceBlock(mDevice, size, flags, what);
+}
+
+void Device::DestroyBlock(DkMemBlock block) noexcept {
+    if (block == nullptr) {
+        return;
+    }
+    const std::lock_guard<std::mutex> lock(gMemBlockMutex);
+    dkMemBlockDestroy(block);
 }
 
 bool EarlyBootStart(uint32_t canvasWidth, uint32_t canvasHeight) noexcept {

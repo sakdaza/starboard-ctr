@@ -752,17 +752,17 @@ void PicaResources::FlushDirtyGeometrySlabs() noexcept {
 void PicaResources::ClearGeometryCache(bool keepWarmSlab) noexcept {
     for (auto& [id, entry] : mGeometryGpu) {
         if (entry.DedicatedMemory != nullptr) {
-            dkMemBlockDestroy(entry.DedicatedMemory);
+            Device::DestroyBlock(entry.DedicatedMemory);
         }
     }
     for (auto& [version, shared] : mSharedVertexGpu) {
         if (shared.DedicatedMemory != nullptr) {
-            dkMemBlockDestroy(shared.DedicatedMemory);
+            Device::DestroyBlock(shared.DedicatedMemory);
         }
     }
     for (const RetiredGeometry& retired : mRetiredGeometry) {
         if (retired.DedicatedMemory != nullptr) {
-            dkMemBlockDestroy(retired.DedicatedMemory);
+            Device::DestroyBlock(retired.DedicatedMemory);
         }
     }
     InvalidateGeometryL1();
@@ -784,7 +784,7 @@ void PicaResources::ClearGeometryCache(bool keepWarmSlab) noexcept {
             kept.Dirty.Reset();
             keptSlabs.push_back(kept);
         } else {
-            dkMemBlockDestroy(slab.Block);
+            Device::DestroyBlock(slab.Block);
         }
     }
     mAnyGeometrySlabDirty = false;
@@ -897,7 +897,7 @@ void PicaResources::Shutdown() noexcept {
     mRetiredImages.clear();
     for (const LargeStagingEntry& entry : mLargeStagingPool) {
         if (entry.Block != nullptr) {
-            dkMemBlockDestroy(entry.Block);
+            Device::DestroyBlock(entry.Block);
         }
     }
     mLargeStagingPool.clear();
@@ -909,7 +909,7 @@ void PicaResources::Shutdown() noexcept {
     mVertexLayouts.clear();
     for (DkMemBlock slab : mImageSlabs) {
         if (slab != nullptr) {
-            dkMemBlockDestroy(slab);
+            Device::DestroyBlock(slab);
         }
     }
     mImageSlabs.clear();
@@ -917,7 +917,7 @@ void PicaResources::Shutdown() noexcept {
     mImageSlabPool.Clear();
     for (DkMemBlock slab : mLargeImageSlabs) {
         if (slab != nullptr) {
-            dkMemBlockDestroy(slab);
+            Device::DestroyBlock(slab);
         }
     }
     mLargeImageSlabs.clear();
@@ -925,7 +925,7 @@ void PicaResources::Shutdown() noexcept {
     mLargeImageSlabPool.Clear();
     for (DkMemBlock slab : mHugeImageSlabs) {
         if (slab != nullptr) {
-            dkMemBlockDestroy(slab);
+            Device::DestroyBlock(slab);
         }
     }
     mHugeImageSlabs.clear();
@@ -933,16 +933,16 @@ void PicaResources::Shutdown() noexcept {
     mHugeImageSlabPool.Clear();
     StopSlabPrewarmer();
     if (mFixed != nullptr) {
-        dkMemBlockDestroy(mFixed);
+        Device::DestroyBlock(mFixed);
         mFixed = nullptr;
     }
     if (mConstant != nullptr) {
-        dkMemBlockDestroy(mConstant);
+        Device::DestroyBlock(mConstant);
         mConstant = nullptr;
         mConstantGpu = DK_GPU_ADDR_INVALID;
     }
     if (mDescriptors != nullptr) {
-        dkMemBlockDestroy(mDescriptors);
+        Device::DestroyBlock(mDescriptors);
         mDescriptors = nullptr;
     }
     mTexturePack = false;
@@ -1313,7 +1313,7 @@ void PicaResources::StartSlabPrewarmer(bool fullRam) noexcept {
                 }
             }
             if (destroyNow) {
-                dkMemBlockDestroy(block);
+                Device::DestroyBlock(block);
                 return;
             }
         }
@@ -1331,14 +1331,12 @@ void PicaResources::StopSlabPrewarmer() noexcept {
     }
     std::lock_guard<std::mutex> lock(mSlabPrewarmMutex);
     for (DkMemBlock b : mReadySmallImageSlabs) {
-        if (b != nullptr) {
-            dkMemBlockDestroy(b);
-        }
+        Device::DestroyBlock(b);
     }
     mReadySmallImageSlabs.clear();
     for (DkMemBlock b : mReadyHugeImageSlabs) {
         if (b != nullptr) {
-            dkMemBlockDestroy(b);
+            Device::DestroyBlock(b);
         }
     }
     mReadyHugeImageSlabs.clear();
@@ -1466,7 +1464,7 @@ void PicaResources::FreeImageBlock(const ImageSlabBlock& block) noexcept {
             mImageSlabPool.Free(block.Slab);
         }
     } else if (block.Memory != nullptr) {
-        dkMemBlockDestroy(block.Memory);
+        Device::DestroyBlock(block.Memory);
     }
 }
 
@@ -1698,7 +1696,7 @@ bool PicaResources::AcquireLargeStaging(uint32_t bytes, const char* what, void*&
         const size_t replaceIdx = SelectReplaceableLargeStagingSlot(mLargeStagingMetaScratch, mFrame, kFramesInFlight);
         if (replaceIdx < mLargeStagingPool.size()) {
             if (mLargeStagingPool[replaceIdx].Block != nullptr) {
-                dkMemBlockDestroy(mLargeStagingPool[replaceIdx].Block);
+                Device::DestroyBlock(mLargeStagingPool[replaceIdx].Block);
             }
             mLargeStagingPool[replaceIdx] = {block, alignedBytes, mFrame, bytes};
         } else {
@@ -1719,7 +1717,7 @@ size_t PicaResources::ReleaseGpuFreeLargeStaging() {
     for (auto it = mLargeStagingPool.begin(); it != mLargeStagingPool.end(); ++it) {
         if (IsLargeStagingSlotGpuFree(it->LastUsedFrame, mFrame, kFramesInFlight)) {
             if (it->Block != nullptr) {
-                dkMemBlockDestroy(it->Block);
+                Device::DestroyBlock(it->Block);
             }
             ++released;
         } else {
@@ -1758,7 +1756,7 @@ void PicaResources::CollectRetiredImages(uint64_t frame) {
             IsLargeStagingSlotGpuFree(entry.LastUsedFrame, frame, kFramesInFlight) &&
             IsLargeStagingSlotIdleExpired(entry.LastUsedFrame, frame, kLargeStagingIdleFrames)) {
             if (entry.Block != nullptr) {
-                dkMemBlockDestroy(entry.Block);
+                Device::DestroyBlock(entry.Block);
             }
         } else {
             *keepStaging++ = entry;
@@ -1776,7 +1774,7 @@ void PicaResources::CollectRetiredImages(uint64_t frame) {
             break;
         }
         if (mLargeStagingPool[evictIdx].Block != nullptr) {
-            dkMemBlockDestroy(mLargeStagingPool[evictIdx].Block);
+            Device::DestroyBlock(mLargeStagingPool[evictIdx].Block);
         }
         mLargeStagingPool.erase(mLargeStagingPool.begin() + static_cast<std::ptrdiff_t>(evictIdx));
     }
@@ -1895,7 +1893,7 @@ void PicaResources::CollectRetiredGeometry(uint64_t frame) {
                 mGeometrySlabPool.Free(it->Slab);
             }
             if (it->DedicatedMemory != nullptr) {
-                dkMemBlockDestroy(it->DedicatedMemory);
+                Device::DestroyBlock(it->DedicatedMemory);
                 mDedicatedGeometryBytes -= std::min<uint64_t>(mDedicatedGeometryBytes, it->DedicatedBytes);
             }
         } else {
@@ -2421,7 +2419,7 @@ void PicaResources::Evict() {
                     }
                 }
                 if (!inRetired && pool.ReclaimEmptySlab(i)) {
-                    dkMemBlockDestroy(slabs[i]);
+                    Device::DestroyBlock(slabs[i]);
                     slabs[i] = nullptr;
                     emptySince[i] = ~0ULL;
                 }
@@ -2455,7 +2453,7 @@ void PicaResources::Evict() {
                 }
             }
             if (!inRetired && mGeometrySlabPool.ReclaimEmptySlab(i)) {
-                dkMemBlockDestroy(mGeometrySlabs[i].Block);
+                Device::DestroyBlock(mGeometrySlabs[i].Block);
                 mGeometrySlabs[i] = {};
             }
         }

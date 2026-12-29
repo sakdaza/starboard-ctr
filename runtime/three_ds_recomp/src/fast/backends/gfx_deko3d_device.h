@@ -220,6 +220,7 @@ class Device {
     }
 
     DkMemBlock MakeBlock(uint32_t size, uint32_t flags, const char* what);
+    static void DestroyBlock(DkMemBlock block) noexcept;
 
     // config/deko3d_sync_check: after each recorded operation the work goes
     // to the GPU and is waited for, so the first operation that puts the
