@@ -1427,7 +1427,7 @@ void NativeA32WindowSession::Setup() {
     if (const char* overrideValue = std::getenv("SM3DL_GPU_RAW_COPIES"))
       gpuRawCopies = Fast::PicaRawCopy::ParseGpuRawCopiesConfig(overrideValue);
     submissionQueue.SetGpuRawTextureCopies(gpuRawCopies);
-    // Tiled display transfers out of GPU raw copies (MSR's bloom chain) stay on
+    // Tiled display transfers out of GPU raw copies (offscreen bloom chain) stay on
     // the GPU instead of a per-frame readback: on with deko3d raw copies;
     // config/gpu_copy_transfers "0" or SM3DL_GPU_COPY_TRANSFERS=0 turns it off.
     bool gpuCopyTransfers = false;

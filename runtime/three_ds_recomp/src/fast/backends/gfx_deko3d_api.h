@@ -98,7 +98,7 @@ struct Deko3dBackendCounters {
     uint64_t PicaFusedSmaaPostPasses = 0; // fused SMAA Pass 3 blend + 3D remaster post passes
     uint64_t PicaScaleForcePasses = 0; // GPU single-pass xBRZ Freescale texture upscale passes
     uint64_t PicaNoHudPostPasses = 0; // remaster passes run at a HUD-less frame's display transfer
-    uint64_t PicaPostCompositeArms = 0; // post passes armed by a fullscreen scene composite (MSR)
+    uint64_t PicaPostCompositeArms = 0; // post passes armed by a fullscreen scene composite
     uint64_t PicaFills = 0;
     uint64_t PicaClears = 0;
     uint64_t UiDraws = 0;           // TopScreen UI triangles lists drawn
@@ -476,7 +476,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     bool mBloom = true;              // config/post_bloom ("0": disable bloom / fake GI, independent of post_grade)
     bool mAo = true;                 // config/post_ao ("0": disable depth crease AO, independent of post_grade)
     bool mPostNoHud = true;          // config/post_nohud ("0": HUD-less frames keep the depthless scanout grade)
-    bool mPostRepaint = false;       // config/post_repaint ("1": a full-viewport copy repaint re-arms the pass, MSR)
+    bool mPostRepaint = false;       // config/post_repaint ("1": a full-viewport copy repaint re-arms the pass)
     uint32_t mPostRepaintLogs = 0;
     // config/post_tune ("lift=1.0 gi=0.4 gisat=0.5 gifade=0.1"): look values for
     // A/B sweeps without a rebuild; the defaults are the shipping constants.

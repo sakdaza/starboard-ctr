@@ -2350,7 +2350,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                    Deko3d::IsPicaSceneCompositeDrawForPost(anyCopyReference, copySourceUnprocessed3d, draw.DepthOnly,
                                                            viewport.X, viewport.Y, viewport.Width, viewport.Height,
                                                            target.Extent.Width, target.Extent.Height)) {
-            // A fullscreen composite of a scene rendered elsewhere (MSR): the
+            // A fullscreen composite of a scene rendered elsewhere: the
             // pass runs on the next HUD draw (or at the transfer, post_nohud).
             target.Saw3dDrawSinceClear = true;
             target.PostArmedByComposite = true;
@@ -3480,7 +3480,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     // A target that recently fed a second (lower/overlay) output shares its
     // VRAM colour buffer between screens: the other screen's pass can land in
     // it at any later point (often in another sample, after the 2-frame
-    // SharedOutput recency window lapsed on sub-60 Hz scenes such as NSMB2's
+    // SharedOutput recency window lapsed on sub-60 Hz scenes such as a 20 Hz
     // 20 Hz World Map), so never scan its live target out for an unpresented
     // transfer whose display snapshot was invalidated.
     const bool multiScreenTarget = IsPicaSharedMultiScreenTarget(

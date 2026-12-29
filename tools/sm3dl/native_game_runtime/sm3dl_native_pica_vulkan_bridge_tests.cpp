@@ -2219,7 +2219,7 @@ int main() {
                     "non-primary linear upper LCD transfer must be skipped while tiled RTT copy and primary upper execute");
         }
 
-        // 3e) NSMB2 World Map: the current upper LCD transfer targets a
+        // 3e) Triple-buffered overworld map: the current upper LCD transfer targets a
         //     triple-buffered framebuffer that GSP presents one frame later (so
         //     it is not this sample's TopTransfer) and the lower screen is then
         //     drawn into the SAME VRAM colour buffer. That upper transfer is the
@@ -2269,10 +2269,10 @@ int main() {
                         skipScheduler.HasSnapshot(lowerTr, 11U) &&
                         skipScheduler.HasSnapshot(presentedTr, 11U),
                     "non-primary upper LCD transfer whose shared colour target is overwritten later in the "
-                    "sample must execute in order (NSMB2 triple-buffered World Map)");
+                    "sample must execute in order (triple-buffered overworld map)");
         }
 
-        // 3f) Shared VRAM byte-range overlap without MemoryFill (NSMB2 pipe
+        // 3f) Shared VRAM byte-range overlap without MemoryFill (sub-level transition
         //     transition with HUD composition disabled): an opaque lower draw
         //     at a sub-offset inside the upper transfer's VRAM range must mark
         //     the upper transfer SharedColorTarget=true so Deko3D arms CoW

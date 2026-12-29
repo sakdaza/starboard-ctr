@@ -543,7 +543,7 @@ void TestSampleSuppressionGuards() {
   CHECK(climbed && drs.Scale() > gameplayScale);
 }
 
-// Regression test for NSMB2 World Map permanent 2.50x DRS lockup:
+// Regression test for 20 Hz map permanent 2.50x DRS lockup:
 // On locked 60.0 FPS scenes with healthy ~10.67 ms GPU and 0 missed frames,
 // continuous early_tail_late signals must NOT trap DRS at MinScale (2.50x) or
 // block climb-back to 4.50x (docked) / 3.00x (handheld). Genuine GPU overload
@@ -571,7 +571,7 @@ void TestDeko3dNative60HzHealthyClimbBackAndOverload() {
   };
 
   // 1) Docked 4.50x -> forced down to 2.50x by heavy storm -> returns to healthy
-  //    10.67 ms NSMB2 World Map frames (even if tailLate=true every frame):
+  //    10.67 ms 20 Hz overworld map frames (even if tailLate=true every frame):
   //    must climb all the way back to 4.50x instead of locking at 2.50x!
   {
     DynamicResolutionController c;

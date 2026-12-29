@@ -643,7 +643,7 @@ void TestSamplerAndTextureKeys() {
   Require(ClassifyPicaTexture(view) == PicaTextureUse::Unsupported, "type 2 outside slot 0 = rejected");
   view.Slot = 0;
 
-  // Per-address dynamic texture key and superseding policy (e.g. NSMB2's 4 MiB
+  // Per-address dynamic texture key and superseding policy (e.g. a 4 MiB
   // 1024x1024 animated course tileset atlas rewritten in-place at 0x18461D00).
   {
     auto animA = view;
@@ -1834,7 +1834,7 @@ void TestTransferAndScanout() {
               !ShouldSkipRawCopyForSourceVersion(false, true, 5U, 5U),
           "raw copy dedup must re-capture whenever live source target Version advances");
   // Copy-on-write direct snapshot preservation on color-writing draws (same target
-  // and aliased sibling targets sharing the same VRAM address, e.g. NSMB2 pipe
+  // and aliased sibling targets sharing the same VRAM address, e.g. sub-level
   // transition where lower screen draws an opaque quad over shared 0x180b8000
   // with no MemoryFill after upper DisplayTransfer armed PendingDirectSnapshot).
   Require(ShouldPreserveDirectSnapshotOnDraw(false, 0xFU, true),
@@ -2956,13 +2956,13 @@ void TestIs2dUiOrArtworkDrawPlan() {
     Require(IsPica3dWorldDrawForFxaa(d, false, false), "explicit OpaqueWorld layer triggers FXAA");
     Require(!IsPica3dWorldDrawForFxaa(d, false, true), "copy reference suppresses explicit layer FXAA");
 
-    // config/post_repaint (MSR): a full-viewport single-copy repaint over a
+    // config/post_repaint: a full-viewport single-copy repaint over a
     // picture the pass already ran on re-arms it; HUD pieces, 2D layers,
     // multi-texture composites and pre-pass repaints do not.
     Require(RepaintsPassedPicaScene(true, 1U, 0.0F, 0.0F, 240.0F, 400.0F, 240U, 400U, true, true),
             "full-viewport copy repaint over a passed 3D picture re-arms the pass");
     Require(RepaintsPassedPicaScene(true, 1U, 0.0F, 0.0F, 240.1F, 400.2F, 240U, 400U, true, true),
-            "float24-rounded full viewport (MSR: 240.1x400.2) re-arms the pass");
+            "float24-rounded full viewport (240.1x400.2) re-arms the pass");
     Require(!RepaintsPassedPicaScene(true, 1U, 0.0F, 0.0F, 238.0F, 400.0F, 240U, 400U, true, true),
             "viewport two pixels short of the target is not a full repaint");
     Require(!RepaintsPassedPicaScene(true, 1U, 0.0F, 0.0F, 240.0F, 400.0F, 240U, 400U, true, false),
@@ -3124,7 +3124,7 @@ void TestIs2dUiOrArtworkDrawPlan() {
                 IsPicaAddressStableForWorldUpscale(dynAddr, 0xCCCCULL, 300U),
             "previously dynamic address recovers once static across full cooldown window");
 
-    // Dynamic high-churn texture-pack miss quarantine (e.g. NSMB2's animated
+    // Dynamic high-churn texture-pack miss quarantine (e.g. an animated
     // 1024x1024 ETC1A4 level tileset atlas).
     PicaPackMissQuarantine quarantine{};
     const PicaPackQuarantineKey atlasKey{0x18100000U, 1024U, 1024U, 13U};
@@ -6940,14 +6940,14 @@ void TestMsaaPerfOptimizationsAndSafetyGuards() {
     // 256x416 padded top target (1152x1997 docked) with SourceY=77 (top 240x400 transfer):
     // PlanPicaTransferReadRect computes exact read rect, PlanPicaMsaaResolveRect adds 4px guard
     // and unions with drawn bounds without clipping.
-    PicaTransferPlan nsmb2Plan{};
-    nsmb2Plan.Valid = true;
-    nsmb2Plan.OutputWidth = 240U;
-    nsmb2Plan.OutputHeight = 400U;
-    nsmb2Plan.SourceY = 77U;
-    nsmb2Plan.SourceWidth = 1080U;
-    nsmb2Plan.SourceHeight = 1920U;
-    const PicaRect readRect = PlanPicaTransferReadRect(nsmb2Plan, 1152U, 1997U);
+    PicaTransferPlan paddedPlan{};
+    paddedPlan.Valid = true;
+    paddedPlan.OutputWidth = 240U;
+    paddedPlan.OutputHeight = 400U;
+    paddedPlan.SourceY = 77U;
+    paddedPlan.SourceWidth = 1080U;
+    paddedPlan.SourceHeight = 1920U;
+    const PicaRect readRect = PlanPicaTransferReadRect(paddedPlan, 1152U, 1997U);
     Require(readRect == PicaRect{0, 77, 1080, 1920},
             "PlanPicaTransferReadRect tracks exact 256x416 SourceY=77 transfer rect");
     const PicaRect trimmed = PlanPicaMsaaResolveRect(1152U, 1997U, 1152U, 1997U, false, &readRect, nullptr);
@@ -6992,7 +6992,7 @@ void TestMsaaPerfOptimizationsAndSafetyGuards() {
                 pure2d.Color1xClearCount == 1U && pure2d.SeedBlitCount == 0U,
             "pure 2D frame runs strictly at 1x with zero MSAA clears or resolves");
 
-    // Shared-target 256x320 lower screen pass (e.g. NSMB2 180b8000): even if draws
+    // Shared-target 256x320 lower screen pass (e.g. 0x180b8000): even if draws
     // look 3D, viewportHeight <= 320 stays 1x with 0 MSAA clears and 0 resolves!
     PicaTargetLazyMsaaState lowerShared{};
     lowerShared.Samples = 4U;
@@ -7028,7 +7028,7 @@ void TestMsaaPerfOptimizationsAndSafetyGuards() {
                 backdrop3d.Color1xClearCount == 1U && backdrop3d.SeedBlitCount == 1U,
             "2D backdrop before 3D world seeds MSAA cleanly from 1x ColorView before resolving once");
 
-    // Shared-target NSMB2 sequence: clear -> lower 256x320 bottom screen -> lower transfer
+    // Shared-target sequence: clear -> lower 256x320 bottom screen -> lower transfer
     // (exitMsaa=false) -> top 256x400 3D draw -> top resolve. Lower pass must NEVER clear
     // PendingMsaaClear or falsely arm Has1xBackdrop for the top screen!
     PicaTargetLazyMsaaState sharedLowerThenTop{};

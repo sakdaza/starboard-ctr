@@ -1701,7 +1701,7 @@ enum class PicaDirectSnapshotAction : uint8_t {
 // exclusive upper target) ONLY when the live target can still be trusted to
 // hold this screen's picture. When the target has been latched as a shared output
 // (one VRAM colour buffer feeding both the upper LCD and a lower/overlay
-// output, e.g. NSMB2's World Map) or is overwritten again later in the same
+// output, e.g. a shared-target 20 Hz map) or is overwritten again later in the same
 // sample, the newer Version is the OTHER screen's pass: keep the captured
 // snapshot, which is the only correct copy of this CompletionId.
 [[nodiscard]] constexpr bool ShouldDiscardStaleDirectSnapshot(
@@ -1755,7 +1755,7 @@ constexpr uint64_t kSharedOutputTargetExpiryFrames = 2U;
 // Snapshot-preservation decisions (keep a captured display snapshot instead of
 // scanning the live target out) need to recognise a multi-screen target across
 // sub-60 Hz scenes, where the second output is fed less often than the 2-frame
-// CoW window above (NSMB2's World Map renders every 3rd refresh). This longer
+// CoW window above (e.g. a 20 Hz overworld map rendering every 3rd refresh). This longer
 // window still lets a title that returns to exclusive single-screen output
 // regain live 60 FPS scanout within half a second.
 constexpr uint64_t kSharedOutputMultiScreenExpiryFrames = 30U;

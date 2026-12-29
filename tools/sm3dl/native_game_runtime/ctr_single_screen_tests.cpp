@@ -6955,7 +6955,7 @@ void TestCtrWidescreenFilter() {
 
         // RequireMatchedRegionMask: a full-screen backdrop clip lifts only while
         // the layout-specific region it names matched on this or the previous pass
-        // (NSMB2 1P Star Coin slots vs the same-sized Coin Rush backdrop).
+        // (1P collectible slots vs a same-sized mode backdrop).
         {
             CtrWidescreenFilter maskFilter(queue, mem, kWide);
             CtrTitleProfile::LowerHudRegion maskRegs[2]{};
@@ -7656,7 +7656,7 @@ void TestCtrWidescreenFilter() {
         sideFilter.SetWidenDepthTestedOrthoDraws(true);
         auto depthOrthoWorld = makeUpperOrthoRect(40.0F, 20.0F, 360.0F, 220.0F);
         depthOrthoWorld.Registers[0x107U] = 0x1F01U;
-        Require(sideFilter.SubmitDrawPacket(depthOrthoWorld), "nsmb2 depth-tested ortho world");
+        Require(sideFilter.SubmitDrawPacket(depthOrthoWorld), "side-scroller depth-tested ortho world");
         const auto sideBatch = queue.TakePendingBatch();
         Require(sideBatch.Draws.size() == 1U &&
                     sideBatch.Draws[0].State.Viewport.WidePlacement == 1U &&
@@ -13332,7 +13332,7 @@ int main() {
             }
 
             // 4D: Interleaved stereo with cross-borrowed full-overwrite (blend=1, dst=ZERO)
-            // bloom scratch passes (Mercury Engine / MSR pattern) + distinct-depth right-eye
+            // bloom scratch passes (offscreen composite pattern) + distinct-depth right-eye
             // memory-fill suppression.
             {
                 Sm3dlNativePicaSubmissionQueue q(testMem, true);

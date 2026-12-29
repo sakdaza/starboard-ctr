@@ -3144,7 +3144,7 @@ TEST_F(Sm3dlAzaharTexturePackTest, BootPrewarmSkipsUnmatchedSeedsPrioritizesUiAn
 
 TEST_F(Sm3dlAzaharTexturePackTest, ShapeFilterSkipsHashingForAbsentShapesInLegacyAndModernPacks) {
     using namespace Sm3dl::Renderer;
-    const auto packDir = Root / "nsmb2_legacy_shape_pack";
+    const auto packDir = Root / "legacy_shape_pack";
     std::filesystem::create_directories(packDir);
 
     std::vector<uint8_t> hdRgba(16U * 16U * 4U, 255U);
@@ -3155,9 +3155,9 @@ TEST_F(Sm3dlAzaharTexturePackTest, ShapeFilterSkipsHashingForAbsentShapesInLegac
         hdRgba[i + 3U] = 255U;
     }
 
-    // Legacy pack (no pack.json, like NSMB2_HD_0.9.9) with:
+    // Legacy pack (no pack.json, flat directory layout) with:
     // 1. A 16x16 RGBA8 (format 0) texture that should match via legacy hash.
-    // 2. A 1024x1024 ETC1A4 (format 13) texture (same dimensions as NSMB2's
+    // 2. A 1024x1024 ETC1A4 (format 13) texture (large animated tileset dimensions)
     //    dynamic 1024x1024 RGBA8 tileset, but DIFFERENT format!).
     std::vector<uint8_t> native16(16U * 16U * 4U, 0x3AU);
     native16[0] = 0x77U;

@@ -4871,7 +4871,7 @@ class AzaharTexturePackRuntime::Impl {
         // any texture with this (width, height, format) and no PBR materials,
         // hash aliases, or unclassified filenames are active, skip hashing
         // completely (avoiding multi-megabyte legacy CPU detiling on dynamic
-        // atlases such as NSMB2's 1024x1024 RGBA8 tileset).
+        // atlases such as a 1024x1024 RGBA8 tileset).
         if (!hasMaterials && validShape && !shapeInModern && !shapeInLegacy) {
             return {AzaharTextureResolveState::Missing, 0U, nullptr, false, defaultUseNewHash};
         }

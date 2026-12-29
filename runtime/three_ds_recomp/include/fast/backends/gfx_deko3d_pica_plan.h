@@ -566,7 +566,7 @@ struct PicaImageKeyHash {
 }
 
 // Identity of one guest VRAM/FCRAM texture slot independent of its pixel bytes.
-// Used to recognize in-place animated/rewritten textures (such as NSMB2's 4 MiB
+// Used to recognize in-place animated/rewritten textures (such as a 4 MiB
 // 1024x1024 course tileset atlas) so stale previous frames can be retired
 // immediately rather than accumulating dead copies until the 96 MiB LRU budget
 // fills up and evicts live scene textures.
@@ -744,7 +744,7 @@ constexpr void ObservePicaAddressStability(PicaAddressStability& state, uint64_t
 }
 
 // Dynamic high-churn texture-pack miss quarantine.
-// Large guest VRAM atlases (e.g. NSMB2's animated 1024x1024 ETC1A4 tileset)
+// Large guest VRAM atlases (e.g. an animated 1024x1024 ETC1A4 tileset)
 // rewrite the same physical address with changing texels dozens of times per
 // second. When a texture pack happens to hold even one static file with the
 // same (width, height, format), the O(1) shape filter cannot reject it and

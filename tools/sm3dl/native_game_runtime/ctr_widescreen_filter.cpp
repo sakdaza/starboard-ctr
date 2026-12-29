@@ -2885,7 +2885,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
     }
 
     // Orthographic upper-screen world draws (depth-tested 2.5D sidescrollers
-    // such as NSMB2): widen horizontally via 1/mWideFactor on the projection's
+    // such as 2.5D side-scrollers): widen horizontally via 1/mWideFactor on the projection's
     // presented-X row (portrait row 1) over the full 16:9 viewport so 2.5D tiles,
     // parallax backdrops, and actors fill 16:9 edge-to-edge at exact 1:1 square
     // proportions without stretching or clipping at the 5:3 edges.

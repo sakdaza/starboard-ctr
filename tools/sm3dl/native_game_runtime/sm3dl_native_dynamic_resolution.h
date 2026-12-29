@@ -89,7 +89,7 @@ struct DynamicResolutionConfig {
   // TailLateGpuFloorFraction (> 0): minimum total pairMs (incl. HiddenGpuMs) as
   // a fraction of budget required for a tailLate signal to count as GPU overload
   // (0 falls back to GpuBoundFraction). Prevents healthy 60 FPS pipelined frames
-  // (e.g. 10.67 ms GPU on NSMB2 World Map) from resetting TailLateHoldUpSteps
+  // (e.g. 10.67 ms GPU on a 20 Hz overworld map) from resetting TailLateHoldUpSteps
   // and permanently trapping DRS at MinScale (2.50x).
   uint32_t TailLateWindowSteps = 150U;
   uint32_t TailLateDownCount = 2U;
