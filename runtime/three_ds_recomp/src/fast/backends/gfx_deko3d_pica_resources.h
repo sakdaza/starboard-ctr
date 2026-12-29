@@ -526,6 +526,7 @@ class PicaResources {
         uint64_t LastSubTilePackGeneration = 0U;
         bool PendingSubTilePackRetry = false;
         bool LastSubTileHadMatches = false;
+        uint64_t LastDirtyFrame = ~0ULL;
         ProgressiveAtlasRefreshState ProgressiveRefresh{};
     };
     static_assert(!std::is_copy_constructible_v<ScaleForceDynamicSource> &&
@@ -792,7 +793,9 @@ class PicaResources {
     void CollectSubTileBlits(uint32_t atlasW, uint32_t atlasH, uint8_t atlasFormat, uint32_t targetScale,
                              uint32_t dstW, uint32_t dstH, std::span<const uint8_t> rawSpan,
                              std::span<const DirtyAtlasRect> touchedSourceRects,
-                             std::vector<PendingSubTileBlit>& outBlits, bool& outAnyPending, bool& outAnyMatched);
+                             std::vector<PendingSubTileBlit>& outBlits, bool& outAnyPending, bool& outAnyMatched,
+                             bool clipToTouchedRects = false, bool appendToOutBlits = false,
+                             std::span<const DirtyAtlasRect> skipFullCells = {});
     void EvictScaleForceStatic();
     DkResHandle TryResolveDirtyTileDynamicAtlas(const Renderer3ds::PicaTextureView& view, uint64_t contentHash,
                                                 size_t l1Slot, const PicaTextureKey& l1Key,

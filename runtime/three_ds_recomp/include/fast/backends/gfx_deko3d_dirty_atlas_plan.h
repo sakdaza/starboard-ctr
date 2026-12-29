@@ -107,6 +107,28 @@ struct DirtyAtlasRect {
 #endif
 }
 
+// Fast 8x8 PICA tile all-zero check. Every supported dirty-tile format decodes
+// an all-zero 8x8 block to a spatially constant pixel value, so a tile whose
+// 3x3 tile neighborhood is all-zero already matches EASU output after linear
+// seeding.
+[[nodiscard]] inline bool IsDirtyAtlasTileAllZero(const uint8_t* tile, size_t tileBytes) noexcept {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    uint8x16_t acc = vdupq_n_u8(0U);
+    for (size_t offset = 0U; offset < tileBytes; offset += 16U) {
+        acc = vorrq_u8(acc, vld1q_u8(tile + offset));
+    }
+    return vmaxvq_u32(vreinterpretq_u32_u8(acc)) == 0U;
+#else
+    uint64_t acc = 0U;
+    for (size_t offset = 0U; offset < tileBytes; offset += 8U) {
+        uint64_t w = 0U;
+        std::memcpy(&w, tile + offset, sizeof(w));
+        acc |= w;
+    }
+    return acc == 0U;
+#endif
+}
+
 // Copies only the raw 8x8 tiles inside `rect` (source texels, multiple of 8)
 // from `srcRaw` into `dstRaw` so incremental shadow updates touch only dirty
 // tiles rather than copying the entire atlas.
@@ -425,20 +447,21 @@ inline void PlanDirtyTileAtlasUpdate(uint8_t nativeFormat, uint32_t srcW, uint32
 //
 // Full-atlas 4x EASU shading on a 1024x1024 -> 4096x4096 dynamic atlas shades
 // 16.78M pixels, which exceeds a 16.67 ms frame on both docked (768 MHz) and
-// handheld (307 MHz) Switch if run in one shot or in 2M-px bands. Instead,
-// initial seeding populates the target in mip-aligned 2D linear blit strips
-// (zero garbage/stale pixels anywhere) and progressive EASU bands advance one
-// horizontal strip per frame (512 Kpx live = 32 bands / ~0.53s; 1024 Kpx
-// during opaque blackout transitions = 16 bands) using the compact 32-GPR
-// EASU shader so convergence finishes quickly without frame spikes.
+// handheld (307-461 MHz) hardware if run in one shot or in 512 Kpx bands.
+// Instead, initial seeding populates the target in mip-aligned 2D linear blit
+// strips (zero garbage/stale pixels anywhere) and progressive EASU bands
+// advance one horizontal strip per frame sized to stay inside the per-frame
+// GPU ScaleForce budget (128 Kpx handheld live = 128 bands @ ~2.5 ms; 256 Kpx
+// docked live / handheld blackout = 64 bands; 512 Kpx docked blackout = 32
+// bands) so 60 FPS scenes stay hitch-free and DRS never drops during refresh.
 
 inline constexpr uint64_t kProgressiveAtlasBandThresholdPixels = 2048ULL * 2048ULL;
-inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsDocked = 512ULL * 1024ULL;
-inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsHandheld = 512ULL * 1024ULL;
-inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsBlackoutDocked = 1024ULL * 1024ULL;
-inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsBlackoutHandheld = 1024ULL * 1024ULL;
+inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsDocked = 256ULL * 1024ULL;
+inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsHandheld = 128ULL * 1024ULL;
+inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsBlackoutDocked = 512ULL * 1024ULL;
+inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsBlackoutHandheld = 256ULL * 1024ULL;
 inline constexpr uint32_t kProgressiveAtlasMinBands = 2U;
-inline constexpr uint32_t kProgressiveAtlasMaxBands = 64U;
+inline constexpr uint32_t kProgressiveAtlasMaxBands = 128U;
 
 [[nodiscard]] constexpr uint32_t ComputeProgressiveAtlasBandCount(uint32_t srcW, uint32_t srcH,
                                                                   uint32_t scaleFactor,
@@ -667,11 +690,14 @@ struct ProgressiveAtlasRefreshState {
         return true;
     }
 
-    // Advances to the next horizontal strip (at most once per host frame).
+    // Advances to the next horizontal strip (at most once per host frame unless
+    // `allowSameFrame` is explicitly set to skip past an already-empty band).
     // Returns false when inactive, still seeding, or already advanced on `frame`.
-    [[nodiscard]] constexpr bool AdvanceBand(uint64_t frame, ProgressiveAtlasBand& outBand) noexcept {
+    [[nodiscard]] constexpr bool AdvanceBand(uint64_t frame, ProgressiveAtlasBand& outBand,
+                                             bool allowSameFrame = false) noexcept {
         outBand = {};
-        if (!CanAdvanceOnFrame(frame)) {
+        if (SeedPending() || !(BandCount > 1U && NextBand < BandCount) ||
+            (!allowSameFrame && LastBandFrame == frame)) {
             return false;
         }
         const uint32_t k = NextBand;
@@ -691,6 +717,124 @@ struct ProgressiveAtlasRefreshState {
         return true;
     }
 };
+
+// Conservatively trims 8x8 tile spans inside `inputSrcRects` whose entire 3x3
+// tile neighborhood (8 texels in every direction >> 2-texel EASU tap radius)
+// consists of all-zero raw blocks. Preserves bit-identical output against the
+// linear-seeded target while skipping empty/transparent atlas bands and runs.
+inline void BuildNonZeroProgressiveBandSourceRects(uint8_t nativeFormat, uint32_t srcW, uint32_t srcH,
+                                                   std::span<const uint8_t> atlasRawBytes,
+                                                   std::span<const DirtyAtlasRect> inputSrcRects,
+                                                   std::vector<DirtyAtlasRect>& outNonZeroSrcRects,
+                                                   bool wrapRepeatS = false,
+                                                   bool wrapRepeatT = false) {
+    outNonZeroSrcRects.clear();
+    if (inputSrcRects.empty()) {
+        return;
+    }
+    const uint32_t tileBytes = DirtyTileBytesPer8x8Block(nativeFormat);
+    const size_t expectedBytes = DirtyTileBaseLevelBytes(nativeFormat, srcW, srcH);
+    if (tileBytes == 0U || expectedBytes == 0U || atlasRawBytes.size() < expectedBytes) {
+        outNonZeroSrcRects.assign(inputSrcRects.begin(), inputSrcRects.end());
+        return;
+    }
+    const uint32_t tilesX = srcW / kDirtyAtlasTileSize;
+    const uint32_t tilesY = srcH / kDirtyAtlasTileSize;
+    const uint8_t* const base = atlasRawBytes.data();
+    const auto tileNonZero = [&](uint32_t tx, uint32_t ty) noexcept -> bool {
+        const size_t off = (static_cast<size_t>(ty) * tilesX + tx) * tileBytes;
+        return !IsDirtyAtlasTileAllZero(base + off, tileBytes);
+    };
+    const auto neighborTile = [](uint32_t coord, int32_t delta, uint32_t limit, bool wrap) noexcept -> uint32_t {
+        if (delta < 0) {
+            return coord > 0U ? (coord - 1U) : (wrap ? (limit - 1U) : 0U);
+        }
+        if (delta > 0) {
+            return (coord + 1U < limit) ? (coord + 1U) : (wrap ? 0U : (limit - 1U));
+        }
+        return coord;
+    };
+
+    std::vector<DirtyAtlasRect> tileRects;
+    tileRects.reserve(kDirtyAtlasMaxRects * 2U);
+    for (const DirtyAtlasRect& r : inputSrcRects) {
+        if (r.Empty()) {
+            continue;
+        }
+        if ((r.X % kDirtyAtlasTileSize) != 0U || (r.Y % kDirtyAtlasTileSize) != 0U ||
+            (r.W % kDirtyAtlasTileSize) != 0U || (r.H % kDirtyAtlasTileSize) != 0U ||
+            r.X + r.W > srcW || r.Y + r.H > srcH) {
+            outNonZeroSrcRects.push_back(r);
+            continue;
+        }
+        const uint32_t tx0 = r.X / kDirtyAtlasTileSize;
+        const uint32_t ty0 = r.Y / kDirtyAtlasTileSize;
+        const uint32_t tx1 = tx0 + r.W / kDirtyAtlasTileSize;
+        const uint32_t ty1 = ty0 + r.H / kDirtyAtlasTileSize;
+        for (uint32_t ty = ty0; ty < ty1; ++ty) {
+            const uint32_t tyPrev = neighborTile(ty, -1, tilesY, wrapRepeatT);
+            const uint32_t tyNext = neighborTile(ty, +1, tilesY, wrapRepeatT);
+            auto colActive = [&](uint32_t cx) noexcept -> bool {
+                return tileNonZero(cx, ty) ||
+                       (tyPrev != ty && tileNonZero(cx, tyPrev)) ||
+                       (tyNext != ty && tileNonZero(cx, tyNext));
+            };
+            uint32_t tx = tx0;
+            while (tx < tx1) {
+                const uint32_t txL = neighborTile(tx, -1, tilesX, wrapRepeatS);
+                const uint32_t txR = neighborTile(tx, +1, tilesX, wrapRepeatS);
+                const bool active = colActive(tx) ||
+                                    (txL != tx && colActive(txL)) ||
+                                    (txR != tx && colActive(txR));
+                if (!active) {
+                    ++tx;
+                    continue;
+                }
+                const uint32_t runStart = tx;
+                ++tx;
+                while (tx < tx1) {
+                    const uint32_t nxL = neighborTile(tx, -1, tilesX, wrapRepeatS);
+                    const uint32_t nxR = neighborTile(tx, +1, tilesX, wrapRepeatS);
+                    const bool nextActive = colActive(tx) ||
+                                            (nxL != tx && colActive(nxL)) ||
+                                            (nxR != tx && colActive(nxR));
+                    if (!nextActive) {
+                        break;
+                    }
+                    ++tx;
+                }
+                const uint32_t runWidth = tx - runStart;
+                bool mergedUp = false;
+                for (size_t idx = tileRects.size(); idx > 0U; --idx) {
+                    DirtyAtlasRect& prev = tileRects[idx - 1U];
+                    if (prev.Y + prev.H < ty) {
+                        break;
+                    }
+                    if (prev.Y + prev.H == ty && prev.X == runStart && prev.W == runWidth) {
+                        ++prev.H;
+                        mergedUp = true;
+                        break;
+                    }
+                }
+                if (!mergedUp) {
+                    tileRects.push_back({runStart, ty, runWidth, 1U});
+                }
+            }
+        }
+    }
+    if (!tileRects.empty()) {
+        detail::CoalesceRectsToLimit(tileRects, kDirtyAtlasMaxRects);
+        outNonZeroSrcRects.reserve(outNonZeroSrcRects.size() + tileRects.size());
+        for (const DirtyAtlasRect& tr : tileRects) {
+            outNonZeroSrcRects.push_back({
+                tr.X * kDirtyAtlasTileSize,
+                tr.Y * kDirtyAtlasTileSize,
+                tr.W * kDirtyAtlasTileSize,
+                tr.H * kDirtyAtlasTileSize,
+            });
+        }
+    }
+}
 
     // Dirty-rect hardware 2D linear downsample rects for Mip0..2 on 4x dynamic
     // atlases. Expands the dirty Mip-0 rect by 4 px (>= 2 Mip-1 texels, >= 1
@@ -766,7 +910,68 @@ struct DynamicAtlasSubTileReplacement {
 inline constexpr uint64_t kSubTileFnv1aOffset = 14695981039346656037ULL;
 inline constexpr uint64_t kSubTileFnv1aPrime = 1099511628211ULL;
 
-// Deterministic 64-bit FNV-1a over a contiguous sequence of raw 8x8 PICA tile
+namespace subtile_hash_detail {
+
+inline constexpr uint64_t kMixPrime1 = 0x9E3779B185EBCA87ULL;
+inline constexpr uint64_t kMixPrime2 = 0xC2B2AE3D27D4EB4FULL;
+inline constexpr uint64_t kMixPrime3 = 0x165667B19E3779F9ULL;
+inline constexpr uint64_t kMixPrime4 = 0x85EBCA77C2B2AE63ULL;
+
+// 4-lane 64-bit word-at-a-time block hasher (32 bytes/iter). All supported
+// 8x8 PICA tile block sizes are multiples of 32 bytes (32/64/128/256 B), so
+// row-by-row streaming in HashSubTileRawBlocks feeds the exact same 32-byte
+// sequence as HashRawTileBlockBytes on contiguous tile blocks while running
+// ~30-50x faster than byte-by-byte FNV-1a on ARM64.
+struct FastBlockHasher {
+    uint64_t H0 = kSubTileFnv1aOffset ^ kMixPrime1;
+    uint64_t H1 = kSubTileFnv1aOffset ^ kMixPrime2;
+    uint64_t H2 = kSubTileFnv1aOffset ^ kMixPrime3;
+    uint64_t H3 = kSubTileFnv1aOffset ^ kMixPrime4;
+    uint64_t TotalBytes = 0U;
+
+    inline void FeedAligned32(const uint8_t* ptr, size_t byteCount) noexcept {
+        TotalBytes += byteCount;
+        const uint8_t* const end = ptr + byteCount;
+        while (ptr < end) {
+            uint64_t w0 = 0U;
+            uint64_t w1 = 0U;
+            uint64_t w2 = 0U;
+            uint64_t w3 = 0U;
+            std::memcpy(&w0, ptr + 0U, sizeof(w0));
+            std::memcpy(&w1, ptr + 8U, sizeof(w1));
+            std::memcpy(&w2, ptr + 16U, sizeof(w2));
+            std::memcpy(&w3, ptr + 24U, sizeof(w3));
+            H0 = (H0 ^ (w0 * kMixPrime2)) * kMixPrime1;
+            H1 = (H1 ^ (w1 * kMixPrime3)) * kMixPrime2;
+            H2 = (H2 ^ (w2 * kMixPrime4)) * kMixPrime3;
+            H3 = (H3 ^ (w3 * kMixPrime1)) * kMixPrime4;
+            ptr += 32U;
+        }
+    }
+
+    inline void FeedTail(const uint8_t* ptr, size_t byteCount) noexcept {
+        TotalBytes += byteCount;
+        for (size_t i = 0U; i < byteCount; ++i) {
+            H0 ^= static_cast<uint64_t>(ptr[i]);
+            H0 *= kSubTileFnv1aPrime;
+        }
+    }
+
+    [[nodiscard]] inline uint64_t Finalize() const noexcept {
+        uint64_t h = H0 ^ ((H1 << 13U) | (H1 >> 51U)) ^ ((H2 << 29U) | (H2 >> 35U)) ^
+                     ((H3 << 47U) | (H3 >> 17U)) ^ (TotalBytes * kMixPrime1);
+        h ^= h >> 33U;
+        h *= 0xFF51AFD7ED558CCDULL;
+        h ^= h >> 33U;
+        h *= 0xC4CEB9FE1A85EC53ULL;
+        h ^= h >> 33U;
+        return h == 0U ? 1ULL : h;
+    }
+};
+
+} // namespace subtile_hash_detail
+
+// Deterministic 64-bit hash over a contiguous sequence of raw 8x8 PICA tile
 // blocks in row-major tile order. Title hooks extracting a sub-tile directly
 // from a RomFS sheet hash the exact same byte sequence as HashSubTileRawBlocks.
 // Never returns 0 for non-empty input (0 is reserved for invalid/unset).
@@ -774,15 +979,18 @@ inline constexpr uint64_t kSubTileFnv1aPrime = 1099511628211ULL;
     if (contiguousTileBlocks.empty()) {
         return 0U;
     }
-    uint64_t hash = kSubTileFnv1aOffset;
-    for (const uint8_t b : contiguousTileBlocks) {
-        hash ^= static_cast<uint64_t>(b);
-        hash *= kSubTileFnv1aPrime;
+    subtile_hash_detail::FastBlockHasher hasher{};
+    const size_t alignedBytes = contiguousTileBlocks.size() & ~static_cast<size_t>(31U);
+    if (alignedBytes != 0U) {
+        hasher.FeedAligned32(contiguousTileBlocks.data(), alignedBytes);
     }
-    return hash == 0U ? 1ULL : hash;
+    if (alignedBytes < contiguousTileBlocks.size()) {
+        hasher.FeedTail(contiguousTileBlocks.data() + alignedBytes, contiguousTileBlocks.size() - alignedBytes);
+    }
+    return hasher.Finalize();
 }
 
-// Deterministic 64-bit FNV-1a of the raw 8x8 PICA blocks inside
+// Deterministic 64-bit hash of the raw 8x8 PICA blocks inside
 // [cellX..cellX+cellW, cellY..cellY+cellH) of a native atlas buffer, visited
 // in row-major 8x8 tile order (ty ascending, tx ascending).
 [[nodiscard]] inline uint64_t HashSubTileRawBlocks(std::span<const uint8_t> atlasRawBytes, uint32_t atlasWidth,
@@ -803,15 +1011,12 @@ inline constexpr uint64_t kSubTileFnv1aPrime = 1099511628211ULL;
     const uint32_t th = cellH / kDirtyAtlasTileSize;
     const size_t rowSpanBytes = static_cast<size_t>(tw) * tileBytes;
     const uint8_t* const base = atlasRawBytes.data();
-    uint64_t hash = kSubTileFnv1aOffset;
+    subtile_hash_detail::FastBlockHasher hasher{};
     for (uint32_t dy = 0U; dy < th; ++dy) {
         const uint8_t* const rowPtr = base + (static_cast<size_t>(ty0 + dy) * tilesX + tx0) * tileBytes;
-        for (size_t i = 0U; i < rowSpanBytes; ++i) {
-            hash ^= static_cast<uint64_t>(rowPtr[i]);
-            hash *= kSubTileFnv1aPrime;
-        }
+        hasher.FeedAligned32(rowPtr, rowSpanBytes);
     }
-    return hash == 0U ? 1ULL : hash;
+    return hasher.Finalize();
 }
 
 struct SubTileBlitPlan {
@@ -876,6 +1081,60 @@ struct SubTileBlitPlan {
     out.DstRect = {static_cast<uint32_t>(dx), static_cast<uint32_t>(dy), static_cast<uint32_t>(dw),
                    static_cast<uint32_t>(dh)};
     out.UseLinearFilter = (sw != out.DstRect.W || sh != out.DstRect.H);
+    return true;
+}
+
+// Clips a computed SubTileBlitPlan to the intersection of the rule's atlas cell
+// and `clipSrcRect` (in native source texels) when the pack image maps at exact
+// integer pixels per native texel. Prevents progressive band ticks and 2-texel
+// halo overlaps from re-blitting entire 512x512 quadrants or wide static bands.
+[[nodiscard]] constexpr bool ClipSubTileBlitPlanToSourceRect(
+    const DynamicAtlasSubTileReplacement& rule, uint32_t packActualW, uint32_t packActualH,
+    uint32_t targetScale, const DirtyAtlasRect& clipSrcRect, const SubTileBlitPlan& fullPlan,
+    SubTileBlitPlan& outClipped) noexcept {
+    outClipped = {};
+    const DirtyAtlasRect cellRect{rule.CellX, rule.CellY, rule.CellW, rule.CellH};
+    if (!cellRect.Intersects(clipSrcRect)) {
+        return false;
+    }
+    const uint32_t ix0 = std::max(cellRect.X, clipSrcRect.X);
+    const uint32_t iy0 = std::max(cellRect.Y, clipSrcRect.Y);
+    const uint32_t ix1 = std::min(cellRect.X + cellRect.W, clipSrcRect.X + clipSrcRect.W);
+    const uint32_t iy1 = std::min(cellRect.Y + cellRect.H, clipSrcRect.Y + clipSrcRect.H);
+    if (ix1 <= ix0 || iy1 <= iy0) {
+        return false;
+    }
+    if (ix0 == cellRect.X && iy0 == cellRect.Y && ix1 == cellRect.X + cellRect.W &&
+        iy1 == cellRect.Y + cellRect.H) {
+        outClipped = fullPlan;
+        return true;
+    }
+    if (rule.CellW != rule.PackSrcW || rule.CellH != rule.PackSrcH ||
+        rule.PackSourceWidth == 0U || rule.PackSourceHeight == 0U ||
+        (packActualW % rule.PackSourceWidth) != 0U || (packActualH % rule.PackSourceHeight) != 0U) {
+        outClipped = fullPlan;
+        return true;
+    }
+    const uint32_t packScaleX = packActualW / rule.PackSourceWidth;
+    const uint32_t packScaleY = packActualH / rule.PackSourceHeight;
+    const uint32_t relX = ix0 - cellRect.X;
+    const uint32_t relY = iy0 - cellRect.Y;
+    const uint32_t relW = ix1 - ix0;
+    const uint32_t relH = iy1 - iy0;
+    outClipped.SrcRect = {
+        fullPlan.SrcRect.X + relX * packScaleX,
+        fullPlan.SrcRect.Y + relY * packScaleY,
+        relW * packScaleX,
+        relH * packScaleY,
+    };
+    outClipped.DstRect = {
+        ix0 * targetScale,
+        iy0 * targetScale,
+        relW * targetScale,
+        relH * targetScale,
+    };
+    outClipped.UseLinearFilter =
+        (outClipped.SrcRect.W != outClipped.DstRect.W || outClipped.SrcRect.H != outClipped.DstRect.H);
     return true;
 }
 

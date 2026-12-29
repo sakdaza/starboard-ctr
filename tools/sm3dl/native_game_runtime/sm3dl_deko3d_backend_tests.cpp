@@ -5524,16 +5524,16 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
   // 2. Progressive band-sliced full-atlas refresh: exact coverage, zero gaps,
   //    zero out-of-bounds, sub-tile alignment per band, and return to NoOp.
   {
-    Require(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/true) == 32U &&
-                ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/false) == 32U &&
-                ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/true, /*opaqueBlackout=*/true) == 16U &&
-                ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/false, /*opaqueBlackout=*/true) == 16U &&
-                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/true) == 8U &&
-                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/false) == 8U &&
-                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/true, /*opaqueBlackout=*/true) == 4U &&
-                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/false, /*opaqueBlackout=*/true) == 4U &&
+    Require(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/true) == 64U &&
+                ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/false) == 128U &&
+                ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/true, /*opaqueBlackout=*/true) == 32U &&
+                ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/false, /*opaqueBlackout=*/true) == 64U &&
+                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/true) == 16U &&
+                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/false) == 32U &&
+                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/true, /*opaqueBlackout=*/true) == 8U &&
+                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/false, /*opaqueBlackout=*/true) == 16U &&
                 ComputeProgressiveAtlasBandCount(256U, 256U, 4U, /*docked=*/false) == 1U,
-            "ComputeProgressiveAtlasBandCount slices 4096x4096 into 32 live / 16 blackout bands (never 1U on >=2048x2048) and skips <2048x2048");
+            "ComputeProgressiveAtlasBandCount slices 4096x4096 into 64/128 live (32/64 blackout) bands and skips <2048x2048");
 
     for (const bool docked : {true, false}) {
       constexpr uint32_t kSrcW = 1024U;
@@ -5541,7 +5541,8 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
       constexpr uint32_t kScale = 4U;
       constexpr uint32_t kDstW = kSrcW * kScale;
       constexpr uint32_t kDstH = kSrcH * kScale;
-      const uint32_t expectedBands = 32U;
+      const uint32_t expectedBands = docked ? 64U : 128U;
+      const uint64_t expectedBandArea = docked ? (256ULL * 1024ULL) : (128ULL * 1024ULL);
 
       // Place one sub-tile cell in every band to verify per-band sub-tile matching.
       constexpr uint8_t kFmt = 13U;
@@ -5551,8 +5552,9 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
       const uint32_t bandSrcH = kSrcH / expectedBands;
       for (uint32_t b = 0U; b < expectedBands; ++b) {
         const uint16_t cy = static_cast<uint16_t>(b * bandSrcH);
-        const uint64_t h = HashSubTileRawBlocks(rawAtlas, kSrcW, kSrcH, kFmt, 16U, cy, 16U, 16U);
-        rules.push_back({kSrcW, kSrcH, kFmt, 16U, cy, 16U, 16U, h, 32U, 32U, kFmt, 0x5500ULL + b, 0U, 0U, 16U, 16U});
+        const uint16_t ch = static_cast<uint16_t>(bandSrcH);
+        const uint64_t h = HashSubTileRawBlocks(rawAtlas, kSrcW, kSrcH, kFmt, 16U, cy, 16U, ch);
+        rules.push_back({kSrcW, kSrcH, kFmt, 16U, cy, 16U, ch, h, 32U, 32U, kFmt, 0x5500ULL + b, 0U, 0U, 16U, ch});
       }
       DynamicAtlasSubTileIndex subIdx;
       subIdx.Build(rules);
@@ -5563,9 +5565,9 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
       Require(b0.BandIndex == 0U && b0.BandCount == expectedBands && b0.NeedsSeedBlit &&
                   b0.SrcRect.X == 0U && b0.SrcRect.Y == 0U && b0.SrcRect.W == kSrcW &&
                   b0.DstRect.X == 0U && b0.DstRect.Y == 0U && b0.DstRect.W == kDstW &&
-                  b0.DstRect.Area() == 512ULL * 1024ULL && prog.Active() &&
-                  prog.NextBandDstPixels() == 512ULL * 1024ULL,
-              "Band 0 requests 2D seed blit, sizes to 512 Kpx, and keeps progressive state active");
+                  b0.DstRect.Area() == expectedBandArea && prog.Active() &&
+                  prog.NextBandDstPixels() == expectedBandArea,
+              "Band 0 requests 2D seed blit, sizes to per-clock target, and keeps progressive state active");
 
       // Multiple draws on the SAME frame (100) must NOT advance a second band!
       ProgressiveAtlasBand dupBand{};
@@ -5587,8 +5589,8 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
                     bk.SrcRect.X == 0U && bk.SrcRect.W == kSrcW && bk.SrcRect.Y == coveredSrcY &&
                     bk.DstRect.X == 0U && bk.DstRect.W == kDstW && bk.DstRect.Y == coveredDstY &&
                     bk.SrcRect.Y + bk.SrcRect.H <= kSrcH && bk.DstRect.Y + bk.DstRect.H <= kDstH &&
-                    bk.DstRect.Area() == 512ULL * 1024ULL,
-                "each progressive band is contiguous, 512 Kpx, with zero gaps/overlap/OOB");
+                    bk.DstRect.Area() == expectedBandArea,
+                "each progressive band is contiguous, sized to target, with zero gaps/overlap/OOB");
         coveredSrcY += bk.SrcRect.H;
         coveredDstY += bk.DstRect.H;
         const std::array<DirtyAtlasRect, 1U> bkSpan{bk.SrcRect};
@@ -5619,37 +5621,129 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
             "atlases below 2048x2048 execute single-shot without band slicing");
 
     // Opaque blackout MUST keep progressive banding active on >= 2048x2048
-    // atlases (16 bands / 1024 Kpx docked and handheld) so blackout fades
-    // converge rapidly during course transitions without a 16.78M-px stall.
+    // atlases (32 bands / 512 Kpx docked, 64 bands / 256 Kpx handheld) so
+    // blackout fades converge cleanly without a GPU spike.
     ProgressiveAtlasRefreshState blackoutDockedProg{};
     const ProgressiveAtlasBand blackoutDockedBand =
         blackoutDockedProg.Begin(1024U, 1024U, 4U, /*docked=*/true, /*frame=*/50U, /*opaqueBlackout=*/true);
-    Require(blackoutDockedProg.Active() && blackoutDockedBand.BandCount == 16U &&
+    Require(blackoutDockedProg.Active() && blackoutDockedBand.BandCount == 32U &&
                 blackoutDockedBand.NeedsSeedBlit &&
-                blackoutDockedBand.DstRect.Area() == 1024ULL * 1024ULL,
-            "docked opaque blackout slices 4096x4096 into 16 bands (1024 Kpx/band)");
+                blackoutDockedBand.DstRect.Area() == 512ULL * 1024ULL,
+            "docked opaque blackout slices 4096x4096 into 32 bands (512 Kpx/band)");
 
     ProgressiveAtlasRefreshState blackoutHhProg{};
     const ProgressiveAtlasBand blackoutHhBand =
         blackoutHhProg.Begin(1024U, 1024U, 4U, /*docked=*/false, /*frame=*/50U, /*opaqueBlackout=*/true);
-    Require(blackoutHhProg.Active() && blackoutHhBand.BandCount == 16U &&
+    Require(blackoutHhProg.Active() && blackoutHhBand.BandCount == 64U &&
                 blackoutHhBand.NeedsSeedBlit &&
-                blackoutHhBand.DstRect.Area() == 1024ULL * 1024ULL,
-            "handheld opaque blackout slices 4096x4096 into 16 bands (1024 Kpx/band)");
+                blackoutHhBand.DstRect.Area() == 256ULL * 1024ULL,
+            "handheld opaque blackout slices 4096x4096 into 64 bands (256 Kpx/band)");
 
     // BeginDeferredAfterSeed queues Band 0 for the next frame when another pass
     // already spent the current frame's ScaleForce pixel budget.
     ProgressiveAtlasRefreshState deferredProg{};
-    deferredProg.BeginDeferredAfterSeed(1024U, 1024U, 4U, 32U, /*frame=*/70U);
+    deferredProg.BeginDeferredAfterSeed(1024U, 1024U, 4U, 128U, /*frame=*/70U);
     ProgressiveAtlasBand deferredBand{};
     Require(deferredProg.Active() && !deferredProg.CanAdvanceOnFrame(70U) &&
                 !deferredProg.AdvanceBand(70U, deferredBand) &&
                 deferredProg.CanAdvanceOnFrame(71U) &&
-                deferredProg.NextBandDstPixels() == 512ULL * 1024ULL &&
+                deferredProg.NextBandDstPixels() == 128ULL * 1024ULL &&
                 deferredProg.AdvanceBand(71U, deferredBand) &&
-                deferredBand.BandIndex == 0U && deferredBand.BandCount == 32U &&
-                deferredBand.DstRect.Area() == 512ULL * 1024ULL,
+                deferredBand.BandIndex == 0U && deferredBand.BandCount == 128U &&
+                deferredBand.DstRect.Area() == 128ULL * 1024ULL,
             "BeginDeferredAfterSeed holds Band 0 until the next frame without skipping Band 0");
+
+    // Empty-band skip allows advancing consecutive bands on the same frame
+    // when allowSameFrame=true, while blocking normal same-frame double advance.
+    {
+      ProgressiveAtlasRefreshState skipProg{};
+      skipProg.BeginDeferredAfterSeed(1024U, 1024U, 4U, 128U, /*frame=*/80U);
+      ProgressiveAtlasBand b0{};
+      ProgressiveAtlasBand b1{};
+      Require(skipProg.AdvanceBand(81U, b0, /*allowSameFrame=*/false) && b0.BandIndex == 0U &&
+                  !skipProg.AdvanceBand(81U, b1, /*allowSameFrame=*/false) &&
+                  skipProg.AdvanceBand(81U, b1, /*allowSameFrame=*/true) && b1.BandIndex == 1U,
+              "AdvanceBand allows same-frame advance only when allowSameFrame=true for empty-band skipping");
+    }
+
+    // BuildNonZeroProgressiveBandSourceRects skips all-zero bands, trims empty
+    // half-bands, and conservatively includes the 1-tile neighborhood around
+    // non-zero tiles (respecting clamp vs wrap repeat).
+    {
+      using Fast::Deko3d::BuildNonZeroProgressiveBandSourceRects;
+      constexpr uint8_t kFmt = 13U;
+      constexpr uint32_t kW = 64U;
+      constexpr uint32_t kH = 64U;
+      std::vector<uint8_t> raw(DirtyTileBaseLevelBytes(kFmt, kW, kH), 0U);
+      const std::array<DirtyAtlasRect, 1U> bandRow0{{{0U, 0U, kW, 8U}}};
+      std::vector<DirtyAtlasRect> trimmed;
+      BuildNonZeroProgressiveBandSourceRects(kFmt, kW, kH, raw, bandRow0, trimmed, false, false);
+      Require(trimmed.empty(), "BuildNonZeroProgressiveBandSourceRects returns empty for all-zero band");
+
+      // Mark tile (tx=3, ty=0) non-zero -> band row 0 keeps tx=2..4 (x=16..40, w=24).
+      raw[(0U * 8U + 3U) * 64U + 7U] = 0x5AU;
+      BuildNonZeroProgressiveBandSourceRects(kFmt, kW, kH, raw, bandRow0, trimmed, false, false);
+      Require(trimmed.size() == 1U && trimmed[0] == (DirtyAtlasRect{16U, 0U, 24U, 8U}),
+              "BuildNonZeroProgressiveBandSourceRects keeps exact 1-tile conservative halo around non-zero tile");
+
+      // Mark tile (tx=0, ty=7) non-zero: clamped row 0 ignores ty=7; wrapRepeatT includes ty=7 -> tx=0..1 and tx=7!
+      std::fill(raw.begin(), raw.end(), 0U);
+      raw[(7U * 8U + 0U) * 64U + 12U] = 0xA5U;
+      BuildNonZeroProgressiveBandSourceRects(kFmt, kW, kH, raw, bandRow0, trimmed, false, false);
+      Require(trimmed.empty(), "Clamped band ignores non-zero tiles at opposite vertical edge");
+      BuildNonZeroProgressiveBandSourceRects(kFmt, kW, kH, raw, bandRow0, trimmed, true, true);
+      Require(trimmed.size() == 2U &&
+                  trimmed[0] == (DirtyAtlasRect{0U, 0U, 16U, 8U}) &&
+                  trimmed[1] == (DirtyAtlasRect{56U, 0U, 8U, 8U}),
+              "Repeat-wrapped band preserves 1-tile wrap halo across vertical and horizontal edges");
+    }
+
+    // ClipSubTileBlitPlanToSourceRect clips HD sub-tile cells cleanly to exact
+    // progressive bands and 2-texel halo borders without re-blitting full quadrants.
+    {
+      using Fast::Deko3d::ClipSubTileBlitPlanToSourceRect;
+      using Fast::Deko3d::SubTileBlitPlan;
+      const DynamicAtlasSubTileReplacement quadRule{
+          1024U, 1024U, 13U, 0U, 512U, 512U, 512U, 0x1234ULL,
+          512U, 512U, 13U, 0x5678ULL, 0U, 0U, 512U, 512U,
+      };
+      const SubTileBlitPlan fullQuad{
+          /*SrcRect=*/{0U, 0U, 2048U, 2048U},
+          /*DstRect=*/{0U, 2048U, 2048U, 2048U},
+          /*UseLinearFilter=*/false,
+      };
+      SubTileBlitPlan clipped{};
+      Require(ClipSubTileBlitPlanToSourceRect(quadRule, 2048U, 2048U, 4U, {0U, 520U, 1024U, 8U}, fullQuad, clipped) &&
+                  clipped.SrcRect == (DirtyAtlasRect{0U, 32U, 2048U, 32U}) &&
+                  clipped.DstRect == (DirtyAtlasRect{0U, 2080U, 2048U, 32U}) && !clipped.UseLinearFilter,
+              "ClipSubTileBlitPlanToSourceRect clips 512x512 quadrant rule to exact 8-row progressive band");
+      Require(ClipSubTileBlitPlanToSourceRect(quadRule, 2048U, 2048U, 4U, {24U, 512U, 2U, 24U}, fullQuad, clipped) &&
+                  clipped.SrcRect == (DirtyAtlasRect{96U, 0U, 8U, 96U}) &&
+                  clipped.DstRect == (DirtyAtlasRect{96U, 2048U, 8U, 96U}) && !clipped.UseLinearFilter,
+              "ClipSubTileBlitPlanToSourceRect clips sub-tile cell to exact 2-texel halo border strip");
+      Require(!ClipSubTileBlitPlanToSourceRect(quadRule, 2048U, 2048U, 4U, {0U, 0U, 1024U, 8U}, fullQuad, clipped),
+              "ClipSubTileBlitPlanToSourceRect rejects disjoint clip rects");
+    }
+
+    // Fast 4-lane block hasher parity: HashRawTileBlockBytes matches HashSubTileRawBlocks
+    // for every PICA tile stride (32B, 64B, 128B, 256B) and tail sizes.
+    {
+      for (const uint8_t fmt : {uint8_t{12U}, uint8_t{13U}, uint8_t{2U}, uint8_t{0U}}) {
+        const size_t bytes = DirtyTileBaseLevelBytes(fmt, 32U, 32U);
+        std::vector<uint8_t> buf(bytes);
+        for (size_t i = 0U; i < bytes; ++i) {
+          buf[i] = static_cast<uint8_t>((i * 131U + fmt * 17U + 7U) & 0xFFU);
+        }
+        const uint64_t hDirect = Fast::Deko3d::HashRawTileBlockBytes(buf);
+        const uint64_t hSub = HashSubTileRawBlocks(buf, 32U, 32U, fmt, 0U, 0U, 32U, 32U);
+        Require(hDirect != 0ULL && hDirect == hSub,
+                "HashRawTileBlockBytes and HashSubTileRawBlocks produce identical non-zero hashes for full contiguous tile blocks");
+        std::vector<uint8_t> mutated = buf;
+        mutated[bytes - 1U] ^= 0x01U;
+        Require(Fast::Deko3d::HashRawTileBlockBytes(mutated) != hDirect,
+                "HashRawTileBlockBytes detects single-bit tail byte mutation");
+      }
+    }
 
     // Wave 25C: Banded seed blit slices 4096x4096 Mip0..2 (84 MiB) into 8 mip-aligned
     // ~10.5 MiB strips while keeping SeedPending()==true until Strip 7 runs, then
@@ -10183,34 +10277,34 @@ int main() {
 
             // 2) Dynamic-atlas progressive convergence targets & contiguous scale-aligned coverage,
             //    while keeping static ComputePicaScaleForceBandCount untouched.
-            static_assert(kProgressiveAtlasBandTargetPixelsHandheld == 524288ULL);
-            static_assert(kProgressiveAtlasBandTargetPixelsDocked == 524288ULL);
-            static_assert(kProgressiveAtlasBandTargetPixelsBlackoutHandheld == 1048576ULL);
-            static_assert(kProgressiveAtlasBandTargetPixelsBlackoutDocked == 1048576ULL);
-            static_assert(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, false, false) == 32U);
-            static_assert(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, true, false) == 32U);
-            static_assert(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, false, true) == 16U);
-            static_assert(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, true, true) == 16U);
+            static_assert(kProgressiveAtlasBandTargetPixelsHandheld == 131072ULL);
+            static_assert(kProgressiveAtlasBandTargetPixelsDocked == 262144ULL);
+            static_assert(kProgressiveAtlasBandTargetPixelsBlackoutHandheld == 262144ULL);
+            static_assert(kProgressiveAtlasBandTargetPixelsBlackoutDocked == 524288ULL);
+            static_assert(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, false, false) == 128U);
+            static_assert(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, true, false) == 64U);
+            static_assert(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, false, true) == 64U);
+            static_assert(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, true, true) == 32U);
             static_assert(ComputePicaScaleForceBandCount(4096U, 4096U, 4U, kPicaScaleForceMaxPixelsHandheld) == 64U);
 
             for (const bool blackout : {false, true}) {
-              const uint32_t expected = blackout ? 16U : 32U;
-              const uint64_t expectedArea = blackout ? (1024ULL * 1024ULL) : (512ULL * 1024ULL);
+              const uint32_t expected = blackout ? 64U : 128U;
+              const uint64_t expectedArea = blackout ? (256ULL * 1024ULL) : (128ULL * 1024ULL);
               ProgressiveAtlasRefreshState st{};
               ProgressiveAtlasBand b = st.Begin(1024U, 1024U, 4U, /*docked=*/false, /*frame=*/10U, blackout);
               Require(b.BandCount == expected && b.DstRect.Y == 0U &&
                           (b.DstRect.H % 4U) == 0U && b.DstRect.Area() == expectedArea,
-                      "Wave 27B: progressive dynamic band 0 has exact expected area and scale alignment");
+                      "progressive dynamic band 0 has exact expected area and scale alignment");
               uint32_t y = b.DstRect.H;
               for (uint32_t i = 1U; i < expected; ++i) {
                 Require(st.AdvanceBand(10U + i, b) && b.BandIndex == i &&
                             b.DstRect.Y == y && (b.DstRect.Y % 4U) == 0U &&
                             (b.DstRect.H % 4U) == 0U && b.DstRect.Area() == expectedArea,
-                        "Wave 27B: progressive dynamic bands stay contiguous and scale-aligned");
+                        "progressive dynamic bands stay contiguous and scale-aligned");
                 y += b.DstRect.H;
               }
               Require(!st.Active() && y == 4096U,
-                      "Wave 27B: progressive dynamic bands cover exact 4096 height with zero gaps");
+                      "progressive dynamic bands cover exact 4096 height with zero gaps");
             }
 
             // 3) Provably 0%-weight Tex1 TEV gate (IsPicaTevTextureUnitProvablyZeroWeight).
