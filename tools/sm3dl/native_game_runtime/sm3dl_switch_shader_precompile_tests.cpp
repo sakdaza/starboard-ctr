@@ -288,11 +288,11 @@ void RunSyntheticTests() {
         // ContentHeader [5] Lights: ptr=0x80, cnt=2
         writeU32At(lutMain, 60U, 0x80U);
         writeU32At(lutMain, 64U, 2U);
-        // LUT ptr table @ 0x50 -> H3DLUT @ 0x54
+        // LUT ptr table @ 0x50 -> H3DLUT @ 0x54 (12-byte header: +0 ptr, +4 cnt, +8 tableNameOff)
         writeU32At(lutMain, 0x50U, 0x54U);
         writeU32At(lutMain, 0x54U, 0x64U); // samplersPtr
         writeU32At(lutMain, 0x58U, 1U);    // samplersCnt
-        writeU32At(lutMain, 0x60U, 0U);    // tableNameOff = "LutTbl"
+        writeU32At(lutMain, 0x5CU, 0U);    // tableNameOff = "LutTbl" (+8U)
         // Sampler[0] @ 0x64: flags=1 (IsAbsolute=true), nameOff=7 ("SpecAbs")
         writeU32At(lutMain, 0x64U, 1U);
         writeU32At(lutMain, 0x70U, 7U);
@@ -303,7 +303,7 @@ void RunSyntheticTests() {
         writeU32At(lutMain, 0xD0U + 0x28U, 0x00000102U); // type=0 (Directional)
 
         // (b) Model BCH with structured H3DMaterialParams:
-        //     bumpMode=1 (+0xA6), bumpTex=0 (+0xA7), lutFlags=D0(0x01), fresnel=0,
+        //     envCfg=3 (+0xA4), fresnel=0 (+0xA5), bumpMode=1 (+0xA6), bumpTex=0 (+0xA7),
         //     referencing ("LutTbl", "SpecAbs") on D0 slot (+0xD4 / +0xEC).
         std::vector<uint8_t> matGpu;
         // Stage 0: primary_fragment_color (src=1) * tex1 (src=4) -> lit material using tex1 while tex0 is bump
@@ -317,7 +317,7 @@ void RunSyntheticTests() {
         std::vector<uint8_t> matMain(0x160U, 0U);
         const size_t mp = 0x50U;
         writeU32At(matMain, mp + 0x04U, 0x00010001U); // LightEnabled=1, bumpRenorm=1
-        writeU32At(matMain, mp + 0xA4U, 0x00010001U); // lutFlags=D0(1), fresnel=0, bumpMode=1 (+A6), bumpTex=0 (+A7)
+        writeU32At(matMain, mp + 0xA4U, 0x00010003U); // envCfg=3 (+A4), fresnel=0 (+A5), bumpMode=1 (+A6), bumpTex=0 (+A7)
         writeU32At(matMain, mp + 0xA8U, 0x02222222U); // placeholder all-signed 0x1D0
         writeU32At(matMain, mp + 0xACU, 0x000F01D0U);
         writeU32At(matMain, mp + 0xB0U, 0x00000000U);
@@ -712,6 +712,276 @@ void RunSyntheticTests() {
             Require(sawFlag0x15 && sawFlag0x16 && sawFlag0x17,
                     "Wave 25D: FLYT extraction must cover unlit flags=0x15, 0x16, and 0x17 variants");
         }
+
+        // 4e. Wave 27C BCH precompiler zero-compile fixes:
+        //     - ParseBchLutsAndLights reads H3DLUT tableNameOff at +8U (12-byte header)
+        //       even when samplers[0] sits directly at +12U with flags=1.
+        //     - ExtractBchMaterialRegs decodes envCfg from fragCtrl & 0xFU (falling back
+        //       to 3U when > 6 and != 8) and enables Reg1C4 LUT bits strictly from non-null
+        //       LutRefs bindings (so envCfg=3 with null D1 keeps D1 disabled, fresnelSel!=0
+        //       + non-null FR enables FR, and RR slot 3 maps to bit 20 / PICA table 6).
+        //     - FinalizeBchMaterial emits an unlit (0x08F=0, emitExplicitDepth=false) pass
+        //       variant for recurring or alpha-tested lit BCH materials, and omits it for
+        //       single-archive non-alpha-tested lit BCH materials.
+        {
+            // String table with non-zero offsets so +8U vs +12U and null (0,0) are unambiguous.
+            std::vector<uint8_t> w27Str;
+            const char w27Strings[] = "Unused0\0MyLutTbl\0MySpecAbs\0MyReflAbs\0";
+            w27Str.insert(w27Str.end(), w27Strings, w27Strings + sizeof(w27Strings));
+            while ((w27Str.size() & 3U) != 0U) w27Str.push_back(0U);
+            constexpr uint32_t kTblOff = 8U;      // "MyLutTbl"
+            constexpr uint32_t kSpecSmpOff = 17U; // "MySpecAbs"
+            constexpr uint32_t kReflSmpOff = 27U; // "MyReflAbs"
+
+            // LUT BCH with H3DLUT @ 0x54 (12-byte header) and samplers[0] directly @ 0x60 (+0x0C):
+            // if ParseBchLutsAndLights mistakenly read +0x0C, it would read flags=1 ("nused0")
+            // instead of tableNameOff=8 ("MyLutTbl") and miss IsAbsolute!
+            // Also place a 2nd 12-byte H3DLUT at the exact tail of mainSec (size - 12) to prove
+            // CheckRange(mainLen, lutRel, 12U) accepts 12-byte tail entries.
+            std::vector<uint8_t> w27LutMain(0x90U, 0U);
+            writeU32At(w27LutMain, 48U, 0x48U); // ContentHeader[4] LUT table ptr
+            writeU32At(w27LutMain, 52U, 2U);    // LUT count = 2
+            writeU32At(w27LutMain, 0x48U, 0x54U); // lut[0] @ 0x54
+            writeU32At(w27LutMain, 0x4CU, 0x84U); // lut[1] @ 0x84 (exact 12-byte tail of 0x90)
+            // lut[0] @ 0x54: samplersPtr=0x60 (+12), samplersCnt=2, tableNameOff=kTblOff (+8)
+            writeU32At(w27LutMain, 0x54U, 0x60U);
+            writeU32At(w27LutMain, 0x58U, 2U);
+            writeU32At(w27LutMain, 0x5CU, kTblOff);
+            // samplers[0] @ 0x60: flags=1 (IsAbsolute), nameOff="MySpecAbs"
+            writeU32At(w27LutMain, 0x60U, 1U);
+            writeU32At(w27LutMain, 0x6CU, kSpecSmpOff);
+            // samplers[1] @ 0x70: flags=1 (IsAbsolute), nameOff="MyReflAbs"
+            writeU32At(w27LutMain, 0x70U, 1U);
+            writeU32At(w27LutMain, 0x7CU, kReflSmpOff);
+            // lut[1] @ 0x84 (exact 12 bytes to end of mainSec): reuses sampler[1]
+            writeU32At(w27LutMain, 0x84U, 0x70U);
+            writeU32At(w27LutMain, 0x88U, 1U);
+            writeU32At(w27LutMain, 0x8CU, kTblOff);
+            const auto w27LutBch = makeBchFile(w27LutMain, w27Str, {});
+
+            // Material A: envCfg=3 (+0xA4=3), matFlags upper nibble=0, D0 bound, D1/FR/RR/RG/RB null (0,0).
+            // Stage 0: primary_frag(1) + secondary_frag(2) on RGB, primary_frag(1) on A,
+            // so both D0 and D1 would appear in GLSL if enabled in Reg1C4.
+            std::vector<uint8_t> matAGpu;
+            pushLe32(matAGpu, 0x00010021U); pushLe32(matAGpu, 0x000F00C0U); // rgb: src1+src2, a: src1
+            pushLe32(matAGpu, 0x00000000U); pushLe32(matAGpu, 0x000F00C1U);
+            pushLe32(matAGpu, 0x00000002U); pushLe32(matAGpu, 0x000F00C2U); // rgb: ADD, a: REPLACE
+            pushLe32(matAGpu, 0x00000000U); pushLe32(matAGpu, 0x000F00C4U);
+            pushLe32(matAGpu, 0x00000000U); pushLe32(matAGpu, 0x000F00E0U);
+            pushLe32(matAGpu, 0x00000001U); pushLe32(matAGpu, 0x000F023DU);
+
+            auto makeStructMatMain = [&](uint32_t matFlagsVal, uint32_t fragCtrlVal,
+                                         size_t gpuBytes,
+                                         const std::array<std::pair<uint32_t, uint32_t>, 6>& lutOffs) {
+                std::vector<uint8_t> m(0x160U, 0U);
+                const size_t base = 0x50U;
+                writeU32At(m, base + 0x04U, matFlagsVal);
+                writeU32At(m, base + 0xA4U, fragCtrlVal);
+                writeU32At(m, base + 0xA8U, 0x02222222U); // all-signed placeholder 0x1D0
+                writeU32At(m, base + 0xACU, 0x000F01D0U);
+                writeU32At(m, base + 0xB0U, 0x00000000U);
+                writeU32At(m, base + 0xB4U, 0x000F01D1U);
+                writeU32At(m, base + 0xB8U, 0x00000000U);
+                writeU32At(m, base + 0xBCU, 0x000F01D2U);
+                writeU32At(m, base + 0xC8U, 0U);
+                writeU32At(m, base + 0xCCU, static_cast<uint32_t>(gpuBytes / 4U));
+                for (size_t s = 0U; s < 6U; ++s) {
+                    writeU32At(m, base + 0xD4U + s * 4U, lutOffs[s].first);
+                    writeU32At(m, base + 0xECU + s * 4U, lutOffs[s].second);
+                }
+                return m;
+            };
+
+            std::array<std::pair<uint32_t, uint32_t>, 6> onlyD0{};
+            onlyD0[0] = {kTblOff, kSpecSmpOff};
+            const auto matABch = makeBchFile(
+                makeStructMatMain(0x00000001U, 0x00000003U, matAGpu.size(), onlyD0),
+                w27Str, matAGpu);
+
+            // Material B: invalid envCfg=7 -> fallback to 3U, fresnelSel=1 (+0xA5=1), FR slot 2 bound.
+            // Stage 0: tex0 * primary_frag (uses primary_frag alpha so Fresnel is live).
+            std::vector<uint8_t> matBGpu;
+            pushLe32(matBGpu, 0x00310031U); pushLe32(matBGpu, 0x000F00C0U);
+            pushLe32(matBGpu, 0x00000000U); pushLe32(matBGpu, 0x000F00C1U);
+            pushLe32(matBGpu, 0x00010001U); pushLe32(matBGpu, 0x000F00C2U);
+            pushLe32(matBGpu, 0x00000000U); pushLe32(matBGpu, 0x000F00C4U);
+            pushLe32(matBGpu, 0x00000000U); pushLe32(matBGpu, 0x000F00E0U);
+            pushLe32(matBGpu, 0x00000001U); pushLe32(matBGpu, 0x000F023DU);
+            std::array<std::pair<uint32_t, uint32_t>, 6> onlyFr{};
+            onlyFr[2] = {kTblOff, kSpecSmpOff};
+            const auto matBBch = makeBchFile(
+                makeStructMatMain(0x00000001U, 0x00000107U, matBGpu.size(), onlyFr),
+                w27Str, matBGpu);
+
+            // Material C: envCfg=0 (supports RR table 6, NOT RB table 4), RR slot 3 bound to MyReflAbs.
+            // Stage 0: tex1 * secondary_frag so ReflectRed is live.
+            std::vector<uint8_t> matCGpu;
+            pushLe32(matCGpu, 0x00040042U); pushLe32(matCGpu, 0x000F00C0U);
+            pushLe32(matCGpu, 0x00000000U); pushLe32(matCGpu, 0x000F00C1U);
+            pushLe32(matCGpu, 0x00000001U); pushLe32(matCGpu, 0x000F00C2U);
+            pushLe32(matCGpu, 0x00000000U); pushLe32(matCGpu, 0x000F00C4U);
+            pushLe32(matCGpu, 0x00000000U); pushLe32(matCGpu, 0x000F00E0U);
+            pushLe32(matCGpu, 0x00000001U); pushLe32(matCGpu, 0x000F023DU);
+            std::array<std::pair<uint32_t, uint32_t>, 6> onlyRr{};
+            onlyRr[3] = {kTblOff, kReflSmpOff};
+            const auto matCBch = makeBchFile(
+                makeStructMatMain(0x00000001U, 0x00000000U, matCGpu.size(), onlyRr),
+                w27Str, matCGpu);
+
+            const std::filesystem::path w27LutDir = tmpDir / "bch_wave27c_luts";
+            std::filesystem::create_directories(w27LutDir, ec);
+            {
+                std::ofstream out(w27LutDir / "luts.bch", std::ios::binary);
+                out.write(reinterpret_cast<const char*>(w27LutBch.data()),
+                          static_cast<std::streamsize>(w27LutBch.size()));
+            }
+            {
+                std::ofstream out(w27LutDir / "mat_a.bch", std::ios::binary);
+                out.write(reinterpret_cast<const char*>(matABch.data()),
+                          static_cast<std::streamsize>(matABch.size()));
+            }
+            {
+                std::ofstream out(w27LutDir / "mat_b.bch", std::ios::binary);
+                out.write(reinterpret_cast<const char*>(matBBch.data()),
+                          static_cast<std::streamsize>(matBBch.size()));
+            }
+            {
+                std::ofstream out(w27LutDir / "mat_c.bch", std::ios::binary);
+                out.write(reinterpret_cast<const char*>(matCBch.data()),
+                          static_cast<std::streamsize>(matCBch.size()));
+            }
+
+            Sm3dlNativeGame::StaticPrecompileExtractOptions w27Opts{};
+            w27Opts.FastMathDialect = Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10;
+            w27Opts.SingleThreaded = true;
+            std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> w27Jobs;
+            Require(Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
+                        w27LutDir, {}, w27Jobs, w27Opts, nullptr, &err),
+                    ("Wave 27C BCH LUT/envCfg extract failed: " + err).c_str());
+
+            bool sawMatAUnsignedD0NoD1 = false;
+            bool sawMatAD1Leak = false;
+            bool sawMatBFresnelUnsigned = false;
+            bool sawMatCRrUnsigned = false;
+            for (const auto& j : w27Jobs) {
+                if (j.Stage != Fast::Deko3d::ShaderStage::Fragment) continue;
+                const bool hasD0U = j.Glsl.find("pica_lighting_lut_unsigned(0,") != std::string::npos;
+                const bool hasD1 = j.Glsl.find("pica_lighting_lut_unsigned(1,") != std::string::npos ||
+                                   j.Glsl.find("pica_lighting_lut_signed(1,") != std::string::npos;
+                const bool hasFrU = j.Glsl.find("pica_lighting_lut_unsigned(3,") != std::string::npos;
+                const bool hasRrU = j.Glsl.find("pica_lighting_lut_unsigned(6,") != std::string::npos;
+                const bool hasTex0 = j.Glsl.find("pica_tex_sample0") != std::string::npos;
+                const bool hasTex1 = j.Glsl.find("pica_tex_sample1") != std::string::npos;
+                if (!hasTex0 && !hasTex1 && hasD0U) {
+                    if (hasD1) sawMatAD1Leak = true;
+                    else sawMatAUnsignedD0NoD1 = true;
+                }
+                if (hasTex0 && !hasTex1 && hasFrU) {
+                    sawMatBFresnelUnsigned = true;
+                }
+                if (!hasTex0 && hasTex1 && hasRrU) {
+                    sawMatCRrUnsigned = true;
+                }
+            }
+            Require(sawMatAUnsignedD0NoD1 && !sawMatAD1Leak,
+                    "Wave 27C: H3DLUT +8U tableNameOff + envCfg=3 with null D1 must emit unsigned D0 and keep D1 disabled");
+            Require(sawMatBFresnelUnsigned,
+                    "Wave 27C: invalid envCfg=7 must fall back to 3U and enable unsigned FR LUT when fresnelSel!=0 and LutRefs[2] bound");
+            Require(sawMatCRrUnsigned,
+                    "Wave 27C: RR slot 3 must enable Reg1C4 bit 20 (table 6) and apply IsAbsolute to 0x1D0 nibble 6");
+
+            // Unlit (0x08F=0) pass variant tests: distinct TEV using tex2 * primary_frag.
+            auto makeTex2LitBch = [&](bool withAlphaTest) {
+                std::vector<uint8_t> g;
+                pushLe32(g, 0x00050051U); pushLe32(g, 0x000F00C0U); // rgb: tex2*primary_frag, a: tex2
+                pushLe32(g, 0x00000000U); pushLe32(g, 0x000F00C1U);
+                pushLe32(g, 0x00000001U); pushLe32(g, 0x000F00C2U); // rgb: MODULATE, a: REPLACE
+                pushLe32(g, 0x00000000U); pushLe32(g, 0x000F00C4U);
+                pushLe32(g, 0x00000000U); pushLe32(g, 0x000F00E0U);
+                if (withAlphaTest) {
+                    pushLe32(g, 0x00008061U); pushLe32(g, 0x000F0104U);
+                }
+                pushLe32(g, 0x00000001U); pushLe32(g, 0x000F023DU);
+                return makeBchFile(
+                    makeStructMatMain(0x00000001U, 0x00000003U, g.size(), onlyD0),
+                    w27Str, g);
+            };
+            const auto tex2LitPlain = makeTex2LitBch(false);
+            const auto tex2LitAlpha = makeTex2LitBch(true);
+
+            auto inspectTex2Unlit = [&](const std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob>& jobs,
+                                        bool& outLit, bool& outUnlitRaster, bool& outUnlitExplicit) {
+                outLit = false;
+                outUnlitRaster = false;
+                outUnlitExplicit = false;
+                for (const auto& j : jobs) {
+                    if (j.Stage != Fast::Deko3d::ShaderStage::Fragment) continue;
+                    if (j.Glsl.find("pica_tex_sample2") == std::string::npos) continue;
+                    const bool isLit = j.Glsl.find("pica_diffuse_sum") != std::string::npos;
+                    const bool isExplicit = j.Glsl.find("gl_FragDepth =") != std::string::npos;
+                    if (isLit) {
+                        outLit = true;
+                    } else if (isExplicit) {
+                        outUnlitExplicit = true;
+                    } else {
+                        outUnlitRaster = true;
+                    }
+                }
+            };
+
+            // (1) Single-archive non-alpha-tested lit BCH: must NOT emit unlit variant.
+            {
+                const std::filesystem::path dir1 = tmpDir / "bch_wave27c_unlit_single_plain";
+                std::filesystem::create_directories(dir1, ec);
+                std::ofstream out(dir1 / "m0.bch", std::ios::binary);
+                out.write(reinterpret_cast<const char*>(tex2LitPlain.data()),
+                          static_cast<std::streamsize>(tex2LitPlain.size()));
+                out.close();
+                std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> jobs1;
+                Require(Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
+                            dir1, {}, jobs1, w27Opts, nullptr, &err),
+                        ("Wave 27C single plain BCH extract failed: " + err).c_str());
+                bool sawLit = false, sawUnlitRaster = false, sawUnlitExplicit = false;
+                inspectTex2Unlit(jobs1, sawLit, sawUnlitRaster, sawUnlitExplicit);
+                Require(sawLit && !sawUnlitRaster && !sawUnlitExplicit,
+                        "Wave 27C: single-archive non-alpha-tested lit BCH must not emit unlit variant");
+            }
+            // (2) Single-archive alpha-tested lit BCH: MUST emit unlit (0x08F=0) raster-only variant.
+            {
+                const std::filesystem::path dir2 = tmpDir / "bch_wave27c_unlit_single_alpha";
+                std::filesystem::create_directories(dir2, ec);
+                std::ofstream out(dir2 / "m0.bch", std::ios::binary);
+                out.write(reinterpret_cast<const char*>(tex2LitAlpha.data()),
+                          static_cast<std::streamsize>(tex2LitAlpha.size()));
+                out.close();
+                std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> jobs2;
+                Require(Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
+                            dir2, {}, jobs2, w27Opts, nullptr, &err),
+                        ("Wave 27C alpha-tested BCH extract failed: " + err).c_str());
+                bool sawLit = false, sawUnlitRaster = false, sawUnlitExplicit = false;
+                inspectTex2Unlit(jobs2, sawLit, sawUnlitRaster, sawUnlitExplicit);
+                Require(sawLit && sawUnlitRaster && !sawUnlitExplicit,
+                        "Wave 27C: alpha-tested lit BCH must emit raster-only unlit (0x08F=0) variant");
+            }
+            // (3) Recurring (2-archive) non-alpha-tested lit BCH: MUST emit unlit raster-only variant.
+            {
+                const std::filesystem::path dir3 = tmpDir / "bch_wave27c_unlit_recurring";
+                std::filesystem::create_directories(dir3, ec);
+                for (const char* fname : {"m0.bch", "m1.bch"}) {
+                    std::ofstream out(dir3 / fname, std::ios::binary);
+                    out.write(reinterpret_cast<const char*>(tex2LitPlain.data()),
+                              static_cast<std::streamsize>(tex2LitPlain.size()));
+                }
+                std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> jobs3;
+                Require(Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
+                            dir3, {}, jobs3, w27Opts, nullptr, &err),
+                        ("Wave 27C recurring BCH extract failed: " + err).c_str());
+                bool sawLit = false, sawUnlitRaster = false, sawUnlitExplicit = false;
+                inspectTex2Unlit(jobs3, sawLit, sawUnlitRaster, sawUnlitExplicit);
+                Require(sawLit && sawUnlitRaster && !sawUnlitExplicit,
+                        "Wave 27C: recurring lit BCH must emit raster-only unlit (0x08F=0) variant");
+            }
+        }
     }
 
     // 5. Stage-weighted ETA avoids 4x inflation during the opening vertex batch.
@@ -782,19 +1052,19 @@ void RunSyntheticTests() {
     //    into a 300s blocking boot wait, aligns runtime v7/v8/v9 fast-math dialect
     //    to the on-disk pack, and caps any update recompile at <= 15s.
     {
-        Require(Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion == 10U &&
+        Require(Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion == 11U &&
                     Sm3dlNativeGame::kSwitchShaderPrecompileFastV8RecipeVersion == 8U &&
                     Sm3dlNativeGame::kSwitchShaderPrecompileFastV9RecipeVersion == 9U &&
                     Sm3dlNativeGame::kSwitchShaderPrecompileFastV10RecipeVersion == 10U,
-                "kSwitchShaderPrecompileRecipeVersion must be 10U");
+                "kSwitchShaderPrecompileRecipeVersion must be 11U");
         Require(Sm3dlNativeGame::kSwitchShaderPrecompileFastCodegenMinVersion == 2U &&
                     Sm3dlNativeGame::kSwitchShaderPrecompileMinCompatibleRecipeVersion == 2U &&
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true) == 2U &&
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, true) == 2U &&
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(6U, true) == 6U &&
-                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true, true) == 10U &&
-                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, true, true) == 10U &&
-                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(11U, true, true) == 11U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true, true) == 11U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, true, true) == 11U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(12U, true, true) == 12U &&
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, false) == 2U &&
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, false) == 2U,
                 "EffectiveMinCompatibleShaderRecipeVersion must preserve recipe >= 2 compatibility by default");
@@ -812,10 +1082,19 @@ void RunSyntheticTests() {
             Sm3dlNativeGame::BuildShaderPrecompileStamp("e876af5a8ae43fb2", false, 650000000ULL, 4000000ULL, 6U);
         const std::string freshR8Fast =
             Sm3dlNativeGame::BuildShaderPrecompileStamp("e876af5a8ae43fb2", true, 300000000ULL, 3000000ULL, 8U);
+        const std::string freshR10Fast =
+            Sm3dlNativeGame::BuildShaderPrecompileStamp("e876af5a8ae43fb2", true, 300000000ULL, 3000000ULL, 10U);
         Require(Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(
                     titleR2Fast, "e876af5a8ae43fb2", true, 300000000ULL, 3000000ULL,
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true)),
                 "existing recipe=2 fast-math stamp must stay compatible with zero boot recompile");
+        Require(Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(
+                    freshR10Fast, "e876af5a8ae43fb2", true, 300000000ULL, 3000000ULL,
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true)) &&
+                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(
+                        freshR10Fast, "e876af5a8ae43fb2", true, 300000000ULL, 3000000ULL,
+                        Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true, true)),
+                "existing recipe=10 pack must stay compatible on boot yet upgrade on explicit ForceV8 rebuild");
         Require(Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(
                     titleR6Fast, "e876af5a8ae43fb2", true, 650000000ULL, 4000000ULL,
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true)),
@@ -869,13 +1148,14 @@ void RunSyntheticTests() {
                     !Sm3dlNativeGame::ResolveFastMathV10Mode(true, true, 8U) &&
                     !Sm3dlNativeGame::ResolveFastMathV10Mode(true, true, 9U) &&
                     Sm3dlNativeGame::ResolveFastMathV10Mode(true, true, 10U) &&
+                    Sm3dlNativeGame::ResolveFastMathV10Mode(true, true, 11U) &&
                     Sm3dlNativeGame::ResolveFastMathV10Mode(true, false, 0U) &&
                     !Sm3dlNativeGame::ResolveFastMathV10Mode(false, false, 0U) &&
                     Sm3dlNativeGame::ResolveFastMathV10Mode(
                         true, true, 9U, Sm3dlNativeGame::FastMathV8Override::ForceV8) &&
                     !Sm3dlNativeGame::ResolveFastMathV10Mode(
                         true, true, 10U, Sm3dlNativeGame::FastMathV8Override::ForceLegacyV7),
-                "ResolveFastMathV10Mode must keep existing recipe=9 packs on v9 dialect and fresh/v10 packs on v10");
+                "ResolveFastMathV10Mode must keep existing recipe=9 packs on v9 dialect and fresh/v10+ packs on v10");
 
         // Regression guard: both fresh installs and explicit rebuilds compile the
         // complete shader set without truncating or overwriting a valid pack with
@@ -920,8 +1200,8 @@ void RunSyntheticTests() {
         Sm3dlNativeGame::SetActiveShaderPackRecipeVersion(9U);
         Require(Sm3dlNativeGame::ActiveShaderPackRecipeVersion() == 9U,
                 "ActiveShaderPackRecipeVersion must record active recipe");
-        Sm3dlNativeGame::SetActiveShaderPackRecipeVersion(10U);
-        Require(Sm3dlNativeGame::ActiveShaderPackRecipeVersion() == 10U,
+        Sm3dlNativeGame::SetActiveShaderPackRecipeVersion(11U);
+        Require(Sm3dlNativeGame::ActiveShaderPackRecipeVersion() == 11U,
                 "ActiveShaderPackRecipeVersion must update to latest recipe after rebuild");
         Sm3dlNativeGame::SetActiveShaderPackRecipeVersion(0U);
 
@@ -1324,13 +1604,13 @@ void RunSyntheticTests() {
             using Sm3dlNativeGame::FastMathV8Override;
             using Sm3dlNativeGame::ShouldStartBackgroundV8Upgrade;
 
-            // (a) Trigger matrix: recipe 2..9 upgrade to recipe=10; no-op on recipe 10 or disabled modes.
-            for (uint32_t r = 2U; r <= 9U; ++r) {
+            // (a) Trigger matrix: recipe 2..10 upgrade to recipe=11; no-op on recipe 11 or disabled modes.
+            for (uint32_t r = 2U; r <= 10U; ++r) {
                 Require(ShouldStartBackgroundV8Upgrade(true, true, true, true, true, r, FastMathV8Override::Auto),
-                        "background upgrade must trigger for recipe 2..9 fast-math packs");
+                        "background upgrade must trigger for recipe 2..10 fast-math packs");
             }
-            Require(!ShouldStartBackgroundV8Upgrade(true, true, true, true, true, 10U, FastMathV8Override::Auto),
-                    "background upgrade must be a no-op when already on recipe=10");
+            Require(!ShouldStartBackgroundV8Upgrade(true, true, true, true, true, 11U, FastMathV8Override::Auto),
+                    "background upgrade must be a no-op when already on recipe=11");
             Require(!ShouldStartBackgroundV8Upgrade(true, true, true, true, true, 1U, FastMathV8Override::Auto),
                     "background v8 upgrade must not trigger below min compatible recipe");
             Require(!ShouldStartBackgroundV8Upgrade(false, true, true, true, true, 6U, FastMathV8Override::Auto),
@@ -1860,8 +2140,8 @@ void RunSyntheticTests() {
             std::getline(newStamp, newStampLine);
             uint32_t newRecipe = 0U;
             Require(Sm3dlNativeGame::ParseShaderPrecompileStampRecipeVersion(newStampLine, newRecipe) &&
-                        newRecipe == 10U,
-                    "swapped stamp after v9->v10 background upgrade must be recipe=10");
+                        newRecipe == Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion,
+                    "swapped stamp after v9->v11 background upgrade must be recipe=11");
 
             // 10. Crash-recovery swap path + chunked >256 KiB pack read + progress text formatting.
             {

@@ -14287,6 +14287,231 @@ int main() {
                         Near(b.Draws[2].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F),
                     "Wave 25B: ETC1A4 128x128 postcard sprite stays stretched during closing iris while A4 128x128 iris center stays 1:1");
         }
+
+        // Wave 27A: Story postcard resize fixes (1A TitleLogo false-positive gate + upper-only rollover reset,
+        // 1B upper-transfer double-rollover preservation across same-frame lower FinishFrame(),
+        // 1C Frame-0 A4/A8 WinWipeRing::DrawContent() unstretched before DrawFrame()).
+        {
+            gSection = "Wave 27A story postcard TitleLogo gate, double-rollover preservation, and Frame-0 iris content";
+            Fixture w27Fix;
+            auto& w27Composer = *w27Fix.Composer;
+            w27Composer.SetWidescreenFactor(kWide);
+            CtrUpperPanelScaleConfig titleCfg{};
+            titleCfg.TitleLogo = 0.77F;
+            w27Composer.SetUpperPanelScaleConfig(titleCfg);
+            Stream w27Stream(w27Composer);
+            uint32_t w27Vbo = kWave25bVboBase;
+
+            auto makeW27Quad = [&](float x0, float y0, float x1, float y1, uint16_t tw, uint16_t th, uint8_t fmt) {
+                const float v[6 * 4] = {
+                    x0, y0, -1.0F, 1.0F,  x1, y0, -1.0F, 1.0F,  x0, y1, -1.0F, 1.0F,
+                    x1, y0, -1.0F, 1.0F,  x1, y1, -1.0F, 1.0F,  x0, y1, -1.0F, 1.0F,
+                };
+                const uint32_t off = w27Vbo;
+                w27Vbo += 128U;
+                Require(w27Fix.Memory.WriteBytes(
+                            kGuestBase + off,
+                            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(v), sizeof(v))),
+                        "Wave 27A: write quad");
+                Sm3dlPicaDrawPacket pkt = MakeDraw(UpperQuad, Pass::Upper);
+                pkt.VertexShader = layoutColorShader;
+                pkt.VertexShader.FloatUniforms[3] = {1.0F, 1.0F, 1.0F, 1.0F};
+                pkt.VertexShader.FloatUniforms[4] = {1.0F, 0.0F, 0.0F, 0.0F};
+                pkt.VertexShader.FloatUniforms[5] = {0.0F, 1.0F, 0.0F, 0.0F};
+                pkt.VertexShader.FloatUniforms[6] = {0.0F, 0.0F, 1.0F, 0.0F};
+                pkt.VertexShader.FloatUniforms[7] = {0.0F, 0.0F, -1.0F, 0.0F};
+                pkt.Registers[0x041U] = encodeF24(120.0F);
+                pkt.Registers[0x043U] = encodeF24(200.0F);
+                pkt.Registers[0x2BDU] = 1U;
+                pkt.Registers[0x050U] = 0x03020100U;
+                pkt.Registers[0x201U] = 0x0000000FU;
+                pkt.Registers[0x203U] = off;
+                pkt.Registers[0x205U] = (16U << 16U) | (1U << 28U);
+                pkt.Registers[0x228U] = 6U;
+                pkt.Registers[0x22AU] = 0U;
+                pkt.Registers[0x080U] = 1U;
+                pkt.Registers[0x082U] = (static_cast<uint32_t>(tw) << 16U) | static_cast<uint32_t>(th);
+                pkt.Registers[0x08EU] = fmt;
+                pkt.Registers[0x107U] = 0x0F00U;
+                return pkt;
+            };
+            auto makeW27Hollow24 = [&](float outer, float inner) {
+                std::vector<float> verts;
+                verts.reserve(24U * 4U);
+                auto push = [&](float ax0, float ay0, float ax1, float ay1) {
+                    const float pts[6][2] = {{ax0, ay0}, {ax1, ay0}, {ax0, ay1},
+                                             {ax1, ay0}, {ax1, ay1}, {ax0, ay1}};
+                    for (const auto& pt : pts) {
+                        verts.push_back(pt[0]); verts.push_back(pt[1]);
+                        verts.push_back(-1.0F); verts.push_back(1.0F);
+                    }
+                };
+                push(-outer, -outer, -inner, outer);
+                push(inner, -outer, outer, outer);
+                push(-inner, -outer, inner, -inner);
+                push(-inner, inner, inner, outer);
+                const uint32_t off = w27Vbo;
+                w27Vbo += 512U;
+                Require(w27Fix.Memory.WriteBytes(
+                            kGuestBase + off,
+                            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(verts.data()),
+                                                     verts.size() * sizeof(float))),
+                        "Wave 27A: write hollow 24v");
+                Sm3dlPicaDrawPacket pkt = makeW27Quad(-outer, -outer, outer, outer, 8U, 8U, 11U);
+                pkt.Registers[0x203U] = off;
+                pkt.Registers[0x228U] = 24U;
+                return pkt;
+            };
+
+            // Centered 256x128 ETC1A4 (format 13) sprite matching TitleLogo PicDepth2A/5A bounds
+            // (280x140 upper px -> nativeScale ~ 0.99 -> blend == 1.0 if TitleLogo gate misfires).
+            const auto titleSizedPostcardSprite = makeW27Quad(-0.58F, -0.70F, 0.58F, 0.70F, 256U, 128U, 13U);
+            const auto etc1a4CharSprite = makeW27Quad(-0.5F, -0.5F, 0.5F, 0.5F, 128U, 128U, 13U);
+            const auto winFrame = makeW27Hollow24(1.0F, 0.92F);
+            const auto a4RingC = makeW27Quad(-1.5F, -1.5F, 1.5F, 1.5F, 128U, 128U, 11U);
+            const auto a4WipeMario = makeW27Quad(-1.5F, -1.5F, 1.5F, 1.5F, 128U, 256U, 11U);
+            const auto a8WipeLuigi = makeW27Quad(-1.5F, -1.5F, 1.5F, 1.5F, 256U, 256U, 8U);
+
+            // Warm up 2 composed Unknown frames (1 upper + 1 lower, 2D mode) so both left-eye
+            // framebuffer addresses are registered in mLeftEyeOutputs (startsFrame == true).
+            for (unsigned f = 0U; f < 2U; ++f) {
+                w27Stream.Fill();
+                w27Stream.Draw(MakeDraw(UpperQuad, Pass::Upper));
+                w27Stream.Interrupt();
+                w27Stream.Transfer(kColorOffset, kLeftFramebufferOffsets[f & 1U], kUpperTransferSize);
+                w27Stream.Fill();
+                w27Stream.Draw(MakeDraw(UpperQuad, Pass::Lower));
+                w27Stream.Interrupt();
+                w27Stream.Transfer(kLowerTransferInputOffset, kLowerFramebufferOffset, kLowerTransferSize);
+                (void)w27Fix.Queue->TakePendingBatch();
+            }
+            Require(w27Composer.Scene() == CtrSingleScreenScene::Unknown,
+                    "Wave 27A: expected Unknown scene after warmup");
+
+            // Control check: outside photoCardScene, the 256x128 Unknown splash logo DOES shrink by 0.77x.
+            w27Stream.Fill();
+            w27Stream.Draw(titleSizedPostcardSprite);
+            w27Stream.Interrupt();
+            w27Stream.Transfer(kColorOffset, kLeftFramebufferOffsets[0], kUpperTransferSize);
+            w27Stream.Fill();
+            w27Stream.Draw(MakeDraw(UpperQuad, Pass::Lower));
+            w27Stream.Interrupt();
+            w27Stream.Transfer(kLowerTransferInputOffset, kLowerFramebufferOffset, kLowerTransferSize);
+            {
+                const auto splashBatch = w27Fix.Queue->TakePendingBatch();
+                Require(!splashBatch.Draws.empty() &&
+                            Near(splashBatch.Draws[0].State.Viewport.HalfWidth, 120.0F * 0.77F, 0.5F) &&
+                            Near(splashBatch.Draws[0].State.Viewport.HalfHeight, 200.0F * 0.77F, 0.5F),
+                        "Wave 27A-1A control: genuine Unknown splash TitleLogo still scales by 0.77x");
+            }
+
+            // 1C: Frame-0 postcard dismiss wipe (mUpperIris == {} and mPrevUpperIris == {}):
+            // A4/A8 128x128, 128x256, 256x256 WinWipeRing::DrawContent() quads drawn right after
+            // WinFrame (before WinWipeRingLT DrawFrame() arms mUpperIris) MUST stay unstretched 1:1
+            // while pre- and post-WinFrame ETC1A4 sprites stay stretched 16:9.
+            w27Stream.Fill();
+            w27Stream.Draw(etc1a4CharSprite);
+            w27Stream.Draw(winFrame);
+            w27Stream.Draw(etc1a4CharSprite);
+            w27Stream.Draw(a4RingC);
+            w27Stream.Draw(a4WipeMario);
+            w27Stream.Draw(a8WipeLuigi);
+            w27Stream.Interrupt();
+            w27Stream.Transfer(kColorOffset, kLeftFramebufferOffsets[1], kUpperTransferSize);
+            w27Stream.Fill();
+            w27Stream.Draw(MakeDraw(UpperQuad, Pass::Lower));
+            w27Stream.Interrupt();
+            w27Stream.Transfer(kLowerTransferInputOffset, kLowerFramebufferOffset, kLowerTransferSize);
+            {
+                const auto f0Batch = w27Fix.Queue->TakePendingBatch();
+                Require(f0Batch.Draws.size() >= 6U &&
+                            Near(f0Batch.Draws[1].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F) &&
+                            Near(f0Batch.Draws[2].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F) &&
+                            Near(f0Batch.Draws[3].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F) &&
+                            Near(f0Batch.Draws[4].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F) &&
+                            Near(f0Batch.Draws[5].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F),
+                        "Wave 27A-1C: Frame-0 A4/A8 iris content after WinFrame stays 1:1 before DrawFrame() while ETC1A4 stays 16:9");
+            }
+
+            // 1A + 1B: Steady upper-only story postcard frames (no lower pass -> StartFrameAfterMissedLowerPass
+            // and then mUpperTransfersPerFrame == 0U upper-only rollover), followed by A-press where the lower
+            // pass wakes up on the SAME frame as the upper-transfer rollover!
+            // Run 5 upper-only frames so prediction resets (mUpperTransfersPerFrame == 0U) and upper-only rollover runs.
+            for (unsigned f = 0U; f < 5U; ++f) {
+                w27Stream.Fill();
+                w27Stream.Draw(titleSizedPostcardSprite);
+                w27Stream.Draw(etc1a4CharSprite);
+                w27Stream.Draw(winFrame);
+                w27Stream.Interrupt();
+                w27Stream.Transfer(kColorOffset, kLeftFramebufferOffsets[f & 1U], kUpperTransferSize);
+                const auto cardBatch = w27Fix.Queue->TakePendingBatch();
+                Require(cardBatch.Draws.size() >= 3U &&
+                            Near(cardBatch.Draws[0].State.Viewport.HalfWidth, 120.0F, 0.5F) &&
+                            Near(cardBatch.Draws[0].State.Viewport.HalfHeight, 200.0F, 0.5F) &&
+                            Near(cardBatch.Draws[0].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F) &&
+                            Near(cardBatch.Draws[1].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F),
+                        "Wave 27A-1A: 256x128 story postcard sprite never false-triggers 0.77x TitleLogo shrink across upper-only rollovers");
+            }
+
+            // A-press frame: upper pass draws postcard + WinFrame + A4 iris center + iris frame (radius=60),
+            // left-eye upper transfer runs upper-only rollover (mPrevUpperPhotoFrameActive=true, mPrevUpperIris={r=60}),
+            // and THEN on the SAME frame the lower-screen wipe wakes up and calls FinishFrame()!
+            w27Stream.Fill();
+            w27Stream.Draw(titleSizedPostcardSprite);
+            w27Stream.Draw(etc1a4CharSprite);
+            w27Stream.Draw(winFrame);
+            w27Stream.Draw(a4RingC);
+            w27Stream.Draw(MakeIrisDraw(60.0F));
+            w27Stream.Interrupt();
+            w27Stream.Transfer(kColorOffset, kLeftFramebufferOffsets[1], kUpperTransferSize);
+            // Same-frame lower pass wakes up -> FinishFrame() MUST NOT wipe mPrevUpperPhotoFrameActive or mPrevUpperIris!
+            w27Stream.Fill();
+            w27Stream.Draw(MakeDraw(UpperQuad, Pass::Lower));
+            w27Stream.Interrupt();
+            w27Stream.Transfer(kLowerTransferInputOffset, kLowerFramebufferOffset, kLowerTransferSize);
+            (void)w27Fix.Queue->TakePendingBatch();
+            Require(w27Composer.UpperIrisCovers(10.0F, 10.0F),
+                    "Wave 27A-1B: same-frame FinishFrame() after upper-only rollover must preserve mPrevUpperIris / mPublishedUpperIris");
+
+            // Next frame after A press: pre-WinFrame postcard sprites MUST still see mPrevUpperPhotoFrameActive == true
+            // (full 120x200 viewport, stretched 16:9 with zero 15/16 snap and zero 0.77x TitleLogo shrink),
+            // and post-WinFrame A4 iris center stays unstretched 1:1.
+            w27Stream.Fill();
+            w27Stream.Draw(titleSizedPostcardSprite);
+            w27Stream.Draw(etc1a4CharSprite);
+            w27Stream.Draw(winFrame);
+            w27Stream.Draw(a4RingC);
+            w27Stream.Draw(MakeIrisDraw(45.0F));
+            w27Stream.Interrupt();
+            w27Stream.Transfer(kColorOffset, kLeftFramebufferOffsets[0], kUpperTransferSize);
+            w27Stream.Fill();
+            w27Stream.Draw(MakeDraw(UpperQuad, Pass::Lower));
+            w27Stream.Interrupt();
+            w27Stream.Transfer(kLowerTransferInputOffset, kLowerFramebufferOffset, kLowerTransferSize);
+            {
+                const auto nextBatch = w27Fix.Queue->TakePendingBatch();
+                Require(nextBatch.Draws.size() >= 4U &&
+                            Near(nextBatch.Draws[0].State.Viewport.HalfWidth, 120.0F, 0.5F) &&
+                            Near(nextBatch.Draws[0].State.Viewport.HalfHeight, 200.0F, 0.5F) &&
+                            Near(nextBatch.Draws[0].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F) &&
+                            Near(nextBatch.Draws[1].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F) &&
+                            Near(nextBatch.Draws[3].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F),
+                        "Wave 27A-1B: frame after A-press keeps mPrevUpperPhotoFrameActive & mPrevUpperIris with zero 15/16 snap or 0.77x shrink");
+            }
+
+            // Verify normal composed frame WITHOUT WinFrame / iris cleanly clears mPrevUpperPhotoFrameActive & mPrevUpperIris.
+            w27Stream.Fill();
+            w27Stream.Draw(MakeDraw(UpperQuad, Pass::Upper));
+            w27Stream.Interrupt();
+            w27Stream.Transfer(kColorOffset, kLeftFramebufferOffsets[1], kUpperTransferSize);
+            w27Stream.Fill();
+            w27Stream.Draw(MakeDraw(UpperQuad, Pass::Lower));
+            w27Stream.Interrupt();
+            w27Stream.Transfer(kLowerTransferInputOffset, kLowerFramebufferOffset, kLowerTransferSize);
+            (void)w27Fix.Queue->TakePendingBatch();
+            Require(!w27Composer.UpperIrisCovers(10.0F, 10.0F),
+                    "Wave 27A-1B: normal FinishFrame() without iris clears mPublishedUpperIris cleanly");
+        }
     }
     std::cout << "ctr_single_screen_tests: ok\n";
     return 0;

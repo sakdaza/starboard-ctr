@@ -347,12 +347,16 @@ void CtrSingleScreenComposer::StartFrameAfterMissedLowerPass() {
     mPrevUpperPhotoFrameActive = mUpperPhotoFrameSeenThisFrame;
     mUpperPhotoFrameSeenThisFrame = false;
     mUpperBookWipeSeenThisFrame = false;
+    mTitleCenteredLogoThisFrame = false;
+    mTitleLogoBlendLatchedThisFrame = false;
+    mTitleLogoBlendThisFrame = 0.0F;
     mUpperWhiteFadeApplied = mUpperWhiteFadeMeasured;
     mPublishedUpperFadeAlpha.store(mUpperWhiteFadeApplied, std::memory_order_relaxed);
     mUpperWhiteFadeMeasured = 0.0F;
     ClearLowerElements();
     mPlaced.clear();
     if (++mConsecutiveMissedLowerPasses >= kMissedLowerPassesBeforeReset) ResetPrediction();
+    mUpperPhotoIrisRolledOnUpperTransfer = true;
 }
 
 bool CtrSingleScreenComposer::FlushWithheldRawCopies(std::string* error) {
@@ -545,6 +549,7 @@ void CtrSingleScreenComposer::Reset() {
     mPrevUpperIris = {};
     mUpperPhotoFrameSeenThisFrame = false;
     mPrevUpperPhotoFrameActive = false;
+    mUpperPhotoIrisRolledOnUpperTransfer = false;
     mUpperBookWipeSeenThisFrame = false;
     mUpper2dLayoutSeenThisFrame = false;
     mUpperModalWindowActive = false;
@@ -1855,6 +1860,8 @@ bool CtrSingleScreenComposer::MoveUpperLayoutDraw(const DrawView& draw, bool wid
         const bool unknownSplashEligible =
             mUpperScene == CtrSingleScreenScene::Unknown &&
             !mResultTransitionFromCourse && !mMapUpperHudTransition &&
+            !mUpperPhotoFrameSeenThisFrame && !mPrevUpperPhotoFrameActive &&
+            !mUpperBookWipeSeenThisFrame &&
             titleLogoTex;
         if (mUpperPanelScale.TitleLogo < 0.999F &&
             (mUpperScene == CtrSingleScreenScene::Title || unknownSplashEligible)) {
@@ -1935,6 +1942,8 @@ bool CtrSingleScreenComposer::MoveUpperLayoutDraw(const DrawView& draw, bool wid
     CtrSingleScreenScene effectiveUpperScene = mUpperScene;
     if (effectiveUpperScene == CtrSingleScreenScene::Unknown && mTitleCenteredLogoThisFrame &&
         !mResultTransitionFromCourse && !mMapUpperHudTransition &&
+        !mUpperPhotoFrameSeenThisFrame && !mPrevUpperPhotoFrameActive &&
+        !mUpperBookWipeSeenThisFrame &&
         mUpperPanelScale.TitleLogo < 0.999F && state.Textures[0].Enabled &&
         IsCtrTitleLogoPicaTexture(state.Textures[0].Width, state.Textures[0].Height,
                                   state.Textures[0].Format)) {
@@ -2324,7 +2333,8 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                                 fillsView = true;
                             }
                         }
-                    } else if (irisMaskPhase && isLayoutProj &&
+                    } else if ((irisMaskPhase || (photoCardScene && mUpperPhotoFrameSeenThisFrame)) &&
+                               isLayoutProj &&
                                st.Textures[0].Enabled && !st.Textures[1].Enabled && !st.Textures[2].Enabled &&
                                (st.Textures[0].Format == 11U || st.Textures[0].Format == 8U) &&
                                ((st.Textures[0].Width == 128U &&
@@ -2332,8 +2342,10 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                                 (st.Textures[0].Width == 256U && st.Textures[0].Height == 256U))) {
                         // Keep the 128x128 / 128x256 / 256x256 A4/A8 iris ring center unstretched so it
                         // matches the 24-vertex outer black frame (which always takes 1/mWideFactor)
-                        // at every radius without horizontal overlap bars or ovalizing, while never
-                        // misclassifying ETC1A4 (format 13) postcard character sprites as iris masks.
+                        // at every radius without horizontal overlap bars or ovalizing, including on
+                        // Frame 0 of WinWipeRing::DrawContent() right after WinFrame before DrawFrame()
+                        // arms mUpperIris, while never misclassifying ETC1A4 (format 13) postcard
+                        // character sprites as iris masks.
                         fillsView = false;
                     } else if (photoCardScene) {
                         // Photo Album & story cutscene photo cards: stretch every layout
@@ -3491,6 +3503,9 @@ bool CtrSingleScreenComposer::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransf
             }
         }
         const bool startsFrame = IsKnownLeftEyeOutput(transfer.OutputAddress);
+        if (startsFrame) {
+            mUpperPhotoIrisRolledOnUpperTransfer = false;
+        }
         if (startsFrame && mWithheldLeftEye.has_value()) {
             // The previous frame's upper image was withheld for a lower pass
             // that never came, and nothing showed the mistake in time to
@@ -3512,7 +3527,8 @@ bool CtrSingleScreenComposer::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransf
             // had; it is counted below and the frame goes on.
             if (startsFrame) StartFrameAfterMissedLowerPass();
         }
-        if (mUpperTransfersPerFrame == 0U && startsFrame && mUpperTransfers != 0U) {
+        if (!mUpperPhotoIrisRolledOnUpperTransfer &&
+            mUpperTransfersPerFrame == 0U && startsFrame && mUpperTransfers != 0U) {
             // Nothing is predicted and frames have no lower pass to end them:
             // count the upper passes of this frame only, so that the first
             // frame with a lower pass teaches the right number.
@@ -3524,10 +3540,14 @@ bool CtrSingleScreenComposer::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransf
             mPrevUpperPhotoFrameActive = mUpperPhotoFrameSeenThisFrame;
             mUpperPhotoFrameSeenThisFrame = false;
             mUpperBookWipeSeenThisFrame = false;
+            mTitleCenteredLogoThisFrame = false;
+            mTitleLogoBlendLatchedThisFrame = false;
+            mTitleLogoBlendThisFrame = 0.0F;
             mUpperWhiteFadeApplied = mUpperWhiteFadeMeasured;
             mPublishedUpperFadeAlpha.store(mUpperWhiteFadeApplied, std::memory_order_relaxed);
             mUpperWhiteFadeMeasured = 0.0F;
             ClearLowerElements();
+            mUpperPhotoIrisRolledOnUpperTransfer = true;
         }
         if (mUpperTransfers == 0U) {
             mFirstUpperTransfer = transfer;
@@ -3849,10 +3869,15 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
         mPauseScrimOrigin = CtrSingleScreenScene::Unknown;
     }
     mPauseScrimAlphaThisFrame = 0.0F;
-    mPrevUpperIris = mUpperIris;
+    if (!mUpperPhotoIrisRolledOnUpperTransfer || mUpperIris.RadiusY > 0.0F) {
+        mPrevUpperIris = mUpperIris;
+    }
     mUpperIris = {};
-    mPrevUpperPhotoFrameActive = mUpperPhotoFrameSeenThisFrame;
+    if (!mUpperPhotoIrisRolledOnUpperTransfer || mUpperPhotoFrameSeenThisFrame) {
+        mPrevUpperPhotoFrameActive = mUpperPhotoFrameSeenThisFrame;
+    }
     mUpperPhotoFrameSeenThisFrame = false;
+    mUpperPhotoIrisRolledOnUpperTransfer = false;
     mUpperBookWipeSeenThisFrame = false;
     mUpper2dLayoutSeenThisFrame = false;
     mUpperModalWindowActive = false;

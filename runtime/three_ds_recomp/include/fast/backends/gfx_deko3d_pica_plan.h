@@ -4717,6 +4717,12 @@ inline constexpr uint64_t kPicaScaleForceMaxPixelsBlackoutDocked = 512ULL * 1024
 // dirty updates + smooth 2D artwork panels keep full per-frame responsiveness.
 inline constexpr uint32_t kPicaScaleForceVisibleStaticMaxPasses = 2U;
 inline constexpr uint64_t kPicaScaleForceVisibleStaticMaxPixels = 256ULL * 1024ULL;
+// Reserved single-pass static-world allowance admitted alongside an active
+// progressive dynamic-atlas seed/band refresh so small 1x world/cloud textures
+// (e.g. 128x32 -> 512x128 or 128x64 -> 512x256 + mips <= 192 Kpx) upscale
+// immediately instead of starving for the entire multi-frame atlas refresh.
+inline constexpr uint32_t kPicaScaleForceReservedStaticMaxPasses = 1U;
+inline constexpr uint64_t kPicaScaleForceReservedStaticMaxPixels = 192ULL * 1024ULL;
 inline constexpr uint32_t kPicaScaleForceMaxBands = 64U;
 // Small per-frame animated tile mutations (e.g. a few spinning coins <= 64 Kpx)
 // may piggyback one progressive atlas band on an otherwise untouched frame so
@@ -4788,6 +4794,9 @@ class PicaScaleForceFrameBudget {
         mUsedPasses = 0U;
         mUsedPixels = 0U;
         mUsedStaticWorldPasses = 0U;
+        mUsedStaticWorldPixels = 0U;
+        mUsedProgressiveDynamicPasses = 0U;
+        mUsedProgressiveDynamicPixels = 0U;
         if (opaqueBlackout) {
             mMaxPasses = kPicaScaleForceMaxPassesBlackout;
             mMaxPixels = docked ? kPicaScaleForceMaxPixelsBlackoutDocked
@@ -4832,18 +4841,38 @@ class PicaScaleForceFrameBudget {
         if (pixels == 0U) {
             return true;
         }
-        if (mHiddenTransition) {
-            return CanConsume(pixels);
-        }
-        if (mUsedStaticWorldPasses >= mMaxStaticWorldPasses || mUsedPasses >= mMaxPasses) {
+        if (mUsedPasses >= mMaxPasses) {
             return false;
         }
-        if (mUsedPixels + pixels <= mMaxStaticWorldPixels) {
-            return true;
+        if (mHiddenTransition) {
+            if (CanConsume(pixels)) {
+                return true;
+            }
+        } else {
+            if (mUsedStaticWorldPasses >= mMaxStaticWorldPasses) {
+                return false;
+            }
+            if (mUsedPixels + pixels <= mMaxStaticWorldPixels) {
+                return true;
+            }
+            // Guarantee forward progress for a single banded strip or mipmapped
+            // static texture when nothing has spent GPU ScaleForce budget yet.
+            if (mUsedPasses == 0U && mUsedPixels == 0U) {
+                return true;
+            }
         }
-        // Guarantee forward progress for a single banded strip or mipmapped
-        // static texture when nothing has spent GPU ScaleForce budget yet.
-        return mUsedPasses == 0U && mUsedPixels == 0U;
+        // Reserved static-world allowance: when progressive dynamic-atlas work
+        // (alone or with a small <= 64 Kpx animated dirty-tile piggyback)
+        // already consumed the shared per-frame budget, still admit at most 1
+        // small static world pass (<= 192 Kpx) per frame so 1x world textures
+        // do not starve while a multi-frame dynamic atlas converges.
+        return mUsedProgressiveDynamicPasses > 0U &&
+               mUsedPixels >= mUsedProgressiveDynamicPixels &&
+               (mUsedPixels - mUsedProgressiveDynamicPixels) <=
+                   kPicaScaleForceProgressiveDirtyPiggybackMaxPixels &&
+               mUsedStaticWorldPasses < kPicaScaleForceReservedStaticMaxPasses &&
+               mUsedStaticWorldPixels == 0U &&
+               pixels <= kPicaScaleForceReservedStaticMaxPixels;
     }
 
     [[nodiscard]] constexpr bool TryConsumeStaticWorld(uint64_t pixels) noexcept {
@@ -4851,9 +4880,7 @@ class PicaScaleForceFrameBudget {
             return false;
         }
         if (pixels > 0U) {
-            ++mUsedPasses;
-            ++mUsedStaticWorldPasses;
-            mUsedPixels += pixels;
+            RecordStaticWorldPixels(pixels);
         }
         return true;
     }
@@ -4865,6 +4892,24 @@ class PicaScaleForceFrameBudget {
         }
     }
 
+    constexpr void RecordStaticWorldPixels(uint64_t pixels) noexcept {
+        if (pixels > 0U) {
+            ++mUsedPasses;
+            ++mUsedStaticWorldPasses;
+            mUsedPixels += pixels;
+            mUsedStaticWorldPixels += pixels;
+        }
+    }
+
+    constexpr void RecordProgressiveDynamicPixels(uint64_t pixels) noexcept {
+        if (pixels > 0U) {
+            ++mUsedPasses;
+            ++mUsedProgressiveDynamicPasses;
+            mUsedPixels += pixels;
+            mUsedProgressiveDynamicPixels += pixels;
+        }
+    }
+
     [[nodiscard]] constexpr bool HiddenTransition() const noexcept { return mHiddenTransition; }
     [[nodiscard]] constexpr uint32_t MaxPasses() const noexcept { return mMaxPasses; }
     [[nodiscard]] constexpr uint64_t MaxPixels() const noexcept { return mMaxPixels; }
@@ -4872,6 +4917,13 @@ class PicaScaleForceFrameBudget {
     [[nodiscard]] constexpr uint64_t MaxStaticWorldPixels() const noexcept { return mMaxStaticWorldPixels; }
     [[nodiscard]] constexpr uint32_t UsedPasses() const noexcept { return mUsedPasses; }
     [[nodiscard]] constexpr uint32_t UsedStaticWorldPasses() const noexcept { return mUsedStaticWorldPasses; }
+    [[nodiscard]] constexpr uint64_t UsedStaticWorldPixels() const noexcept { return mUsedStaticWorldPixels; }
+    [[nodiscard]] constexpr uint32_t UsedProgressiveDynamicPasses() const noexcept {
+        return mUsedProgressiveDynamicPasses;
+    }
+    [[nodiscard]] constexpr uint64_t UsedProgressiveDynamicPixels() const noexcept {
+        return mUsedProgressiveDynamicPixels;
+    }
     [[nodiscard]] constexpr uint64_t UsedPixels() const noexcept { return mUsedPixels; }
     [[nodiscard]] constexpr uint64_t RemainingPixels() const noexcept {
         return mMaxPixels > mUsedPixels ? (mMaxPixels - mUsedPixels) : 0U;
@@ -4885,6 +4937,9 @@ class PicaScaleForceFrameBudget {
     uint64_t mMaxStaticWorldPixels = kPicaScaleForceVisibleStaticMaxPixels;
     uint32_t mUsedPasses = 0U;
     uint32_t mUsedStaticWorldPasses = 0U;
+    uint64_t mUsedStaticWorldPixels = 0U;
+    uint32_t mUsedProgressiveDynamicPasses = 0U;
+    uint64_t mUsedProgressiveDynamicPixels = 0U;
     uint64_t mUsedPixels = 0U;
 };
 
@@ -5023,6 +5078,206 @@ template <typename PostParamsT>
     }
     return budget.UsedPasses() == 0U && budget.UsedPixels() == 0U &&
            dirtyPixels <= kPicaScaleForceProgressiveDirtyPiggybackMaxPixels;
+}
+
+// Mathematically conservative proof that texture unit `unit` has exact 0.0
+// weight in the PICA TEV combiner for every fragment (scoped strictly to unit
+// 1, e.g. stereoscopic depth-of-field second-unit textures when the blend
+// factor selects 100% unit 0). Returns true only when stage 0 eliminates Tex1
+// via Combine::Interpolate (op 4) using a constant alpha / one-minus-alpha
+// factor equal to exact 1.0 or 0.0, the other stage-0 channel either also
+// eliminates Tex1 or does not reference it, and stages 1..5 never reference
+// Tex1 in any active RGB or alpha source.
+[[nodiscard]] constexpr bool IsPicaTevTextureUnitProvablyZeroWeight(
+    const std::array<std::array<uint32_t, 4>, 6>& tevStages,
+    const std::array<std::array<float, 4>, 6>& tevConstants,
+    uint32_t unit) noexcept {
+    if (unit != 1U) {
+        return false;
+    }
+    constexpr uint32_t kTex1Source = 4U;
+    constexpr uint32_t kConstantSource = 14U;
+    constexpr uint32_t kPreviousSource = 15U;
+    constexpr uint32_t kCombineInterpolate = 4U;
+    constexpr uint32_t kCombineDot3Rgba = 7U;
+
+    const auto isFiniteExact = [](float v, float expected) noexcept -> bool {
+        if (!std::is_constant_evaluated()) {
+            if (!std::isfinite(v)) {
+                return false;
+            }
+        } else if (!(v == v) || !((v - v) == 0.0F)) {
+            return false;
+        }
+        return v == expected;
+    };
+    const auto activeInputsForOp = [](uint32_t op, bool isAlpha) noexcept -> uint32_t {
+        if (op > 9U) {
+            return 0U;
+        }
+        if (isAlpha && (op == 6U || op == 7U)) {
+            return 0U;
+        }
+        if (op == 0U) {
+            return 1U;
+        }
+        if (op == 4U || op == 8U || op == 9U) {
+            return 3U;
+        }
+        return 2U;
+    };
+    const auto resolveSrc = [](uint32_t srcWord, size_t stage, bool isAlpha, uint32_t input) noexcept -> uint32_t {
+        const uint32_t baseShift = isAlpha ? 16U : 0U;
+        uint32_t src = (srcWord >> (baseShift + input * 4U)) & 0xFU;
+        // Native stage-0 PREVIOUS aliases source C for inputs A and B.
+        if (stage == 0U && input < 2U && src == kPreviousSource) {
+            src = (srcWord >> (baseShift + 8U)) & 0xFU;
+        }
+        return src;
+    };
+
+    enum class Stage0ChannelStatus : uint8_t {
+        ReferencedNonZero = 0U,
+        NotReferenced = 1U,
+        EliminatedByInterpolate = 2U,
+    };
+
+    const auto classifyStage0Channel = [&](bool isAlpha) noexcept -> Stage0ChannelStatus {
+        const auto& words = tevStages[0];
+        const uint32_t colorOp = words[2] & 0xFU;
+        if (isAlpha && colorOp == kCombineDot3Rgba) {
+            return Stage0ChannelStatus::NotReferenced;
+        }
+        const uint32_t op = isAlpha ? ((words[2] >> 16U) & 0xFU) : colorOp;
+        const uint32_t inputs = activeInputsForOp(op, isAlpha);
+        if (inputs == 0U) {
+            return Stage0ChannelStatus::ReferencedNonZero;
+        }
+        std::array<uint32_t, 3> src{};
+        bool referencesTex1 = false;
+        for (uint32_t i = 0U; i < inputs; ++i) {
+            src[i] = resolveSrc(words[0], 0U, isAlpha, i);
+            if (src[i] == kTex1Source) {
+                referencesTex1 = true;
+            }
+        }
+        if (!referencesTex1) {
+            return Stage0ChannelStatus::NotReferenced;
+        }
+        if (op != kCombineInterpolate || src[2] != kConstantSource) {
+            return Stage0ChannelStatus::ReferencedNonZero;
+        }
+        const uint32_t op2 = isAlpha ? ((words[1] >> 20U) & 7U) : ((words[1] >> 8U) & 0xFU);
+        const uint32_t alphaOpCode = isAlpha ? 0U : 2U;
+        const uint32_t oneMinusAlphaOpCode = isAlpha ? 1U : 3U;
+        if (op2 != alphaOpCode && op2 != oneMinusAlphaOpCode) {
+            return Stage0ChannelStatus::ReferencedNonZero;
+        }
+        const bool inverted = (op2 == oneMinusAlphaOpCode);
+        const float constAlpha = tevConstants[0][3];
+        const bool factorIsOne =
+            inverted ? isFiniteExact(constAlpha, 0.0F) : isFiniteExact(constAlpha, 1.0F);
+        const bool factorIsZero =
+            inverted ? isFiniteExact(constAlpha, 1.0F) : isFiniteExact(constAlpha, 0.0F);
+        if (factorIsOne && src[0] != kTex1Source && src[1] == kTex1Source) {
+            return Stage0ChannelStatus::EliminatedByInterpolate;
+        }
+        if (factorIsZero && src[1] != kTex1Source && src[0] == kTex1Source) {
+            return Stage0ChannelStatus::EliminatedByInterpolate;
+        }
+        return Stage0ChannelStatus::ReferencedNonZero;
+    };
+
+    const Stage0ChannelStatus rgbStatus = classifyStage0Channel(/*isAlpha=*/false);
+    const Stage0ChannelStatus alphaStatus = classifyStage0Channel(/*isAlpha=*/true);
+    if (rgbStatus == Stage0ChannelStatus::ReferencedNonZero ||
+        alphaStatus == Stage0ChannelStatus::ReferencedNonZero) {
+        return false;
+    }
+    if (rgbStatus != Stage0ChannelStatus::EliminatedByInterpolate &&
+        alphaStatus != Stage0ChannelStatus::EliminatedByInterpolate) {
+        return false;
+    }
+
+    for (size_t stage = 1U; stage < tevStages.size(); ++stage) {
+        const auto& words = tevStages[stage];
+        const uint32_t colorOp = words[2] & 0xFU;
+        const uint32_t rgbInputs = activeInputsForOp(colorOp, /*isAlpha=*/false);
+        if (rgbInputs == 0U) {
+            return false;
+        }
+        for (uint32_t i = 0U; i < rgbInputs; ++i) {
+            if (resolveSrc(words[0], stage, /*isAlpha=*/false, i) == kTex1Source) {
+                return false;
+            }
+        }
+        if (colorOp != kCombineDot3Rgba) {
+            const uint32_t alphaOp = (words[2] >> 16U) & 0xFU;
+            const uint32_t alphaInputs = activeInputsForOp(alphaOp, /*isAlpha=*/true);
+            if (alphaInputs == 0U) {
+                return false;
+            }
+            for (uint32_t i = 0U; i < alphaInputs; ++i) {
+                if (resolveSrc(words[0], stage, /*isAlpha=*/true, i) == kTex1Source) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool IsPicaTevTextureUnitProvablyZeroWeight(
+    const Renderer3ds::PicaTevProgram& program,
+    const std::array<std::array<float, 4>, 6>& tevConstants,
+    uint32_t unit) noexcept {
+    return IsPicaTevTextureUnitProvablyZeroWeight(program.Stages, tevConstants, unit);
+}
+
+[[nodiscard]] inline bool IsPicaTevTextureUnitProvablyZeroWeight(
+    const Renderer3ds::PicaTevProgram& program,
+    std::span<const uint8_t> fragmentUniformBytes,
+    uint32_t unit) noexcept {
+    if (unit != 1U) {
+        return false;
+    }
+    constexpr uint32_t kCombineInterpolate = 4U;
+    const uint32_t stage0Ops = program.Stages[0][2];
+    if ((stage0Ops & 0xFU) != kCombineInterpolate &&
+        ((stage0Ops >> 16U) & 0xFU) != kCombineInterpolate) {
+        return false;
+    }
+    constexpr size_t kMinBytes =
+        Sm3dl::kPicaPackedFragmentTevConstantsOffset + Sm3dl::kPicaPackedVec4Bytes;
+    if (fragmentUniformBytes.size() < kMinBytes) {
+        return false;
+    }
+    std::array<std::array<float, 4>, 6> tevConstants{};
+    std::memcpy(tevConstants[0].data(),
+                fragmentUniformBytes.data() + Sm3dl::kPicaPackedFragmentTevConstantsOffset,
+                sizeof(tevConstants[0]));
+    return IsPicaTevTextureUnitProvablyZeroWeight(program, tevConstants, unit);
+}
+
+[[nodiscard]] inline bool IsPicaTevTextureUnitProvablyZeroWeight(
+    const Renderer3ds::PicaDrawView& draw,
+    uint32_t unit) noexcept {
+    if (unit != 1U) {
+        return false;
+    }
+    if (draw.TevProgram != nullptr) {
+        return IsPicaTevTextureUnitProvablyZeroWeight(*draw.TevProgram, draw.FragmentUniformBytes, unit);
+    }
+    constexpr size_t kTevEnd =
+        Sm3dl::kPicaPackedFragmentTevProgramOffset + sizeof(Renderer3ds::PicaTevProgram);
+    if (!draw.FragmentUniformBytesCompact && draw.FragmentUniformBytes.size() >= kTevEnd) {
+        Renderer3ds::PicaTevProgram tev{};
+        std::memcpy(&tev,
+                    draw.FragmentUniformBytes.data() + Sm3dl::kPicaPackedFragmentTevProgramOffset,
+                    sizeof(tev));
+        return IsPicaTevTextureUnitProvablyZeroWeight(tev, draw.FragmentUniformBytes, unit);
+    }
+    return false;
 }
 
 // Pure 3D-world draw detector for 3D-only FXAA triggering. Never marks 2D UI

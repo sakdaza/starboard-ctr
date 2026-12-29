@@ -2214,7 +2214,7 @@ void PicaResources::BeginFrame(uint64_t frame) {
                     job.SeedSrcRect = strip.SrcRect;
                     job.SeedDstRect = strip.DstRect;
                     const uint64_t stripPx = strip.DstRect.Area();
-                    mScaleForceBudget.RecordPixels(std::max<uint64_t>(
+                    mScaleForceBudget.RecordProgressiveDynamicPixels(std::max<uint64_t>(
                         mScaleForceBudget.MaxPixels(),
                         stripPx + ComputePicaScaleForceAreaMipPixels(stripPx, slot.MipLevels)));
                     mPendingScaleForceJobs.push_back(std::move(job));
@@ -2260,7 +2260,7 @@ void PicaResources::BeginFrame(uint64_t frame) {
                     } else {
                         job.ScissorRects.push_back(band.DstRect);
                         const uint64_t bandArea = band.DstRect.Area();
-                        mScaleForceBudget.RecordPixels(
+                        mScaleForceBudget.RecordProgressiveDynamicPixels(
                             bandArea + ComputePicaScaleForceAreaMipPixels(bandArea, slot.MipLevels));
                         ++mStats.ScaleForcePassesQueued;
                     }
@@ -3279,9 +3279,16 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
         job.SeedSrcRect = strip.SrcRect;
         job.SeedDstRect = strip.DstRect;
         const uint64_t stripPx = strip.DstRect.Area();
-        mScaleForceBudget.RecordPixels(std::max<uint64_t>(
+        const uint64_t seedCharge = std::max<uint64_t>(
             mScaleForceBudget.MaxPixels(),
-            stripPx + ComputePicaScaleForceAreaMipPixels(stripPx, slot.MipLevels)));
+            stripPx + ComputePicaScaleForceAreaMipPixels(stripPx, slot.MipLevels));
+        if (strip.StripIndex == 0U) {
+            // Strip 0 shares Frame 0 with a full 4 MiB atlas decode + upload:
+            // saturate shared budget so static world passes defer to Frame 1+.
+            mScaleForceBudget.RecordPixels(seedCharge);
+        } else {
+            mScaleForceBudget.RecordProgressiveDynamicPixels(seedCharge);
+        }
         mPendingScaleForceJobs.push_back(std::move(job));
         ++mStats.ScaleForceIncrementalPasses;
     };
@@ -3334,7 +3341,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                     } else {
                         job.ScissorRects.push_back(band.DstRect);
                         const uint64_t bandArea = band.DstRect.Area();
-                        mScaleForceBudget.RecordPixels(
+                        mScaleForceBudget.RecordProgressiveDynamicPixels(
                             bandArea + ComputePicaScaleForceAreaMipPixels(bandArea, slot.MipLevels));
                         ++mStats.ScaleForcePassesQueued;
                     }
@@ -3607,7 +3614,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                 job.SkipUpscale = !advancedBand;
                 job.DynamicSlotIndex = slotIdx;
                 if (advancedBand) {
-                    mScaleForceBudget.RecordPixels(
+                    mScaleForceBudget.RecordProgressiveDynamicPixels(
                         bandArea + ComputePicaScaleForceAreaMipPixels(bandArea, slot.MipLevels));
                     job.ScissorRects = std::move(scissorRects);
                     ++mStats.ScaleForcePassesQueued;
@@ -3721,6 +3728,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                         for (const DirtyAtlasRect& r : scissorRects) {
                             dirtyPixels += r.Area();
                         }
+                        bool advancedExtraBand = false;
                         if (src.ProgressiveRefresh.CanAdvanceOnFrame(mFrame) &&
                             CanAdvanceProgressiveScaleForceBand(mScaleForceBudget, dirtyPixels,
                                                                 src.ProgressiveRefresh.NextBandDstPixels())) {
@@ -3729,6 +3737,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                                 scissorRects.push_back(extraBand.DstRect);
                                 subTileRects.push_back(extraBand.SrcRect);
                                 dirtyPixels += extraBand.DstRect.Area();
+                                advancedExtraBand = true;
                             }
                         }
 
@@ -3754,8 +3763,13 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                         job.MipLevels = slot.MipLevels;
                         job.IsDynamicSlot = true;
                         job.DynamicSlotIndex = slotIdx;
-                        mScaleForceBudget.RecordPixels(
-                            dirtyPixels + ComputePicaScaleForceAreaMipPixels(dirtyPixels, slot.MipLevels));
+                        const uint64_t dirtyCharge =
+                            dirtyPixels + ComputePicaScaleForceAreaMipPixels(dirtyPixels, slot.MipLevels);
+                        if (advancedExtraBand) {
+                            mScaleForceBudget.RecordProgressiveDynamicPixels(dirtyCharge);
+                        } else {
+                            mScaleForceBudget.RecordPixels(dirtyCharge);
+                        }
                         job.ScissorRects = std::move(scissorRects);
                         job.SubTileBlits = std::move(blits);
                         mPendingScaleForceJobs.push_back(std::move(job));
@@ -3926,7 +3940,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
         if (band0.BandCount > 1U) {
             job.ScissorRects.push_back(band0.DstRect);
             const uint64_t bandArea = band0.DstRect.Area();
-            mScaleForceBudget.RecordPixels(
+            mScaleForceBudget.RecordProgressiveDynamicPixels(
                 bandArea + ComputePicaScaleForceAreaMipPixels(bandArea, slot.MipLevels));
             ++mStats.ScaleForceIncrementalPasses;
         } else {
@@ -7198,8 +7212,46 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
                     bool isMultiLevelReplacement = false;
                     int8_t slotLodBiasQuarters = 0;
                     const bool isBumpMap = (bumpTextureMask & static_cast<uint8_t>(1U << texture.Slot)) != 0U;
+                    // Skip GPU ScaleForce on provably 0%-weight second-unit
+                    // textures (e.g. stereoscopic depth-of-field sheets when
+                    // TEV blend weight is 0.0) while still binding cleanly at
+                    // 1x so any future draw with non-zero weight upscales.
+                    const bool skipZeroWeightScaleForce =
+                        !isBumpMap && IsPicaTevTextureUnitProvablyZeroWeight(draw, texture.Slot);
+                    struct ScopedDisableUpscale {
+                        bool& ScaleForce;
+                        bool& ScaleForceLarge2d;
+                        bool& UiUpscale;
+                        bool PrevScaleForce;
+                        bool PrevScaleForceLarge2d;
+                        bool PrevUiUpscale;
+                        bool Active;
+                        ScopedDisableUpscale(bool& sf, bool& sf2d, bool& ui, bool disable) noexcept
+                            : ScaleForce(sf),
+                              ScaleForceLarge2d(sf2d),
+                              UiUpscale(ui),
+                              PrevScaleForce(sf),
+                              PrevScaleForceLarge2d(sf2d),
+                              PrevUiUpscale(ui),
+                              Active(disable) {
+                            if (Active) {
+                                ScaleForce = false;
+                                ScaleForceLarge2d = false;
+                                UiUpscale = false;
+                            }
+                        }
+                        ~ScopedDisableUpscale() noexcept {
+                            if (Active) {
+                                ScaleForce = PrevScaleForce;
+                                ScaleForceLarge2d = PrevScaleForceLarge2d;
+                                UiUpscale = PrevUiUpscale;
+                            }
+                        }
+                    } disableUpscaleGuard(mFrameGpuScaleForceActive, mFrameGpuScaleForceLarge2dActive,
+                                          mFrameUiUpscaleActive, skipZeroWeightScaleForce);
                     out.Textures[texture.Slot] = TextureHandle(
-                        texture, is2dUi, allowWorldUpscale, &isMultiLevelReplacement, isBumpMap,
+                        texture, is2dUi, allowWorldUpscale && !skipZeroWeightScaleForce,
+                        &isMultiLevelReplacement, isBumpMap,
                         isSoftTranslucentVfx, isAlphaTestDissolve, &slotLodBiasQuarters);
                     if (isMultiLevelReplacement) {
                         multiLevelReplacementMask |= static_cast<uint8_t>(1U << texture.Slot);

@@ -215,6 +215,22 @@ struct HandheldGpuDrainBatch {
             ActiveKind = kind;
         }
     }
+
+    void ApplyToSample(bool& sampleValid, bool& sampleDropped, bool& sampleDroppedOnly,
+                       double& sampleGpuMs, uint8_t& sampleKind) const noexcept {
+        sampleDropped = AnyDropped;
+        if (HasActive) {
+            sampleValid = true;
+            sampleDroppedOnly = false;
+            sampleGpuMs = ActiveGpuMs;
+            sampleKind = ActiveKind;
+        } else if (SawAny) {
+            sampleDroppedOnly = true;
+        } else {
+            sampleValid = false;
+            sampleDroppedOnly = false;
+        }
+    }
 };
 
 class HandheldClockController {
@@ -224,6 +240,7 @@ class HandheldClockController {
     static constexpr uint32_t kGpuTailLateStepUpFrames = 4U;
     static constexpr uint32_t kGpuStepDownFrames = 120U;
     static constexpr uint32_t kGpuStepDownMaxHoldFrames = 960U;
+    static constexpr uint32_t kGpuLowFrameTransientPenalty = 32U;
     static constexpr uint32_t kBounceWindowFrames = 300U;
     static constexpr uint32_t kBounceDecayStableFrames = 1800U;
     static constexpr uint32_t kRatioMeasureSkipFrames = 4U;
@@ -254,7 +271,7 @@ class HandheldClockController {
     static constexpr double kRamStepUpFraction = 0.86;
     static constexpr double kRamDrsStepUpMinUtil = 0.80;
     static constexpr double kRamStepDownFraction = 0.78;
-    static constexpr double kRamDrsStepDownFraction = 0.72;
+    static constexpr double kRamDrsStepDownFraction = 0.75;
     static constexpr double kRamStepDownBlackoutFraction = 0.82;
 
     // Evaluates one rendered frame and returns the target official Horizon OS
@@ -566,18 +583,32 @@ class HandheldClockController {
             const bool peakSafeAtLowerClock =
                 !pairActive ||
                 (mSmoothedPeakUtil * expectedRatio < kGpuStepDownPairPeakPostUtilMax);
-            if (hasGpuSample && mHasSmoothedUtil && !drsDropped && !tailLate && !interpDropped &&
-                mSmoothedUtil < downThreshold && peakSafeAtLowerClock) {
-                ++mGpuLowFrames;
-                if (mGpuLowFrames >= mGpuStepDownHoldFrames) {
-                    const uint8_t prevTier = mGpuTier;
-                    const double preUtil = mSmoothedUtil;
-                    --mGpuTier;
-                    BeginRatioMeasurement(prevTier, preUtil);
-                    mFramesSinceStepDown = 0U;
-                    ResetCounters();
-                    ResetSmoothedUtil();
-                    ResetPairWindow();
+            if (!hasGpuSample) {
+                if (drsDropped) {
+                    mGpuLowFrames = 0U;
+                } else if (tailLate || interpDropped) {
+                    mGpuLowFrames = (mGpuLowFrames > kGpuLowFrameTransientPenalty)
+                                        ? (mGpuLowFrames - kGpuLowFrameTransientPenalty)
+                                        : 0U;
+                }
+            } else if (mHasSmoothedUtil && !drsDropped &&
+                       mSmoothedUtil < downThreshold && peakSafeAtLowerClock) {
+                if (!tailLate && !interpDropped) {
+                    ++mGpuLowFrames;
+                    if (mGpuLowFrames >= mGpuStepDownHoldFrames) {
+                        const uint8_t prevTier = mGpuTier;
+                        const double preUtil = mSmoothedUtil;
+                        --mGpuTier;
+                        BeginRatioMeasurement(prevTier, preUtil);
+                        mFramesSinceStepDown = 0U;
+                        ResetCounters();
+                        ResetSmoothedUtil();
+                        ResetPairWindow();
+                    }
+                } else {
+                    mGpuLowFrames = (mGpuLowFrames > kGpuLowFrameTransientPenalty)
+                                        ? (mGpuLowFrames - kGpuLowFrameTransientPenalty)
+                                        : 0U;
                 }
             } else {
                 mGpuLowFrames = 0U;
@@ -782,9 +813,15 @@ class HandheldClockController {
                      bool drsDropped, bool opaqueBlackout) noexcept {
         if (!mRam1600) {
             mRamLowFrames = 0U;
-            // Require genuine GPU pressure (>= 80% util, or missing GPU timing)
+            // On pipelined 0-drain frames when GPU timestamps are active
+            // (mHasSmoothedUtil == true), missing an observation is NOT load:
+            // hold counters without falsely boosting a calm GPU to 1600 MHz.
+            if (!hasGpuSample && mHasSmoothedUtil) {
+                return;
+            }
+            // Require genuine GPU pressure (>= 80% util, or no GPU timer at all)
             // for drsDropped to boost RAM to 1600 MHz so breaking a RAM 1600
-            // <-> DRS deadlock while GPU is calm (< 72%) cannot immediately
+            // <-> DRS deadlock while GPU is calm (< 75%) cannot immediately
             // ping-pong back to 1600 MHz before DRS finishes its climb-back.
             const bool drsRamLoadHigh = !hasGpuSample || peakSample >= kRamDrsStepUpMinUtil;
             if (drsDropped && drsRamLoadHigh) {
@@ -817,7 +854,7 @@ class HandheldClockController {
 
         // Currently at 1600 MHz RAM: step back down to 1331 MHz after
         // >= 180 consecutive frames (~3s) with smoothed utilization < 78% when
-        // DRS is at MaxScale, OR >= 360 consecutive frames (~6s) under < 72%
+        // DRS is at MaxScale, OR >= 360 consecutive frames (~6s) under < 76%
         // even while drsDropped is true (breaking permanent RAM 1600 <-> DRS
         // deadlock during backoff/hysteresis), OR during an invisible
         // opaqueBlackout curtain under < 82% (never on missing GPU timing).
@@ -832,13 +869,16 @@ class HandheldClockController {
             ResetPairWindow();
             return;
         }
+        if (!hasGpuSample) {
+            return;
+        }
         const double downUtil = mHasSmoothedUtil ? mSmoothedUtil : util;
         const bool peakSafe = !pairActive || (mSmoothedPeakUtil < kRamStepUpFraction);
         const bool peakSafeWhileDrs = !pairActive || (mSmoothedPeakUtil < kRamStepDownFraction);
         const bool canStepDownNormal =
-            hasGpuSample && !drsDropped && downUtil < kRamStepDownFraction && peakSafe;
+            !drsDropped && downUtil < kRamStepDownFraction && peakSafe;
         const bool canStepDownWhileDrs =
-            hasGpuSample && drsDropped && downUtil < kRamDrsStepDownFraction && peakSafeWhileDrs;
+            drsDropped && downUtil < kRamDrsStepDownFraction && peakSafeWhileDrs;
         if (canStepDownNormal || canStepDownWhileDrs) {
             ++mRamLowFrames;
             const uint32_t requiredFrames =

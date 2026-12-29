@@ -574,17 +574,10 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     }
     onGpuResult(result, frame.TailLate, frameSuppressDrs);
   }
-  handheldClockSampleDropped = handheldDrain.AnyDropped;
-  if (handheldDrain.HasActive) {
-    handheldClockSampleValid = true;
-    handheldClockSampleDroppedOnly = false;
-    handheldClockSampleGpuMs = handheldDrain.ActiveGpuMs;
-    handheldClockSampleKind = handheldDrain.ActiveKind;
-  } else if (handheldDrain.SawAny) {
-    handheldClockSampleDroppedOnly = true;
-  } else {
-    handheldClockSampleDroppedOnly = false;
-  }
+  handheldDrain.ApplyToSample(
+      handheldClockSampleValid, handheldClockSampleDropped,
+      handheldClockSampleDroppedOnly, handheldClockSampleGpuMs,
+      handheldClockSampleKind);
   gLatestFilteredGpuTailLate.store(
       handheldDrain.SawAny ? handheldDrain.AnyTailLate : false,
       std::memory_order_release);

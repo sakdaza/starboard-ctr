@@ -5511,16 +5511,16 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
   // 2. Progressive band-sliced full-atlas refresh: exact coverage, zero gaps,
   //    zero out-of-bounds, sub-tile alignment per band, and return to NoOp.
   {
-    Require(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/true) == 64U &&
-                ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/false) == 64U &&
-                ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/true, /*opaqueBlackout=*/true) == 32U &&
-                ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/false, /*opaqueBlackout=*/true) == 64U &&
-                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/true) == 16U &&
-                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/false) == 16U &&
-                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/true, /*opaqueBlackout=*/true) == 8U &&
-                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/false, /*opaqueBlackout=*/true) == 16U &&
+    Require(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/true) == 32U &&
+                ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/false) == 32U &&
+                ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/true, /*opaqueBlackout=*/true) == 16U &&
+                ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/false, /*opaqueBlackout=*/true) == 16U &&
+                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/true) == 8U &&
+                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/false) == 8U &&
+                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/true, /*opaqueBlackout=*/true) == 4U &&
+                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/false, /*opaqueBlackout=*/true) == 4U &&
                 ComputeProgressiveAtlasBandCount(256U, 256U, 4U, /*docked=*/false) == 1U,
-            "ComputeProgressiveAtlasBandCount slices 4096x4096 into 64 live / 32 docked-blackout / 64 handheld-blackout bands (never 1U on >=2048x2048) and skips <2048x2048");
+            "ComputeProgressiveAtlasBandCount slices 4096x4096 into 32 live / 16 blackout bands (never 1U on >=2048x2048) and skips <2048x2048");
 
     for (const bool docked : {true, false}) {
       constexpr uint32_t kSrcW = 1024U;
@@ -5528,7 +5528,7 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
       constexpr uint32_t kScale = 4U;
       constexpr uint32_t kDstW = kSrcW * kScale;
       constexpr uint32_t kDstH = kSrcH * kScale;
-      const uint32_t expectedBands = 64U;
+      const uint32_t expectedBands = 32U;
 
       // Place one sub-tile cell in every band to verify per-band sub-tile matching.
       constexpr uint8_t kFmt = 13U;
@@ -5550,9 +5550,9 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
       Require(b0.BandIndex == 0U && b0.BandCount == expectedBands && b0.NeedsSeedBlit &&
                   b0.SrcRect.X == 0U && b0.SrcRect.Y == 0U && b0.SrcRect.W == kSrcW &&
                   b0.DstRect.X == 0U && b0.DstRect.Y == 0U && b0.DstRect.W == kDstW &&
-                  b0.DstRect.Area() == 256ULL * 1024ULL && prog.Active() &&
-                  prog.NextBandDstPixels() == 256ULL * 1024ULL,
-              "Band 0 requests 2D seed blit, sizes to 256 Kpx, and keeps progressive state active");
+                  b0.DstRect.Area() == 512ULL * 1024ULL && prog.Active() &&
+                  prog.NextBandDstPixels() == 512ULL * 1024ULL,
+              "Band 0 requests 2D seed blit, sizes to 512 Kpx, and keeps progressive state active");
 
       // Multiple draws on the SAME frame (100) must NOT advance a second band!
       ProgressiveAtlasBand dupBand{};
@@ -5574,8 +5574,8 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
                     bk.SrcRect.X == 0U && bk.SrcRect.W == kSrcW && bk.SrcRect.Y == coveredSrcY &&
                     bk.DstRect.X == 0U && bk.DstRect.W == kDstW && bk.DstRect.Y == coveredDstY &&
                     bk.SrcRect.Y + bk.SrcRect.H <= kSrcH && bk.DstRect.Y + bk.DstRect.H <= kDstH &&
-                    bk.DstRect.Area() == 256ULL * 1024ULL,
-                "each progressive band is contiguous, 256 Kpx, with zero gaps/overlap/OOB");
+                    bk.DstRect.Area() == 512ULL * 1024ULL,
+                "each progressive band is contiguous, 512 Kpx, with zero gaps/overlap/OOB");
         coveredSrcY += bk.SrcRect.H;
         coveredDstY += bk.DstRect.H;
         const std::array<DirtyAtlasRect, 1U> bkSpan{bk.SrcRect};
@@ -5606,36 +5606,36 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
             "atlases below 2048x2048 execute single-shot without band slicing");
 
     // Opaque blackout MUST keep progressive banding active on >= 2048x2048
-    // atlases (32 bands / 512 Kpx docked, 64 bands / 256 Kpx handheld) so
-    // blackout fades never execute a single-frame 16.78M-px stall (146-312 ms).
+    // atlases (16 bands / 1024 Kpx docked and handheld) so blackout fades
+    // converge rapidly during course transitions without a 16.78M-px stall.
     ProgressiveAtlasRefreshState blackoutDockedProg{};
     const ProgressiveAtlasBand blackoutDockedBand =
         blackoutDockedProg.Begin(1024U, 1024U, 4U, /*docked=*/true, /*frame=*/50U, /*opaqueBlackout=*/true);
-    Require(blackoutDockedProg.Active() && blackoutDockedBand.BandCount == 32U &&
+    Require(blackoutDockedProg.Active() && blackoutDockedBand.BandCount == 16U &&
                 blackoutDockedBand.NeedsSeedBlit &&
-                blackoutDockedBand.DstRect.Area() == 512ULL * 1024ULL,
-            "docked opaque blackout slices 4096x4096 into 32 bands (512 Kpx/band)");
+                blackoutDockedBand.DstRect.Area() == 1024ULL * 1024ULL,
+            "docked opaque blackout slices 4096x4096 into 16 bands (1024 Kpx/band)");
 
     ProgressiveAtlasRefreshState blackoutHhProg{};
     const ProgressiveAtlasBand blackoutHhBand =
         blackoutHhProg.Begin(1024U, 1024U, 4U, /*docked=*/false, /*frame=*/50U, /*opaqueBlackout=*/true);
-    Require(blackoutHhProg.Active() && blackoutHhBand.BandCount == 64U &&
+    Require(blackoutHhProg.Active() && blackoutHhBand.BandCount == 16U &&
                 blackoutHhBand.NeedsSeedBlit &&
-                blackoutHhBand.DstRect.Area() == 256ULL * 1024ULL,
-            "handheld opaque blackout slices 4096x4096 into 64 bands (256 Kpx/band)");
+                blackoutHhBand.DstRect.Area() == 1024ULL * 1024ULL,
+            "handheld opaque blackout slices 4096x4096 into 16 bands (1024 Kpx/band)");
 
     // BeginDeferredAfterSeed queues Band 0 for the next frame when another pass
     // already spent the current frame's ScaleForce pixel budget.
     ProgressiveAtlasRefreshState deferredProg{};
-    deferredProg.BeginDeferredAfterSeed(1024U, 1024U, 4U, 64U, /*frame=*/70U);
+    deferredProg.BeginDeferredAfterSeed(1024U, 1024U, 4U, 32U, /*frame=*/70U);
     ProgressiveAtlasBand deferredBand{};
     Require(deferredProg.Active() && !deferredProg.CanAdvanceOnFrame(70U) &&
                 !deferredProg.AdvanceBand(70U, deferredBand) &&
                 deferredProg.CanAdvanceOnFrame(71U) &&
-                deferredProg.NextBandDstPixels() == 256ULL * 1024ULL &&
+                deferredProg.NextBandDstPixels() == 512ULL * 1024ULL &&
                 deferredProg.AdvanceBand(71U, deferredBand) &&
-                deferredBand.BandIndex == 0U && deferredBand.BandCount == 64U &&
-                deferredBand.DstRect.Area() == 256ULL * 1024ULL,
+                deferredBand.BandIndex == 0U && deferredBand.BandCount == 32U &&
+                deferredBand.DstRect.Area() == 512ULL * 1024ULL,
             "BeginDeferredAfterSeed holds Band 0 until the next frame without skipping Band 0");
 
     // Wave 25C: Banded seed blit slices 4096x4096 Mip0..2 (84 MiB) into 8 mip-aligned
@@ -9985,6 +9985,252 @@ int main() {
                         720U, 1280U, /*wide=*/true, /*saw3d=*/true, /*fxaaApplied=*/true,
                         /*framePostActive=*/true, /*canRearmPostTransfer=*/true),
                     "Wave 25E: PicaDrawNeedsFxaaClass stays armed for catch-up 3D draw after transfer");
+          }
+
+          // Wave 27B:
+          // 1) Eliminate multi-frame static-world ScaleForce starvation during
+          //    progressive dynamic-atlas seed/band refreshes via reserved 192 Kpx
+          //    single-pass static-world allowance.
+          // 2) Accelerated 4096x4096 dynamic-atlas progressive EASU convergence
+          //    (32 bands @ 512 Kpx live, 16 bands @ 1024 Kpx opaque blackout).
+          // 3) Provably 0%-weight Texture Unit 1 (Tex1) TEV elimination gate.
+          {
+            using namespace Fast::Deko3d;
+
+            // 1) Reserved static-world ScaleForce allowance alongside progressive dynamic bands.
+            static_assert(kPicaScaleForceReservedStaticMaxPixels == 196608ULL);
+            static_assert(kPicaScaleForceReservedStaticMaxPasses == 1U);
+            const uint64_t cloud512x128Mips =
+                (512ULL * 128ULL) + ComputePicaScaleForceMipPyramidPixels(512U, 128U, 10U);
+            const uint64_t cloud512x256Mips =
+                (512ULL * 256ULL) + ComputePicaScaleForceMipPyramidPixels(512U, 256U, 10U);
+            const uint64_t large512x512Mips =
+                (512ULL * 512ULL) + ComputePicaScaleForceMipPyramidPixels(512U, 512U, 10U);
+            const uint64_t dynBandCharge =
+                (512ULL * 1024ULL) + ComputePicaScaleForceAreaMipPixels(512ULL * 1024ULL, 3U);
+
+            PicaScaleForceFrameBudget progHh{};
+            progHh.BeginFrame(/*docked=*/false, /*opaqueBlackout=*/false);
+            progHh.RecordProgressiveDynamicPixels(dynBandCharge);
+            Require(progHh.UsedPasses() == 1U && progHh.UsedProgressiveDynamicPasses() == 1U &&
+                        progHh.UsedProgressiveDynamicPixels() == dynBandCharge &&
+                        progHh.UsedStaticWorldPasses() == 0U && progHh.UsedStaticWorldPixels() == 0U &&
+                        !progHh.CanConsume(64ULL * 1024ULL) &&
+                        !CanAdvanceProgressiveScaleForceBand(progHh, 0U, 512ULL * 1024ULL),
+                    "Wave 27B: progressive dynamic band still blocks stacking of dynamic/2D and secondary bands");
+            Require(!progHh.CanConsumeStaticWorld(large512x512Mips) &&
+                        !progHh.CanConsumeStaticWorld(kPicaScaleForceReservedStaticMaxPixels + 1ULL) &&
+                        progHh.CanConsumeStaticWorld(kPicaScaleForceReservedStaticMaxPixels) &&
+                        progHh.CanConsumeStaticWorld(cloud512x128Mips) &&
+                        progHh.TryConsumeStaticWorld(cloud512x128Mips),
+                    "Wave 27B: reserved static allowance admits 1 <=192 Kpx static pass (512x128 + mips) and rejects >192 Kpx");
+            Require(progHh.UsedPasses() == 2U && progHh.UsedStaticWorldPasses() == 1U &&
+                        progHh.UsedStaticWorldPixels() == cloud512x128Mips &&
+                        !progHh.CanConsumeStaticWorld(16ULL * 1024ULL) &&
+                        !progHh.TryConsumeStaticWorld(16ULL * 1024ULL),
+                    "Wave 27B: reserved static allowance caps strictly at 1 static pass per progressive dynamic frame");
+
+            // Frame 2: 512x256 + mips (~175 Kpx <= 192 Kpx) also admitted on progressive frame,
+            // and a rejected >192 Kpx candidate does not burn the reserved slot.
+            progHh.BeginFrame(/*docked=*/false, /*opaqueBlackout=*/false);
+            progHh.RecordProgressiveDynamicPixels(dynBandCharge);
+            Require(!progHh.TryConsumeStaticWorld(large512x512Mips) &&
+                        progHh.UsedStaticWorldPasses() == 0U &&
+                        progHh.TryConsumeStaticWorld(cloud512x256Mips) &&
+                        progHh.UsedStaticWorldPasses() == 1U &&
+                        !progHh.CanConsumeStaticWorld(1U),
+                    "Wave 27B: rejected >192 Kpx static pass leaves reserved slot free for 512x256 + mips cloud");
+
+            // Opaque blackout with progressive dynamic band also admits 1 reserved <=192 Kpx static pass.
+            PicaScaleForceFrameBudget progBlackout{};
+            progBlackout.BeginFrame(/*docked=*/false, /*opaqueBlackout=*/true);
+            progBlackout.RecordProgressiveDynamicPixels(1024ULL * 1024ULL);
+            Require(progBlackout.TryConsumeStaticWorld(cloud512x256Mips) &&
+                        !progBlackout.CanConsumeStaticWorld(1U),
+                    "Wave 27B: blackout progressive band also admits 1 reserved <=192 Kpx static pass");
+
+            // Non-progressive RecordPixels (Frame-0 seed / heavy dirty upload) must NOT trigger reserved static pass.
+            PicaScaleForceFrameBudget nonProg{};
+            nonProg.BeginFrame(/*docked=*/false, /*opaqueBlackout=*/false);
+            nonProg.RecordPixels(349525ULL);
+            Require(nonProg.UsedProgressiveDynamicPasses() == 0U &&
+                        !nonProg.CanConsumeStaticWorld(cloud512x128Mips) &&
+                        !nonProg.CanConsumeStaticWorld(1U),
+                    "Wave 27B: non-progressive RecordPixels preserves full static-world throttle");
+
+            // RecordStaticWorldPixels tracks static pass & pixel counters cleanly.
+            PicaScaleForceFrameBudget staticDirect{};
+            staticDirect.BeginFrame(/*docked=*/false, /*opaqueBlackout=*/false);
+            staticDirect.RecordStaticWorldPixels(cloud512x128Mips);
+            Require(staticDirect.UsedPasses() == 1U && staticDirect.UsedStaticWorldPasses() == 1U &&
+                        staticDirect.UsedStaticWorldPixels() == cloud512x128Mips &&
+                        staticDirect.UsedPixels() == cloud512x128Mips &&
+                        staticDirect.UsedProgressiveDynamicPasses() == 0U,
+                    "Wave 27B: RecordStaticWorldPixels tracks static-world counters cleanly");
+
+            // 2) Dynamic-atlas progressive convergence targets & contiguous scale-aligned coverage,
+            //    while keeping static ComputePicaScaleForceBandCount untouched.
+            static_assert(kProgressiveAtlasBandTargetPixelsHandheld == 524288ULL);
+            static_assert(kProgressiveAtlasBandTargetPixelsDocked == 524288ULL);
+            static_assert(kProgressiveAtlasBandTargetPixelsBlackoutHandheld == 1048576ULL);
+            static_assert(kProgressiveAtlasBandTargetPixelsBlackoutDocked == 1048576ULL);
+            static_assert(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, false, false) == 32U);
+            static_assert(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, true, false) == 32U);
+            static_assert(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, false, true) == 16U);
+            static_assert(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, true, true) == 16U);
+            static_assert(ComputePicaScaleForceBandCount(4096U, 4096U, 4U, kPicaScaleForceMaxPixelsHandheld) == 64U);
+
+            for (const bool blackout : {false, true}) {
+              const uint32_t expected = blackout ? 16U : 32U;
+              const uint64_t expectedArea = blackout ? (1024ULL * 1024ULL) : (512ULL * 1024ULL);
+              ProgressiveAtlasRefreshState st{};
+              ProgressiveAtlasBand b = st.Begin(1024U, 1024U, 4U, /*docked=*/false, /*frame=*/10U, blackout);
+              Require(b.BandCount == expected && b.DstRect.Y == 0U &&
+                          (b.DstRect.H % 4U) == 0U && b.DstRect.Area() == expectedArea,
+                      "Wave 27B: progressive dynamic band 0 has exact expected area and scale alignment");
+              uint32_t y = b.DstRect.H;
+              for (uint32_t i = 1U; i < expected; ++i) {
+                Require(st.AdvanceBand(10U + i, b) && b.BandIndex == i &&
+                            b.DstRect.Y == y && (b.DstRect.Y % 4U) == 0U &&
+                            (b.DstRect.H % 4U) == 0U && b.DstRect.Area() == expectedArea,
+                        "Wave 27B: progressive dynamic bands stay contiguous and scale-aligned");
+                y += b.DstRect.H;
+              }
+              Require(!st.Active() && y == 4096U,
+                      "Wave 27B: progressive dynamic bands cover exact 4096 height with zero gaps");
+            }
+
+            // 3) Provably 0%-weight Tex1 TEV gate (IsPicaTevTextureUnitProvablyZeroWeight).
+            constexpr auto makeTevStage = [](uint32_t rgbS0, uint32_t rgbS1, uint32_t rgbS2,
+                                             uint32_t alpS0, uint32_t alpS1, uint32_t alpS2,
+                                             uint32_t rgbO0, uint32_t rgbO1, uint32_t rgbO2,
+                                             uint32_t alpO0, uint32_t alpO1, uint32_t alpO2,
+                                             uint32_t rgbOp, uint32_t alpOp) constexpr noexcept {
+              const uint32_t w0 = (rgbS0 & 0xFU) | ((rgbS1 & 0xFU) << 4U) | ((rgbS2 & 0xFU) << 8U) |
+                                  ((alpS0 & 0xFU) << 16U) | ((alpS1 & 0xFU) << 20U) | ((alpS2 & 0xFU) << 24U);
+              const uint32_t w1 = (rgbO0 & 0xFU) | ((rgbO1 & 0xFU) << 4U) | ((rgbO2 & 0xFU) << 8U) |
+                                  ((alpO0 & 7U) << 12U) | ((alpO1 & 7U) << 16U) | ((alpO2 & 7U) << 20U);
+              const uint32_t w2 = (rgbOp & 0xFU) | ((alpOp & 0xFU) << 16U);
+              return std::array<uint32_t, 4>{w0, w1, w2, 0U};
+            };
+            constexpr std::array<uint32_t, 4> kPassThroughStage =
+                makeTevStage(15U, 0U, 0U, 15U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U);
+            // Stage 0: Interpolate(Tex0=3, Tex1=4, Const=14) with RGB op2=Alpha(2), Alpha op2=Alpha(0).
+            constexpr std::array<std::array<uint32_t, 4>, 6> kStereoStages{{
+                makeTevStage(3U, 4U, 14U, 3U, 4U, 14U, 0U, 0U, 2U, 0U, 0U, 0U, 4U, 4U),
+                kPassThroughStage,
+                kPassThroughStage,
+                kPassThroughStage,
+                kPassThroughStage,
+                kPassThroughStage,
+            }};
+            constexpr std::array<std::array<float, 4>, 6> kConst255{{
+                {0.0F, 0.0F, 0.0F, 1.0F},
+                {}, {}, {}, {}, {},
+            }};
+            constexpr std::array<std::array<float, 4>, 6> kConst254{{
+                {0.0F, 0.0F, 0.0F, 254.0F / 255.0F},
+                {}, {}, {}, {}, {},
+            }};
+            static_assert(IsPicaTevTextureUnitProvablyZeroWeight(kStereoStages, kConst255, 1U));
+            static_assert(!IsPicaTevTextureUnitProvablyZeroWeight(kStereoStages, kConst255, 0U));
+            static_assert(!IsPicaTevTextureUnitProvablyZeroWeight(kStereoStages, kConst255, 2U));
+            static_assert(!IsPicaTevTextureUnitProvablyZeroWeight(kStereoStages, kConst254, 1U));
+
+            Fast::Renderer3ds::PicaTevProgram kStereoProg{};
+            kStereoProg.Stages = kStereoStages;
+
+            Require(IsPicaTevTextureUnitProvablyZeroWeight(kStereoProg, kConst255, 1U) &&
+                        !IsPicaTevTextureUnitProvablyZeroWeight(kStereoProg, kConst255, 0U) &&
+                        !IsPicaTevTextureUnitProvablyZeroWeight(kStereoProg, kConst255, 2U) &&
+                        !IsPicaTevTextureUnitProvablyZeroWeight(kStereoProg, kConst254, 1U),
+                    "Wave 27B: Interpolate(Tex0, Tex1, ConstAlpha) skips Tex1 at ConstA==255 and keeps at ConstA==254");
+
+            // Stage 0 RGB Interpolate + Stage 0 Alpha Replace(Tex0) (no Tex1 in Alpha) -> skipped.
+            auto rgbOnlyInterp = kStereoProg;
+            rgbOnlyInterp.Stages[0] = makeTevStage(3U, 4U, 14U, 3U, 0U, 0U, 0U, 0U, 2U, 0U, 0U, 0U, 4U, 0U);
+            Require(IsPicaTevTextureUnitProvablyZeroWeight(rgbOnlyInterp, kConst255, 1U),
+                    "Wave 27B: RGB zero-weight Interpolate with Alpha not referencing Tex1 skips Tex1");
+
+            // Stage 0 RGB Interpolate + Stage 0 Alpha Modulate(Tex0, Tex1) -> NOT skipped.
+            auto alphaUsesTex1 = kStereoProg;
+            alphaUsesTex1.Stages[0] = makeTevStage(3U, 4U, 14U, 3U, 4U, 0U, 0U, 0U, 2U, 0U, 0U, 0U, 4U, 1U);
+            Require(!IsPicaTevTextureUnitProvablyZeroWeight(alphaUsesTex1, kConst255, 1U),
+                    "Wave 27B: Alpha referencing Tex1 with non-zero weight must NOT skip Tex1");
+
+            // Symmetric OneMinusAlpha with Tex1 in src0 and ConstA == 255 (factor == 0.0) -> skipped.
+            auto symInterp = kStereoProg;
+            symInterp.Stages[0] = makeTevStage(4U, 3U, 14U, 4U, 3U, 14U, 0U, 0U, 3U, 0U, 0U, 1U, 4U, 4U);
+            Require(IsPicaTevTextureUnitProvablyZeroWeight(symInterp, kConst255, 1U) &&
+                        !IsPicaTevTextureUnitProvablyZeroWeight(symInterp, kConst254, 1U),
+                    "Wave 27B: symmetric Interpolate(Tex1, Tex0, 1-ConstAlpha) skips Tex1 only at ConstA==255");
+
+            // Stage 1 active RGB or Alpha reference to Tex1 -> NOT skipped; inactive src1 on Replace -> skipped.
+            auto stage1RgbTex1 = kStereoProg;
+            stage1RgbTex1.Stages[1] = makeTevStage(15U, 4U, 0U, 15U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 1U, 0U);
+            auto stage1AlphaTex1 = kStereoProg;
+            stage1AlphaTex1.Stages[1] = makeTevStage(15U, 0U, 0U, 15U, 4U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 1U);
+            auto stage1InactiveTex1 = kStereoProg;
+            stage1InactiveTex1.Stages[1] = makeTevStage(15U, 4U, 4U, 15U, 4U, 4U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U);
+            Require(!IsPicaTevTextureUnitProvablyZeroWeight(stage1RgbTex1, kConst255, 1U) &&
+                        !IsPicaTevTextureUnitProvablyZeroWeight(stage1AlphaTex1, kConst255, 1U) &&
+                        IsPicaTevTextureUnitProvablyZeroWeight(stage1InactiveTex1, kConst255, 1U),
+                    "Wave 27B: stage 1..5 active RGB/Alpha Tex1 use blocks skip; inactive Replace operand does not");
+
+            // src2 != ConstantAlpha (either non-Constant source OR RGB op2 == Color(0)) -> NOT skipped.
+            auto nonConstSrc2 = kStereoProg;
+            nonConstSrc2.Stages[0] = makeTevStage(3U, 4U, 0U, 3U, 4U, 0U, 0U, 0U, 2U, 0U, 0U, 0U, 4U, 4U);
+            auto nonAlphaOp2 = kStereoProg;
+            nonAlphaOp2.Stages[0] = makeTevStage(3U, 4U, 14U, 3U, 4U, 14U, 0U, 0U, 0U, 0U, 0U, 0U, 4U, 4U);
+            constexpr std::array<std::array<float, 4>, 6> kConstAllOnes{{
+                {1.0F, 1.0F, 1.0F, 1.0F},
+                {}, {}, {}, {}, {},
+            }};
+            auto bothSrcTex1 = kStereoProg;
+            bothSrcTex1.Stages[0] = makeTevStage(4U, 4U, 14U, 4U, 4U, 14U, 0U, 0U, 2U, 0U, 0U, 0U, 4U, 4U);
+            Fast::Renderer3ds::PicaTevProgram emptyProg{};
+            std::array<std::array<float, 4>, 6> nanConst = kConst255;
+            nanConst[0][3] = std::numeric_limits<float>::quiet_NaN();
+            Require(!IsPicaTevTextureUnitProvablyZeroWeight(nonConstSrc2, kConstAllOnes, 1U) &&
+                        !IsPicaTevTextureUnitProvablyZeroWeight(nonAlphaOp2, kConstAllOnes, 1U) &&
+                        !IsPicaTevTextureUnitProvablyZeroWeight(bothSrcTex1, kConst255, 1U) &&
+                        !IsPicaTevTextureUnitProvablyZeroWeight(emptyProg, kConst255, 1U) &&
+                        !IsPicaTevTextureUnitProvablyZeroWeight(kStereoProg, nanConst, 1U),
+                    "Wave 27B: non-ConstantAlpha src2, dual-Tex1, empty TEV, and NaN constants never skip Tex1");
+
+            // PicaDrawView overload: direct TevProgram pointer, legacy embedded fallback, and missing/truncated guards.
+            std::array<uint8_t, Fast::Sm3dl::kPicaPackedFragmentCompactUniformSize> compactUbo{};
+            std::memcpy(compactUbo.data(), kConst255[0].data(), sizeof(kConst255[0]));
+            Fast::Renderer3ds::PicaDrawView view{};
+            view.TevProgram = &kStereoProg;
+            view.FragmentUniformBytes = compactUbo;
+            view.FragmentUniformBytesCompact = true;
+            Require(IsPicaTevTextureUnitProvablyZeroWeight(view, 1U) &&
+                        !IsPicaTevTextureUnitProvablyZeroWeight(view, 0U),
+                    "Wave 27B: PicaDrawView overload skips Tex1 with TevProgram + compact UBO ConstA==255");
+
+            std::memcpy(compactUbo.data(), kConst254[0].data(), sizeof(kConst254[0]));
+            Require(!IsPicaTevTextureUnitProvablyZeroWeight(view, 1U),
+                    "Wave 27B: PicaDrawView overload does NOT skip Tex1 when ConstA==254");
+
+            view.TevProgram = nullptr;
+            std::memcpy(compactUbo.data(), kConst255[0].data(), sizeof(kConst255[0]));
+            Require(!IsPicaTevTextureUnitProvablyZeroWeight(view, 1U),
+                    "Wave 27B: compact UBO without TevProgram pointer conservatively returns false");
+
+            std::vector<uint8_t> legacyUbo(
+                Fast::Sm3dl::kPicaPackedFragmentTevProgramOffset + sizeof(Fast::Renderer3ds::PicaTevProgram), 0U);
+            std::memcpy(legacyUbo.data(), kConst255[0].data(), sizeof(kConst255[0]));
+            std::memcpy(legacyUbo.data() + Fast::Sm3dl::kPicaPackedFragmentTevProgramOffset,
+                        &kStereoProg, sizeof(kStereoProg));
+            view.FragmentUniformBytes = legacyUbo;
+            view.FragmentUniformBytesCompact = false;
+            Require(IsPicaTevTextureUnitProvablyZeroWeight(view, 1U),
+                    "Wave 27B: legacy non-compact UBO fallback reads embedded TevProgram cleanly");
+            view.FragmentUniformBytes = std::span<const uint8_t>(compactUbo.data(), 8U);
+            view.TevProgram = &kStereoProg;
+            Require(!IsPicaTevTextureUnitProvablyZeroWeight(view, 1U),
+                    "Wave 27B: truncated FragmentUniformBytes conservatively returns false");
           }
         }
       }

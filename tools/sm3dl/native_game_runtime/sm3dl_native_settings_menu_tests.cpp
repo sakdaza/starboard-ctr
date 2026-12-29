@@ -5744,21 +5744,22 @@ int main() {
                     Require(dlCtrl.CurrentConfig() == kApmHandheldGpu460Ram1600 &&
                                 dlCtrl.IsRam1600(),
                             "Wave 24B: deadlock test enters 460/1600 via DRS + high GPU pressure");
-                    // Between 72% and 78% (12.5 ms = 75%) while drsDropped=true: stays at 1600 MHz.
+                    // Between 76% and 80% (12.85 ms = 77.1%) while drsDropped=true: stays at 1600 MHz.
                     for (uint32_t i = 0U; i < HandheldClockController::kRamDrsStepDownFrames + 40U;
                          ++i) {
-                        Require(dlCtrl.Update(false, 12.5, kBudget, true, false,
+                        Require(dlCtrl.Update(false, 12.85, kBudget, true, false,
                                               HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                                     kApmHandheldGpu460Ram1600,
-                                "Wave 24B: 75% GPU util with drsDropped holds 1600 MHz to help DRS climb");
+                                "Wave 27A-3C: 77.1% GPU util with drsDropped holds 1600 MHz to help DRS climb");
                     }
-                    // Drop under 72% (11.2 ms = 67.2%) while drsDropped stays true: after EMA
-                    // settles below 72% and holds for 360 frames (~6s), breaks deadlock -> 1331 MHz!
+                    // Drop under 76% (12.4 ms = 74.4%, inside old [0.72, 0.76) deadlock band) while
+                    // drsDropped stays true: after EMA settles below 76% and holds for 360 frames (~6s),
+                    // breaks deadlock -> 1331 MHz!
                     uint32_t framesToRelease = 0U;
-                    for (uint32_t i = 0U; i < HandheldClockController::kRamDrsStepDownFrames + 40U;
+                    for (uint32_t i = 0U; i < HandheldClockController::kRamDrsStepDownFrames + 80U;
                          ++i) {
                         ++framesToRelease;
-                        if (dlCtrl.Update(false, 11.2, kBudget, true, false,
+                        if (dlCtrl.Update(false, 12.4, kBudget, true, false,
                                           HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu460Ram1331) {
                             break;
@@ -5767,14 +5768,14 @@ int main() {
                     Require(!dlCtrl.IsRam1600() &&
                                 dlCtrl.CurrentConfig() == kApmHandheldGpu460Ram1331 &&
                                 framesToRelease >= HandheldClockController::kRamDrsStepDownFrames,
-                            "Wave 24B: sustained <72% GPU for 360 frames breaks RAM 1600 <-> DRS deadlock");
+                            "Wave 27A-3C: sustained <76% GPU (74.4%) for 360 frames breaks RAM 1600 <-> DRS deadlock");
                     // Zero ping-pong after releasing to 1331 MHz while drsDropped remains true
-                    // and GPU sits comfortably at 12.2 ms (73.2% < 80% DRS RAM re-boost floor).
+                    // and GPU sits at 12.9 ms (77.4% < 80% DRS RAM re-boost floor, clean 4% deadband).
                     for (uint32_t i = 0U; i < 240U; ++i) {
-                        Require(dlCtrl.Update(false, 12.2, kBudget, true, false,
+                        Require(dlCtrl.Update(false, 12.9, kBudget, true, false,
                                               HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                                     kApmHandheldGpu460Ram1331,
-                                "Wave 24B: stays at 460/1331 with zero ping-pong while drsDropped at 73%");
+                                "Wave 27A-3C: stays at 460/1331 with zero ping-pong while drsDropped at 77.4%");
                     }
                     // Genuine high GPU load (14.0 ms = 84% >= 80%) while drsDropped still re-boosts!
                     for (uint32_t i = 0U; i < HandheldClockController::kRamDrsStepUpFrames; ++i) {
@@ -5905,6 +5906,187 @@ int main() {
                     Require(pinCtrl.Update(true, 5.0, kBudget, false, false,
                                            HandheldGpuMode::Auto, HandheldRamMode::Auto) == 0U,
                             "Wave 25C: docked mode remains a no-op");
+                }
+
+                // Wave 27A-3A & 3B: Zero-drain stale GPU sample clearing + missing-sample hold
+                // & gentle transient tailLate/interpDropped decay on GPU/RAM step-down counters.
+                {
+                    // 3A: Pipelined 0-drain tick clears sampleValid so previous heavy GPU time
+                    // is NEVER replayed as a 2nd consecutive heavy spike.
+                    constexpr uint8_t kKindStep = 0U;
+                    constexpr uint8_t kKindDropped = 3U;
+                    bool sampleValid = false;
+                    bool sampleDropped = false;
+                    bool sampleDroppedOnly = false;
+                    double sampleGpuMs = 0.0;
+                    uint8_t sampleKind = 0U;
+
+                    HandheldClockController replayCtrl;
+                    for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames +
+                                                  HandheldClockController::kGpuStepDownFrames * 2U + 20U;
+                         ++i) {
+                        (void)replayCtrl.Update(false, 6.0, kBudget, false, false,
+                                                HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                    }
+                    Require(replayCtrl.CurrentConfig() == kApmHandheldGpu307Ram1331,
+                            "Wave 27A-3A: starts settled at 307 MHz");
+
+                    // Tick 1: single heavy spike 14.5 ms (87% > 84%, <= 93%) arms step-up without firing.
+                    HandheldGpuDrainBatch heavyDrain;
+                    heavyDrain.Observe(kKindStep, 14.5, false, kKindDropped);
+                    heavyDrain.ApplyToSample(sampleValid, sampleDropped, sampleDroppedOnly,
+                                             sampleGpuMs, sampleKind);
+                    const double tick1Ms = (sampleValid && !sampleDroppedOnly) ? sampleGpuMs : 0.0;
+                    Require(sampleValid && !sampleDroppedOnly && std::abs(tick1Ms - 14.5) < 1e-6 &&
+                                replayCtrl.Update(false, tick1Ms, kBudget, false, false,
+                                                  HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                    kApmHandheldGpu307Ram1331,
+                            "Wave 27A-3A: first 14.5 ms spike keeps 307 MHz");
+
+                    // Tick 2: pipelined 0-drain (SawAny == false) MUST invalidate sampleValid -> 0.0 ms!
+                    HandheldGpuDrainBatch emptyDrain;
+                    emptyDrain.ApplyToSample(sampleValid, sampleDropped, sampleDroppedOnly,
+                                             sampleGpuMs, sampleKind);
+                    const double tick2Ms = (sampleValid && !sampleDroppedOnly) ? sampleGpuMs : 0.0;
+                    Require(!sampleValid && !sampleDroppedOnly && !sampleDropped && tick2Ms == 0.0 &&
+                                replayCtrl.Update(false, tick2Ms, kBudget, false, false,
+                                                  HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                    kApmHandheldGpu307Ram1331,
+                            "Wave 27A-3A: 0-drain tick clears sampleValid and never replays stale 14.5 ms spike");
+
+                    // Dropped-only drain followed by 0-drain also keeps sampleValid == false (0.0 ms).
+                    heavyDrain.ApplyToSample(sampleValid, sampleDropped, sampleDroppedOnly,
+                                             sampleGpuMs, sampleKind);
+                    HandheldGpuDrainBatch dropOnlyDrain;
+                    dropOnlyDrain.Observe(kKindDropped, 0.7, false, kKindDropped);
+                    dropOnlyDrain.ApplyToSample(sampleValid, sampleDropped, sampleDroppedOnly,
+                                                sampleGpuMs, sampleKind);
+                    Require(sampleDroppedOnly && sampleDropped,
+                            "Wave 27A-3A: dropped-only drain sets sampleDroppedOnly");
+                    emptyDrain.ApplyToSample(sampleValid, sampleDropped, sampleDroppedOnly,
+                                             sampleGpuMs, sampleKind);
+                    Require(!sampleValid && !sampleDroppedOnly && !sampleDropped,
+                            "Wave 27A-3A: 0-drain after dropped-only clears sampleValid and never resurrects stale GPU ms");
+
+                    // 3B-1: !hasGpuSample holds mGpuLowFrames unchanged (neither increments nor resets).
+                    HandheldClockController holdCtrl;
+                    for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                        (void)holdCtrl.Update(false, 8.0, kBudget, false, false,
+                                              HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                    }
+                    for (uint32_t i = 0U; i < HandheldClockController::kGpuStepDownFrames - 10U; ++i) {
+                        Require(holdCtrl.Update(false, 8.0, kBudget, false, false,
+                                                HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                    kApmHandheldGpu460Ram1331,
+                                "Wave 27A-3B: first 110 calm frames hold 460 MHz");
+                    }
+                    for (uint32_t i = 0U; i < 5U; ++i) {
+                        Require(holdCtrl.Update(false, 0.0, kBudget, false, false,
+                                                HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                    kApmHandheldGpu460Ram1331,
+                                "Wave 27A-3B: 0-drain missing samples hold 460 MHz without incrementing or wiping streak");
+                    }
+                    for (uint32_t i = 0U; i < 9U; ++i) {
+                        Require(holdCtrl.Update(false, 8.0, kBudget, false, false,
+                                                HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                    kApmHandheldGpu460Ram1331,
+                                "Wave 27A-3B: first 9 post-gap calm frames reach 119/120");
+                    }
+                    Require(holdCtrl.Update(false, 8.0, kBudget, false, false,
+                                            HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                kApmHandheldGpu384Ram1331,
+                            "Wave 27A-3B: 10th post-gap calm frame steps 460 -> 384 (missing samples preserved streak)");
+
+                    // 3B-2: Single transient tailLate or interpDropped decays mGpuLowFrames by 8
+                    // instead of wiping the streak, while drsDropped still hard-resets to 0.
+                    for (int mode = 0; mode < 2; ++mode) {
+                        HandheldClockController decayCtrl;
+                        for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                            (void)decayCtrl.Update(false, 8.0, kBudget, false, false,
+                                                   HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        for (uint32_t i = 0U; i < 100U; ++i) {
+                            (void)decayCtrl.Update(false, 8.0, kBudget, false, false,
+                                                   HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        const bool transientTailLate = (mode == 0);
+                        const bool transientInterpDrop = (mode == 1);
+                        Require(decayCtrl.Update(false, 8.0, kBudget, false, false,
+                                                 HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                 false, transientTailLate, transientInterpDrop) ==
+                                    kApmHandheldGpu460Ram1331,
+                                "Wave 27A-3B: single transient tailLate/interpDropped holds 460 MHz");
+                        const uint32_t remainingAfterDecay =
+                            HandheldClockController::kGpuStepDownFrames -
+                            (100U - HandheldClockController::kGpuLowFrameTransientPenalty);
+                        for (uint32_t i = 0U; i < remainingAfterDecay - 1U; ++i) {
+                            Require(decayCtrl.Update(false, 8.0, kBudget, false, false,
+                                                     HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                        kApmHandheldGpu460Ram1331,
+                                    "Wave 27A-3B: streak recovers gently after 8-frame transient penalty");
+                        }
+                        Require(decayCtrl.Update(false, 8.0, kBudget, false, false,
+                                                 HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                    kApmHandheldGpu384Ram1331,
+                                "Wave 27A-3B: steps 460 -> 384 after gentle decay instead of restarting full hold");
+                    }
+
+                    // Hard reset on drsDropped still wipes mGpuLowFrames to 0.
+                    {
+                        HandheldClockController drsResetCtrl;
+                        for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames + 100U; ++i) {
+                            (void)drsResetCtrl.Update(false, 8.0, kBudget, false, false,
+                                                      HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        (void)drsResetCtrl.Update(false, 8.0, kBudget, true, false,
+                                                  HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        for (uint32_t i = 0U; i < HandheldClockController::kGpuStepDownFrames - 1U; ++i) {
+                            Require(drsResetCtrl.Update(false, 8.0, kBudget, false, false,
+                                                        HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                        kApmHandheldGpu460Ram1331,
+                                    "Wave 27A-3B: drsDropped still hard-resets GPU step-down hold to 0");
+                        }
+                        Require(drsResetCtrl.Update(false, 8.0, kBudget, false, false,
+                                                    HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                    kApmHandheldGpu384Ram1331,
+                                "Wave 27A-3B: full 120 calm frames after drsDropped step 460 -> 384");
+                    }
+
+                    // 3B-3: !hasGpuSample holds mRamLowFrames unchanged during RAM 1600 -> 1331 countdown.
+                    {
+                        HandheldClockController ramHoldCtrl;
+                        for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                            (void)ramHoldCtrl.Update(false, 12.0, kBudget, false, false,
+                                                     HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        for (uint32_t i = 0U; i < HandheldClockController::kRamStepUpFrames; ++i) {
+                            (void)ramHoldCtrl.Update(false, 14.8, kBudget, false, false,
+                                                     HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        Require(ramHoldCtrl.IsRam1600(), "Wave 27A-3B: RAM hold test enters 460/1600");
+                        for (uint32_t i = 0U; i < HandheldClockController::kRamStepDownFrames - 10U; ++i) {
+                            Require(ramHoldCtrl.Update(false, 12.0, kBudget, false, false,
+                                                       HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                        kApmHandheldGpu460Ram1600,
+                                    "Wave 27A-3B: first 170 calm RAM frames hold 1600 MHz");
+                        }
+                        for (uint32_t i = 0U; i < 5U; ++i) {
+                            Require(ramHoldCtrl.Update(false, 0.0, kBudget, false, false,
+                                                       HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                        kApmHandheldGpu460Ram1600,
+                                    "Wave 27A-3B: missing GPU samples preserve mRamLowFrames without stepping down");
+                        }
+                        for (uint32_t i = 0U; i < 9U; ++i) {
+                            Require(ramHoldCtrl.Update(false, 12.0, kBudget, false, false,
+                                                       HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                        kApmHandheldGpu460Ram1600,
+                                    "Wave 27A-3B: first 9 post-gap calm RAM frames reach 179/180");
+                        }
+                        Require(ramHoldCtrl.Update(false, 12.0, kBudget, false, false,
+                                                   HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                    kApmHandheldGpu460Ram1331,
+                                "Wave 27A-3B: 10th post-gap calm frame steps RAM 1600 -> 1331 (missing samples preserved streak)");
+                    }
                 }
             }
 
@@ -6697,6 +6879,12 @@ int main() {
                         "rebuild_shader_cache must sit under Display > Graphics within the 8-row zero-scroll limit");
 
                 // Live shader pack recipe label & update availability indicator.
+                Require(kLatestShaderPackRecipeVersion == 11U &&
+                            FormatShaderCacheVersionLabel(10U) == "v10 -> v11" &&
+                            FormatShaderCacheVersionLabel(11U) == "v11 (Latest)" &&
+                            IsShaderCacheUpdateAvailable(10U) &&
+                            !IsShaderCacheUpdateAvailable(11U),
+                        "kLatestShaderPackRecipeVersion must match recipe v11 and flag v10 -> v11");
                 Require(FormatShaderCacheVersionLabel(7U, 10U) == "v7 -> v10" &&
                             FormatShaderCacheVersionLabel(9U, 10U) == "v9 -> v10" &&
                             FormatShaderCacheVersionLabel(10U, 10U) == "v10 (Latest)" &&

@@ -552,6 +552,8 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         if (mUpperPanelScale.TitleLogo < 0.999F &&
             (mUpperScene == CtrSingleScreenScene::Title ||
              (mUpperScene == CtrSingleScreenScene::Unknown &&
+              !mUpperPhotoFrameSeenThisFrame && !mPrevUpperPhotoFrameActive &&
+              !mUpperBookWipeSeenThisFrame &&
               IsCtrTitleLogoTextureSize(texW, texH)))) {
             return true;
         }
@@ -669,6 +671,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     UpperIris mPublishedUpperIris;
     bool mUpperPhotoFrameSeenThisFrame = false;
     bool mPrevUpperPhotoFrameActive = false;
+    bool mUpperPhotoIrisRolledOnUpperTransfer = false;
     bool mUpperBookWipeSeenThisFrame = false;
     bool mUpper2dLayoutSeenThisFrame = false;
     bool mUpperModalWindowActive = false;

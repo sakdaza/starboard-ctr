@@ -423,20 +423,20 @@ inline void PlanDirtyTileAtlasUpdate(uint8_t nativeFormat, uint32_t srcW, uint32
 
 // ---- Progressive band-sliced full-atlas refresh planner --------------------
 //
-// Full-atlas 4x xBRZ shading on a 1024x1024 -> 4096x4096 dynamic atlas shades
+// Full-atlas 4x EASU shading on a 1024x1024 -> 4096x4096 dynamic atlas shades
 // 16.78M pixels, which exceeds a 16.67 ms frame on both docked (768 MHz) and
 // handheld (307 MHz) Switch if run in one shot or in 2M-px bands. Instead,
-// Frame 0 seeds the full target via a ~0.2 ms 2D linear blit (zero garbage/
-// stale pixels anywhere) and shades Band 0 (256 Kpx live; 512 Kpx docked /
-// 256 Kpx handheld during opaque blackout transitions); subsequent frames
-// advance one horizontal strip per frame within the per-frame ScaleForce
-// pixel budget until all bands complete cleanly at ~2.5-3.0 ms GPU/band.
+// initial seeding populates the target in mip-aligned 2D linear blit strips
+// (zero garbage/stale pixels anywhere) and progressive EASU bands advance one
+// horizontal strip per frame (512 Kpx live = 32 bands / ~0.53s; 1024 Kpx
+// during opaque blackout transitions = 16 bands) using the compact 32-GPR
+// EASU shader so convergence finishes quickly without frame spikes.
 
 inline constexpr uint64_t kProgressiveAtlasBandThresholdPixels = 2048ULL * 2048ULL;
-inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsDocked = 256ULL * 1024ULL;
-inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsHandheld = 256ULL * 1024ULL;
-inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsBlackoutDocked = 512ULL * 1024ULL;
-inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsBlackoutHandheld = 256ULL * 1024ULL;
+inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsDocked = 512ULL * 1024ULL;
+inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsHandheld = 512ULL * 1024ULL;
+inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsBlackoutDocked = 1024ULL * 1024ULL;
+inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsBlackoutHandheld = 1024ULL * 1024ULL;
 inline constexpr uint32_t kProgressiveAtlasMinBands = 2U;
 inline constexpr uint32_t kProgressiveAtlasMaxBands = 64U;
 

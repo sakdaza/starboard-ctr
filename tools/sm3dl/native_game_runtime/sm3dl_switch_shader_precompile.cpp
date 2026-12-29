@@ -655,11 +655,11 @@ void ParseBchLutsAndLights(std::span<const uint8_t> blob,
         CheckRange(mainLen, lutTblPtr, static_cast<size_t>(lutTblCnt) * 4U)) {
         for (uint32_t i = 0U; i < lutTblCnt; ++i) {
             const uint32_t lutRel = ReadLe32(blob, static_cast<size_t>(mainOff) + lutTblPtr + i * 4U);
-            if (!CheckRange(mainLen, lutRel, 16U)) continue;
+            if (!CheckRange(mainLen, lutRel, 12U)) continue;
             const size_t lutBase = static_cast<size_t>(mainOff) + lutRel;
             const uint32_t samplersPtr = ReadLe32(blob, lutBase + 0U);
             const uint32_t samplersCnt = ReadLe32(blob, lutBase + 4U);
-            const uint32_t tableNameOff = ReadLe32(blob, lutBase + 12U);
+            const uint32_t tableNameOff = ReadLe32(blob, lutBase + 8U);
             const std::string resolvedTableName = ReadBchStringAt(blob, strOff, strLen, tableNameOff);
             if (resolvedTableName.empty() || samplersCnt == 0U || samplersCnt > 512U ||
                 !CheckRange(mainLen, samplersPtr, static_cast<size_t>(samplersCnt) * 16U)) {
@@ -707,7 +707,9 @@ void FinalizeBchMaterial(const DeferredBchMaterial& mat,
                          UniqueRegCollector& fragRegs) {
     RegMap regs = mat.Regs;
     if (mat.UsesLight && mat.HasMetadata && mat.LightEnabled && !lutAbs.empty()) {
-        static constexpr std::array<uint32_t, 6> kBchLutPicaSlots = {0U, 1U, 3U, 4U, 5U, 6U};
+        // H3DMaterialParams LutRefs order: D0, D1, FR, RR, RG, RB.
+        // PICA 0x1D0..0x1D2 LUT nibbles:   D0=0, D1=1, FR=3, RB=4, RG=5, RR=6.
+        static constexpr std::array<uint32_t, 6> kBchLutPicaSlots = {0U, 1U, 3U, 6U, 5U, 4U};
         uint32_t reg1D0 = 0U;
         for (const auto& [k, v] : regs) {
             if (k == 0x1D0U) {
@@ -763,11 +765,14 @@ void FinalizeBchMaterial(const DeferredBchMaterial& mat,
 
     const bool recurringBch = totalArchiveWeight >= 2U;
     uint32_t reg0E0 = 0U;
+    uint32_t reg1C4 = 0xFFFFFFFFU;
+    bool lightOn = false;
+    bool hasAlphaTest = false;
     for (const auto& [k, v] : regs) {
-        if (k == 0x0E0U) {
-            reg0E0 = v;
-            break;
-        }
+        if (k == 0x0E0U) reg0E0 = v;
+        else if (k == 0x1C4U) reg1C4 = v;
+        else if (k == 0x08FU && (v & 1U) != 0U) lightOn = true;
+        else if (k == 0x104U && (v & 1U) != 0U) hasAlphaTest = true;
     }
 
     const uint32_t primaryWeight = mat.Weight > 0U ? mat.Weight + 1U : 0U;
@@ -781,82 +786,92 @@ void FinalizeBchMaterial(const DeferredBchMaterial& mat,
         emitWithScale(fogRegs, mat.Weight > 0U ? mat.Weight : 0U, false, true);
     }
 
+    if (mat.UsesLight && lightOn && (recurringBch || hasAlphaTest)) {
+        // Recurring or alpha-tested lit BCH materials can also render in unlit
+        // passes (0x08F=0). Strip lighting registers cleanly just like
+        // FinalizeCmbMaterials' unlit base pass.
+        RegMap unlitRegs;
+        unlitRegs.reserve(regs.size());
+        for (const auto& [k, v] : regs) {
+            if (k == 0x08FU || k == 0x149U || (k >= 0x1C2U && k <= 0x1C4U) ||
+                (k >= 0x1D0U && k <= 0x1D2U) || k == 0x1D9U) {
+                continue;
+            }
+            unlitRegs.emplace_back(k, v);
+        }
+        SortRegs(unlitRegs);
+        fragRegs.Add(std::move(unlitRegs), mat.Weight > 0U ? mat.Weight : 0U,
+                     /*emitExplicitDepth=*/false);
+    }
+
     // When BCH LightSet assets in the title declare attenuated point lights
     // alongside directional scene lights, emit the matching runtime light-slot
     // combinations (1 point+atten, point+atten + directional, and 2 point+atten).
-    if (mat.UsesLight && hasPointLight) {
-        uint32_t reg1C4 = 0xFFFFFFFFU;
-        bool lightOn = false;
-        for (const auto& [k, v] : regs) {
-            if (k == 0x1C4U) reg1C4 = v;
-            else if (k == 0x08FU && (v & 1U) != 0U) lightOn = true;
+    if (mat.UsesLight && hasPointLight && lightOn) {
+        const uint32_t altWeight = mat.Weight > 0U ? mat.Weight : 0U;
+        const bool emitFoggedPointLights = recurringBch && (reg0E0 & 7U) == 0U;
+        auto emitPointVariant = [&](RegMap variant, bool emitDepth, bool allowFogged) {
+            SortRegs(variant);
+            emitWithScale(variant, altWeight, false, emitDepth);
+            if (allowFogged && emitFoggedPointLights) {
+                RegMap fogged = std::move(variant);
+                SetReg(fogged, 0x0E0U, (reg0E0 & 0xFF00U) | 5U);
+                SortRegs(fogged);
+                emitWithScale(fogged, altWeight, false, true);
+            }
+        };
+        // 1. Single point light with distance attenuation (L0: PT+ATT).
+        {
+            RegMap pt1 = regs;
+            SetReg(pt1, 0x149U, 0U);
+            SetReg(pt1, 0x1C2U, 0U);
+            SetReg(pt1, 0x1C4U, reg1C4 & ~(1U << 24U));
+            SetReg(pt1, 0x1D9U, 0x76543210U);
+            emitPointVariant(std::move(pt1), recurringBch, true);
         }
-        if (lightOn) {
-            const uint32_t altWeight = mat.Weight > 0U ? mat.Weight : 0U;
-            const bool emitFoggedPointLights = recurringBch && (reg0E0 & 7U) == 0U;
-            auto emitPointVariant = [&](RegMap variant, bool emitDepth, bool allowFogged) {
-                SortRegs(variant);
-                emitWithScale(variant, altWeight, false, emitDepth);
-                if (allowFogged && emitFoggedPointLights) {
-                    RegMap fogged = std::move(variant);
-                    SetReg(fogged, 0x0E0U, (reg0E0 & 0xFF00U) | 5U);
-                    SortRegs(fogged);
-                    emitWithScale(fogged, altWeight, false, true);
-                }
-            };
-            // 1. Single point light with distance attenuation (L0: PT+ATT).
+        // 2. Point light (L0: PT+ATT) + directional light (L1: DIR).
+        {
+            RegMap ptDir = regs;
+            SetReg(ptDir, 0x149U, 0U);
+            SetReg(ptDir, 0x159U, 1U);
+            SetReg(ptDir, 0x1C2U, 1U);
+            SetReg(ptDir, 0x1C4U, (reg1C4 & ~(1U << 24U)) | (1U << 25U));
+            SetReg(ptDir, 0x1D9U, 0x76543210U);
+            emitPointVariant(std::move(ptDir), true, true);
+        }
+        // 3. Two point lights with distance attenuation (L0, L1: PT+ATT).
+        if (hasMultiLight) {
             {
-                RegMap pt1 = regs;
-                SetReg(pt1, 0x149U, 0U);
-                SetReg(pt1, 0x1C2U, 0U);
-                SetReg(pt1, 0x1C4U, reg1C4 & ~(1U << 24U));
-                SetReg(pt1, 0x1D9U, 0x76543210U);
-                emitPointVariant(std::move(pt1), recurringBch, true);
+                RegMap pt2 = regs;
+                SetReg(pt2, 0x149U, 0U);
+                SetReg(pt2, 0x159U, 0U);
+                SetReg(pt2, 0x1C2U, 1U);
+                SetReg(pt2, 0x1C4U, reg1C4 & ~((1U << 24U) | (1U << 25U)));
+                SetReg(pt2, 0x1D9U, 0x76543210U);
+                emitPointVariant(std::move(pt2), recurringBch, true);
             }
-            // 2. Point light (L0: PT+ATT) + directional light (L1: DIR).
+            // 4. Two point lights (L0, L1: PT+ATT) + directional light (L2: DIR).
             {
-                RegMap ptDir = regs;
-                SetReg(ptDir, 0x149U, 0U);
-                SetReg(ptDir, 0x159U, 1U);
-                SetReg(ptDir, 0x1C2U, 1U);
-                SetReg(ptDir, 0x1C4U, (reg1C4 & ~(1U << 24U)) | (1U << 25U));
-                SetReg(ptDir, 0x1D9U, 0x76543210U);
-                emitPointVariant(std::move(ptDir), true, true);
+                RegMap pt2Dir = regs;
+                SetReg(pt2Dir, 0x149U, 0U);
+                SetReg(pt2Dir, 0x159U, 0U);
+                SetReg(pt2Dir, 0x169U, 1U);
+                SetReg(pt2Dir, 0x1C2U, 2U);
+                SetReg(pt2Dir, 0x1C4U,
+                       (reg1C4 & ~((1U << 24U) | (1U << 25U))) | (1U << 26U));
+                SetReg(pt2Dir, 0x1D9U, 0x76543210U);
+                emitPointVariant(std::move(pt2Dir), recurringBch, false);
             }
-            // 3. Two point lights with distance attenuation (L0, L1: PT+ATT).
-            if (hasMultiLight) {
-                {
-                    RegMap pt2 = regs;
-                    SetReg(pt2, 0x149U, 0U);
-                    SetReg(pt2, 0x159U, 0U);
-                    SetReg(pt2, 0x1C2U, 1U);
-                    SetReg(pt2, 0x1C4U, reg1C4 & ~((1U << 24U) | (1U << 25U)));
-                    SetReg(pt2, 0x1D9U, 0x76543210U);
-                    emitPointVariant(std::move(pt2), recurringBch, true);
-                }
-                // 4. Two point lights (L0, L1: PT+ATT) + directional light (L2: DIR).
-                {
-                    RegMap pt2Dir = regs;
-                    SetReg(pt2Dir, 0x149U, 0U);
-                    SetReg(pt2Dir, 0x159U, 0U);
-                    SetReg(pt2Dir, 0x169U, 1U);
-                    SetReg(pt2Dir, 0x1C2U, 2U);
-                    SetReg(pt2Dir, 0x1C4U,
-                           (reg1C4 & ~((1U << 24U) | (1U << 25U))) | (1U << 26U));
-                    SetReg(pt2Dir, 0x1D9U, 0x76543210U);
-                    emitPointVariant(std::move(pt2Dir), recurringBch, false);
-                }
-                // 5. Three point lights with distance attenuation (L0, L1, L2: PT+ATT).
-                {
-                    RegMap pt3 = regs;
-                    SetReg(pt3, 0x149U, 0U);
-                    SetReg(pt3, 0x159U, 0U);
-                    SetReg(pt3, 0x169U, 0U);
-                    SetReg(pt3, 0x1C2U, 2U);
-                    SetReg(pt3, 0x1C4U, reg1C4 & ~((1U << 24U) | (1U << 25U) | (1U << 26U)));
-                    SetReg(pt3, 0x1D9U, 0x76543210U);
-                    emitPointVariant(std::move(pt3), false, false);
-                }
+            // 5. Three point lights with distance attenuation (L0, L1, L2: PT+ATT).
+            {
+                RegMap pt3 = regs;
+                SetReg(pt3, 0x149U, 0U);
+                SetReg(pt3, 0x159U, 0U);
+                SetReg(pt3, 0x169U, 0U);
+                SetReg(pt3, 0x1C2U, 2U);
+                SetReg(pt3, 0x1C4U, reg1C4 & ~((1U << 24U) | (1U << 25U) | (1U << 26U)));
+                SetReg(pt3, 0x1D9U, 0x76543210U);
+                emitPointVariant(std::move(pt3), false, false);
             }
         }
     }
@@ -1062,45 +1077,56 @@ bool ExtractBchMaterialRegs(std::span<const uint8_t> blob,
             }
             const uint32_t matFlags = ReadLe32(blob, base + 0x04U);
             const uint32_t fragCtrl = ReadLe32(blob, base + 0xA4U);
-            const uint32_t lutFlags = fragCtrl & 0xFFU;
+            // H3DMaterialParams: +0xA4 = LayerConfig (PICA envCfg 0..6 or 8),
+            // +0xA5 = FresnelSelector (0..3), +0xA6 = BumpMode (0=None, 1=AsBump,
+            // 2=AsTangent), +0xA7 = BumpTexture (0..2).
+            uint32_t envCfg = fragCtrl & 0xFU;
+            if (envCfg > 6U && envCfg != 8U) {
+                envCfg = 3U;
+            }
             const uint32_t fresnelSel = (fragCtrl >> 8U) & 3U;
-            // H3DMaterialParams: +0xA6 = BumpMode (0=None, 1=AsBump, 2=AsTangent),
-            // +0xA7 = BumpTexture (0..2).
             const uint32_t bumpMode = (fragCtrl >> 16U) & 3U;
             const uint32_t bumpTex = (fragCtrl >> 24U) & 3U;
 
-            const uint32_t envCfg = (matFlags >> 28U) & 0xFU;
             BchLightOverride meta;
             meta.HasMetadata = true;
             meta.LightEnabled = (matFlags & 1U) != 0U;
             meta.Reg1C3 = (fresnelSel << 2U) | (envCfg << 4U) | (bumpTex << 22U) | (bumpMode << 28U);
             if ((matFlags & (1U << 17U)) != 0U) meta.Reg1C3 |= (1U << 27U);
             if (bumpMode != 0U && (matFlags & (1U << 16U)) == 0U) meta.Reg1C3 |= (1U << 30U);
-            meta.Reg1C4 = 0xFFFFFFFFU;
-            if ((lutFlags & 0x01U) != 0U) meta.Reg1C4 &= ~(1U << 16U); // D0
-            if ((lutFlags & 0x02U) != 0U) meta.Reg1C4 &= ~(1U << 17U); // D1
-            if (fresnelSel != 0U) meta.Reg1C4 &= ~(1U << 19U);         // FR
-            if ((lutFlags & 0x40U) != 0U) meta.Reg1C4 &= ~(1U << 20U); // RB
-            if ((lutFlags & 0x20U) != 0U) meta.Reg1C4 &= ~(1U << 21U); // RG
-            if ((lutFlags & 0x10U) != 0U) meta.Reg1C4 &= ~(1U << 22U); // RR
             meta.Reg1D0 = ReadLe32(blob, base + 0xA8U);
             meta.Reg1D1 = ReadLe32(blob, base + 0xB0U);
             meta.Reg1D2 = ReadLe32(blob, base + 0xB8U);
             if (bumpMode != 0U && bumpTex < 3U) {
                 meta.ExtraTexMask = 1U << bumpTex;
             }
-            if (strLen > 0U && CheckRange(blob.size(), base, 0x104U)) {
+            if (strLen > 0U && CheckRange(mainLen, pos, 0x104U)) {
                 for (size_t slot = 0U; slot < 6U; ++slot) {
                     const uint32_t tblOff = ReadLe32(blob, base + 0xD4U + slot * 4U);
                     const uint32_t smpOff = ReadLe32(blob, base + 0xECU + slot * 4U);
-                    if (tblOff < strLen && smpOff < strLen) {
-                        meta.LutRefs[slot] = {
-                            ReadBchStringAt(blob, strOff, strLen, tblOff),
-                            ReadBchStringAt(blob, strOff, strLen, smpOff),
-                        };
+                    if ((tblOff != 0U || smpOff != 0U) && tblOff < strLen && smpOff < strLen) {
+                        std::string tblName = ReadBchStringAt(blob, strOff, strLen, tblOff);
+                        std::string smpName = ReadBchStringAt(blob, strOff, strLen, smpOff);
+                        if (!tblName.empty() && !smpName.empty()) {
+                            meta.LutRefs[slot] = {std::move(tblName), std::move(smpName)};
+                        }
                     }
                 }
             }
+            const auto hasLut = [&](size_t slot) noexcept {
+                return !meta.LutRefs[slot].first.empty() && !meta.LutRefs[slot].second.empty();
+            };
+            // Enable PICA 0x1C4 LUT bits (0 = enabled) strictly from actual non-null
+            // H3DMaterialParams LutRefs bindings (D0, D1, FR, RR, RG, RB):
+            // bit 16=D0, 17=D1, 19=FR (gated on fresnelSel), 20=RR (table 6),
+            // 21=RG (table 5), 22=RB (table 4).
+            meta.Reg1C4 = 0xFFFFFFFFU;
+            if (hasLut(0U)) meta.Reg1C4 &= ~(1U << 16U);                     // D0
+            if (hasLut(1U)) meta.Reg1C4 &= ~(1U << 17U);                     // D1
+            if (fresnelSel != 0U && hasLut(2U)) meta.Reg1C4 &= ~(1U << 19U); // FR
+            if (hasLut(3U)) meta.Reg1C4 &= ~(1U << 20U);                     // RR
+            if (hasLut(4U)) meta.Reg1C4 &= ~(1U << 21U);                     // RG
+            if (hasLut(5U)) meta.Reg1C4 &= ~(1U << 22U);                     // RB
             if (scanGpuSlice(static_cast<size_t>(gpuOff) + matGpuByteOff, matGpuWords, meta)) {
                 foundStructuredParams = true;
             }

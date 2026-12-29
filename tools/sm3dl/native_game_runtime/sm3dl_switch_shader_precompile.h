@@ -20,7 +20,7 @@
 
 namespace Sm3dlNativeGame {
 
-inline constexpr uint32_t kSwitchShaderPrecompileRecipeVersion = 10U;
+inline constexpr uint32_t kSwitchShaderPrecompileRecipeVersion = 11U;
 inline constexpr uint32_t kSwitchShaderPrecompileFastV8RecipeVersion = 8U;
 inline constexpr uint32_t kSwitchShaderPrecompileFastV9RecipeVersion = 9U;
 inline constexpr uint32_t kSwitchShaderPrecompileFastV10RecipeVersion = 10U;
@@ -49,8 +49,8 @@ struct PrecompileBootBudget {
     size_t MinHotFragments = 0U; // minimum specialized fragments before early stop
 };
 
-// Seamless update policy: existing recipe 2..9 packs continue booting with 0s
-// wait and zero background churn on Auto. A full v10 rebuild on boot runs ONLY
+// Seamless update policy: existing recipe 2..10 packs continue booting with 0s
+// wait and zero background churn on Auto. A full v11 rebuild on boot runs ONLY
 // when explicitly triggered via config/shader_fast_v8=1 (ForceV8, e.g. from
 // Settings -> Display -> Graphics -> Rebuild Shader Cache).
 [[nodiscard]] constexpr bool ShouldForceBootShaderUpgrade(
@@ -66,9 +66,9 @@ struct PrecompileBootBudget {
     bool fastMath,
     bool forceFastV8Upgrade = false) noexcept {
     if (fastMath && forceFastV8Upgrade) {
-        return titleMinCompatibleRecipeVersion > kSwitchShaderPrecompileFastV10RecipeVersion
+        return titleMinCompatibleRecipeVersion > kSwitchShaderPrecompileRecipeVersion
                    ? titleMinCompatibleRecipeVersion
-                   : kSwitchShaderPrecompileFastV10RecipeVersion;
+                   : kSwitchShaderPrecompileRecipeVersion;
     }
     if (titleMinCompatibleRecipeVersion != 0U) {
         return titleMinCompatibleRecipeVersion;
@@ -496,7 +496,7 @@ struct BackgroundShaderUpgradeStats {
 };
 
 // Joinable, time-sliced background worker that upgrades an existing
-// recipe 2..9 deko3d-fast.pack to the current fast-math recipe completely
+// recipe 2..10 deko3d-fast.pack to the current fast-math recipe completely
 // offline into deko3d-fast.v8.part + precompile-fast.v8.part.stamp with zero
 // shared rendering mutexes, active 60 FPS frame-pacing yield gating, chunked
 // SD pack reads/writes, thread-isolated dialect codegen, resumable partial
