@@ -3000,7 +3000,8 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                                                            uint64_t contentHash, size_t l1Slot,
                                                            const PicaTextureKey& l1Key,
                                                            bool allowColdPackProbe,
-                                                           bool* multiLevelOut) {
+                                                           bool* multiLevelOut,
+                                                           int8_t* samplerLodBiasQuartersOut) {
     if (mDevice == nullptr || view.Width < kPicaScaleForceMinDim || view.Height < kPicaScaleForceMinDim ||
         view.Width > kPicaScaleForceMaxDim || view.Height > kPicaScaleForceMaxDim ||
         (view.Width % kDirtyAtlasTileSize) != 0U || (view.Height % kDirtyAtlasTileSize) != 0U ||
@@ -3144,8 +3145,12 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
     slot.ColorTransformMatched = false;
     slot.Rendered = true;
     const bool isMultiLevel = slot.MipLevels > 1U;
+    const int8_t outLodBiasQuarters = isMultiLevel ? outSamplerKey.DrsLodBiasQuarters : int8_t{0};
     if (multiLevelOut != nullptr && isMultiLevel) {
         *multiLevelOut = true;
+    }
+    if (samplerLodBiasQuartersOut != nullptr && isMultiLevel) {
+        *samplerLodBiasQuartersOut = outLodBiasQuarters;
     }
 
     const DkResHandle outHandle = dkMakeTextureHandle(slot.ImageSlot, SamplerSlot(outSamplerKey));
@@ -3196,7 +3201,8 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                     mPendingScaleForceJobs.push_back(std::move(job));
                     ++mStats.ScaleForceIncrementalPasses;
                     if (!src.PendingSubTilePackRetry && !src.ProgressiveRefresh.Active()) {
-                        InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel);
+                        InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel,
+                                        outLodBiasQuarters);
                     }
                     return outHandle;
                 }
@@ -3234,7 +3240,8 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
             }
         }
         if (!src.PendingSubTilePackRetry) {
-            InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel);
+            InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel,
+                            outLodBiasQuarters);
         }
         return outHandle;
     };
@@ -3349,7 +3356,8 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                 ++mStats.ScaleForceIncrementalPasses;
                 ++mStats.ScaleForceDynamicReuses;
                 if (!src.PendingSubTilePackRetry && !src.ProgressiveRefresh.Active()) {
-                    InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel);
+                    InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel,
+                                    outLodBiasQuarters);
                 }
                 return outHandle;
             }
@@ -3495,7 +3503,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                         ++mStats.ScaleForceDynamicReuses;
                         if (!src.PendingSubTilePackRetry && !src.ProgressiveRefresh.Active()) {
                             InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr,
-                                            isMultiLevel);
+                                            isMultiLevel, outLodBiasQuarters);
                         }
                         return outHandle;
                     }
@@ -3676,7 +3684,8 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
         ++mStats.ScaleForceDynamicReuses;
     }
     if (!src.PendingSubTilePackRetry && !src.ProgressiveRefresh.Active()) {
-        InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel);
+        InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel,
+                        outLodBiasQuarters);
     }
     return outHandle;
 }
@@ -3685,7 +3694,8 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
                                                    uint32_t srcImageSlot, uint64_t packSourceId,
                                                    bool colorTransformMatched, bool isReplacement, bool addrDynamic,
                                                    uint64_t** outLastUsedFrame, bool* outDeferred, bool is2dUi,
-                                                   bool* multiLevelOut, bool smooth2dArtwork) {
+                                                   bool* multiLevelOut, bool smooth2dArtwork,
+                                                   int8_t* samplerLodBiasQuartersOut) {
     if (outLastUsedFrame != nullptr) {
         *outLastUsedFrame = nullptr;
     }
@@ -3713,6 +3723,9 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
         view, dstW, dstH, targetMipLevels, /*dynamicAtlasLodBias=*/false);
     if (multiLevelOut != nullptr && targetMipLevels > 1U) {
         *multiLevelOut = true;
+    }
+    if (samplerLodBiasQuartersOut != nullptr && targetMipLevels > 1U) {
+        *samplerLodBiasQuartersOut = outSamplerKey.DrsLodBiasQuarters;
     }
 
     // Advances a single budgeted xBRZ pass (full target or one horizontal band
@@ -4014,9 +4027,13 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
 DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& view, bool is2dUi,
                                          bool allowWorldUpscale, bool* multiLevelReplacementOut,
                                          bool isBumpMap, bool isSoftTranslucentVfx,
-                                         bool isAlphaTestDissolve) {
+                                         bool isAlphaTestDissolve,
+                                         int8_t* samplerLodBiasQuartersOut) {
     if (multiLevelReplacementOut != nullptr) {
         *multiLevelReplacementOut = false;
+    }
+    if (samplerLodBiasQuartersOut != nullptr) {
+        *samplerLodBiasQuartersOut = 0;
     }
     const DkResHandle fallback = dkMakeTextureHandle(kFallbackColorImage, kNearestSampler);
     const uint64_t contentHash = view.NativeContentHashAvailable ? view.NativeContentHash : HashBytes(view.NativeBytes);
@@ -4058,13 +4075,26 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             if (set.Hashes[w] == contentHash && set.Ways[w].Valid && set.Ways[w].Key == key) {
                 if (set.Ways[w].Entry != nullptr) {
                     set.Ways[w].Entry->LastUsedFrame = mFrame;
-                    if (multiLevelReplacementOut != nullptr && set.Ways[w].Entry->PackSourceId != 0U &&
-                        set.Ways[w].Entry->ReplacementLevels > 1U) {
-                        *multiLevelReplacementOut = true;
+                    if (set.Ways[w].Entry->PackSourceId != 0U && set.Ways[w].Entry->ReplacementLevels > 1U) {
+                        if (multiLevelReplacementOut != nullptr) {
+                            *multiLevelReplacementOut = true;
+                        }
+                        if (samplerLodBiasQuartersOut != nullptr) {
+                            *samplerLodBiasQuartersOut = set.Ways[w].MultiLevel
+                                ? set.Ways[w].SamplerLodBiasQuarters
+                                : (set.Ways[w].Entry->LastSamplerValid
+                                       ? set.Ways[w].Entry->LastSamplerKey.DrsLodBiasQuarters
+                                       : int8_t{0});
+                        }
                     }
                 }
-                if (multiLevelReplacementOut != nullptr && set.Ways[w].MultiLevel) {
-                    *multiLevelReplacementOut = true;
+                if (set.Ways[w].MultiLevel) {
+                    if (multiLevelReplacementOut != nullptr) {
+                        *multiLevelReplacementOut = true;
+                    }
+                    if (samplerLodBiasQuartersOut != nullptr) {
+                        *samplerLodBiasQuartersOut = set.Ways[w].SamplerLodBiasQuarters;
+                    }
                 }
                 if (set.Ways[w].ExtraLastUsedFrame != nullptr) {
                     *set.Ways[w].ExtraLastUsedFrame = mFrame;
@@ -4094,8 +4124,16 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         if (replHandle == 0U) {
             return 0U;
         }
-        if (multiLevelReplacementOut != nullptr && replTex.PackSourceId != 0U && replTex.ReplacementLevels > 1U) {
-            *multiLevelReplacementOut = true;
+        const bool replMultiLevel = replTex.PackSourceId != 0U && replTex.ReplacementLevels > 1U;
+        const int8_t replLodBiasQuarters =
+            (replMultiLevel && replTex.LastSamplerValid) ? replTex.LastSamplerKey.DrsLodBiasQuarters : int8_t{0};
+        if (replMultiLevel) {
+            if (multiLevelReplacementOut != nullptr) {
+                *multiLevelReplacementOut = true;
+            }
+            if (samplerLodBiasQuartersOut != nullptr) {
+                *samplerLodBiasQuartersOut = replLodBiasQuarters;
+            }
         }
         bool sfDeferred = false;
         if (ShouldGpuScaleForceTexture(mFrameGpuScaleForceActive && view.MinMipLevel == 0U, is2dUi,
@@ -4105,21 +4143,29 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                                        isBumpMap, isSoftTranslucentVfx, isAlphaTestDissolve)) {
             uint64_t* sfLastUsed = nullptr;
             bool sfMultiLevel = false;
+            int8_t sfLodBiasQuarters = 0;
             if (const DkResHandle sfHandle = TryResolveGpuScaleForce(
                     view, contentHash, replTex.ImageSlot, replTex.PackSourceId, replTex.ColorTransformMatched,
                     /*isReplacement=*/true, /*addrDynamic=*/false, &sfLastUsed, &sfDeferred, is2dUi,
-                    &sfMultiLevel)) {
-                if (multiLevelReplacementOut != nullptr && sfMultiLevel) {
-                    *multiLevelReplacementOut = true;
+                    &sfMultiLevel, /*smooth2dArtwork=*/false, &sfLodBiasQuarters)) {
+                if (sfMultiLevel) {
+                    if (multiLevelReplacementOut != nullptr) {
+                        *multiLevelReplacementOut = true;
+                    }
+                    if (samplerLodBiasQuartersOut != nullptr) {
+                        *samplerLodBiasQuartersOut = sfLodBiasQuarters;
+                    }
                 }
                 if (canInsertL1 && !(packActive && replTex.PackPending)) {
-                    InsertTextureL1(l1Slot, contentHash, key, sfHandle, &replTex, sfLastUsed, sfMultiLevel);
+                    InsertTextureL1(l1Slot, contentHash, key, sfHandle, &replTex, sfLastUsed, sfMultiLevel,
+                                    sfMultiLevel ? sfLodBiasQuarters : int8_t{0});
                 }
                 return sfHandle;
             }
         }
         if (canInsertL1 && !sfDeferred && !(packActive && replTex.PackPending)) {
-            InsertTextureL1(l1Slot, contentHash, key, replHandle, &replTex);
+            InsertTextureL1(l1Slot, contentHash, key, replHandle, &replTex, nullptr, replMultiLevel,
+                            replLodBiasQuarters);
         }
         return replHandle;
     };
@@ -4130,14 +4176,21 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             nativeTex.ImageSlot != kFallbackColorImage) {
             uint64_t* sfLastUsed = nullptr;
             bool sfMultiLevel = false;
+            int8_t sfLodBiasQuarters = 0;
             if (const DkResHandle sfHandle = TryResolveGpuScaleForce(
                     view, contentHash, nativeTex.ImageSlot, /*packSourceId=*/0U, nativeTex.ColorTransformMatched,
                     /*isReplacement=*/false, worldAddrDynamic, &sfLastUsed, &sfDeferred, is2dUi,
-                    &sfMultiLevel, smooth2dArtworkBase)) {
-                if (multiLevelReplacementOut != nullptr && sfMultiLevel) {
-                    *multiLevelReplacementOut = true;
+                    &sfMultiLevel, smooth2dArtworkBase, &sfLodBiasQuarters)) {
+                if (sfMultiLevel) {
+                    if (multiLevelReplacementOut != nullptr) {
+                        *multiLevelReplacementOut = true;
+                    }
+                    if (samplerLodBiasQuartersOut != nullptr) {
+                        *samplerLodBiasQuartersOut = sfLodBiasQuarters;
+                    }
                 }
-                InsertTextureL1(l1Slot, contentHash, key, sfHandle, &nativeTex, sfLastUsed, sfMultiLevel);
+                InsertTextureL1(l1Slot, contentHash, key, sfHandle, &nativeTex, sfLastUsed, sfMultiLevel,
+                                sfMultiLevel ? sfLodBiasQuarters : int8_t{0});
                 return sfHandle;
             }
         }
@@ -4279,7 +4332,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 }
                 if (enterDirty) {
                     if (const DkResHandle dirtyHandle = TryResolveDirtyTileDynamicAtlas(
-                            view, contentHash, l1Slot, key, coldProbe, multiLevelReplacementOut)) {
+                            view, contentHash, l1Slot, key, coldProbe, multiLevelReplacementOut,
+                            samplerLodBiasQuartersOut)) {
                         return dirtyHandle;
                     }
                 }
@@ -4438,6 +4492,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             } else if (resolved.State != ::Sm3dl::Renderer::AzaharTextureResolveState::Pending) {
                 entry.PackPending = false;
             }
+            if (entry.PackPending) {
+                NotePackPendingThisFrame();
+            }
             return 0U;
         }
         // Wait cleanly for confirmed HD replacements in Title/File Select/Menus,
@@ -4501,6 +4558,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             if (alreadyHasReplacement) {
                 return replacementEntryHandle(entry);
             }
+        }
+        if (entry.PackPending) {
+            NotePackPendingThisFrame();
         }
         return 0U;
     };
@@ -4867,6 +4927,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         (view.NativeFormat == 12U || view.NativeFormat == 13U) && Sm3dl::PicaDeko3dEtc2Enabled()) {
         Texture* stored = nullptr;
         if (const DkResHandle handle = UploadEtc2(view, imageKey, samplerKey, levels, &stored)) {
+            if (preDecodePackPending) {
+                NotePackPendingThisFrame();
+            }
             if (stored != nullptr) {
                 stored->PackHash = pack.NativeHash;
                 stored->PackPending = preDecodePackPending;
@@ -6737,6 +6800,7 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
     // Textures first: an unsupported one rejects the draw before any upload.
     const bool noFragment = draw.DepthOnly || skipFragment;
     uint8_t multiLevelReplacementMask = 0U;
+    std::array<int8_t, 3> samplerLodBiasQuarters{0, 0, 0};
     if (!noFragment) {
         // Classify 2D UI draws whenever UI upscaling or an HD pack is live: pack
         // replacements for UI use opacity-correct filtering (UiTexture).
@@ -6778,12 +6842,14 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
                     break;
                 case PicaTextureUse::Color: {
                     bool isMultiLevelReplacement = false;
+                    int8_t slotLodBiasQuarters = 0;
                     const bool isBumpMap = (bumpTextureMask & static_cast<uint8_t>(1U << texture.Slot)) != 0U;
                     out.Textures[texture.Slot] = TextureHandle(
                         texture, is2dUi, allowWorldUpscale, &isMultiLevelReplacement, isBumpMap,
-                        isSoftTranslucentVfx, isAlphaTestDissolve);
+                        isSoftTranslucentVfx, isAlphaTestDissolve, &slotLodBiasQuarters);
                     if (isMultiLevelReplacement) {
                         multiLevelReplacementMask |= static_cast<uint8_t>(1U << texture.Slot);
+                        samplerLodBiasQuarters[texture.Slot] = slotLodBiasQuarters;
                     }
                     break;
                 }
@@ -6915,15 +6981,26 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
         uint32_t size = std::min<uint32_t>(maxBind, PicaUniformBindBytes(std::max<size_t>(send, 1U)));
         const uint64_t contentGen = draw.FragmentUniformGeneration;
         const uint8_t replMask = static_cast<uint8_t>(multiLevelReplacementMask & 0x07U);
+        uint16_t replLodKey = static_cast<uint16_t>(replMask);
+        if (replMask != 0U) {
+            for (size_t slot = 0U; slot < 3U; ++slot) {
+                if ((replMask & (1U << slot)) != 0U) {
+                    const uint16_t negQ = static_cast<uint16_t>(
+                        std::clamp<int>(-static_cast<int>(samplerLodBiasQuarters[slot]), 0, 3));
+                    replLodKey |= static_cast<uint16_t>(negQ << (3U + slot * 2U));
+                }
+            }
+        }
         FragmentGenFastEntry* fastEntry = nullptr;
         if (contentGen != 0U) {
             const size_t fastSlot =
                 static_cast<size_t>(contentGen ^
-                                    ((uint64_t{replMask} | (useCompact ? 8ULL : 0ULL)) * 0x9e3779b97f4a7c15ULL)) &
+                                    ((static_cast<uint64_t>(replLodKey) | (useCompact ? 512ULL : 0ULL)) *
+                                     0x9e3779b97f4a7c15ULL)) &
                 (kFragmentGenFastSlots - 1U);
             fastEntry = &mFragmentGenFast[fastSlot];
             if (fastEntry->Frame == mFrame && fastEntry->Generation == contentGen &&
-                fastEntry->ReplacementMask == replMask && fastEntry->Compact == useCompact &&
+                fastEntry->ReplacementLodKey == replLodKey && fastEntry->Compact == useCompact &&
                 fastEntry->BlockBytes == logicalBlockBytes &&
                 fastEntry->SentBytes >= send && fastEntry->BoundSize >= size) [[likely]] {
                 out.FragmentUniforms = fastEntry->Address;
@@ -6934,7 +7011,8 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
         }
         std::array<float, 4> clampedLodBias{};
         const bool clampFragmentLodBias =
-            replMask != 0U && ClampPicaReplacementFragmentLodBias(rawBytes, replMask, clampedLodBias);
+            replMask != 0U &&
+            ClampPicaReplacementFragmentLodBias(rawBytes, replMask, clampedLodBias, samplerLodBiasQuarters);
         std::span<const uint8_t> bytes = rawBytes;
         bool borrowExternalPtr = DrawFragmentUniformBytesFrameStable(draw);
         if (useCompact) {
@@ -6962,7 +7040,7 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
             out.FragmentUniformBytes = hit.BoundSize;
             if (fastEntry != nullptr) {
                 *fastEntry = {mFrame, contentGen, hit.Address, logicalBlockBytes,
-                              static_cast<uint32_t>(send), hit.BoundSize, replMask, useCompact};
+                              static_cast<uint32_t>(send), hit.BoundSize, replLodKey, useCompact};
             }
             ++mStats.UniformReuses;
             return true;
@@ -6982,7 +7060,7 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
                                        copy == send ? &probes : nullptr, borrowExternalPtr);
         if (fastEntry != nullptr) {
             *fastEntry = {mFrame, contentGen, stream.Gpu, logicalBlockBytes,
-                          static_cast<uint32_t>(copy), size, replMask, useCompact};
+                          static_cast<uint32_t>(copy), size, replLodKey, useCompact};
         }
         ++mStats.UniformUploads;
         mStats.UniformBytes += copy;

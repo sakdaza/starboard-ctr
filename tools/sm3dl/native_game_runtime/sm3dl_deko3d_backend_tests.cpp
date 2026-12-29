@@ -5738,9 +5738,11 @@ void TestTransitionCurtainDrainState() {
     Require(r.HoldBlackCurtain && r.DrainBoostActive && r.CurtainAlpha == 1.0F && state.Holding(),
             "curtain stays black while decoded pack replacements finish final GPU upload frame");
   }
-  // Pending loads == 0 AND GPU uploads == false -> releases IMMEDIATELY!
+  // Pending loads == 0 AND GPU uploads == false -> requires 2 consecutive clean
+  // 3D frames (kCleanReadyFramesRequired == 2U) before releasing so Frame 1's
+  // async ETC1/ETC1A4 pack loads & GPU uploads are 100% resident!
   {
-    const auto r = state.Observe({
+    const auto r1 = state.Observe({
         .UpperBlackout = false,
         .StageOrModeChanged = false,
         .LoadingPhase = false,
@@ -5748,8 +5750,18 @@ void TestTransitionCurtainDrainState() {
         .PendingPackLoads = 0U,
         .PendingGpuUploads = false,
     });
-    Require(!r.HoldBlackCurtain && !r.DrainBoostActive && !state.Holding() && r.CurtainAlpha < 1.0F,
-            "curtain releases immediately on the exact frame pending reaches zero");
+    Require(r1.HoldBlackCurtain && r1.DrainBoostActive && state.Holding() && r1.CurtainAlpha == 1.0F,
+            "first clean frame after pending reaches zero holds 1 confirmation frame");
+    const auto r2 = state.Observe({
+        .UpperBlackout = false,
+        .StageOrModeChanged = false,
+        .LoadingPhase = false,
+        .PackActive = true,
+        .PendingPackLoads = 0U,
+        .PendingGpuUploads = false,
+    });
+    Require(!r2.HoldBlackCurtain && !r2.DrainBoostActive && !state.Holding() && r2.CurtainAlpha < 1.0F,
+            "curtain releases cleanly on the 2nd consecutive clean 3D frame");
   }
   // Smooth reveal fade decays monotonically to 0.0.
   float prevAlpha = 1.0F;
@@ -5917,7 +5929,7 @@ void TestTransitionCurtainDrainState() {
   }
   float heavyLiftPrev = 1.0F;
   {
-    const auto r = state.Observe({
+    const auto r1 = state.Observe({
         .UpperBlackout = false,
         .StageOrModeChanged = false,
         .LoadingPhase = false,
@@ -5925,10 +5937,20 @@ void TestTransitionCurtainDrainState() {
         .PendingPackLoads = 0U,
         .PendingGpuUploads = false,
     });
-    Require(!r.HoldBlackCurtain && !r.DrainBoostActive && !state.Holding() &&
-                r.CurtainAlpha > 0.0F && r.CurtainAlpha < 1.0F,
-            "heavy scene curtain begins smooth lift immediately when pending drops to zero");
-    heavyLiftPrev = r.CurtainAlpha;
+    Require(r1.HoldBlackCurtain && r1.DrainBoostActive && state.Holding() && r1.CurtainAlpha == 1.0F,
+            "heavy scene curtain holds 1st clean confirmation frame before revealing room");
+    const auto r2 = state.Observe({
+        .UpperBlackout = false,
+        .StageOrModeChanged = false,
+        .LoadingPhase = false,
+        .PackActive = true,
+        .PendingPackLoads = 0U,
+        .PendingGpuUploads = false,
+    });
+    Require(!r2.HoldBlackCurtain && !r2.DrainBoostActive && !state.Holding() &&
+                r2.CurtainAlpha > 0.0F && r2.CurtainAlpha < 1.0F,
+            "heavy scene curtain begins smooth lift on 2nd consecutive clean frame");
+    heavyLiftPrev = r2.CurtainAlpha;
   }
   for (uint32_t f = 0U; f < TransitionCurtainDrainState::kLiftFadeFrames; ++f) {
     const auto r = state.Observe({.UpperBlackout = false, .PackActive = true});
@@ -5937,6 +5959,106 @@ void TestTransitionCurtainDrainState() {
     heavyLiftPrev = r.CurtainAlpha;
   }
   Require(heavyLiftPrev == 0.0F, "heavy scene curtain lift finishes cleanly at 0.0");
+
+  // Wave 24C: 0-draw / clear-only black loading screen gap between rooms
+  // preserves mSawBlackout with CurtainAlpha == 1.0F & DrainBoostActive == true
+  // until Frame 1 of the new room draws 3D geometry, then drains & requires
+  // 2 consecutive clean 3D frames (resetting streak if late pending pops up).
+  {
+    TransitionCurtainDrainState gapState{};
+    for (uint32_t f = 0U; f < 3U; ++f) {
+      const auto r = gapState.Observe({
+          .UpperBlackout = true,
+          .StageOrModeChanged = (f == 1U),
+          .LoadingPhase = false,
+          .PackActive = true,
+          .PendingPackLoads = 0U,
+          .PendingGpuUploads = false,
+          .Upper3dSceneSeen = true,
+      });
+      Require(!r.HoldBlackCurtain && r.CurtainAlpha == 0.0F,
+              "opaque blackout arms transition before 0-draw loading gap");
+    }
+    // 6 consecutive 0-draw loading frames (UpperBlackout=false, Upper3dSceneSeen=false):
+    for (uint32_t f = 0U; f < 6U; ++f) {
+      const auto r = gapState.Observe({
+          .UpperBlackout = false,
+          .StageOrModeChanged = false,
+          .LoadingPhase = false,
+          .PackActive = true,
+          .PendingPackLoads = 0U,
+          .PendingGpuUploads = false,
+          .Upper3dSceneSeen = false,
+      });
+      Require(r.HoldBlackCurtain && r.DrainBoostActive && r.CurtainAlpha == 1.0F &&
+                  gapState.PendingBlackoutExit(),
+              "0-draw loading gap must preserve mSawBlackout and hold CurtainAlpha == 1.0F / DrainBoostActive");
+    }
+    // Frame 1 of new dungeon draws 3D geometry and queues 4 ETC1/ETC1A4 pack loads:
+    for (uint32_t f = 0U; f < 4U; ++f) {
+      const auto r = gapState.Observe({
+          .UpperBlackout = false,
+          .StageOrModeChanged = false,
+          .LoadingPhase = false,
+          .PackActive = true,
+          .PendingPackLoads = 4U - f,
+          .PendingGpuUploads = true,
+          .Upper3dSceneSeen = true,
+      });
+      Require(r.HoldBlackCurtain && r.DrainBoostActive && r.CurtainAlpha == 1.0F && gapState.Holding(),
+              "Frame 1 after 0-draw gap must seamlessly arm active drain hold while pack loads drain");
+    }
+    // Clean frame 1 -> holds; late pending upload interrupts -> resets clean streak!
+    {
+      const auto c1 = gapState.Observe({
+          .UpperBlackout = false, .PackActive = true,
+          .PendingPackLoads = 0U, .PendingGpuUploads = false, .Upper3dSceneSeen = true,
+      });
+      Require(c1.HoldBlackCurtain && gapState.Holding() && c1.CurtainAlpha == 1.0F,
+              "clean frame 1 must hold waiting for 2nd clean confirmation frame");
+      const auto latePending = gapState.Observe({
+          .UpperBlackout = false, .PackActive = true,
+          .PendingPackLoads = 0U, .PendingGpuUploads = true, .Upper3dSceneSeen = true,
+      });
+      Require(latePending.HoldBlackCurtain && gapState.Holding() && latePending.CurtainAlpha == 1.0F,
+              "late GPU upload interrupts clean streak and keeps curtain black");
+      const auto c1Again = gapState.Observe({
+          .UpperBlackout = false, .PackActive = true,
+          .PendingPackLoads = 0U, .PendingGpuUploads = false, .Upper3dSceneSeen = true,
+      });
+      Require(c1Again.HoldBlackCurtain && gapState.Holding() && c1Again.CurtainAlpha == 1.0F,
+              "restarted clean streak requires full 2 consecutive clean frames");
+      const auto c2 = gapState.Observe({
+          .UpperBlackout = false, .PackActive = true,
+          .PendingPackLoads = 0U, .PendingGpuUploads = false, .Upper3dSceneSeen = true,
+      });
+      Require(!c2.HoldBlackCurtain && !gapState.Holding() && c2.CurtainAlpha > 0.0F && c2.CurtainAlpha < 1.0F,
+              "2nd consecutive clean 3D frame lifts curtain smoothly");
+    }
+
+    // 0-draw gap safety cap: transitioning from 3D blackout into a pure-2D menu
+    // (Upper3dSceneSeen == false forever) caps cleanly at kExtendedMaxHoldFrames!
+    gapState.Reset();
+    for (uint32_t f = 0U; f < 3U; ++f) {
+      (void)gapState.Observe({.UpperBlackout = true, .PackActive = true, .Upper3dSceneSeen = true});
+    }
+    uint32_t gapHeld = 0U;
+    for (uint32_t f = 0U; f < 64U; ++f) {
+      const auto r = gapState.Observe({
+          .UpperBlackout = false, .PackActive = true,
+          .PendingPackLoads = 0U, .PendingGpuUploads = false, .Upper3dSceneSeen = false,
+      });
+      if (r.HoldBlackCurtain) {
+        ++gapHeld;
+      } else {
+        Require(r.CurtainAlpha > 0.0F && r.CurtainAlpha < 1.0F && !gapState.PendingBlackoutExit(),
+                "0-draw gap safety cap must disarm cleanly into smooth lift fade");
+        break;
+      }
+    }
+    Require(gapHeld == TransitionCurtainDrainState::kExtendedMaxHoldFrames - 1U,
+            "0-draw gap safety cap must bound pure-2D menu hold to kExtendedMaxHoldFrames");
+  }
 
   // Wave 19: translucent fade-in/out (UpperFading=true) keeps DrainBoostActive while
   // pending HD pack work exists without holding the opaque black curtain.
@@ -8852,6 +8974,65 @@ int main() {
                   "Wave 23 ClampPicaReplacementFragmentLodBias clamps +1.25 -> 0.0, -1.5 -> -0.5, keeps -0.102");
           Require(!ClampPicaReplacementFragmentLodBias(lodUbo, 0x2U, outBias) && outBias[1] == -0.102F,
                   "Wave 23 ClampPicaReplacementFragmentLodBias returns false when masked slot is already in [-0.5, 0.0]");
+
+          // (d2) Wave 24C anti-double-stacking: when sampler already carries -0.50F
+          // (-2 quarters on multi-mip world replacements / static ScaleForce),
+          // negative guest bias clamps to 0.0F so combined bias stays >= -0.50F
+          // (never -1.0F), while positive guest bias up to +0.50F stays intact.
+          {
+            std::vector<uint8_t> stackUbo(Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset + 16U, 0U);
+            const std::array<float, 4> guestNeg{-0.5F, -0.102F, 0.25F, 0.0F};
+            std::memcpy(stackUbo.data() + Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset, guestNeg.data(),
+                        sizeof(guestNeg));
+            std::array<float, 4> clamped{};
+            const std::array<int8_t, 3> worldSampler{-2, -2, -2}; // -0.50F on all 3 slots
+            Require(ClampPicaReplacementFragmentLodBias(stackUbo, 0x7U, clamped, worldSampler) &&
+                        clamped[0] == 0.0F && clamped[1] == 0.0F && clamped[2] == 0.25F && clamped[3] == 0.0F,
+                    "Wave 24C -0.50F world sampler clamps negative guest bias to 0.0F and keeps +0.25F intact");
+            // Positive +0.50F stays intact (combined 0.0F); +1.25F caps to +0.50F (combined 0.0F);
+            // 0.0F needs no change (returns false).
+            const std::array<float, 4> guestPos{0.0F, 0.5F, 1.25F, 0.0F};
+            std::memcpy(stackUbo.data() + Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset, guestPos.data(),
+                        sizeof(guestPos));
+            Require(!ClampPicaReplacementFragmentLodBias(stackUbo, 0x3U, clamped, worldSampler) &&
+                        clamped[0] == 0.0F && clamped[1] == 0.5F,
+                    "Wave 24C -0.50F sampler keeps 0.0F and +0.50F guest bias untouched");
+            Require(ClampPicaReplacementFragmentLodBias(stackUbo, 0x4U, clamped, worldSampler) &&
+                        clamped[2] == 0.5F,
+                    "Wave 24C -0.50F sampler caps excessive +1.25F guest blur to +0.50F (combined 0.0F)");
+            // -0.25F (-1 quarter) sampler clamps -0.50F -> -0.25F (combined -0.50F), keeps -0.102F.
+            const std::array<int8_t, 3> quarterSampler{-1, -1, -3};
+            std::memcpy(stackUbo.data() + Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset, guestNeg.data(),
+                        sizeof(guestNeg));
+            Require(ClampPicaReplacementFragmentLodBias(stackUbo, 0x7U, clamped, quarterSampler) &&
+                        clamped[0] == -0.25F && clamped[1] == -0.102F && clamped[2] == 0.25F,
+                    "Wave 24C -0.25F sampler clamps -0.50F -> -0.25F, keeps -0.102F, and -0.75F keeps +0.25F");
+            // -0.75F (-3 quarters) dynamic atlas / font sampler prevents negative stacking below -0.75F.
+            const std::array<float, 4> dynNeg{-0.5F, 0.0F, 0.5F, 0.0F};
+            std::memcpy(stackUbo.data() + Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset, dynNeg.data(),
+                        sizeof(dynNeg));
+            const std::array<int8_t, 3> dynSampler{-3, -3, -3};
+            Require(ClampPicaReplacementFragmentLodBias(stackUbo, 0x7U, clamped, dynSampler) &&
+                        clamped[0] == 0.0F && clamped[1] == 0.0F && clamped[2] == 0.5F,
+                    "Wave 24C -0.75F sampler clamps negative guest bias to 0.0F without shifting 0.0F or +0.5F");
+          }
+          // (d3) Wave 24C config/trace_lighting_frames parser and per-frame line cap.
+          {
+            using Fast::Deko3d::ParseTraceLightingFramesConfig;
+            using Fast::Deko3d::TraceLightingMaxLinesPerFrame;
+            Require(ParseTraceLightingFramesConfig(false, "60") == 0U &&
+                        ParseTraceLightingFramesConfig(true, "0") == 0U &&
+                        ParseTraceLightingFramesConfig(true, "off") == 0U &&
+                        ParseTraceLightingFramesConfig(true, "") == 60U &&
+                        ParseTraceLightingFramesConfig(true, " 60 \n") == 60U &&
+                        ParseTraceLightingFramesConfig(true, "9999") == 600U,
+                    "ParseTraceLightingFramesConfig parses absent/0/off/empty/numeric/clamped values cleanly");
+            Require(TraceLightingMaxLinesPerFrame(0U) == 0U &&
+                        TraceLightingMaxLinesPerFrame(60U, 200U) == 3U &&
+                        TraceLightingMaxLinesPerFrame(200U, 200U) == 1U &&
+                        TraceLightingMaxLinesPerFrame(10U, 200U) == 4U,
+                    "TraceLightingMaxLinesPerFrame balances per-frame lines within 200-line log cap");
+          }
 
           // (e) MakeScaleForceOutputSamplerKey applies -2 quarters (-0.50) on multi-mip static world targets.
           Fast::Renderer3ds::PicaTextureView floorTex{};

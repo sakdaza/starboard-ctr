@@ -3942,6 +3942,10 @@ bool NativeA32WindowSession::RunFrame() {
     // UpperFadeAlpha=1.0 while intentionally keeping UpperSolidBlackoutActive
     // false; treating them as blackouts flashes solid black over File Select.
     const bool upperBlackoutNow = solidBlackoutNow;
+    const bool upper3dSceneSeenNow =
+        widescreenFilterStorage.has_value()
+            ? widescreenFilterStorage->Upper3dSceneActive()
+            : true;
     auto &packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
     const bool packActiveForCurtain =
         packRuntime.IsIndexReady() && packRuntime.HasIndexedTextures() &&
@@ -3949,15 +3953,17 @@ bool NativeA32WindowSession::RunFrame() {
     const bool loadingPhaseForCurtain =
         !preparationScreen.Done() || holdPreservedTopAfterSavestateLoad;
     // On the single frame exiting a qualified opaque blackout (or while
-    // confirming final GPU upload completion on an active hold), wait for
-    // this frame's PICA Prepare / ResolveTexture pass on the render thread so
-    // PendingLoadsCount and HasPendingReplacementUploads reflect Frame 1.
+    // confirming final GPU upload completion on an active hold), pre-enable
+    // transition curtain drain boost before draining the render stream so
+    // Frame 1's PICA Prepare / ResolveTexture pass runs with the full
+    // synchronous transition drain budget and reflects exact pending counts.
     const bool needRenderDrainForCurtain =
         packActiveForCurtain && !loadingPhaseForCurtain && !settingsMenuOpen &&
         !upperBlackoutNow &&
         (transitionCurtainDrain.PendingBlackoutExit() ||
          (transitionCurtainDrain.Holding() && packRuntime.PendingLoadsCount() == 0U));
     if (needRenderDrainForCurtain) {
+      packRuntime.SetTransitionCurtainDrainActive(true);
       renderStream.Drain();
     }
     const Fast::Deko3d::TransitionCurtainDrainSignals curtainSignals{
@@ -3969,6 +3975,7 @@ bool NativeA32WindowSession::RunFrame() {
         .PendingGpuUploads = packActiveForCurtain &&
                              Fast::Deko3d::HasPendingReplacementUploads(),
         .UpperFading = upperFadeAlphaNow >= 0.15F,
+        .Upper3dSceneSeen = upper3dSceneSeenNow,
     };
     const auto curtainState = transitionCurtainDrain.Observe(curtainSignals);
     lastFrameTransitionCurtainAlpha = curtainState.CurtainAlpha;

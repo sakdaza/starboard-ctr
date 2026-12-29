@@ -12205,6 +12205,153 @@ int main() {
                 finishLowerPass();
             }
 
+            // 5h-2) Wave 24C: File-Select-safe alpha-blended & tiny-textured solid blackout
+            //       detection across both ortho and perspective paths, including pure-black
+            //       loading passes where the 3D scene pauses (!Upper3dSceneActive()).
+            {
+                // (a) Textured 256x512 / 512x256 File Select capture quads must NEVER set
+                //     UpperSolidBlackoutActive() (alone, post-3D, or on top of a black clear quad).
+                for (bool persp : {false, true}) {
+                    for (uint32_t dims : {(256U << 16U) | 512U, (512U << 16U) | 256U}) {
+                        auto captureQuad = persp ? makePerspUpperFullQuad(false, 255U)
+                                                 : makeUpperFullQuad(false, 255U);
+                        captureQuad.Registers[0x080U] = 0x01U;
+                        captureQuad.Registers[0x082U] = dims;
+                        captureQuad.Registers[0x102U] = 3U; // LogicOp::Copy
+
+                        // Pure 2D File Select capture quad alone:
+                        Require(wf.SubmitDrawPacket(captureQuad, &err), err);
+                        Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                        Require(!wf.UpperSolidBlackoutActive() && !wf.Upper3dSceneActive(),
+                                "textured 256x512 File Select capture quad must NEVER set UpperSolidBlackoutActive");
+                        finishLowerPass();
+
+                        // Black clear followed by File Select capture quad:
+                        Require(wf.SubmitDrawPacket(opaqueSolid, &err), err);
+                        Require(wf.SubmitDrawPacket(captureQuad, &err), err);
+                        Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                        Require(!wf.UpperSolidBlackoutActive(),
+                                "File Select capture quad drawn after black clear must clear UpperSolidBlackoutActive");
+                        finishLowerPass();
+
+                        // Alpha=255 blended 256x512 capture quad:
+                        auto blendedCapture = persp ? makePerspUpperFullQuad(true, 255U)
+                                                    : makeUpperFullQuad(true, 255U);
+                        blendedCapture.Registers[0x080U] = 0x01U;
+                        blendedCapture.Registers[0x082U] = dims;
+                        setTevConstantOnly(blendedCapture, 0xFF000000U, true);
+                        Require(wf.SubmitDrawPacket(blendedCapture, &err), err);
+                        Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                        Require(!wf.UpperSolidBlackoutActive(),
+                                "alpha-blended 256x512 File Select capture quad must NEVER set UpperSolidBlackoutActive");
+                        finishLowerPass();
+                    }
+                }
+
+                // (b) Untextured AND tiny-textured (<=16x16) dark fullscreen alpha fade at
+                //     alpha >= 0.99F (and non-blended dark cover) MUST set UpperSolidBlackoutActive()
+                //     even when the 3D scene pauses during loading (!Upper3dSceneActive()), in
+                //     both ortho and perspective paths; white flashes must remain false.
+                for (bool persp : {false, true}) {
+                    // Untextured dark alpha=255 fade on pure loading pass (no 3D draws):
+                    auto untexDark = persp ? makePerspUpperFullQuad(true, 255U)
+                                           : makeUpperFullQuad(true, 255U);
+                    setTevConstantOnly(untexDark, 0xFF000000U, true);
+                    Require(wf.SubmitDrawPacket(untexDark, &err), err);
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(wf.UpperSolidBlackoutActive() && !wf.Upper3dSceneActive() &&
+                                std::fabs(wf.UpperFadeAlpha() - 1.0F) < 0.01F,
+                            "untextured dark alpha=255 fade must set UpperSolidBlackoutActive even when 3D scene pauses");
+                    finishLowerPass();
+
+                    // Tiny-textured (8x8 and 16x16) dark alpha=255 fade on pure loading pass:
+                    for (uint32_t dim : {8U, 16U}) {
+                        auto tinyDark = persp ? makePerspUpperFullQuad(true, 255U)
+                                              : makeUpperFullQuad(true, 255U);
+                        tinyDark.Registers[0x080U] = 0x01U;
+                        tinyDark.Registers[0x082U] = (dim << 16U) | dim;
+                        setTevConstantOnly(tinyDark, 0xFF000000U, true);
+                        Require(wf.SubmitDrawPacket(tinyDark, &err), err);
+                        Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                        Require(wf.UpperSolidBlackoutActive() && !wf.Upper3dSceneActive() &&
+                                    std::fabs(wf.UpperFadeAlpha() - 1.0F) < 0.01F,
+                                "tiny-textured (<=16x16) dark alpha=255 fade must set UpperSolidBlackoutActive even without 3D draws");
+                        finishLowerPass();
+                    }
+
+                    // Tiny-textured (8x8) WHITE flash at alpha=255 must NOT set UpperSolidBlackoutActive:
+                    auto tinyWhite = persp ? makePerspUpperFullQuad(true, 255U)
+                                           : makeUpperFullQuad(true, 255U);
+                    tinyWhite.Registers[0x080U] = 0x01U;
+                    tinyWhite.Registers[0x082U] = (8U << 16U) | 8U;
+                    setTevConstantOnly(tinyWhite, 0xFFFFFFFFU, true);
+                    Require(wf.SubmitDrawPacket(tinyWhite, &err), err);
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(!wf.UpperSolidBlackoutActive(),
+                            "tiny-textured white flash must NEVER set UpperSolidBlackoutActive");
+                    finishLowerPass();
+
+                    // Non-blended dark opaque cover on pure loading pass (no 3D draws):
+                    auto solidDark = persp ? makePerspUpperFullQuad(false, 255U)
+                                           : makeUpperFullQuad(false, 255U);
+                    solidDark.Registers[0x102U] = 3U;
+                    setTevConstantOnly(solidDark, 0xFF000000U, true);
+                    Require(wf.SubmitDrawPacket(solidDark, &err), err);
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(wf.UpperSolidBlackoutActive() && !wf.Upper3dSceneActive(),
+                            "non-blended dark opaque blackout cover must set UpperSolidBlackoutActive without 3D draws");
+                    finishLowerPass();
+                }
+
+                // (c) File-Select safety guard: any visible non-blackout UI draw rendered AFTER
+                //     a blackout quad in the same upper pass clears UpperSolidBlackoutActive().
+                {
+                    const float uiVerts[24] = {
+                        -0.5F, -0.5F, 0.0F, 1.0F,  0.5F, -0.5F, 0.0F, 1.0F,  0.5F,  0.5F, 0.0F, 1.0F,
+                        -0.5F, -0.5F, 0.0F, 1.0F,  0.5F,  0.5F, 0.0F, 1.0F, -0.5F,  0.5F, 0.0F, 1.0F,
+                    };
+                    const uint32_t uiOff = vboCursor;
+                    vboCursor += sizeof(uiVerts);
+                    Require(mem.WriteBytes(kGuestBase + uiOff,
+                                           std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(uiVerts),
+                                                                    sizeof(uiVerts))),
+                            "write menu sprite verts");
+                    for (bool persp : {false, true}) {
+                        auto bgClear = persp ? makePerspUpperFullQuad(true, 255U)
+                                             : makeUpperFullQuad(true, 255U);
+                        setTevConstantOnly(bgClear, 0xFF000000U, true);
+                        auto menuSprite = persp ? makePerspUpperFullQuad(true, 255U)
+                                                : makeUpperFullQuad(true, 255U);
+                        menuSprite.Registers[0x203U] = uiOff;
+                        menuSprite.Registers[0x080U] = 0x01U;
+                        menuSprite.Registers[0x082U] = (64U << 16U) | 64U;
+                        menuSprite.Registers[0x085U] = (kPhysicalBase + 0x00020000U) / 8U;
+                        setTevConstantOnly(menuSprite, 0xFFFFFFFFU, true);
+
+                        Require(wf.SubmitDrawPacket(bgClear, &err), err);
+                        Require(wf.SubmitDrawPacket(menuSprite, &err), err);
+                        Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                        Require(!wf.UpperSolidBlackoutActive(),
+                                "visible UI/menu draw rendered after blackout quad must clear UpperSolidBlackoutActive");
+                        finishLowerPass();
+                    }
+                }
+
+                // (d) 0-draw upper pass immediately publishes Upper3dSceneActive() == false
+                //     even without an intervening lower transfer, and next 3D pass restores true.
+                {
+                    Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(wf.Upper3dSceneActive(),
+                            "3D upper pass must immediately publish Upper3dSceneActive == true");
+                    // Upper-only 0-draw loading pass (no lowerXfer):
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(!wf.Upper3dSceneActive(),
+                            "0-draw upper loading pass must immediately publish Upper3dSceneActive == false");
+                    finishLowerPass();
+                }
+            }
+
             // 5i) Fullscreen post-process quads after 3D draws (live offscreen RTT bloom/blur
             //     pyramid composite, additive glow, zero-alpha / DstAlpha / semi-transparent
             //     atmospheric fog) must stay in World (Composition.Layer == Atmosphere, NOT

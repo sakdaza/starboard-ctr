@@ -253,6 +253,17 @@ void GfxRenderingAPIDeko3d::InitPica() {
         Deko3d::Log("pica: early submit %u draws per part (0: the scene goes to the GPU in one piece)",
                     mEarlySubmitDraws);
     }
+    {
+        const bool tracePresent = ConfigFilePresent("trace_lighting_frames") &&
+                                  std::ifstream(SwitchPath("config/trace_lighting_frames")).good();
+        const auto traceLine = tracePresent ? ReadConfigFirstLine("trace_lighting_frames") : std::nullopt;
+        mTraceLightingFrames = Deko3d::ParseTraceLightingFramesConfig(
+            tracePresent, traceLine.has_value() ? std::string_view(*traceLine) : std::string_view{});
+        if (mTraceLightingFrames != 0U) {
+            Deko3d::Log("pica: lighting frame trace enabled (max %u frames, max %u lines)",
+                        mTraceLightingFrames, kTraceLightingMaxLines);
+        }
+    }
     Deko3d::Log("pica: direct scanout %d (barrier %d), depth fill dedupe %d, alpha zero drop %d",
                 mDirectScanout ? 1 : 0, static_cast<int>(mScanoutBarrier), mDepthFillDedupe ? 1 : 0,
                 mAlphaZeroDrop ? 1 : 0);
@@ -1510,6 +1521,129 @@ void LogFailedPicaDraw(const GfxNativePicaDrawView& draw, const Deko3d::PicaDraw
 }
 } // namespace
 
+void GfxRenderingAPIDeko3d::MaybeTraceLightingDraw(const GfxNativePicaDrawView& draw,
+                                                   const Deko3d::PicaTarget& target,
+                                                   bool isLowerPass, bool noColorShader,
+                                                   uint8_t colorMask) {
+    if (mTraceLightingFrames == 0U || mTraceLightingLinesLogged >= kTraceLightingMaxLines ||
+        draw.DepthOnly || noColorShader || colorMask == 0U || isLowerPass ||
+        target.SecondaryLowerScreen ||
+        (!target.HasPrimaryTopTransfer && draw.FramebufferHeight <= 320U)) {
+        return;
+    }
+    const auto& fl = draw.FragmentFeatures.FragmentLighting;
+    if (!draw.FragmentFeatures.FragmentLightingEnabled || !fl.Available()) {
+        return;
+    }
+    const uint8_t lightCount = std::min<uint8_t>(fl.ActiveLightCount, 8U);
+    const bool hasBump = fl.BumpMode != Renderer3ds::PicaFragmentLightingBumpMode::None;
+    if (lightCount < 2U && !hasBump) {
+        return;
+    }
+    const uint64_t frame = mDevice.Frame();
+    if (frame != mTraceLightingLastFrame) {
+        if (mTraceLightingFramesSeen >= mTraceLightingFrames) {
+            return;
+        }
+        mTraceLightingLastFrame = frame;
+        ++mTraceLightingFramesSeen;
+        mTraceLightingLoggedThisFrame = 0U;
+    }
+    const uint32_t maxPerFrame =
+        Deko3d::TraceLightingMaxLinesPerFrame(mTraceLightingFrames, kTraceLightingMaxLines);
+    if (mTraceLightingLoggedThisFrame >= maxPerFrame) {
+        return;
+    }
+
+    auto fnv64 = [](const uint8_t* data, size_t len) noexcept -> uint64_t {
+        uint64_t h = 0xCBF29CE484222325ULL;
+        for (size_t i = 0U; i < len; ++i) {
+            h ^= static_cast<uint64_t>(data[i]);
+            h *= 0x00000100000001B3ULL;
+        }
+        return h;
+    };
+    uint8_t activeLightMask = 0U;
+    for (uint8_t slot = 0U; slot < lightCount; ++slot) {
+        const uint8_t idx = fl.LightPermutation[slot];
+        if (idx < 8U) {
+            activeLightMask |= static_cast<uint8_t>(1U << idx);
+        }
+    }
+    uint64_t lutHash = draw.LightingLut.ContentHashAvailable ? draw.LightingLut.ContentHash : 0ULL;
+    if (lutHash == 0ULL && !draw.LightingLut.PackedEntries.empty()) {
+        lutHash = fnv64(reinterpret_cast<const uint8_t*>(draw.LightingLut.PackedEntries.data()),
+                        draw.LightingLut.PackedEntries.size() * sizeof(uint32_t));
+    }
+    const size_t hashBytes = std::min<size_t>(
+        draw.FragmentUniformBytes.size(), Sm3dl::kPicaPackedFragmentLegacyUniformSize);
+    const uint64_t uboHash =
+        hashBytes != 0U ? fnv64(draw.FragmentUniformBytes.data(), hashBytes) : 0ULL;
+    const uint64_t frameSig =
+        uboHash ^ (lutHash * 0x9E3779B97F4A7C15ULL) ^
+        (static_cast<uint64_t>(activeLightMask) << 8U) ^
+        static_cast<uint64_t>(fl.BumpMode);
+    for (uint32_t i = 0U; i < mTraceLightingLoggedThisFrame && i < mTraceLightingFrameHashes.size(); ++i) {
+        if (mTraceLightingFrameHashes[i] == frameSig) {
+            return;
+        }
+    }
+    if (mTraceLightingLoggedThisFrame < mTraceLightingFrameHashes.size()) {
+        mTraceLightingFrameHashes[mTraceLightingLoggedThisFrame] = frameSig;
+    }
+
+    const uint32_t drawIndex = (mPartFrame == frame) ? mDrawsThisFrame : 0U;
+    char line[512];
+    int written = std::snprintf(
+        line, sizeof(line),
+        "light-trace: f=%llu d=%u v=%u mask=%02x b=%u lut=%016llx ubo=%016llx",
+        static_cast<unsigned long long>(frame), drawIndex, draw.VertexCount,
+        static_cast<unsigned>(activeLightMask), static_cast<unsigned>(fl.BumpMode),
+        static_cast<unsigned long long>(lutHash), static_cast<unsigned long long>(uboHash));
+    size_t pos = (written > 0 && static_cast<size_t>(written) < sizeof(line))
+                     ? static_cast<size_t>(written)
+                     : (sizeof(line) - 1U);
+    constexpr size_t kMinLightUniformBytes =
+        Sm3dl::kPicaPackedFragmentLightingAttenuationOffset +
+        Sm3dl::kPicaPackedFragmentLightingArrayBytes;
+    const bool hasLightUniforms = draw.FragmentUniformBytes.size() >= kMinLightUniformBytes;
+    for (uint8_t slot = 0U; slot < lightCount && pos + 8U < sizeof(line); ++slot) {
+        const uint8_t idx = fl.LightPermutation[slot];
+        if (idx >= 8U) {
+            continue;
+        }
+        std::array<float, 4> posVec{};
+        std::array<float, 4> diffVec{};
+        std::array<float, 4> attenVec{};
+        if (hasLightUniforms) {
+            const uint8_t* base = draw.FragmentUniformBytes.data();
+            const size_t off = static_cast<size_t>(idx) * Sm3dl::kPicaPackedVec4Bytes;
+            std::memcpy(posVec.data(), base + Sm3dl::kPicaPackedFragmentLightingPositionOffset + off,
+                        sizeof(posVec));
+            std::memcpy(diffVec.data(), base + Sm3dl::kPicaPackedFragmentLightingDiffuseOffset + off,
+                        sizeof(diffVec));
+            std::memcpy(attenVec.data(), base + Sm3dl::kPicaPackedFragmentLightingAttenuationOffset + off,
+                        sizeof(attenVec));
+        }
+        // lighting_attenuation[i]: .x = AttenBias, .y = AttenScale.
+        const int n = std::snprintf(
+            line + pos, sizeof(line) - pos,
+            " L%u(p=%.2f,%.2f,%.2f c=%.2f,%.2f,%.2f as=%.3f ab=%.3f dir=%u)",
+            static_cast<unsigned>(idx),
+            static_cast<double>(posVec[0]), static_cast<double>(posVec[1]), static_cast<double>(posVec[2]),
+            static_cast<double>(diffVec[0]), static_cast<double>(diffVec[1]), static_cast<double>(diffVec[2]),
+            static_cast<double>(attenVec[1]), static_cast<double>(attenVec[0]),
+            fl.Lights[idx].Directional ? 1U : 0U);
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof(line) - pos) {
+            break;
+        }
+        pos += static_cast<size_t>(n);
+    }
+    Deko3d::Log("%s", line);
+    ++mTraceLightingLoggedThisFrame;
+    ++mTraceLightingLinesLogged;
+}
+
 bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, std::string* error) {
     mAllowMissingSourceAfterReset = false;
     const auto reject = [&](const char* why) {
@@ -2127,6 +2261,9 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     const bool isLowerPass = Deko3d::IsPicaSharedTargetLowerScreenDraw(
         draw.FramebufferHeight, draw.ViewportHeight, target.MsaaActive,
         target.Saw3dDrawSinceClear, target.PresentedSinceLastRearm);
+    if (mTraceLightingFrames != 0U) [[unlikely]] {
+        MaybeTraceLightingDraw(draw, target, isLowerPass, noColorShader, merger.ColorMask);
+    }
     const bool primaryTopViewport =
         draw.FramebufferHeight > 320U && draw.ViewportHeight > 320.5F;
     if (!isLowerPass && primaryTopViewport &&

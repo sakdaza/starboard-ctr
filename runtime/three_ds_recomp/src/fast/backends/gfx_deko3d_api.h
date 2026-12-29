@@ -629,6 +629,18 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     uint32_t mDrawsPreviousFrame = 0; // and of the frame before it (the parts' spacing)
     uint64_t mPartFrame = ~uint64_t{0};
     void MaybeSubmitScenePart();
+    // config/trace_lighting_frames: zero-overhead when absent (0U). When set,
+    // logs compact per-frame lighting lines to deko3d.txt for lit primary-target
+    // draws (ActiveLightCount >= 2 or BumpMode != None), capped at 200 lines.
+    static constexpr uint32_t kTraceLightingMaxLines = 200U;
+    uint32_t mTraceLightingFrames = 0U;
+    uint32_t mTraceLightingFramesSeen = 0U;
+    uint32_t mTraceLightingLinesLogged = 0U;
+    uint64_t mTraceLightingLastFrame = ~uint64_t{0};
+    uint32_t mTraceLightingLoggedThisFrame = 0U;
+    std::array<uint64_t, 4> mTraceLightingFrameHashes{};
+    void MaybeTraceLightingDraw(const GfxNativePicaDrawView& draw, const Deko3d::PicaTarget& target,
+                                bool isLowerPass, bool noColorShader, uint8_t colorMask);
     // Every viewport goes through here: deko3d 0.5.0 always flips clip-space
     // y in the viewport (y up, like GL) while OriginUpperLeft stores row 0 at
     // the top, so NDC -1 landed on the last row. A NegativeY viewport swizzle
@@ -721,7 +733,7 @@ void GrassEndFrame(uint64_t frame);
 } // namespace Deko3d
 
 inline bool GfxRenderingAPIDeko3d::UsesMinimalPicaDrawView() const noexcept {
-    return !Deko3d::gGrassEnabled.load(std::memory_order_relaxed);
+    return !Deko3d::gGrassEnabled.load(std::memory_order_relaxed) && mTraceLightingFrames == 0U;
 }
 
 } // namespace Fast

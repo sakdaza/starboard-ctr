@@ -538,6 +538,7 @@ class PicaResources {
         Texture* Entry = nullptr;
         uint64_t* ExtraLastUsedFrame = nullptr;
         bool MultiLevel = false;
+        int8_t SamplerLodBiasQuarters = 0;
     };
     static constexpr size_t kTextureL1Ways = 4U;
     static constexpr size_t kTextureL1Sets = 256U;
@@ -556,7 +557,7 @@ class PicaResources {
     }
     void InsertTextureL1(size_t setIdx, uint64_t contentHash, const PicaTextureKey& key, DkResHandle handle,
                          Texture* entry, uint64_t* extraLastUsedFrame = nullptr,
-                         bool multiLevel = false) noexcept {
+                         bool multiLevel = false, int8_t samplerLodBiasQuarters = 0) noexcept {
         TextureL1Set& set = mTextureL1[setIdx];
         size_t pos = kTextureL1Ways - 1U;
         for (size_t w = 0U; w < kTextureL1Ways; ++w) {
@@ -570,7 +571,7 @@ class PicaResources {
             set.Ways[j] = set.Ways[j - 1U];
         }
         set.Hashes[0] = contentHash;
-        set.Ways[0] = {true, key, handle, entry, extraLastUsedFrame, multiLevel};
+        set.Ways[0] = {true, key, handle, entry, extraLastUsedFrame, multiLevel, samplerLodBiasQuarters};
     }
 
     struct LutL1Entry {
@@ -728,7 +729,8 @@ class PicaResources {
     DkResHandle TextureHandle(const Renderer3ds::PicaTextureView& texture, bool is2dUi = false,
                               bool allowWorldUpscale = false, bool* multiLevelReplacementOut = nullptr,
                               bool isBumpMap = false, bool isSoftTranslucentVfx = false,
-                              bool isAlphaTestDissolve = false);
+                              bool isAlphaTestDissolve = false,
+                              int8_t* samplerLodBiasQuartersOut = nullptr);
     DkResHandle LightingLutHandle(const Renderer3ds::PicaLightingLutView& lut);
     DkResHandle FloatLutHandle(const Renderer3ds::PicaLightingLutView& lighting,
                                const Renderer3ds::PicaFogLutView& fog);
@@ -772,12 +774,14 @@ class PicaResources {
     DkResHandle TryResolveDirtyTileDynamicAtlas(const Renderer3ds::PicaTextureView& view, uint64_t contentHash,
                                                 size_t l1Slot, const PicaTextureKey& l1Key,
                                                 bool allowColdPackProbe = false,
-                                                bool* multiLevelOut = nullptr);
+                                                bool* multiLevelOut = nullptr,
+                                                int8_t* samplerLodBiasQuartersOut = nullptr);
     DkResHandle TryResolveGpuScaleForce(const Renderer3ds::PicaTextureView& view, uint64_t contentHash,
                                         uint32_t srcImageSlot, uint64_t packSourceId, bool colorTransformMatched,
                                         bool isReplacement, bool addrDynamic, uint64_t** outLastUsedFrame,
                                         bool* outDeferred = nullptr, bool is2dUi = false,
-                                        bool* multiLevelOut = nullptr, bool smooth2dArtwork = false);
+                                        bool* multiLevelOut = nullptr, bool smooth2dArtwork = false,
+                                        int8_t* samplerLodBiasQuartersOut = nullptr);
     void TrackAndSupersedeDynamicAddress(const PicaTextureAddressKey& addrKey, const PicaImageKey& imageKey,
                                          uint64_t entryBytes);
     void Evict();
@@ -1013,7 +1017,7 @@ class PicaResources {
         size_t BlockBytes = 0U;
         uint32_t SentBytes = 0U;
         uint32_t BoundSize = 0U;
-        uint8_t ReplacementMask = 0U;
+        uint16_t ReplacementLodKey = 0U;
         bool Compact = false;
     };
     static constexpr size_t kFragmentGenFastSlots = 256U;

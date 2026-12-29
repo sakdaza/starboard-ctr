@@ -241,20 +241,30 @@ inline constexpr int8_t kPicaReplacementWorldMipLodBiasQuarters = -2;
     return key;
 }
 
-// Minimum preserved guest negative LOD bias on multi-level HD pack / ScaleForce
-// textures so modest game-authored sharpen biases (e.g. -0.102 on lava) remain
-// intact while extreme negative values cannot cause Nyquist shimmer.
+// Minimum combined effective LOD bias (sampler.lodBias + guest fragment bias)
+// on multi-level HD pack / ScaleForce world textures so modest game-authored
+// sharpen biases (e.g. -0.102 on lava) remain intact when sampler bias is 0.0F,
+// while world samplers that already carry -0.50F (-2 quarters) never stack with
+// negative guest bias down to -1.0F and cause Nyquist foliage shimmer.
 inline constexpr float kPicaReplacementMinFragmentLodBias = -0.5F;
 
-// Clamps positive blur (> 0.0F -> 0.0F) and extreme negative sharpen (< -0.5F
-// -> -0.5F) guest fragment_uniforms.texture_lod_bias[slot] lanes for texture
-// slots (bits 0..2) bound to multi-level HD pack or ScaleForce textures, while
-// preserving modest authored negative sharpen bias in [-0.5F, 0.0F]. Native 3DS
-// textures (bit == 0) remain untouched. Returns true iff any lane changed and
-// writes the 4 resulting float lanes to patchedOut.
+// Clamps guest fragment_uniforms.texture_lod_bias[slot] lanes for texture slots
+// (bits 0..2) bound to multi-level HD pack or ScaleForce textures so the
+// combined effective LOD bias (samplerBias + guestBias) stays within
+// [min(samplerBias, -0.5F), 0.0F]:
+// - When samplerLodBiasQuarters[slot] == 0 (0.0F): clamps guest bias to
+//   [-0.5F, 0.0F].
+// - When samplerLodBiasQuarters[slot] == -2 (-0.50F, world HD packs / static
+//   ScaleForce): clamps negative guest bias up to 0.0F (preventing -1.0F
+//   double-stacking) while keeping positive guest bias in (0.0F, +0.50F]
+//   intact and capping > +0.50F so combined bias never exceeds 0.0F.
+// - Native 3DS textures (bit == 0) remain untouched.
+// Returns true iff any lane changed and writes the 4 resulting float lanes to
+// patchedOut.
 [[nodiscard]] inline bool ClampPicaReplacementFragmentLodBias(
     std::span<const uint8_t> fragmentUniformBytes, uint8_t multiLevelReplacementMask,
-    std::array<float, 4>& patchedOut) noexcept {
+    std::array<float, 4>& patchedOut,
+    std::array<int8_t, 3> samplerLodBiasQuarters = {0, 0, 0}) noexcept {
     if ((multiLevelReplacementMask & 0x7U) == 0U) {
         return false;
     }
@@ -268,15 +278,76 @@ inline constexpr float kPicaReplacementMinFragmentLodBias = -0.5F;
         if ((multiLevelReplacementMask & (1U << slot)) == 0U) {
             continue;
         }
-        if (patchedOut[slot] > 0.0F) {
-            patchedOut[slot] = 0.0F;
+        const float samplerBias = std::clamp(
+            static_cast<float>(samplerLodBiasQuarters[slot]) * 0.25F, -1.0F, 4.0F);
+        const float minGuestBias = std::min(0.0F, kPicaReplacementMinFragmentLodBias - samplerBias);
+        const float maxGuestBias = std::max(0.0F, -samplerBias);
+        if (patchedOut[slot] > maxGuestBias) {
+            patchedOut[slot] = maxGuestBias;
             changed = true;
-        } else if (patchedOut[slot] < kPicaReplacementMinFragmentLodBias) {
-            patchedOut[slot] = kPicaReplacementMinFragmentLodBias;
+        } else if (patchedOut[slot] < minGuestBias) {
+            patchedOut[slot] = minGuestBias;
             changed = true;
         }
     }
     return changed;
+}
+
+// Parses config/trace_lighting_frames (diagnostic lighting trace to deko3d.txt).
+// Absent or "0"/"off"/"false" returns 0 (zero overhead); empty file defaults to
+// 60 frames; numeric values clamp to [1, 600].
+[[nodiscard]] constexpr uint32_t ParseTraceLightingFramesConfig(
+    bool present, std::string_view firstLine) noexcept {
+    if (!present) {
+        return 0U;
+    }
+    size_t start = 0U;
+    while (start < firstLine.size() &&
+           (firstLine[start] == ' ' || firstLine[start] == '\t' ||
+            firstLine[start] == '\r' || firstLine[start] == '\n')) {
+        ++start;
+    }
+    size_t end = firstLine.size();
+    while (end > start &&
+           (firstLine[end - 1U] == ' ' || firstLine[end - 1U] == '\t' ||
+            firstLine[end - 1U] == '\r' || firstLine[end - 1U] == '\n')) {
+        --end;
+    }
+    const std::string_view trimmed = firstLine.substr(start, end - start);
+    if (trimmed.empty()) {
+        return 60U;
+    }
+    if (trimmed == "off" || trimmed == "OFF" || trimmed == "false" || trimmed == "FALSE") {
+        return 0U;
+    }
+    uint64_t value = 0U;
+    bool digits = false;
+    for (const char c : trimmed) {
+        if (c < '0' || c > '9') {
+            break;
+        }
+        digits = true;
+        value = value * 10ULL + static_cast<uint64_t>(c - '0');
+        if (value >= 600ULL) {
+            return 600U;
+        }
+    }
+    if (!digits) {
+        return 60U;
+    }
+    return static_cast<uint32_t>(value);
+}
+
+[[nodiscard]] constexpr uint32_t TraceLightingMaxLinesPerFrame(
+    uint32_t maxFrames, uint32_t maxTotalLines = 200U) noexcept {
+    if (maxFrames == 0U || maxTotalLines == 0U) {
+        return 0U;
+    }
+    const uint32_t perFrame = maxTotalLines / maxFrames;
+    if (perFrame < 1U) {
+        return 1U;
+    }
+    return perFrame > 4U ? 4U : perFrame;
 }
 
 // ---- textures -------------------------------------------------------------
@@ -3364,6 +3435,7 @@ struct TransitionCurtainDrainSignals {
     uint32_t PendingPackLoads = 0U;  // Async pack decode jobs currently in flight
     bool PendingGpuUploads = false;  // Decoded pack replacements still draining to GPU
     bool UpperFading = false;        // Translucent fade-in/out (>= 0.15F): keep drain boost active
+    bool Upper3dSceneSeen = true;    // Current upper frame drew 3D scene geometry (false on 0-draw/clear-only gaps)
 };
 
 struct TransitionCurtainDrainResult {
@@ -3375,10 +3447,11 @@ struct TransitionCurtainDrainResult {
 class TransitionCurtainDrainState {
   public:
     static constexpr float kBlackoutFadeAlphaThreshold = 0.99F;
-    static constexpr uint32_t kMinBlackoutFrames = 2U;      // >= 2 truly opaque black frames qualify
-    static constexpr uint32_t kDefaultMaxHoldFrames = 36U;  // 600 ms at 60 Hz
-    static constexpr uint32_t kExtendedMaxHoldFrames = 45U; // 750 ms when pending is actively draining
-    static constexpr uint32_t kLiftFadeFrames = 4U;         // 66 ms smooth reveal once drained
+    static constexpr uint32_t kMinBlackoutFrames = 2U;        // >= 2 truly opaque black frames qualify
+    static constexpr uint32_t kDefaultMaxHoldFrames = 36U;    // 600 ms at 60 Hz
+    static constexpr uint32_t kExtendedMaxHoldFrames = 45U;   // 750 ms when pending is actively draining or in 0-draw gap
+    static constexpr uint32_t kCleanReadyFramesRequired = 2U; // Require 2 consecutive clean 3D frames before lifting
+    static constexpr uint32_t kLiftFadeFrames = 4U;           // 66 ms smooth reveal once drained
     static constexpr uint32_t kCooldownFrames = 20U;
 
     // True when a qualified opaque blackout has been observed and the next
@@ -3408,6 +3481,8 @@ class TransitionCurtainDrainState {
             mLiftRemaining = 0U;
             mHolding = false;
             mHeldFrames = 0U;
+            mCleanReadyFrames = 0U;
+            mGapHoldFrames = 0U;
             mCooldown = 0U;
             mLastPendingLoads = sig.PendingPackLoads;
             mDrainingProgressFrames = 0U;
@@ -3422,17 +3497,30 @@ class TransitionCurtainDrainState {
         }
 
         // 3) Active black-curtain hold: keep 60 Hz loop & audio running while
-        //    draining pending HD pack loads and GPU uploads.
+        //    draining pending HD pack loads and GPU uploads. Require
+        //    kCleanReadyFramesRequired consecutive clean 3D frames before
+        //    lifting so Frame 1's async ETC1/ETC1A4 pack loads & GPU uploads
+        //    are 100% resident before fade-in reveals the room.
         if (mHolding) {
-            if (!anyPending) {
-                mHolding = false;
-                mSawBlackout = false;
-                mSawStageOrModeDuringBlackout = false;
-                mBlackoutFrames = 0U;
-                mCooldown = kCooldownFrames;
-                mLiftRemaining = kLiftFadeFrames > 1U ? (kLiftFadeFrames - 1U) : 0U;
-                const float alpha = static_cast<float>(mLiftRemaining) / static_cast<float>(kLiftFadeFrames);
-                return {false, false, alpha};
+            if (sig.StageOrModeChanged) {
+                mSawStageOrModeDuringBlackout = true;
+            }
+            if (!anyPending && sig.Upper3dSceneSeen) {
+                ++mCleanReadyFrames;
+                if (mCleanReadyFrames >= kCleanReadyFramesRequired) {
+                    mHolding = false;
+                    mSawBlackout = false;
+                    mSawStageOrModeDuringBlackout = false;
+                    mBlackoutFrames = 0U;
+                    mCleanReadyFrames = 0U;
+                    mGapHoldFrames = 0U;
+                    mCooldown = kCooldownFrames;
+                    mLiftRemaining = kLiftFadeFrames > 1U ? (kLiftFadeFrames - 1U) : 0U;
+                    const float alpha = static_cast<float>(mLiftRemaining) / static_cast<float>(kLiftFadeFrames);
+                    return {false, false, alpha};
+                }
+            } else {
+                mCleanReadyFrames = 0U;
             }
             if (sig.PendingPackLoads < mLastPendingLoads) {
                 ++mDrainingProgressFrames;
@@ -3448,6 +3536,8 @@ class TransitionCurtainDrainState {
                 mSawBlackout = false;
                 mSawStageOrModeDuringBlackout = false;
                 mBlackoutFrames = 0U;
+                mCleanReadyFrames = 0U;
+                mGapHoldFrames = 0U;
                 mCooldown = kCooldownFrames;
                 mLiftRemaining = kLiftFadeFrames > 1U ? (kLiftFadeFrames - 1U) : 0U;
                 const float alpha = static_cast<float>(mLiftRemaining) / static_cast<float>(kLiftFadeFrames);
@@ -3456,16 +3546,41 @@ class TransitionCurtainDrainState {
             return {true, true, 1.0F};
         }
 
-        // 4) Blackout just lifted: arm curtain ONLY after a real opaque blackout
-        //    transition (>= kMinBlackoutFrames opaque frames or stage/mode switch
-        //    during blackout) AND ONLY when pending pack loads or GPU replacement
-        //    uploads are actually in flight. Zero-pending fades stay untouched.
+        // 4) Blackout just lifted:
+        //    - If the upper pass has not drawn 3D scene geometry yet (0-draw /
+        //      clear-only pure-black loading screen between rooms), keep
+        //      mSawBlackout armed and hold the black curtain (bounded by
+        //      kExtendedMaxHoldFrames so a pure-2D menu can never stick black).
+        //    - Once 3D scene geometry draws, arm the active drain hold whenever
+        //      pending pack loads or GPU uploads are in flight (or confirm 2
+        //      clean 3D frames after a held 0-draw gap). Zero-pending fades
+        //      without a held gap stay untouched.
         if (mSawBlackout) {
+            if (sig.StageOrModeChanged) {
+                mSawStageOrModeDuringBlackout = true;
+            }
             const bool qualifiedBlackout =
                 (mBlackoutFrames >= kMinBlackoutFrames) || mSawStageOrModeDuringBlackout;
-            if (qualifiedBlackout && mCooldown == 0U && anyPending) {
+            if (qualifiedBlackout && mCooldown == 0U && !sig.Upper3dSceneSeen) {
+                ++mGapHoldFrames;
+                if (mGapHoldFrames < kExtendedMaxHoldFrames) {
+                    return {true, true, 1.0F};
+                }
+                mSawBlackout = false;
+                mSawStageOrModeDuringBlackout = false;
+                mBlackoutFrames = 0U;
+                mGapHoldFrames = 0U;
+                mCleanReadyFrames = 0U;
+                mCooldown = kCooldownFrames;
+                mLiftRemaining = kLiftFadeFrames > 1U ? (kLiftFadeFrames - 1U) : 0U;
+                const float alpha = static_cast<float>(mLiftRemaining) / static_cast<float>(kLiftFadeFrames);
+                return {false, false, alpha};
+            }
+            if (qualifiedBlackout && mCooldown == 0U && (anyPending || mGapHoldFrames > 0U)) {
                 mHolding = true;
                 mHeldFrames = 1U;
+                mCleanReadyFrames = (!anyPending && sig.Upper3dSceneSeen) ? 1U : 0U;
+                mGapHoldFrames = 0U;
                 mLastPendingLoads = sig.PendingPackLoads;
                 mDrainingProgressFrames = 0U;
                 return {true, true, 1.0F};
@@ -3473,6 +3588,8 @@ class TransitionCurtainDrainState {
             mSawBlackout = false;
             mSawStageOrModeDuringBlackout = false;
             mBlackoutFrames = 0U;
+            mGapHoldFrames = 0U;
+            mCleanReadyFrames = 0U;
         }
 
         if (mCooldown > 0U) {
@@ -3487,6 +3604,8 @@ class TransitionCurtainDrainState {
         mHolding = false;
         mBlackoutFrames = 0U;
         mHeldFrames = 0U;
+        mCleanReadyFrames = 0U;
+        mGapHoldFrames = 0U;
         mLiftRemaining = 0U;
         mCooldown = 0U;
         mLastPendingLoads = 0U;
@@ -3502,6 +3621,8 @@ class TransitionCurtainDrainState {
     bool mHolding = false;
     uint32_t mBlackoutFrames = 0U;
     uint32_t mHeldFrames = 0U;
+    uint32_t mCleanReadyFrames = 0U;
+    uint32_t mGapHoldFrames = 0U;
     uint32_t mLiftRemaining = 0U;
     uint32_t mCooldown = 0U;
     uint32_t mLastPendingLoads = 0U;

@@ -100,6 +100,7 @@ void CtrWidescreenFilter::Reset() noexcept {
     mUpperFullscreenFadeCoverSeenThisPass = false;
     mUpperOpaqueFullscreenFadeSeenThisPass = false;
     mUpperSolidBlackoutSeenThisPass = false;
+    mUpperBlackoutPre3dThisPass = false;
     mUpperFadeAlphaThisPass = 0.0F;
     mPrevUpperFadeAlpha = 0.0F;
     mUpperFadeCurtainArmed = false;
@@ -850,11 +851,16 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         const bool upperFullscreenFadeCover = mUpperFullscreenFadeCoverSeenThisPass;
         const bool upperOpaqueFullscreenFade = mUpperOpaqueFullscreenFadeSeenThisPass;
         const bool upperSolidBlackout = mUpperSolidBlackoutSeenThisPass;
+        const bool upper3dScene = mUpper3dSceneSeenThisPass;
         mUpperFullscreenFadeCoverSeenThisPass = false;
         mUpperOpaqueFullscreenFadeSeenThisPass = false;
         mUpperSolidBlackoutSeenThisPass = false;
+        mUpperBlackoutPre3dThisPass = false;
         mUpper3dSceneSeenThisPass = false;
         mOffscreenRttAddrCount = 0U;
+        mUpper3dSceneActive.store(
+            upper3dScene,
+            std::memory_order_relaxed);
         mUpperFullscreenFadeActive.store(
             mLowerHudSuppressOnFullscreenFade && upperFullscreenFadeCover,
             std::memory_order_relaxed);
@@ -937,6 +943,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         mUpperFullscreenFadeCoverSeenThisPass = false;
         mUpperOpaqueFullscreenFadeSeenThisPass = false;
         mUpperSolidBlackoutSeenThisPass = false;
+        mUpperBlackoutPre3dThisPass = false;
         mUpperFadeAlphaThisPass = 0.0F;
         mUpperPauseMenuSeenThisPass = false;
         mUpperCenterModalSeenThisPass = false;
@@ -2420,8 +2427,57 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
         mUpperBaseCornerY = vpCornerY;
     }
 
+    // File-Select / menu safety guard: any visible non-blackout upper RGB draw
+    // rendered after a blackout quad in the same pass (e.g. bright UI/menu
+    // sprites or 3D scene geometry drawn over a black clear quad) invalidates
+    // mUpperSolidBlackoutSeenThisPass so a black curtain never covers visible
+    // menus or live frames.
+    const auto isVisibleUpperRgbDraw = [&]() -> bool {
+        if (mUpperTransfersThisFrame != 0U) {
+            return false;
+        }
+        if ((registers[0x107U] & 0x0700U) == 0U || IsAlphaTestNever(registers) ||
+            !IsStandardFragmentOperation(registers)) {
+            return false;
+        }
+        const bool blendOn = (registers[0x100U] & 0x0100U) != 0U;
+        if (!blendOn) {
+            const uint32_t logicOp = registers[0x102U] & 0x0FU;
+            if (logicOp == 6U) { // LogicOp::NoOp
+                return false;
+            }
+        } else {
+            const uint32_t srcRgb = (registers[0x101U] >> 16U) & 0x0FU;
+            const uint32_t dstRgb = (registers[0x101U] >> 20U) & 0x0FU;
+            if (srcRgb == 0U && dstRgb == 1U) { // (Zero, One) blend no-op
+                return false;
+            }
+            if ((registers[0x080U] & 0x07U) == 0U && IsAlphaBlendedDimQuad(registers)) {
+                const float op = EstimateDimOverlayOpacity(
+                    registers, shader, floatUniforms, defaultAttrs, indexed, pagedRegisters);
+                if (op <= 0.005F) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    const auto clearBlackoutOnVisibleDraw = [&]() {
+        if (!mUpperSolidBlackoutSeenThisPass || !isVisibleUpperRgbDraw()) {
+            return;
+        }
+        mUpperSolidBlackoutSeenThisPass = false;
+        if (mUpperBlackoutPre3dThisPass) {
+            mUpperBlackoutPre3dThisPass = false;
+            mUpperFullscreenFadeCoverSeenThisPass = false;
+            mUpperOpaqueFullscreenFadeSeenThisPass = false;
+            mUpperFadeAlphaThisPass = 0.0F;
+        }
+    };
+
     const PositionRegInfo posInfo = FindPositionOutput(registers);
     if (!posInfo.Found) {
+        clearBlackoutOnVisibleDraw();
         if (mWideFactor > 1.0F) {
             mQueue.SetNextDrawWidescreen(1U, 0.0F);
         }
@@ -2457,6 +2513,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
             constW) {
             passthroughMeasured = true;
         } else {
+            clearBlackoutOnVisibleDraw();
             if (mWideFactor > 1.0F) {
                 mQueue.SetNextDrawWidescreen(1U, 0.0F);
             }
@@ -2522,18 +2579,22 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                             mLowerHudSuppressOnFullscreenFade &&
                             texEnabled &&
                             ((tex0W == 256U && tex0H == 512U) || (tex0W == 512U && tex0H == 256U));
-                        const bool isOpaquePost3dFade =
-                            mUpper3dSceneSeenThisPass && !texEnabled &&
+                        const bool isOpaqueBlackoutCover =
+                            !texEnabled &&
+                            !mUpperPauseMenuSeenThisPass &&
+                            !mUpperBandDialogSeenThisPass &&
                             IsNonBlendedOpaqueColorCover(registers) &&
                             IsDarkBlackoutOverlayColor(registers, shader, floatUniforms,
                                                        defaultAttrs, indexed, pagedRegisters);
                         const bool isAlphaFadeQuad =
                             (!texEnabled || isTinyFadeTexture) &&
+                            !isCaptureFadeQuad &&
                             !mUpperPauseMenuSeenThisPass &&
                             !mUpperBandDialogSeenThisPass &&
                             IsAlphaBlendedDimQuad(registers);
                         constexpr float kUpperFadeCoverMinAlpha = 0.06F;
                         constexpr float kUpperOpaqueFadeMinAlpha = 0.85F;
+                        constexpr float kUpperSolidBlackoutMinAlpha = 0.99F;
                         const float fadeOpacity =
                             isAlphaFadeQuad
                                 ? std::clamp(
@@ -2543,21 +2604,43 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                                 : 0.0F;
                         measuredFadeOpacity = fadeOpacity;
                         hasMeasuredFadeOpacity = isAlphaFadeQuad;
+                        const bool isDarkAlphaSolidBlackout =
+                            isAlphaFadeQuad &&
+                            fadeOpacity >= kUpperSolidBlackoutMinAlpha &&
+                            IsDarkBlackoutOverlayColor(registers, shader, floatUniforms,
+                                                       defaultAttrs, indexed, pagedRegisters);
                         isRealOpaqueFadeOrBlackout =
-                            isCaptureFadeQuad || isOpaquePost3dFade ||
+                            isCaptureFadeQuad || isOpaqueBlackoutCover ||
                             (isAlphaFadeQuad && fadeOpacity >= kUpperOpaqueFadeMinAlpha);
                         if (mUpperTransfersThisFrame == 0U) {
-                            if (isCaptureFadeQuad || isOpaquePost3dFade) {
+                            const bool setsSolidBlackout =
+                                isOpaqueBlackoutCover || isDarkAlphaSolidBlackout;
+                            if (!setsSolidBlackout) {
+                                clearBlackoutOnVisibleDraw();
+                            }
+                            if (isCaptureFadeQuad || isOpaqueBlackoutCover) {
                                 mUpperFullscreenFadeCoverSeenThisPass = true;
                                 mUpperOpaqueFullscreenFadeSeenThisPass = true;
                                 mUpperFadeAlphaThisPass = 1.0F;
-                                if (isOpaquePost3dFade) {
-                                    mUpperSolidBlackoutSeenThisPass = true;
-                                }
                             } else if (isAlphaFadeQuad && fadeOpacity > kUpperFadeCoverMinAlpha) {
                                 mUpperFadeAlphaThisPass = std::max(mUpperFadeAlphaThisPass, fadeOpacity);
+                                if (fadeOpacity >= kUpperOpaqueFadeMinAlpha) {
+                                    mUpperOpaqueFullscreenFadeSeenThisPass = true;
+                                    if (!texEnabled || isDarkAlphaSolidBlackout) {
+                                        mUpperFullscreenFadeCoverSeenThisPass = true;
+                                    }
+                                }
+                            }
+                            if (setsSolidBlackout) {
+                                mUpperBlackoutPre3dThisPass =
+                                    mUpperSolidBlackoutSeenThisPass
+                                        ? (mUpperBlackoutPre3dThisPass && !mUpper3dSceneSeenThisPass)
+                                        : !mUpper3dSceneSeenThisPass;
+                                mUpperSolidBlackoutSeenThisPass = true;
                             }
                         }
+                    } else {
+                        clearBlackoutOnVisibleDraw();
                     }
                     // Textured fullscreen post-process quads (live offscreen RTT
                     // composites, or engine bloom composites on titles with
@@ -2657,6 +2740,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     return false;
                 }
                 if (match.Outcome == UpperHudMatchOutcome::StretchWide && match.Region != nullptr) {
+                    clearBlackoutOnVisibleDraw();
                     if (mWideFactor > 1.0F) {
                         mQueue.SetNextDrawWidescreen(1U, 0.0F);
                     }
@@ -2670,6 +2754,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     return true;
                 }
                 if (match.Outcome == UpperHudMatchOutcome::Relocate && match.Region != nullptr) {
+                    clearBlackoutOnVisibleDraw();
                     (void)EnsureScratchGroupsDecoded(
                         CtrWidescreenMeasureDetail::kDirtyViewportScissor,
                         registers, indexed, pagedRegisters);
@@ -2701,6 +2786,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     ++mStats.SuppressedUpperHudDraws;
                     return false;
                 }
+                clearBlackoutOnVisibleDraw();
                 if (panelOutcome == UpperModalPanelOutcome::Relocated) {
                     if (mUiDrawDumper.FrameActive() && mUpperTransfersThisFrame == 0U) {
                         EmitUiDrawDump(registers, "upper", "modal_panel", -2, left, top, right, bottom);
@@ -2782,6 +2868,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                             : Sm3dlPicaCompositionLayer::OpaqueWorld);
             }
         }
+        clearBlackoutOnVisibleDraw();
         if (!isDepthlessColorOverlay) {
             mSawUpper3dSceneDraw.store(true, std::memory_order_relaxed);
             mCurrentUpper3dSceneSeen = true;
@@ -2797,6 +2884,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
     // parallax backdrops, and actors fill 16:9 edge-to-edge at exact 1:1 square
     // proportions without stretching or clipping at the 5:3 edges.
     if (hasProjectionRows && mWidenDepthTestedOrthoDraws && !isDepthlessColorOverlay) {
+        clearBlackoutOnVisibleDraw();
         if (mWideFactor > 1.0F) {
             mQueue.SetNextDrawWidescreen(1U, 0.0F);
             mQueue.ScaleNextDrawVertexUniformRow(static_cast<uint8_t>(rows.FirstRow + 1U),
@@ -2848,10 +2936,9 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     mLowerHudSuppressOnFullscreenFade &&
                     texEnabled &&
                     ((tex0W == 256U && tex0H == 512U) || (tex0W == 512U && tex0H == 256U));
-                const bool isNonBlendedOpaquePost3dFade =
+                const bool isNonBlendedOpaqueBlackout =
                     !texEnabled && !mUpperPauseMenuSeenThisPass &&
                     !mUpperBandDialogSeenThisPass &&
-                    mUpper3dSceneSeenThisPass &&
                     IsNonBlendedOpaqueColorCover(registers) &&
                     IsDarkBlackoutOverlayColor(registers, shader, floatUniforms,
                                                defaultAttrs, indexed, pagedRegisters);
@@ -2861,7 +2948,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     IsAlphaBlendedDimQuad(registers);
                 const bool isAlphaFadeForAlphaPublish =
                     isAlphaDimCandidate ||
-                    (isTinyFadeTexture && !mUpperPauseMenuSeenThisPass &&
+                    (isTinyFadeTexture && !isCaptureFadeQuad && !mUpperPauseMenuSeenThisPass &&
                      !mUpperBandDialogSeenThisPass && IsAlphaBlendedDimQuad(registers));
                 // Only treat genuinely visible alpha-blended covers (opacity > 0.06)
                 // as fade covers, and only genuinely opaque fullscreen covers (dark
@@ -2882,31 +2969,46 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 hasMeasuredFadeOpacity = isAlphaFadeForAlphaPublish;
                 const bool isAlphaDimPost3dFade =
                     isAlphaDimCandidate && fadeOpacity > kUpperFadeCoverMinAlpha;
+                const bool isDarkAlphaSolidBlackout =
+                    isAlphaFadeForAlphaPublish && !isCaptureFadeQuad &&
+                    fadeOpacity >= kUpperSolidBlackoutMinAlpha &&
+                    IsDarkBlackoutOverlayColor(registers, shader, floatUniforms,
+                                               defaultAttrs, indexed, pagedRegisters);
                 isRealOpaqueFadeOrBlackout =
-                    isCaptureFadeQuad || isNonBlendedOpaquePost3dFade ||
+                    isCaptureFadeQuad || isNonBlendedOpaqueBlackout ||
                     (isAlphaDimPost3dFade && fadeOpacity >= kUpperOpaqueFadeMinAlpha) ||
                     (isTinyFadeTexture && isAlphaFadeForAlphaPublish &&
                      fadeOpacity >= kUpperOpaqueFadeMinAlpha);
                 if (mUpperTransfersThisFrame == 0U) {
-                    if (isCaptureFadeQuad || isNonBlendedOpaquePost3dFade || isAlphaDimPost3dFade) {
+                    const bool setsSolidBlackout =
+                        isNonBlendedOpaqueBlackout || isDarkAlphaSolidBlackout;
+                    if (!setsSolidBlackout) {
+                        clearBlackoutOnVisibleDraw();
+                    }
+                    if (isCaptureFadeQuad || isNonBlendedOpaqueBlackout || isAlphaDimPost3dFade ||
+                        isDarkAlphaSolidBlackout) {
                         mUpperFullscreenFadeCoverSeenThisPass = true;
                     }
-                    if (isCaptureFadeQuad || isNonBlendedOpaquePost3dFade) {
+                    if (isCaptureFadeQuad || isNonBlendedOpaqueBlackout) {
                         mUpperFadeAlphaThisPass = 1.0F;
                     } else if (isAlphaFadeForAlphaPublish && fadeOpacity > kUpperFadeCoverMinAlpha) {
                         mUpperFadeAlphaThisPass = std::max(mUpperFadeAlphaThisPass, fadeOpacity);
                     }
-                    if (isCaptureFadeQuad || isNonBlendedOpaquePost3dFade ||
-                        (isAlphaDimPost3dFade && fadeOpacity >= kUpperOpaqueFadeMinAlpha)) {
+                    if (isCaptureFadeQuad || isNonBlendedOpaqueBlackout ||
+                        (isAlphaFadeForAlphaPublish && !isCaptureFadeQuad &&
+                         fadeOpacity >= kUpperOpaqueFadeMinAlpha)) {
                         mUpperOpaqueFullscreenFadeSeenThisPass = true;
                     }
-                    if (isNonBlendedOpaquePost3dFade ||
-                        (isAlphaDimPost3dFade && fadeOpacity >= kUpperSolidBlackoutMinAlpha &&
-                         IsDarkBlackoutOverlayColor(registers, shader, floatUniforms,
-                                                    defaultAttrs, indexed, pagedRegisters))) {
+                    if (setsSolidBlackout) {
+                        mUpperBlackoutPre3dThisPass =
+                            mUpperSolidBlackoutSeenThisPass
+                                ? (mUpperBlackoutPre3dThisPass && !mUpper3dSceneSeenThisPass)
+                                : !mUpper3dSceneSeenThisPass;
                         mUpperSolidBlackoutSeenThisPass = true;
                     }
                 }
+            } else {
+                clearBlackoutOnVisibleDraw();
             }
             // Textured fullscreen post-process quads (live offscreen RTT
             // composites, or engine bloom composites on titles with
@@ -2995,6 +3097,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 return false;
             }
             if (match.Outcome == UpperHudMatchOutcome::StretchWide && match.Region != nullptr) {
+                clearBlackoutOnVisibleDraw();
                 if (mWideFactor > 1.0F) {
                     mQueue.SetNextDrawWidescreen(1U, 0.0F);
                 }
@@ -3007,6 +3110,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 return true;
             }
             if (match.Outcome == UpperHudMatchOutcome::Relocate && match.Region != nullptr) {
+                clearBlackoutOnVisibleDraw();
                 (void)EnsureScratchGroupsDecoded(
                     CtrWidescreenMeasureDetail::kDirtyViewportScissor,
                     registers, indexed, pagedRegisters);
@@ -3039,12 +3143,14 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     return false;
                 }
                 if (panelOutcome == UpperModalPanelOutcome::Relocated) {
+                    clearBlackoutOnVisibleDraw();
                     if (mUiDrawDumper.FrameActive() && mUpperTransfersThisFrame == 0U) {
                         EmitUiDrawDump(registers, "upper", "modal_panel", -2, left, top, right, bottom);
                     }
                     return true;
                 }
             }
+            clearBlackoutOnVisibleDraw();
             if (isDepthlessColorOverlay && mCurrentUpper3dSceneSeen &&
                 (registers[0x080U] & 0x07U) == 0U && !IsAdditiveBlendQuad(registers) &&
                 left <= 6.0F && right >= 394.0F &&
@@ -3143,6 +3249,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
             }
         }
     } else {
+        clearBlackoutOnVisibleDraw();
         if (mWideFactor > 1.0F) {
             mQueue.SetNextDrawWidescreen(2U, 0.0F);
         }
