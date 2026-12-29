@@ -6382,6 +6382,76 @@ int main() {
                                     "Coupled light 60 Hz title (6.5 ms) steps GPU down 460 -> 384 -> 307 MHz at 1331 MHz RAM");
                         }
                     }
+
+                    // 5. Wave 28H-1: Single-frame OS/screenshot stall outlier immunity
+                    //    (> 3.0x budget, e.g. 250 ms) must not bounce up GPU clocks or
+                    //    double mGpuStepDownHoldFrames, while still honoring drsDropped /
+                    //    interpDropped and normal heavy GPU spikes (< 3.0x budget).
+                    {
+                        static_assert(HandheldClockController::kGpuOutlierBudgetMultiple == 3.0);
+
+                        // 5A. Step down 460 -> 384 MHz, then immediately inject a 250 ms
+                        //     stall (tailLate=true) inside the 300-frame bounce window:
+                        //     must stay at 384 MHz with hold frames unchanged at 120.
+                        HandheldClockController stallCtrl;
+                        for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                            (void)stallCtrl.Update(false, 6.0, kBudget, false, false,
+                                                   HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        for (uint32_t i = 0U; i < HandheldClockController::kGpuStepDownFrames; ++i) {
+                            (void)stallCtrl.Update(false, 6.0, kBudget, false, false,
+                                                   HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        Require(stallCtrl.CurrentConfig() == kApmHandheldGpu384Ram1331 &&
+                                    stallCtrl.CurrentGpuStepDownHoldFrames() ==
+                                        HandheldClockController::kGpuStepDownFrames,
+                                "Precondition: stepped down to 384 MHz with baseline 120-frame hold");
+                        for (uint32_t i = 0U; i < 10U; ++i) {
+                            (void)stallCtrl.Update(false, 7.0, kBudget, false, false,
+                                                   HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        const uint32_t afterOutlier = stallCtrl.Update(
+                            false, 250.0, kBudget, false, false,
+                            HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                            false, /*tailLate=*/true, false);
+                        Require(afterOutlier == kApmHandheldGpu384Ram1331 &&
+                                    stallCtrl.CurrentGpuStepDownHoldFrames() ==
+                                        HandheldClockController::kGpuStepDownFrames,
+                                "Single 250 ms outlier (with tailLate) does not bounce up or double step-down hold");
+
+                        // Continued calm frames still step down to 307 MHz without penalty.
+                        for (uint32_t i = 0U; i < HandheldClockController::kGpuStepDownFrames - 10U; ++i) {
+                            (void)stallCtrl.Update(false, 7.0, kBudget, false, false,
+                                                   HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        Require(stallCtrl.CurrentConfig() == kApmHandheldGpu307Ram1331,
+                                "After ignored 250 ms stall, calm frames still step down to 307 MHz");
+
+                        // 5B. drsDropped and interpDropped are STILL respected even on an outlier frame.
+                        HandheldClockController drsOutlierCtrl = stallCtrl;
+                        Require(drsOutlierCtrl.Update(
+                                    false, 250.0, kBudget, /*drsDropped=*/true, false,
+                                    HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                    false, /*tailLate=*/true, false) == kApmHandheldGpu384Ram1331,
+                                "Outlier frame still honors drsDropped step-up");
+
+                        HandheldClockController interpOutlierCtrl = stallCtrl;
+                        Require(interpOutlierCtrl.Update(
+                                    false, 250.0, kBudget, false, false,
+                                    HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                    false, /*tailLate=*/true, /*interpDropped=*/true) ==
+                                    kApmHandheldGpu384Ram1331,
+                                "Outlier frame still honors interpDropped step-up");
+
+                        // 5C. Genuine heavy GPU spike (< 3.0x budget, e.g. 25 ms) still
+                        //     immediately steps up GPU tier via kGpuStepUpImmediateFraction.
+                        HandheldClockController realSpikeCtrl = stallCtrl;
+                        Require(realSpikeCtrl.Update(
+                                    false, 25.0, kBudget, false, false,
+                                    HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                    kApmHandheldGpu384Ram1331,
+                                "Real 25 ms GPU spike (< 3.0x budget) still steps up immediately");
+                    }
                 }
             }
 

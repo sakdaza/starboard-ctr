@@ -169,32 +169,36 @@ void TestUpNeedsSustainedRoom() {
   auto c = Make();
   Run(c, 40.0, 200);
   CHECK(Near(c.Scale(), 2.25));
-  // Moderate room (26 ms at 3.0 -> predicted ~20.84 ms at 2.5, above the
-  // ampleRoom 20.67 ms threshold and <= 26.67 ms UpFraction -> 1x recovery).
-  const double moderate = 26.0;
-  Run(c, moderate, 30);
+  // Moderate room at 2.25 (20.5 ms -> predicted ~23.63 ms at 2.5, above the
+  // ampleRoom 23.33 ms threshold and <= 26.67 ms UpFraction -> 1x recovery).
+  const double moderateAt225 = 20.5;
+  for (int i = 0; i < 30; ++i)
+    (void)c.ObservePair(moderateAt225);
   CHECK(Near(c.Scale(), 2.25));
   // One mild slow result is averaged away and does not break the run...
   {
     auto spiked = c;
     (void)spiked.ObservePair(30.0);
-    Run(spiked, moderate, 33);
+    for (int i = 0; i < 33; ++i)
+      (void)spiked.ObservePair(moderateAt225);
     CHECK(Near(spiked.Scale(), 2.5));
   }
   // ...but three heavy results in a row lift the predicted pair over 80% and do.
   for (int i = 0; i < 3; ++i)
     (void)c.ObservePair(40.0);
   CHECK(Near(c.Scale(), 2.25));
-  Run(c, moderate, 59);
+  for (int i = 0; i < 59; ++i)
+    (void)c.ObservePair(moderateAt225);
   CHECK(Near(c.Scale(), 2.25));
-  Run(c, moderate, 30);
+  for (int i = 0; i < 30; ++i)
+    (void)c.ObservePair(moderateAt225);
   CHECK(Near(c.Scale(), 2.5));
   // Then the rest of the way up (each level settles and waits again).
-  Run(c, moderate, 400);
+  Run(c, 26.0, 400);
   CHECK(Near(c.Scale(), 3.0));
 }
 
-// Ample headroom (predicted <= (UpFraction - 0.18) * budget, e.g. light World
+// Ample headroom (predicted <= (UpFraction - 0.10) * budget, e.g. light World
 // Map after a spike): recovers 2x faster and decays tail-late hold-up 3x faster.
 void TestAmpleRoomFastRecovery() {
   auto c = Make();
@@ -787,14 +791,16 @@ void TestDeko3dNative60HzBackendProfile() {
   CHECK(Near(cfg.DownFraction, 0.93));
   CHECK(Near(cfg.UpFraction, 0.88));
   CHECK(cfg.DownAfter == 4U);
-  CHECK(cfg.UpAfter == 45U);
+  CHECK(cfg.UpAfter == 35U);
   CHECK(cfg.DownSettleSteps == 3U);
   CHECK(Near(cfg.EmergencyDownFraction, 1.02));
   CHECK(Near(cfg.SevereDownFraction, 1.15));
+  CHECK(cfg.EmergencyAfter == 2U);
+  CHECK(Near(cfg.OutlierPairBudgetMultiple, 2.5));
   CHECK(!cfg.TailLateImmediateAboveDown);
   CHECK(Near(cfg.TailLateGpuFloorFraction, 0.92));
   CHECK(cfg.TailLateDownCount == 3U);
-  CHECK(cfg.TailLateHoldUpSteps == 90U);
+  CHECK(cfg.TailLateHoldUpSteps == 45U);
 
   // Verify non-Deko3D GL profiles preserve legacy thresholds verbatim.
   {
@@ -810,6 +816,8 @@ void TestDeko3dNative60HzBackendProfile() {
     CHECK(gl60.DownSettleSteps == 3U);
     CHECK(Near(gl60.EmergencyDownFraction, 0.94));
     CHECK(Near(gl60.SevereDownFraction, 1.05));
+    CHECK(gl60.EmergencyAfter == 1U);
+    CHECK(Near(gl60.OutlierPairBudgetMultiple, 0.0));
     CHECK(gl60.TailLateImmediateAboveDown);
     CHECK(Near(gl60.TailLateGpuFloorFraction, 0.0));
     CHECK(gl60.TailLateDownCount == 2U);
@@ -827,6 +835,8 @@ void TestDeko3dNative60HzBackendProfile() {
     CHECK(glInterp.DownSettleSteps == 3U);
     CHECK(Near(glInterp.EmergencyDownFraction, 0.96));
     CHECK(Near(glInterp.SevereDownFraction, 1.08));
+    CHECK(glInterp.EmergencyAfter == 1U);
+    CHECK(Near(glInterp.OutlierPairBudgetMultiple, 0.0));
     CHECK(!glInterp.TailLateImmediateAboveDown);
     CHECK(Near(glInterp.TailLateGpuFloorFraction, 0.0));
     CHECK(glInterp.TailLateDownCount == 2U);
@@ -856,8 +866,8 @@ void TestDeko3dNative60HzBackendProfile() {
     CHECK(Near(c.Scale(), 2.75));
     CHECK(c.Stats().Downs == 1U);
 
-    // 3 DownSettleSteps + 45 UpAfter frames at 12.69 ms -> climbs to 3.00x.
-    for (int i = 0; i < 47; ++i) {
+    // 3 DownSettleSteps + 35 UpAfter frames at 12.69 ms -> climbs to 3.00x.
+    for (int i = 0; i < 37; ++i) {
       CHECK(!c.ObservePair(12.69));
     }
     CHECK(c.ObservePair(12.69));
@@ -895,17 +905,83 @@ void TestDeko3dNative60HzBackendProfile() {
     CHECK(Near(c.Scale(), 2.75));
   }
 
-  // 4) Emergency (>= 1.02) and severe (>= 1.15) spikes still step down immediately.
+  // 4) EmergencyAfter == 2: single emergency/severe spike holds 3.00x;
+  //    two consecutive emergency/severe frames step down 1 or 2 levels.
   {
+    DynamicResolutionController singleSpike;
+    singleSpike.Configure(cfg, budget60);
+    for (int i = 0; i < 10; ++i) {
+      (void)singleSpike.ObservePair(13.5);
+    }
+    CHECK(!singleSpike.ObservePair(18.8)); // 1-frame explosion/cut holds 3.00x
+    CHECK(Near(singleSpike.Scale(), 3.0));
+    for (int i = 0; i < 20; ++i) {
+      CHECK(!singleSpike.ObservePair(13.5));
+    }
+    CHECK(Near(singleSpike.Scale(), 3.0));
+    CHECK(singleSpike.Stats().Changes == 0U);
+
     DynamicResolutionController em;
     em.Configure(cfg, budget60);
+    CHECK(!em.ObservePair(16.6));
+    CHECK(Near(em.Scale(), 3.0));
     CHECK(em.ObservePair(16.6));
     CHECK(Near(em.Scale(), 2.75));
 
     DynamicResolutionController sev;
     sev.Configure(cfg, budget60);
+    CHECK(!sev.ObservePair(18.8));
+    CHECK(Near(sev.Scale(), 3.0));
     CHECK(sev.ObservePair(18.8));
     CHECK(Near(sev.Scale(), 2.5));
+
+    // Normal heavy 20.0 ms frames (~1.23x budget <= 2.5x outlier limit) still
+    // trigger SevereDown on the 2nd consecutive frame.
+    DynamicResolutionController heavy;
+    heavy.Configure(cfg, budget60);
+    CHECK(!heavy.ObservePair(20.0));
+    CHECK(heavy.ObservePair(20.0));
+    CHECK(Near(heavy.Scale(), 2.5));
+  }
+
+  // 5) OutlierPairBudgetMultiple (2.5x): single 250-360 ms OS/capture/screenshot
+  //    stall is ignored without poisoning EMA, tail-late hold-up, or dropping.
+  {
+    DynamicResolutionController c;
+    c.Configure(cfg, budget60);
+    for (int i = 0; i < 20; ++i) {
+      CHECK(!c.ObservePair(13.0));
+    }
+    const double avgBefore = c.AveragePairMs();
+    CHECK(!c.ObservePair(250.0, false, true));
+    CHECK(!c.ObservePair(360.0, false, true));
+    CHECK(Near(c.Scale(), 3.0));
+    CHECK(Near(c.AveragePairMs(), avgBefore));
+    CHECK(c.Stats().Changes == 0U);
+    CHECK(c.Stats().Downs == 0U);
+
+    // At 2.75x recovering to 3.00x, an outlier with tailLate=true must not
+    // poison EMA or arm TailLateHoldUpSteps.
+    DynamicResolutionController rec;
+    rec.Configure(cfg, budget60);
+    CHECK(!rec.ObservePair(16.6));
+    CHECK(rec.ObservePair(16.6));
+    CHECK(Near(rec.Scale(), 2.75));
+    // 3 DownSettleSteps + 18 ampleRoom steps at 11.2 ms (predicted 12.81 ms
+    // <= (0.88 - 0.10) * 16.67 = 13.00 ms) climbs back to 3.00x even with a
+    // mid-recovery 250 ms outlier stall!
+    for (int i = 0; i < 10; ++i) {
+      CHECK(!rec.ObservePair(11.2));
+    }
+    const double recAvgBefore = rec.AveragePairMs();
+    CHECK(!rec.ObservePair(250.0, false, true));
+    CHECK(Near(rec.AveragePairMs(), recAvgBefore));
+    for (int i = 0; i < 10; ++i) {
+      CHECK(!rec.ObservePair(11.2));
+    }
+    CHECK(rec.ObservePair(11.2));
+    CHECK(Near(rec.Scale(), 3.0));
+    CHECK(rec.Stats().Ups == 1U);
   }
 }
 
@@ -924,14 +1000,16 @@ void TestDeko3dInterpolatedBackendProfile() {
   CHECK(Near(cfg.DownFraction, 0.91));
   CHECK(Near(cfg.UpFraction, 0.86));
   CHECK(cfg.DownAfter == 3U);
-  CHECK(cfg.UpAfter == 30U);
+  CHECK(cfg.UpAfter == 25U);
   CHECK(cfg.DownSettleSteps == 3U);
   CHECK(Near(cfg.EmergencyDownFraction, 1.00));
   CHECK(Near(cfg.SevereDownFraction, 1.12));
+  CHECK(cfg.EmergencyAfter == 2U);
+  CHECK(Near(cfg.OutlierPairBudgetMultiple, 2.5));
   CHECK(!cfg.TailLateImmediateAboveDown);
   CHECK(Near(cfg.TailLateGpuFloorFraction, 0.90));
   CHECK(cfg.TailLateDownCount == 3U);
-  CHECK(cfg.TailLateHoldUpSteps == 60U);
+  CHECK(cfg.TailLateHoldUpSteps == 25U);
 
   // 1) 13.8 ms/frame (pair 27.6 ms) holds 3.00x cleanly.
   {
@@ -953,8 +1031,8 @@ void TestDeko3dInterpolatedBackendProfile() {
     CHECK(!c.ObservePair(2.0 * 15.5));
     CHECK(c.ObservePair(2.0 * 15.5));
     CHECK(Near(c.Scale(), 2.75));
-    // 3 DownSettleSteps + 30 UpAfter steps at 12.5 ms/frame -> 3.00x.
-    for (int i = 0; i < 32; ++i) {
+    // 3 DownSettleSteps + 25 UpAfter steps at 12.5 ms/frame -> 3.00x.
+    for (int i = 0; i < 27; ++i) {
       CHECK(!c.ObservePair(2.0 * 12.5));
     }
     CHECK(c.ObservePair(2.0 * 12.5));
@@ -965,15 +1043,35 @@ void TestDeko3dInterpolatedBackendProfile() {
     CHECK(Near(c.Scale(), 3.0));
     CHECK(c.Stats().Bounces == 0U);
   }
+
+  // 3) Single emergency/severe spike holds 3.00x, 2 consecutive drop, and a
+  //    single 250 ms OS/screenshot stall is rejected cleanly.
+  {
+    DynamicResolutionController c;
+    c.Configure(cfg, kPair);
+    for (int i = 0; i < 10; ++i) {
+      CHECK(!c.ObservePair(2.0 * 13.0));
+    }
+    const double avgBefore = c.AveragePairMs();
+    CHECK(!c.ObservePair(250.0, false, true));
+    CHECK(Near(c.AveragePairMs(), avgBefore));
+    CHECK(!c.ObservePair(2.0 * 19.0));
+    CHECK(Near(c.Scale(), 3.0));
+    CHECK(c.ObservePair(2.0 * 19.0));
+    CHECK(Near(c.Scale(), 2.5));
+  }
 }
 
 // Upload-burst detection and warmup suppression: catches in-place HD pack /
 // upscaling bursts even when texturesNew == 0 (>= 1.5 ms tex create delta),
 // ignores cheap < 1.5 ms dynamic subtile blits, and suppresses cold frames.
 void TestUploadBurstAndWarmupSuppression() {
+  using Sm3dlNativeGame::AdvanceDynamicResolutionBurstSuppression;
   using Sm3dlNativeGame::ApplyDynamicResolutionBackendProfile;
   using Sm3dlNativeGame::IsDynamicResolutionUploadBurst;
+  using Sm3dlNativeGame::kDrsMaxConsecutiveShaderCompileSuppressFrames;
   using Sm3dlNativeGame::kDrsMaxConsecutiveUploadSuppressFrames;
+  using Sm3dlNativeGame::kDrsShaderCompileGraceFrames;
   using Sm3dlNativeGame::kDrsUploadGraceFrames;
   using Sm3dlNativeGame::kDrsUploadProgLoadMinNs;
   using Sm3dlNativeGame::kDrsUploadTexCreateMinNs;
@@ -985,6 +1083,8 @@ void TestUploadBurstAndWarmupSuppression() {
   static_assert(kDrsWarmupGraceFrames == 16U);
   static_assert(kDrsUploadGraceFrames == 2U);
   static_assert(kDrsMaxConsecutiveUploadSuppressFrames == 30U);
+  static_assert(kDrsShaderCompileGraceFrames == 4U);
+  static_assert(kDrsMaxConsecutiveShaderCompileSuppressFrames == 240U);
 
   // Calm frame and < 1.5 ms dynamic subtile blits (tex_new == 0) are NOT bursts.
   CHECK(!IsDynamicResolutionUploadBurst(0U, 0U, 0U, 0U, false));
@@ -999,6 +1099,41 @@ void TestUploadBurstAndWarmupSuppression() {
   CHECK(IsDynamicResolutionUploadBurst(0U, 1U, 0U, 0U, false));
   CHECK(IsDynamicResolutionUploadBurst(0U, 0U, 0U, 500'000ULL, false));
   CHECK(IsDynamicResolutionUploadBurst(0U, 0U, 0U, 0U, true));
+
+  // Separate upload-burst (30-frame cap, 2 grace) vs shader-compile (240-frame
+  // cap, 4 grace) suppression state machines.
+  {
+    uint32_t uploadGrace = 0U;
+    uint32_t uploadConsec = 0U;
+    uint32_t compileGrace = 0U;
+    uint32_t compileConsec = 0U;
+    // Continuous texture uploads stay capped at 30 frames while a 90-frame
+    // on-console shader compile stays suppressed throughout + 4 grace frames.
+    for (uint32_t frame = 0U; frame < 100U; ++frame) {
+      const bool uploadActive = frame < 40U;
+      const bool compileActive = frame < 90U;
+      const bool uploadSuppress = AdvanceDynamicResolutionBurstSuppression(
+          uploadActive, kDrsUploadGraceFrames,
+          kDrsMaxConsecutiveUploadSuppressFrames, uploadGrace, uploadConsec);
+      const bool compileSuppress = AdvanceDynamicResolutionBurstSuppression(
+          compileActive, kDrsShaderCompileGraceFrames,
+          kDrsMaxConsecutiveShaderCompileSuppressFrames, compileGrace,
+          compileConsec);
+      CHECK(uploadSuppress == (frame < 30U));
+      CHECK(compileSuppress == (frame < 94U));
+    }
+    CHECK(uploadConsec == 0U);
+    CHECK(compileConsec == 0U);
+
+    // Pathological stuck shader-compile flag caps safely at 240 frames.
+    for (uint32_t frame = 0U; frame < 250U; ++frame) {
+      const bool compileSuppress = AdvanceDynamicResolutionBurstSuppression(
+          true, kDrsShaderCompileGraceFrames,
+          kDrsMaxConsecutiveShaderCompileSuppressFrames, compileGrace,
+          compileConsec);
+      CHECK(compileSuppress == (frame < 240U));
+    }
+  }
 
   // 7th parameter of ShouldSuppressDynamicResolutionSample (backward-compatible default).
   CHECK(!ShouldSuppressDynamicResolutionSample(false, true, "StageA", false, false, false));

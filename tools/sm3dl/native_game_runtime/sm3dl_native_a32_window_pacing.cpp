@@ -212,6 +212,7 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
     drsWarmupGraceFrames =
         std::max(drsWarmupGraceFrames, Sm3dlNativeGame::kDrsWarmupGraceFrames);
     drsConsecutiveUploadSuppressFrames = 0U;
+    drsConsecutiveShaderCompileSuppressFrames = 0U;
     backendScale.Requested =
         (dynamicResolutionActive && dynamicResolution.Level() > 0U)
             ? dynamicResolution.Scale()
@@ -372,6 +373,7 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     drsWarmupGraceFrames =
         std::max(drsWarmupGraceFrames, Sm3dlNativeGame::kDrsWarmupGraceFrames);
     drsConsecutiveUploadSuppressFrames = 0U;
+    drsConsecutiveShaderCompileSuppressFrames = 0U;
   }
   const bool fastLoadActiveOrGrace =
       Sm3dlNativeGame::IsSwitchFastLoadBoostActive() || fastLoadDrsGraceFrames > 0U;
@@ -390,6 +392,10 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
   if (autoSaveDrsGraceFrames > 0U) {
     --autoSaveDrsGraceFrames;
   }
+  const bool screenshotDrsGrace = screenshotDrsGraceFrames > 0U;
+  if (screenshotDrsGraceFrames > 0U) {
+    --screenshotDrsGraceFrames;
+  }
   const uint64_t savestateLoadGenNow =
       savestateLoadGeneration.load(std::memory_order_acquire);
   if (savestateLoadGenNow != lastSavestateLoadGeneration) {
@@ -397,6 +403,7 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     drsWarmupGraceFrames =
         std::max(drsWarmupGraceFrames, Sm3dlNativeGame::kDrsWarmupGraceFrames);
     drsConsecutiveUploadSuppressFrames = 0U;
+    drsConsecutiveShaderCompileSuppressFrames = 0U;
     drsUploadStatsInitialized = false;
   }
   const auto &backendScaleNow = Fast::PicaGlDynamicScale::gState;
@@ -422,6 +429,7 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     drsWarmupGraceFrames =
         std::max(drsWarmupGraceFrames, Sm3dlNativeGame::kDrsWarmupGraceFrames);
     drsConsecutiveUploadSuppressFrames = 0U;
+    drsConsecutiveShaderCompileSuppressFrames = 0U;
     std::lock_guard lock(interpolationPerfMutex);
     interpolationPerf.DrsActive = dynamicResolutionActive;
     interpolationPerf.DrsMinScale = dynamicResolution.Config().MinScale;
@@ -444,6 +452,7 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
       drsWarmupGraceFrames =
           std::max(drsWarmupGraceFrames, Sm3dlNativeGame::kDrsWarmupGraceFrames);
       drsConsecutiveUploadSuppressFrames = 0U;
+      drsConsecutiveShaderCompileSuppressFrames = 0U;
     }
   }
   const auto drsGpuStats = apiPointer->GetNativePicaBackendStats();
@@ -460,12 +469,13 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
         statDelta(drsGpuStats.TextureCreateNanoseconds, drsPrevTextureCreateNs);
     const uint64_t progLoadDeltaNs =
         statDelta(drsGpuStats.ProgramLoadNanoseconds, drsPrevProgramLoadNs);
+    // Track ShaderCompileActive on its own 240-frame suppression cap below so
+    // texture-upload bursts stay capped at 30 frames while rare pack-miss
+    // compiles suppress DRS cleanly until completion plus grace frames.
     uploadBurstNow = Sm3dlNativeGame::IsDynamicResolutionUploadBurst(
-        texNew, progNew, texCreateDeltaNs, progLoadDeltaNs,
-        drsGpuStats.ShaderCompileActive);
+        texNew, progNew, texCreateDeltaNs, progLoadDeltaNs, false);
   } else {
     drsUploadStatsInitialized = true;
-    uploadBurstNow = drsGpuStats.ShaderCompileActive;
   }
   drsPrevTexturesCreated = drsGpuStats.TexturesCreated;
   drsPrevProgramsLive = drsGpuStats.ProgramsLive;
@@ -475,23 +485,20 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
   if (drsWarmupGraceFrames > 0U) {
     --drsWarmupGraceFrames;
   }
-  const bool uploadRawActive = uploadBurstNow || drsUploadGraceFrames > 0U;
-  if (uploadBurstNow) {
-    drsUploadGraceFrames = Sm3dlNativeGame::kDrsUploadGraceFrames;
-  } else if (drsUploadGraceFrames > 0U) {
-    --drsUploadGraceFrames;
-  }
-  bool uploadSuppressActive = false;
-  if (uploadRawActive) {
-    if (drsConsecutiveUploadSuppressFrames <
-        Sm3dlNativeGame::kDrsMaxConsecutiveUploadSuppressFrames) {
-      uploadSuppressActive = true;
-      ++drsConsecutiveUploadSuppressFrames;
-    }
-  } else {
-    drsConsecutiveUploadSuppressFrames = 0U;
-  }
-  const bool warmupOrUploadActive = warmupActive || uploadSuppressActive;
+  const bool uploadSuppressActive =
+      Sm3dlNativeGame::AdvanceDynamicResolutionBurstSuppression(
+          uploadBurstNow, Sm3dlNativeGame::kDrsUploadGraceFrames,
+          Sm3dlNativeGame::kDrsMaxConsecutiveUploadSuppressFrames,
+          drsUploadGraceFrames, drsConsecutiveUploadSuppressFrames);
+  const bool shaderCompileSuppressActive =
+      Sm3dlNativeGame::AdvanceDynamicResolutionBurstSuppression(
+          drsGpuStats.ShaderCompileActive,
+          Sm3dlNativeGame::kDrsShaderCompileGraceFrames,
+          Sm3dlNativeGame::kDrsMaxConsecutiveShaderCompileSuppressFrames,
+          drsShaderCompileGraceFrames,
+          drsConsecutiveShaderCompileSuppressFrames);
+  const bool warmupOrUploadActive =
+      warmupActive || uploadSuppressActive || shaderCompileSuppressActive;
   const auto drsScene =
       singleScreenComposerStorage.has_value()
           ? singleScreenComposerStorage->Scene()
@@ -524,8 +531,8 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
   const bool suppressDrsNow = Sm3dlNativeGame::ShouldSuppressDynamicResolutionSample(
       fastLoadActiveOrGrace, drsStageHooks.CurrentStageName != nullptr,
       drsStageName, drsActiveNonStageScene,
-      autoSaveDrsGrace || pauseOrResumeGrace, non3dOrTransitionNow,
-      warmupOrUploadActive);
+      autoSaveDrsGrace || pauseOrResumeGrace || screenshotDrsGrace,
+      non3dOrTransitionNow, warmupOrUploadActive);
   Sm3dlNativeGame::SetSm3dlPicaDepthPrepassSamplingSuppressed(suppressDrsNow);
   const bool gpuAvailable = timer.Available() || deko3dTiming;
   if (deko3dTiming) {

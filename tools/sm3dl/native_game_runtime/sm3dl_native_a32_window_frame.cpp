@@ -4271,10 +4271,14 @@ bool NativeA32WindowSession::RunFrame() {
       ObserveFrameSpike(0U, false, 0.0, spikeGuestFrame, true);
       return;
     }
+    const uint32_t screenshotsBefore = screenshotState.WrittenCount;
     MaybeWriteFramebufferScreenshot(
         hostArgs, api, width, height,
         static_cast<uint32_t>(presentationSerial), screenshotState,
         capturedTemporalSample ? &*capturedTemporalSample : nullptr);
+    if (screenshotState.WrittenCount != screenshotsBefore) {
+      screenshotDrsGraceFrames = 4U;
+    }
     capturedTemporalSample.reset();
     const uint8_t presentedKind = renderFrameKind;
     FinishRenderFrameCost();

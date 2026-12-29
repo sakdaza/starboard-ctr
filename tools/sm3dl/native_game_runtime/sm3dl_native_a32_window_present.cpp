@@ -539,10 +539,14 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
       interpolationPerf.ReducedRefused += reducedRefused;
     }
   }
+  const uint32_t screenshotsBefore = screenshotState.WrittenCount;
   MaybeWriteFramebufferScreenshot(
       hostArgs, api, width, height, static_cast<uint32_t>(presentationSerial),
       screenshotState,
       capturedTemporalSample ? &*capturedTemporalSample : nullptr);
+  if (screenshotState.WrittenCount != screenshotsBefore) {
+    screenshotDrsGraceFrames = 4U;
+  }
   capturedTemporalSample.reset();
   const uint8_t presentedKind = renderFrameKind;
   FinishRenderFrameCost();

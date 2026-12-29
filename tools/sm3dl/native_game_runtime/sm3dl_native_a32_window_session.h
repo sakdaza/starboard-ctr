@@ -774,6 +774,9 @@ private:
   uint32_t drsWarmupGraceFrames = Sm3dlNativeGame::kDrsWarmupGraceFrames;
   uint32_t drsUploadGraceFrames = 0U;
   uint32_t drsConsecutiveUploadSuppressFrames = 0U;
+  uint32_t drsShaderCompileGraceFrames = 0U;
+  uint32_t drsConsecutiveShaderCompileSuppressFrames = 0U;
+  uint32_t screenshotDrsGraceFrames = 0U;
   bool drsUploadStatsInitialized = false;
   uint64_t drsPrevTexturesCreated = 0U;
   uint64_t drsPrevProgramsLive = 0U;

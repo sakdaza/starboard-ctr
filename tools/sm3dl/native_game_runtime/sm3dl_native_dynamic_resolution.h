@@ -104,14 +104,23 @@ struct DynamicResolutionConfig {
   float InitialScale = 0.0F;
   // Fast-attack peak protection (0 / false disables, preserving legacy EMA):
   // - EmergencyDownFraction: raw pairMs (with HiddenGpuMs) at or above this
-  //   fraction of budget steps down 1 level immediately when GPU-bound.
+  //   fraction of budget steps down 1 level once EmergencyAfter consecutive
+  //   emergency/severe frames occur when GPU-bound.
   // - SevereDownFraction: raw pairMs at or above this fraction steps down 2
-  //   levels immediately when GPU-bound (e.g. sudden boss/cutscene particle storms).
+  //   levels once EmergencyAfter consecutive emergency/severe frames occur
+  //   when GPU-bound (e.g. sudden boss/cutscene particle storms).
+  // - EmergencyAfter: consecutive emergency/severe frames required before
+  //   firing an immediate emergency/severe drop (default 1 preserves legacy).
+  // - OutlierPairBudgetMultiple: when > 0, ignore single-frame totalPairMs
+  //   above this multiple of budget (e.g. OS/capture/screenshot stalls)
+  //   without poisoning EMA, tail-late hold-up, or stepping down.
   // - DownSettleSteps: settle steps after a down-step (0 uses SettleSteps).
   // - TailLateImmediateAboveDown: step down immediately on the first GPU-bound
   //   late tail when raw pairMs >= DownFraction * budget.
   double EmergencyDownFraction = 0.0;
   double SevereDownFraction = 0.0;
+  uint32_t EmergencyAfter = 1U;
+  double OutlierPairBudgetMultiple = 0.0;
   uint32_t DownSettleSteps = 0U;
   bool TailLateImmediateAboveDown = false;
 };
@@ -128,6 +137,8 @@ inline constexpr uint64_t kDrsUploadProgLoadMinNs = 500'000ULL;
 inline constexpr uint32_t kDrsWarmupGraceFrames = 16U;
 inline constexpr uint32_t kDrsUploadGraceFrames = 2U;
 inline constexpr uint32_t kDrsMaxConsecutiveUploadSuppressFrames = 30U;
+inline constexpr uint32_t kDrsShaderCompileGraceFrames = 4U;
+inline constexpr uint32_t kDrsMaxConsecutiveShaderCompileSuppressFrames = 240U;
 
 [[nodiscard]] constexpr bool IsDynamicResolutionUploadBurst(
     uint64_t texturesNew, uint64_t programsNew, uint64_t textureCreateDeltaNs,
@@ -135,6 +146,29 @@ inline constexpr uint32_t kDrsMaxConsecutiveUploadSuppressFrames = 30U;
   return shaderCompileActive || texturesNew > 0U || programsNew > 0U ||
          textureCreateDeltaNs >= kDrsUploadTexCreateMinNs ||
          programLoadDeltaNs >= kDrsUploadProgLoadMinNs;
+}
+
+// Advances one bounded burst-suppression window (e.g. texture-upload bursts
+// capped at 30 frames or on-console shader compiles capped at 240 frames)
+// with trailing grace frames after the burst finishes.
+[[nodiscard]] inline bool AdvanceDynamicResolutionBurstSuppression(
+    bool activeNow, uint32_t graceFramesOnActive, uint32_t maxConsecutiveFrames,
+    uint32_t &graceRemaining, uint32_t &consecutiveFrames) noexcept {
+  const bool rawActive = activeNow || graceRemaining > 0U;
+  if (activeNow) {
+    graceRemaining = graceFramesOnActive;
+  } else if (graceRemaining > 0U) {
+    --graceRemaining;
+  }
+  if (rawActive) {
+    if (consecutiveFrames < maxConsecutiveFrames) {
+      ++consecutiveFrames;
+      return true;
+    }
+    return false;
+  }
+  consecutiveFrames = 0U;
+  return false;
 }
 
 // Applies the backend- and pacing-specific dynamic resolution tuning profile.
@@ -151,14 +185,16 @@ inline void ApplyDynamicResolutionBackendProfile(
       cfg.DownFraction = 0.93;
       cfg.UpFraction = 0.88;
       cfg.DownAfter = 4U;
-      cfg.UpAfter = 45U;
+      cfg.UpAfter = 35U;
       cfg.DownSettleSteps = 3U;
       cfg.EmergencyDownFraction = 1.02;
       cfg.SevereDownFraction = 1.15;
+      cfg.EmergencyAfter = 2U;
+      cfg.OutlierPairBudgetMultiple = 2.5;
       cfg.TailLateImmediateAboveDown = false;
       cfg.TailLateGpuFloorFraction = 0.92;
       cfg.TailLateDownCount = 3U;
-      cfg.TailLateHoldUpSteps = 90U;
+      cfg.TailLateHoldUpSteps = 45U;
     } else {
       cfg.HiddenGpuMs = 1.5;
       cfg.FixedFraction = 0.35;
@@ -170,6 +206,8 @@ inline void ApplyDynamicResolutionBackendProfile(
       cfg.DownSettleSteps = 3U;
       cfg.EmergencyDownFraction = 0.94;
       cfg.SevereDownFraction = 1.05;
+      cfg.EmergencyAfter = 1U;
+      cfg.OutlierPairBudgetMultiple = 0.0;
       cfg.TailLateImmediateAboveDown = true;
       cfg.TailLateGpuFloorFraction = 0.0;
       cfg.TailLateDownCount = 2U;
@@ -183,14 +221,16 @@ inline void ApplyDynamicResolutionBackendProfile(
       cfg.DownFraction = 0.91;
       cfg.UpFraction = 0.86;
       cfg.DownAfter = 3U;
-      cfg.UpAfter = 30U;
+      cfg.UpAfter = 25U;
       cfg.DownSettleSteps = 3U;
       cfg.EmergencyDownFraction = 1.00;
       cfg.SevereDownFraction = 1.12;
+      cfg.EmergencyAfter = 2U;
+      cfg.OutlierPairBudgetMultiple = 2.5;
       cfg.TailLateImmediateAboveDown = false;
       cfg.TailLateGpuFloorFraction = 0.90;
       cfg.TailLateDownCount = 3U;
-      cfg.TailLateHoldUpSteps = 60U;
+      cfg.TailLateHoldUpSteps = 25U;
     } else {
       cfg.HiddenGpuMs = 3.0;
       cfg.FixedFraction = 0.35;
@@ -202,6 +242,8 @@ inline void ApplyDynamicResolutionBackendProfile(
       cfg.DownSettleSteps = 3U;
       cfg.EmergencyDownFraction = 0.96;
       cfg.SevereDownFraction = 1.08;
+      cfg.EmergencyAfter = 1U;
+      cfg.OutlierPairBudgetMultiple = 0.0;
       cfg.TailLateImmediateAboveDown = false;
       cfg.TailLateGpuFloorFraction = 0.0;
       cfg.TailLateDownCount = 2U;
@@ -342,6 +384,7 @@ public:
     mAverageMs = 0.0;
     mSettle = 0U;
     mOver = 0U;
+    mEmergencyOver = 0U;
     mUnder = 0U;
     mSinceUp = 0U;
     mLastWasUp = false;
@@ -412,6 +455,11 @@ public:
       return false;
     }
     const double totalPairMs = pairMs + std::max(0.0, mConfig.HiddenGpuMs);
+    if (mConfig.OutlierPairBudgetMultiple > 0.0 &&
+        totalPairMs > mConfig.OutlierPairBudgetMultiple * mBudgetMs) {
+      ++mStats.Steps;
+      return false;
+    }
     const bool gpuBound = pairMs >= mConfig.GpuBoundFraction * mBudgetMs;
     const bool shedOver = governorShedding && gpuBound;
     const bool tailLateGpuEligible =
@@ -460,6 +508,7 @@ public:
       return false;
     if (freezeDown) {
       mOver = 0U;
+      mEmergencyOver = 0U;
       mTailLateWindowSteps = 0U;
       mTailLateWindowCount = 0U;
     } else {
@@ -472,6 +521,14 @@ public:
       const bool emergencyDown =
           gpuBound && mConfig.EmergencyDownFraction > 0.0 &&
           pairMs >= mConfig.EmergencyDownFraction * mBudgetMs;
+      if (emergencyDown || severeDown) {
+        ++mEmergencyOver;
+      } else {
+        mEmergencyOver = 0U;
+      }
+      const bool emergencyTriggered =
+          (emergencyDown || severeDown) &&
+          mEmergencyOver >= std::max<uint32_t>(1U, mConfig.EmergencyAfter);
       const bool tailLateImmediate =
           mConfig.TailLateImmediateAboveDown && tailLateOver &&
           pairMs >= mConfig.DownFraction * mBudgetMs;
@@ -481,7 +538,7 @@ public:
           sporadicTailDown || emergencyDown || severeDown || tailLateImmediate) {
         mUnder = 0U;
         const bool immediateDown =
-            sporadicTailDown || emergencyDown || severeDown || tailLateImmediate;
+            sporadicTailDown || emergencyTriggered || tailLateImmediate;
         if (mLevel < mLevels &&
             (immediateDown || ++mOver >= std::max<uint32_t>(1U, mConfig.DownAfter))) {
           if (mLastWasUp && mSinceUp < mConfig.BounceWindow) {
@@ -493,7 +550,7 @@ public:
           }
           mLastWasUp = false;
           ++mStats.Downs;
-          const uint32_t dropSteps = severeDown ? 2U : 1U;
+          const uint32_t dropSteps = (severeDown && emergencyTriggered) ? 2U : 1U;
           Change(std::min(mLevels, mLevel + dropSteps), true);
           return true;
         }
@@ -506,12 +563,12 @@ public:
       return false;
     }
     const double predictedUp = PredictedUpPairMs();
-    // When GPU load is far below budget (e.g. returning to a light World Map
-    // after a transient loading-frame spike), decay stale tail-late hold-up
-    // and recover crisp native resolution 3x faster instead of sitting blurry.
+    // When GPU load is comfortably below budget (e.g. returning to a light
+    // World Map or normal gameplay after a transient spike), decay stale
+    // tail-late hold-up and recover crisp native resolution 3x faster.
     const bool ampleRoom =
         !governorShedding && !tailLateOver &&
-        predictedUp <= std::max(0.0, mConfig.UpFraction - 0.18) * mBudgetMs;
+        predictedUp <= std::max(0.0, mConfig.UpFraction - 0.10) * mBudgetMs;
     if (ampleRoom && mTailLateHoldUp > 0U) {
       mTailLateHoldUp = mTailLateHoldUp > 2U ? (mTailLateHoldUp - 2U) : 0U;
     }
@@ -551,6 +608,7 @@ private:
     mSettle = (isDown && mConfig.DownSettleSteps > 0U) ? mConfig.DownSettleSteps
                                                      : mConfig.SettleSteps;
     mOver = 0U;
+    mEmergencyOver = 0U;
     mUnder = 0U;
     mTailLateWindowSteps = 0U;
     mTailLateWindowCount = 0U;
@@ -563,6 +621,7 @@ private:
   double mAverageMs = 0.0;
   uint32_t mSettle = 0U;
   uint32_t mOver = 0U;
+  uint32_t mEmergencyOver = 0U;
   uint32_t mUnder = 0U;
   uint32_t mSinceUp = 0U;
   bool mLastWasUp = false;

@@ -258,6 +258,7 @@ class HandheldClockController {
 
     static constexpr double kGpuStepUpFraction = 0.84;
     static constexpr double kGpuStepUpImmediateFraction = 0.93;
+    static constexpr double kGpuOutlierBudgetMultiple = 3.0;
     static constexpr double kGpuTailLateStepUpMinUtil = 0.55;
     static constexpr double kGpuStepDownTargetPostUtil = 0.82;
     static constexpr double kGpuStepDownThresholdMax = 0.75;
@@ -307,7 +308,11 @@ class HandheldClockController {
         }
 
         const double budget = (frameBudgetMs > 0.0) ? frameBudgetMs : (1000.0 / 60.0);
-        const bool hasGpuSample = (gpuMs > 0.0) && (gpuMs < 1.0e6);
+        const bool gpuOutlier =
+            (gpuMs > 0.0) && (gpuMs < 1.0e6) &&
+            (gpuMs > kGpuOutlierBudgetMultiple * budget);
+        const bool hasGpuSample = (gpuMs > 0.0) && (gpuMs < 1.0e6) && !gpuOutlier;
+        const bool effectiveTailLate = gpuOutlier ? false : tailLate;
         const double util = hasGpuSample ? (gpuMs / budget) : 0.0;
 
         // Manual 1600 MHz RAM requires Horizon's official 460/1600 profile.
@@ -415,7 +420,7 @@ class HandheldClockController {
             mGpuHighFrames = 0U;
             mGpuLowFrames = 0U;
             StepAutoRam(hasGpuSample, util, peakSample, pairActive, isInterpFrame,
-                        drsDropped, opaqueBlackout, tailLate, interpDropped);
+                        drsDropped, opaqueBlackout, effectiveTailLate, interpDropped);
             return CurrentConfig();
         }
 
@@ -463,7 +468,7 @@ class HandheldClockController {
             }
             if (ramMode == HandheldRamMode::Auto) {
                 StepAutoRam(hasGpuSample, util, peakSample, pairActive, isInterpFrame,
-                            drsDropped, opaqueBlackout, tailLate, interpDropped);
+                            drsDropped, opaqueBlackout, effectiveTailLate, interpDropped);
             }
             return CurrentConfig();
         }
@@ -502,7 +507,7 @@ class HandheldClockController {
             }
             if (ramMode == HandheldRamMode::Auto) {
                 StepAutoRam(hasGpuSample, util, peakSample, pairActive, isInterpFrame,
-                            drsDropped, opaqueBlackout, tailLate, interpDropped);
+                            drsDropped, opaqueBlackout, effectiveTailLate, interpDropped);
             }
             return CurrentConfig();
         }
@@ -553,7 +558,7 @@ class HandheldClockController {
                 }
                 return CurrentConfig();
             }
-            if (tailLate && hasGpuSample && util >= kGpuTailLateStepUpMinUtil) {
+            if (effectiveTailLate && hasGpuSample && util >= kGpuTailLateStepUpMinUtil) {
                 ++mGpuTailLateFrames;
                 mGpuLowFrames = 0U;
                 if (mGpuTailLateFrames >= kGpuTailLateStepUpFrames) {
@@ -565,7 +570,7 @@ class HandheldClockController {
                 }
                 return CurrentConfig();
             }
-            if (!tailLate && mGpuTailLateFrames > 0U) {
+            if (!gpuOutlier && !effectiveTailLate && mGpuTailLateFrames > 0U) {
                 --mGpuTailLateFrames;
             }
             if (pairActive && isInterpFrame && peakSample > kGpuStepUpFraction) {
@@ -583,7 +588,7 @@ class HandheldClockController {
         // Auto RAM step-UP (1331 -> 1600): only when ALREADY at 460 MHz GPU.
         if (wasAt460 && ramMode == HandheldRamMode::Auto) {
             StepAutoRam(hasGpuSample, util, peakSample, pairActive, isInterpFrame,
-                        drsDropped, opaqueBlackout, tailLate, interpDropped);
+                        drsDropped, opaqueBlackout, effectiveTailLate, interpDropped);
             if (mRam1600) {
                 mGpuLowFrames = 0U;
                 CancelPendingRatioMeasurement();
@@ -602,14 +607,14 @@ class HandheldClockController {
             if (!hasGpuSample) {
                 if (drsDropped) {
                     mGpuLowFrames = 0U;
-                } else if (tailLate || interpDropped) {
+                } else if (effectiveTailLate || interpDropped) {
                     mGpuLowFrames = (mGpuLowFrames > kGpuLowFrameTransientPenalty)
                                         ? (mGpuLowFrames - kGpuLowFrameTransientPenalty)
                                         : 0U;
                 }
             } else if (mHasSmoothedUtil && !drsDropped &&
                        mSmoothedUtil < downThreshold && peakSafeAtLowerClock) {
-                if (!tailLate && !interpDropped) {
+                if (!effectiveTailLate && !interpDropped) {
                     ++mGpuLowFrames;
                     if (mGpuLowFrames >= mGpuStepDownHoldFrames) {
                         const uint8_t prevTier = mGpuTier;
