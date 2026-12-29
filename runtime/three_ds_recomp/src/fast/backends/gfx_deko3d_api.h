@@ -698,8 +698,9 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // draws recorded since the last part, and the device frame they belong to.
     uint32_t mEarlySubmitDraws = 0;
     // Steady-state early parts a frame may have (the line's second token,
-    // Deko3d::ParseEarlySubmitMaxParts): 2 lets heavy frames flush a second time.
-    uint32_t mEarlySubmitMaxParts = Deko3d::kEarlySubmitMaxPartsPerFrame;
+    // Deko3d::ParseEarlySubmitMaxParts): defaults to 1 (single kickoff at 64
+    // draws); "64 2" or "64,2" opts into a second mid-frame flush on heavy frames.
+    uint32_t mEarlySubmitMaxParts = Deko3d::kEarlySubmitDefaultMaxPartsPerFrame;
     uint32_t mDrawsSincePart = 0;
     uint32_t mPartsSubmittedThisFrame = 0;
     uint32_t mDrawsThisFrame = 0;     // recorded draws of the frame mPartFrame

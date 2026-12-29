@@ -253,7 +253,8 @@ void GfxRenderingAPIDeko3d::InitPica() {
         mEarlySubmitDraws =
             Deko3d::ResolveDeko3dEarlySubmitDraws(present, early.has_value() ? *early : std::string());
         mEarlySubmitMaxParts = Deko3d::ParseEarlySubmitMaxParts(
-            present, early.has_value() ? *early : std::string(), Deko3d::kEarlySubmitMaxPartsPerFrame);
+            present, early.has_value() ? *early : std::string(), Deko3d::kEarlySubmitMaxPartsPerFrame,
+            Deko3d::kEarlySubmitDefaultMaxPartsPerFrame);
         Deko3d::Log("pica: early submit %u draws per part (0: the scene goes to the GPU in one piece), "
                     "up to %u early parts per frame",
                     mEarlySubmitDraws, mEarlySubmitMaxParts);

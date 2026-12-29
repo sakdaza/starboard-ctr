@@ -223,15 +223,22 @@ inline constexpr int8_t kPicaNativeBumpMapMipLodBiasQuarters = -2;
 // [-1.0, 4.0] clamp) for multi-mip alpha-atlas font sheets so 720p dialogue and
 // intro text samples crisp Mip0 instead of 2x2 box-blurred Mip1/Mip2.
 inline constexpr int8_t kPicaAlphaAtlasMipLodBiasQuarters = -3;
-// Neutral LOD bias (0.00 = 0 quarters) for multi-mip upscaled HD pack world
-// textures so 4x-8x foliage, grass, and oblique detail sample cleanly under
-// trilinear + anisotropic filtering without Nyquist shimmer.
+// Neutral LOD bias (0.00 = 0 quarters) for large (> 512px) multi-mip upscaled
+// HD pack world textures so 1024px+ foliage, grass, and oblique detail sample
+// cleanly under trilinear + anisotropic filtering without Nyquist shimmer or
+// L2 cache thrash.
 inline constexpr int8_t kPicaReplacementWorldMipLodBiasQuarters = 0;
+// Moderate negative LOD bias (-0.50 = -2 quarters) for <= 512x512 multi-mip
+// opaque upscaled HD pack world textures: offsets Maxwell L2 gradient LOD
+// (+0.50 mip levels above PICA200 L_inf) so medium rock/brick/soil textures
+// stay on crisp Mip0/Mip1 instead of dropping into box-filtered Mip2/Mip3.
+inline constexpr int8_t kPicaReplacementMediumWorldMipLodBiasQuarters = -2;
+inline constexpr uint32_t kPicaMediumWorldMipLodBiasMaxDim = 512U;
 
 // Custom texture-pack replacements upload either a single level or a full
 // pre-generated mip chain. Upscaled HD sheets promote Nearest to Linear so
 // non-integer scaling does not skip texels, and multi-level replacements
-// enable linear mip filtering with neutral (or cutout-safe 0) world LOD bias.
+// enable linear mip filtering with size-aware (or cutout-safe 0) world bias.
 [[nodiscard]] constexpr PicaSamplerKey MakePicaReplacementSamplerKey(const Renderer3ds::PicaTextureView& texture,
                                                                      uint32_t replacementWidth,
                                                                      uint32_t replacementHeight,
@@ -253,14 +260,21 @@ inline constexpr int8_t kPicaReplacementWorldMipLodBiasQuarters = 0;
         // Clamp guest PICA LOD bias (both positive blur and negative sharpen
         // authored for tiny native 3DS textures) to 0 on multi-level HD pack
         // replacements. Multi-mip alpha-atlas font sheets apply -0.75 LOD bias
-        // (-3 quarters), while upscaled multi-mip world HD pack replacements
-        // stay neutral (0.00, and unconditionally 0 on alpha-test cutouts).
+        // (-3 quarters), <= 512x512 opaque upscaled world replacements apply
+        // -0.50 (-2 quarters) to offset Maxwell L2 gradient LOD, while > 512px
+        // world replacements and all alpha-test cutouts stay neutral (0.00).
         key.LodBiasRaw = 0;
         (void)drsLodBiasQuarters;
         if (IsPicaAlphaAtlasFormat(texture.NativeFormat)) {
             key.DrsLodBiasQuarters = kPicaAlphaAtlasMipLodBiasQuarters;
         } else if (isUpscaledReplacement) {
-            key.DrsLodBiasQuarters = alphaTestCutout ? int8_t{0} : kPicaReplacementWorldMipLodBiasQuarters;
+            const bool mediumOpaqueWorld = !alphaTestCutout &&
+                                           replacementWidth <= kPicaMediumWorldMipLodBiasMaxDim &&
+                                           replacementHeight <= kPicaMediumWorldMipLodBiasMaxDim;
+            key.DrsLodBiasQuarters = alphaTestCutout
+                                         ? int8_t{0}
+                                         : (mediumOpaqueWorld ? kPicaReplacementMediumWorldMipLodBiasQuarters
+                                                              : kPicaReplacementWorldMipLodBiasQuarters);
         } else {
             key.DrsLodBiasQuarters = 0;
         }
@@ -2664,7 +2678,7 @@ constexpr uint32_t kEarlySubmitMaxDraws = 512U;
     uint64_t value = 0U;
     bool digits = false;
     for (const char c : firstLine) {
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',') {
             if (digits) break;
             continue;
         }
@@ -2688,29 +2702,38 @@ constexpr uint32_t kEarlySubmitMaxDraws = 512U;
     return ParseEarlySubmitDraws(present, firstLine);
 }
 
-// The optional second token of the same line caps the steady-state early parts
-// of a frame: "64 1" keeps the single kickoff at 64 draws (no part 2), "64 2"
-// or no second token allows the heavy-frame part 2. Anything that is not a
-// number leaves the default; numbers are clamped to 1..`maxParts` (off is the
-// first token's "0"). `maxParts` is kEarlySubmitMaxPartsPerFrame.
-[[nodiscard]] constexpr uint32_t ParseEarlySubmitMaxParts(bool present, std::string_view firstLine,
-                                                          uint32_t maxParts) noexcept {
+constexpr uint32_t kEarlySubmitMaxPartsPerFrame = 2U;
+constexpr uint32_t kEarlySubmitDefaultMaxPartsPerFrame = 1U;
+
+// The optional second token of the same line (separated by whitespace or ',')
+// overrides the steady-state early parts of a frame: absent or no second token
+// defaults to `defaultParts` (1 = single kickoff at 64 draws, avoiding mid-frame
+// WFI barrier stalls on heavy scenes), while "64 2" or "64,2" opts into the
+// heavy-frame part 2. Anything that is not a number leaves the default; numbers
+// are clamped to 1..`maxParts` (off is the first token's "0").
+[[nodiscard]] constexpr uint32_t ParseEarlySubmitMaxParts(
+    bool present, std::string_view firstLine,
+    uint32_t maxParts = kEarlySubmitMaxPartsPerFrame,
+    uint32_t defaultParts = kEarlySubmitDefaultMaxPartsPerFrame) noexcept {
+    const uint32_t fallback = std::min(defaultParts, maxParts);
     if (!present || maxParts == 0U) {
-        return maxParts;
+        return fallback;
     }
-    const auto isSpace = [](char c) constexpr noexcept { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    const auto isSep = [](char c) constexpr noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',';
+    };
     size_t at = 0U;
-    while (at < firstLine.size() && isSpace(firstLine[at])) ++at;  // leading space
-    while (at < firstLine.size() && !isSpace(firstLine[at])) ++at; // first token
-    while (at < firstLine.size() && isSpace(firstLine[at])) ++at;  // separator
+    while (at < firstLine.size() && isSep(firstLine[at])) ++at;  // leading separator
+    while (at < firstLine.size() && !isSep(firstLine[at])) ++at; // first token
+    while (at < firstLine.size() && isSep(firstLine[at])) ++at;  // separator
     if (at >= firstLine.size()) {
-        return maxParts;
+        return fallback;
     }
     uint64_t value = 0U;
-    for (; at < firstLine.size() && !isSpace(firstLine[at]); ++at) {
+    for (; at < firstLine.size() && !isSep(firstLine[at]); ++at) {
         const char c = firstLine[at];
         if (c < '0' || c > '9') {
-            return maxParts;
+            return fallback;
         }
         value = std::min<uint64_t>(value * 10U + static_cast<uint64_t>(c - '0'), 1U << 20U);
     }
@@ -2765,7 +2788,6 @@ constexpr uint32_t kEarlySubmitMaxDraws = 512U;
 // still fires every kEarlySubmitDisabledEmergencyDraws (256) draws on huge cold
 // room loads. Emergency flushes count as parts, so a frame that took one before
 // part 1 gets at most one more steady-state part.
-constexpr uint32_t kEarlySubmitMaxPartsPerFrame = 2U;
 constexpr uint32_t kEarlySubmitSecondPartHeavyPreviousDraws = 180U; // prev that predicts a heavy frame
 constexpr uint32_t kEarlySubmitSecondPartMinFrameDraws = 160U;      // no part 2 below this draw
 constexpr uint32_t kEarlySubmitSecondPartMinStrideDraws = 80U;      // draws since the last flush
@@ -2861,12 +2883,10 @@ constexpr uint32_t kEarlySubmitSlicePressureDenominator = 4U; // > 75% of slice
 // with >= 256 draws), allows emergency safety flushes up to
 // kEarlySubmitSafetyMaxPartsPerFrame. Never true with no draw since the last
 // flush, so no part is ever empty.
-[[nodiscard]] constexpr bool ShouldSubmitEarlyScenePart(uint32_t perPart, uint32_t drawsThisFrame,
-                                                        uint32_t drawsSincePart,
-                                                        uint32_t partsSubmittedThisFrame,
-                                                        uint32_t previousFrameDraws,
-                                                        bool commandPressureHigh = false,
-                                                        uint32_t maxParts = kEarlySubmitMaxPartsPerFrame) noexcept {
+[[nodiscard]] constexpr bool ShouldSubmitEarlyScenePart(
+    uint32_t perPart, uint32_t drawsThisFrame, uint32_t drawsSincePart, uint32_t partsSubmittedThisFrame,
+    uint32_t previousFrameDraws, bool commandPressureHigh = false,
+    uint32_t maxParts = kEarlySubmitDefaultMaxPartsPerFrame) noexcept {
     if (commandPressureHigh) {
         return partsSubmittedThisFrame < kEarlySubmitSafetyMaxPartsPerFrame && drawsSincePart > 0U;
     }
@@ -4762,11 +4782,17 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
 // and 0% crisp Mip0. Biasing by -0.75 keeps ~75% Mip0 sharpness at 720p while
 // still transitioning smoothly to Mip1/Mip2 on zoomed-out cameras.
 inline constexpr int8_t kScaleForceDynamicAtlasLodBiasQuarters = -3;
-// Gentle negative sampler LOD bias (-0.25 = -1 quarter) for multi-mip
-// opaque static 4x ScaleForce 3D world textures: preserves crisp grain/strata
-// detail on 720p handheld and oblique surfaces while preventing Nyquist shimmer
-// on fine ground foliage and grass.
+// Gentle negative sampler LOD bias (-0.25 = -1 quarter) for large (> 512px)
+// multi-mip opaque static 4x ScaleForce 3D world textures: preserves crisp
+// grain/strata detail on 720p handheld and oblique surfaces while preventing
+// Nyquist shimmer on fine ground foliage and grass.
 inline constexpr int8_t kScaleForceStaticWorldLodBiasQuarters = -1;
+// Moderate negative sampler LOD bias (-0.50 = -2 quarters) for <= 512x512
+// multi-mip opaque static ScaleForce 3D world textures: offsets Maxwell L2
+// hardware LOD (+0.50 mip levels above PICA200 L_inf) so medium rock/soil
+// surfaces stay on crisp Mip0/Mip1 while > 512px targets keep -0.25 and static
+// alpha-test cutouts stay strictly at 0.
+inline constexpr int8_t kScaleForceStaticMediumWorldLodBiasQuarters = -2;
 // Neutral sampler LOD bias (0.00 = 0 quarters) for multi-mip alpha-tested
 // cutout textures so pure trilinear mip selection avoids binary cutout shimmer.
 inline constexpr int8_t kScaleForceStaticWorldAlphaTestLodBiasQuarters = 0;
@@ -4829,10 +4855,15 @@ struct ScaleForceStaticMipStep {
                                                                       bool alphaTestCutout = false) noexcept {
     PicaSamplerKey key = MakePicaReplacementSamplerKey(texture, dstWidth, dstHeight, mipLevels, 0);
     if (mipLevels > 1U) {
-        key.DrsLodBiasQuarters = dynamicAtlasLodBias
-                                     ? kScaleForceDynamicAtlasLodBiasQuarters
-                                     : (alphaTestCutout ? kScaleForceStaticWorldAlphaTestLodBiasQuarters
-                                                        : kScaleForceStaticWorldLodBiasQuarters);
+        const bool mediumStaticOpaque =
+            dstWidth <= kPicaMediumWorldMipLodBiasMaxDim && dstHeight <= kPicaMediumWorldMipLodBiasMaxDim;
+        key.DrsLodBiasQuarters =
+            dynamicAtlasLodBias
+                ? kScaleForceDynamicAtlasLodBiasQuarters
+                : (alphaTestCutout
+                       ? kScaleForceStaticWorldAlphaTestLodBiasQuarters
+                       : (mediumStaticOpaque ? kScaleForceStaticMediumWorldLodBiasQuarters
+                                             : kScaleForceStaticWorldLodBiasQuarters));
     }
     return key;
 }

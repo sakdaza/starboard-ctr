@@ -479,11 +479,16 @@ void TestSamplerAndTextureKeys() {
   auto blurred = nearestUi;
   blurred.LodBiasRaw = 256;
   const auto hdPackMips = MakePicaReplacementSamplerKey(blurred, 512, 256, 6);
+  const auto hdPackLargeMips = MakePicaReplacementSamplerKey(blurred, 1024, 1024, 6);
+  const auto hdPackCutoutMips = MakePicaReplacementSamplerKey(blurred, 512, 256, 6, 0, true);
   Require(hdPackMips.MinLinear && hdPackMips.MagLinear && hdPackMips.Mip == PicaMipFilter::Linear &&
               hdPackMips.MinLevel == 0 && hdPackMips.MaxLevel == 5 && hdPackMips.LodBiasRaw == 0 &&
-              hdPackMips.DrsLodBiasQuarters == Fast::Deko3d::kPicaReplacementWorldMipLodBiasQuarters &&
-              hdPackMips.DrsLodBiasQuarters == 0,
-          "HD replacement with mip chain enables linear mip filtering, clamps guest bias, and uses neutral 0.00 world bias");
+              hdPackMips.DrsLodBiasQuarters == Fast::Deko3d::kPicaReplacementMediumWorldMipLodBiasQuarters &&
+              hdPackMips.DrsLodBiasQuarters == -2 &&
+              hdPackLargeMips.DrsLodBiasQuarters == Fast::Deko3d::kPicaReplacementWorldMipLodBiasQuarters &&
+              hdPackLargeMips.DrsLodBiasQuarters == 0 &&
+              hdPackCutoutMips.DrsLodBiasQuarters == 0,
+          "HD replacement with mip chain enables linear mip filtering, applies -0.50 on <=512x512 opaque world, and keeps >512px and cutouts at 0.00");
   // Fix #4: negative guest PICA LOD bias (authored for tiny 64x64 3DS textures)
   // is clamped to 0 on multi-level HD pack replacements to stop 4K ground/moss
   // shimmer, while native 3DS textures keep their exact guest LOD bias.
@@ -2343,7 +2348,8 @@ void TestEarlySubmit() {
   // 192 KiB), fills > 75% of the 1 MiB slice, or when early submit is disabled
   // (perPart == 0) and drawsSincePart reaches
   // kEarlySubmitDisabledEmergencyDraws (256).
-  Require(kEarlySubmitMaxPartsPerFrame == 2U, "early submit caps steady-state mid-frame kickoffs to 2");
+  Require(kEarlySubmitMaxPartsPerFrame == 2U && kEarlySubmitDefaultMaxPartsPerFrame == 1U,
+          "early submit defaults to 1 steady-state mid-frame kickoff and caps opt-in override at 2");
   Require(kEarlySubmitMaxPartsPerFrame * 2U + 16U <= 64U,
           "steady-state early submit parts fit comfortably inside kMaxGpuMarks (64)");
   Require(kEarlySubmitMaxPartsPerFrame < kEarlySubmitSafetyMaxPartsPerFrame,
@@ -2381,22 +2387,25 @@ void TestEarlySubmit() {
   Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 204U), "first part kicks at perPart (64)");
   Require(!ShouldSubmitEarlyScenePart(64U, 128U, 64U, 1U, 204U),
           "no second part 64 draws after the kickoff: below draw 160 and below the 80-draw stride");
-  Require(!ShouldSubmitEarlyScenePart(64U, 159U, 95U, 1U, 204U), "no second part at draw 159");
-  Require(ShouldSubmitEarlyScenePart(64U, 160U, 96U, 1U, 204U),
-          "204-draw frame: part 2 at draw 160 (halfway 134 is raised to the floor)");
-  Require(!ShouldSubmitEarlyScenePart(64U, 192U, 32U, 2U, 204U) &&
-              !ShouldSubmitEarlyScenePart(64U, 204U, 44U, 2U, 204U),
+  Require(!ShouldSubmitEarlyScenePart(64U, 159U, 95U, 1U, 204U, false, 2U), "no second part at draw 159");
+  Require(!ShouldSubmitEarlyScenePart(64U, 160U, 96U, 1U, 204U) &&
+              !ShouldSubmitEarlyScenePart(64U, 222U, 158U, 1U, 380U),
+          "default steady-state cap (1) stops after the 64-draw kickoff");
+  Require(ShouldSubmitEarlyScenePart(64U, 160U, 96U, 1U, 204U, false, 2U),
+          "204-draw frame with maxParts=2: part 2 at draw 160 (halfway 134 is raised to the floor)");
+  Require(!ShouldSubmitEarlyScenePart(64U, 192U, 32U, 2U, 204U, false, 2U) &&
+              !ShouldSubmitEarlyScenePart(64U, 204U, 44U, 2U, 204U, false, 2U),
           "no third steady-state part");
-  // Heavy 380-draw scene: GPU wakes at draw 64, part 2 halfway through the
-  // 316 draws that are left (64 + 158 = 222), nothing in between or after.
-  Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 380U) &&
-              !ShouldSubmitEarlyScenePart(64U, 128U, 64U, 1U, 380U) &&
-              !ShouldSubmitEarlyScenePart(64U, 160U, 96U, 1U, 380U) &&
-              !ShouldSubmitEarlyScenePart(64U, 221U, 157U, 1U, 380U) &&
-              ShouldSubmitEarlyScenePart(64U, 222U, 158U, 1U, 380U) &&
-              !ShouldSubmitEarlyScenePart(64U, 302U, 80U, 2U, 380U) &&
-              !ShouldSubmitEarlyScenePart(64U, 380U, 158U, 2U, 380U),
-          "heavy 380-draw frame kicks at 64 and 222 only");
+  // Heavy 380-draw scene with maxParts=2 opt-in: GPU wakes at draw 64, part 2
+  // halfway through the 316 draws that are left (64 + 158 = 222), nothing else.
+  Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 380U, false, 2U) &&
+              !ShouldSubmitEarlyScenePart(64U, 128U, 64U, 1U, 380U, false, 2U) &&
+              !ShouldSubmitEarlyScenePart(64U, 160U, 96U, 1U, 380U, false, 2U) &&
+              !ShouldSubmitEarlyScenePart(64U, 221U, 157U, 1U, 380U, false, 2U) &&
+              ShouldSubmitEarlyScenePart(64U, 222U, 158U, 1U, 380U, false, 2U) &&
+              !ShouldSubmitEarlyScenePart(64U, 302U, 80U, 2U, 380U, false, 2U) &&
+              !ShouldSubmitEarlyScenePart(64U, 380U, 158U, 2U, 380U, false, 2U),
+          "heavy 380-draw frame with maxParts=2 kicks at 64 and 222 only");
   Require(!ShouldSubmitEarlyScenePart(64U, 222U, 158U, 1U, 380U, /*commandPressureHigh=*/false, /*maxParts=*/1U) &&
               ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 380U, /*commandPressureHigh=*/false, /*maxParts=*/1U) &&
               !ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 380U, /*commandPressureHigh=*/false, /*maxParts=*/0U) &&
@@ -2549,24 +2558,28 @@ void TestEarlySubmit() {
       }
     }
   }
-  // The second token of config/deko3d_early_submit_draws.
-  Require(ParseEarlySubmitMaxParts(false, "", 2U) == 2U && ParseEarlySubmitMaxParts(false, "64 1", 2U) == 2U,
-          "no file: the default cap");
-  Require(ParseEarlySubmitMaxParts(true, "", 2U) == 2U && ParseEarlySubmitMaxParts(true, "64", 2U) == 2U &&
-              ParseEarlySubmitMaxParts(true, " 64 \r", 2U) == 2U && ParseEarlySubmitMaxParts(true, "on", 2U) == 2U &&
-              ParseEarlySubmitMaxParts(true, "0", 2U) == 2U,
-          "no second token: the default cap");
+  // The second token of config/deko3d_early_submit_draws (whitespace or comma).
+  Require(ParseEarlySubmitMaxParts(false, "", 2U) == 1U && ParseEarlySubmitMaxParts(false, "64 2", 2U) == 1U &&
+              ParseEarlySubmitMaxParts(false, "64,2", 2U) == 1U,
+          "no file: defaults to 1 early part per frame");
+  Require(ParseEarlySubmitMaxParts(true, "", 2U) == 1U && ParseEarlySubmitMaxParts(true, "64", 2U) == 1U &&
+              ParseEarlySubmitMaxParts(true, " 64 \r", 2U) == 1U && ParseEarlySubmitMaxParts(true, "on", 2U) == 1U &&
+              ParseEarlySubmitMaxParts(true, "0", 2U) == 1U,
+          "no second token: defaults to 1 early part per frame");
   Require(ParseEarlySubmitMaxParts(true, "64 1", 2U) == 1U && ParseEarlySubmitMaxParts(true, " 64\t1\r", 2U) == 1U &&
-              ParseEarlySubmitMaxParts(true, "on 1", 2U) == 1U && ParseEarlySubmitMaxParts(true, "64 2", 2U) == 2U,
-          "second token: the cap");
+              ParseEarlySubmitMaxParts(true, "on 1", 2U) == 1U && ParseEarlySubmitMaxParts(true, "64 2", 2U) == 2U &&
+              ParseEarlySubmitMaxParts(true, "64,2", 2U) == 2U && ParseEarlySubmitMaxParts(true, "64,1", 2U) == 1U,
+          "second token (space or comma): overrides the steady-state cap");
   Require(ParseEarlySubmitMaxParts(true, "64 0", 2U) == 1U && ParseEarlySubmitMaxParts(true, "64 9", 2U) == 2U &&
+              ParseEarlySubmitMaxParts(true, "64,9", 2U) == 2U &&
               ParseEarlySubmitMaxParts(true, "64 99999999999999999999", 2U) == 2U &&
-              ParseEarlySubmitMaxParts(true, "64 x", 2U) == 2U && ParseEarlySubmitMaxParts(true, "64 1x", 2U) == 2U &&
-              ParseEarlySubmitMaxParts(true, "64 1 7", 2U) == 1U && ParseEarlySubmitMaxParts(true, "64 1", 0U) == 0U,
-          "second token: clamped to 1..cap, other text leaves the default");
+              ParseEarlySubmitMaxParts(true, "64 x", 2U) == 1U && ParseEarlySubmitMaxParts(true, "64 1x", 2U) == 1U &&
+              ParseEarlySubmitMaxParts(true, "64 2 7", 2U) == 2U && ParseEarlySubmitMaxParts(true, "64 1", 0U) == 0U,
+          "second token: clamped to 1..cap, other text leaves the default (1)");
   Require(ParseEarlySubmitDraws(true, "64 1") == 64U && ParseEarlySubmitDraws(true, "48 2") == 48U &&
-              ParseEarlySubmitDraws(true, "0 2") == 0U,
-          "the second token leaves the draws per part alone");
+              ParseEarlySubmitDraws(true, "0 2") == 0U && ParseEarlySubmitDraws(true, "64,2") == 64U &&
+              ParseEarlySubmitDraws(true, "48,2") == 48U && ParseEarlySubmitDraws(true, "0,2") == 0U,
+          "the second token (space or comma) leaves the draws per part alone");
   Require(!ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 80U),
           "first kick skipped when previous frame ended shortly after perPart");
   Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 34U),
@@ -4281,16 +4294,20 @@ void TestDrsMipLodBiasAndFxaaPolicy() {
   view.MagLinear = true;
   view.MipLinear = true;
   const auto nativeRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 6U, 0);
+  const auto largeRepl = MakePicaReplacementSamplerKey(view, 1024U, 1024U, 6U, 0);
   const auto drsRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 6U, -3);
   const auto cutoutRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 6U, -3, true);
   const auto sameSizeMipsRepl = MakePicaReplacementSamplerKey(view, 128U, 128U, 6U, -3);
   const auto singleLevelRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 1U, -3);
-  Require(nativeRepl.DrsLodBiasQuarters == kPicaReplacementWorldMipLodBiasQuarters &&
-              drsRepl.DrsLodBiasQuarters == kPicaReplacementWorldMipLodBiasQuarters &&
+  Require(nativeRepl.DrsLodBiasQuarters == kPicaReplacementMediumWorldMipLodBiasQuarters &&
+              nativeRepl.DrsLodBiasQuarters == -2 &&
+              drsRepl.DrsLodBiasQuarters == kPicaReplacementMediumWorldMipLodBiasQuarters &&
+              largeRepl.DrsLodBiasQuarters == kPicaReplacementWorldMipLodBiasQuarters &&
+              largeRepl.DrsLodBiasQuarters == 0 &&
               cutoutRepl.DrsLodBiasQuarters == 0 &&
               sameSizeMipsRepl.DrsLodBiasQuarters == 0 &&
               singleLevelRepl.DrsLodBiasQuarters == 0,
-          "multi-level upscaled HD world replacements use neutral 0.00 bias while ignoring DRS and keeping cutouts/1x/single-mip at 0");
+          "multi-level upscaled HD world replacements apply -0.50 on <=512x512 opaque world while keeping >512px/cutouts/1x/single-mip at 0");
   PicaSamplerKey negativeBiasKey = nativeRepl;
   negativeBiasKey.DrsLodBiasQuarters = -3;
   PicaSamplerKeyHash samplerHash;
@@ -5241,12 +5258,15 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
     staticTex.Width = 128U;
     staticTex.Height = 128U;
     const PicaSamplerKey staticMipOutKey = MakeScaleForceOutputSamplerKey(staticTex, 512U, 512U, 5U, false);
+    const PicaSamplerKey staticLargeMipOutKey = MakeScaleForceOutputSamplerKey(staticTex, 1024U, 1024U, 5U, false);
     Require(staticMipOutKey.MinLinear && staticMipOutKey.MagLinear &&
                 staticMipOutKey.Mip == PicaMipFilter::Linear && staticMipOutKey.MinLevel == 0U &&
                 staticMipOutKey.MaxLevel == 4U &&
-                staticMipOutKey.DrsLodBiasQuarters == Fast::Deko3d::kScaleForceStaticWorldLodBiasQuarters &&
+                staticMipOutKey.DrsLodBiasQuarters == Fast::Deko3d::kScaleForceStaticMediumWorldLodBiasQuarters &&
+                Fast::Deko3d::kScaleForceStaticMediumWorldLodBiasQuarters == -2 &&
+                staticLargeMipOutKey.DrsLodBiasQuarters == Fast::Deko3d::kScaleForceStaticWorldLodBiasQuarters &&
                 Fast::Deko3d::kScaleForceStaticWorldLodBiasQuarters == -1,
-            "static 3D ScaleForce mipmapped sampler applies gentle -0.25 (-1 quarter) LOD bias for crisp 4x world detail");
+            "static 3D ScaleForce mipmapped sampler applies -0.50 on <=512x512 opaque world and -0.25 on >512px world");
     const PicaSamplerKey staticAlphaCutoutMipOutKey =
         MakeScaleForceOutputSamplerKey(staticTex, 512U, 512U, 5U, false, true);
     Require(staticAlphaCutoutMipOutKey.Mip == PicaMipFilter::Linear &&
@@ -11143,19 +11163,23 @@ int main() {
           floorTex.NativeWrapS = 2U;
           floorTex.NativeWrapT = 2U;
           const auto staticFloorKey = MakeScaleForceOutputSamplerKey(floorTex, 512U, 512U, 5U, false);
+          const auto staticLargeFloorKey = MakeScaleForceOutputSamplerKey(floorTex, 1024U, 1024U, 5U, false);
           const auto cutoutFoliageKey = MakeScaleForceOutputSamplerKey(floorTex, 512U, 512U, 5U, false, true);
           const auto dynAtlasKey = MakeScaleForceOutputSamplerKey(floorTex, 4096U, 4096U, 3U, true);
           const auto dynAtlasCutoutKey = MakeScaleForceOutputSamplerKey(floorTex, 4096U, 4096U, 3U, true, true);
           const auto singleMipKey = MakeScaleForceOutputSamplerKey(floorTex, 128U, 128U, 1U, false);
-          Require(staticFloorKey.DrsLodBiasQuarters == -1 &&
-                      staticFloorKey.DrsLodBiasQuarters == kScaleForceStaticWorldLodBiasQuarters &&
+          Require(staticFloorKey.DrsLodBiasQuarters == -2 &&
+                      staticFloorKey.DrsLodBiasQuarters ==
+                          Fast::Deko3d::kScaleForceStaticMediumWorldLodBiasQuarters &&
+                      staticLargeFloorKey.DrsLodBiasQuarters == -1 &&
+                      staticLargeFloorKey.DrsLodBiasQuarters == kScaleForceStaticWorldLodBiasQuarters &&
                       cutoutFoliageKey.DrsLodBiasQuarters == 0 &&
                       cutoutFoliageKey.DrsLodBiasQuarters ==
                           Fast::Deko3d::kScaleForceStaticWorldAlphaTestLodBiasQuarters &&
                       dynAtlasKey.DrsLodBiasQuarters == kScaleForceDynamicAtlasLodBiasQuarters &&
                       dynAtlasCutoutKey.DrsLodBiasQuarters == kScaleForceDynamicAtlasLodBiasQuarters &&
                       singleMipKey.DrsLodBiasQuarters == 0,
-                  "MakeScaleForceOutputSamplerKey keeps -0.75 on dynamic-atlas cutouts, -0.25 on opaque static world, and 0 on static cutouts");
+                  "MakeScaleForceOutputSamplerKey keeps -0.75 on dynamic-atlas cutouts, -0.50 on <=512x512 opaque static world, -0.25 on >512px static world, and 0 on static cutouts");
           const auto opaqueL1Key = MakePicaTextureKey(
               floorTex, 0xCAFE1234ULL, PackPicaTextureKeyMode(3U, 0, false, false, false));
           const auto cutoutL1Key = MakePicaTextureKey(
@@ -11475,6 +11499,8 @@ int main() {
           worldTex.Height = 128U;
           worldTex.NativeFormat = 12U;
           const auto hdWorldKey = MakePicaReplacementSamplerKey(worldTex, 1024U, 1024U, 6U, 0);
+          const auto hdMediumWorldKey = MakePicaReplacementSamplerKey(worldTex, 512U, 512U, 6U, 0);
+          const auto hdMediumCutoutKey = MakePicaReplacementSamplerKey(worldTex, 512U, 512U, 6U, 0, true);
           const auto hdCutoutKey = MakePicaReplacementSamplerKey(worldTex, 1024U, 1024U, 6U, 0, true);
           const auto same1xWorldKey = MakePicaReplacementSamplerKey(worldTex, 128U, 128U, 6U, 0);
           const auto singleMipHdKey = MakePicaReplacementSamplerKey(worldTex, 1024U, 1024U, 1U, 0);
@@ -11482,12 +11508,15 @@ int main() {
           fontTex.NativeFormat = 11U;
           const auto hdFontKey = MakePicaReplacementSamplerKey(fontTex, 1024U, 1024U, 3U, 0);
           Require(kPicaReplacementWorldMipLodBiasQuarters == 0 &&
+                      Fast::Deko3d::kPicaReplacementMediumWorldMipLodBiasQuarters == -2 &&
                       hdWorldKey.DrsLodBiasQuarters == 0 &&
+                      hdMediumWorldKey.DrsLodBiasQuarters == -2 &&
+                      hdMediumCutoutKey.DrsLodBiasQuarters == 0 &&
                       hdCutoutKey.DrsLodBiasQuarters == 0 &&
                       same1xWorldKey.DrsLodBiasQuarters == 0 &&
                       singleMipHdKey.DrsLodBiasQuarters == 0 &&
                       hdFontKey.DrsLodBiasQuarters == kPicaAlphaAtlasMipLodBiasQuarters,
-                  "multi-mip upscaled HD world replacements use neutral 0.00 LOD bias while alpha-atlas fonts keep -0.75");
+                  "multi-mip upscaled HD world replacements apply -0.50 on <=512x512 opaque world, 0.00 on >512px and cutouts, and -0.75 on alpha-atlas fonts");
 
           // BC7 texcache-backed world limit allows 2048px (4 MiB in BC7) except in
           // constrained applet mode or when TextureCacheEnabled is false.
