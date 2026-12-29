@@ -6582,9 +6582,15 @@ inline constexpr uint8_t kDeko3dNormquatGsModeAllLit = 3U;
 
 [[nodiscard]] constexpr bool IsPicaTriangleTopologyForNormquatGs(
     Renderer3ds::PicaTopology topology) noexcept {
+    // DekoPrimitive() maps all four PICA topologies to triangle primitives
+    // (TriangleStrip, TriangleFan, or Triangles -- including PICA's
+    // GeometryShader topology 3, which NW4C games routinely set on standard
+    // triangle lists when no PICA geometry shader is active, and any real PICA
+    // GS has already been expanded into TriangleList by the frontend).
     return topology == Renderer3ds::PicaTopology::TriangleList ||
            topology == Renderer3ds::PicaTopology::TriangleStrip ||
-           topology == Renderer3ds::PicaTopology::TriangleFan;
+           topology == Renderer3ds::PicaTopology::TriangleFan ||
+           topology == Renderer3ds::PicaTopology::GeometryShader;
 }
 
 // Decides whether a PICA draw should bind the embedded Deko3D geometry shader
@@ -6595,8 +6601,7 @@ inline constexpr uint8_t kDeko3dNormquatGsModeAllLit = 3U;
 //     lit bump-mapped triangle draw (bumpTextureSlotMask != 0)
 //   - 2 (BumpOnly): bind only on lit bump-mapped triangle draws
 //   - 3 (AllLit): bind on all lit triangle draws
-// Requires a real color-shaded non-UI non-outline lit triangle draw (Triangles,
-// TriangleStrip, or TriangleFan; never GeometryShader primitives).
+// Requires a real color-shaded non-UI non-outline lit triangle draw.
 [[nodiscard]] constexpr bool ShouldUsePicaNormquatAlignGeometryShader(
     uint8_t mode, bool noColorShader, bool depthOnly, bool is2dUi,
     bool fragmentLightingEnabled, bool normquatCanonicalized,

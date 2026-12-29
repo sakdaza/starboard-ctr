@@ -10377,7 +10377,8 @@ int main() {
             static_assert(IsPicaTriangleTopologyForNormquatGs(PicaTopology::TriangleList));
             static_assert(IsPicaTriangleTopologyForNormquatGs(PicaTopology::TriangleStrip));
             static_assert(IsPicaTriangleTopologyForNormquatGs(PicaTopology::TriangleFan));
-            static_assert(!IsPicaTriangleTopologyForNormquatGs(PicaTopology::GeometryShader));
+            static_assert(IsPicaTriangleTopologyForNormquatGs(PicaTopology::GeometryShader));
+            static_assert(!IsPicaTriangleTopologyForNormquatGs(static_cast<PicaTopology>(99U)));
 
             // 3) Mode Off: always false.
             for (const PicaTopology topo : {PicaTopology::TriangleList, PicaTopology::TriangleStrip,
@@ -10393,7 +10394,7 @@ int main() {
 
             // 4) Mode Auto: uncanonicalized lit draws OR any bump-mapped lit draw on triangle topologies.
             for (const PicaTopology topo : {PicaTopology::TriangleList, PicaTopology::TriangleStrip,
-                                            PicaTopology::TriangleFan}) {
+                                            PicaTopology::TriangleFan, PicaTopology::GeometryShader}) {
               Require(ShouldUsePicaNormquatAlignGeometryShader(
                           kDeko3dNormquatGsModeAuto, false, false, false, true, false, 0U, topo, 0.0F) &&
                           ShouldUsePicaNormquatAlignGeometryShader(
@@ -10411,7 +10412,7 @@ int main() {
 
             // 5) Mode BumpOnly: only lit triangle draws with bumpTextureSlotMask != 0.
             for (const PicaTopology topo : {PicaTopology::TriangleList, PicaTopology::TriangleStrip,
-                                            PicaTopology::TriangleFan}) {
+                                            PicaTopology::TriangleFan, PicaTopology::GeometryShader}) {
               Require(!ShouldUsePicaNormquatAlignGeometryShader(
                           kDeko3dNormquatGsModeBumpOnly, false, false, false, true, false, 0U, topo, 0.0F) &&
                           !ShouldUsePicaNormquatAlignGeometryShader(
@@ -10425,7 +10426,7 @@ int main() {
 
             // 6) Mode AllLit: all lit triangle draws regardless of canonicalization or bump mask.
             for (const PicaTopology topo : {PicaTopology::TriangleList, PicaTopology::TriangleStrip,
-                                            PicaTopology::TriangleFan}) {
+                                            PicaTopology::TriangleFan, PicaTopology::GeometryShader}) {
               Require(ShouldUsePicaNormquatAlignGeometryShader(
                           kDeko3dNormquatGsModeAllLit, false, false, false, true, false, 0U, topo, 0.0F) &&
                           ShouldUsePicaNormquatAlignGeometryShader(
@@ -10447,13 +10448,13 @@ int main() {
                           !ShouldUsePicaNormquatAlignGeometryShader(
                               mode, false, false, false, false, false, 2U, PicaTopology::TriangleList, 0.0F) &&
                           !ShouldUsePicaNormquatAlignGeometryShader(
-                              mode, false, false, false, true, false, 2U, PicaTopology::GeometryShader, 0.0F) &&
+                              mode, false, false, false, true, false, 2U, static_cast<PicaTopology>(99U), 0.0F) &&
                           !ShouldUsePicaNormquatAlignGeometryShader(
                               mode, false, false, false, true, false, 2U, PicaTopology::TriangleList, 1.5F) &&
                           !ShouldUsePicaNormquatAlignGeometryShader(
                               mode, false, false, false, true, false, 2U, PicaTopology::TriangleList,
                               std::numeric_limits<float>::quiet_NaN()),
-                      "Wave 28A: noColorShader, depthOnly, is2dUi, unlit, GeometryShader topology, and glyph outline always disable normquat GS");
+                      "Wave 28A: noColorShader, depthOnly, is2dUi, unlit, invalid topology, and glyph outline always disable normquat GS");
             }
             Require(!ShouldUsePicaNormquatAlignGeometryShader(
                         99U, false, false, false, true, false, 2U, PicaTopology::TriangleList, 0.0F),
