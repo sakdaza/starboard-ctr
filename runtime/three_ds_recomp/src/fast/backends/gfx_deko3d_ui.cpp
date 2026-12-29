@@ -619,6 +619,7 @@ bool GfxRenderingAPIDeko3d::RecordUiDraw(const float* vertices, size_t floats, s
     dkCmdBufBindVtxBufferState(cmd, &buffer, 1);
     dkCmdBufBindVtxBuffers(cmd, 0, &extent, 1);
 
+    UnbindPicaGeometryShaderIfActive(cmd);
     const DkShader* shaders[] = {vertexShader, fragmentShader};
     dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
     dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 0, params.Gpu,
@@ -845,6 +846,7 @@ void GfxRenderingAPIDeko3d::RenderImGui(const ImDrawData* data) {
     dkCmdBufBindVtxBuffers(cmd, 0, &extent, 1);
     dkCmdBufBindIdxBuffer(cmd, kImGuiIdxFormat, idxStream.Gpu);
 
+    UnbindPicaGeometryShaderIfActive(cmd);
     const DkShader* shaders[] = {mUiTexturedVertex, mUiTexturedFragment};
     dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
     dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 0, params.Gpu, paramsAligned);

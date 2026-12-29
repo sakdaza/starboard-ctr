@@ -299,11 +299,10 @@ bool CompileGlslStageToDksh(ShaderStage stage, std::string_view glsl, std::vecto
     const std::string nulTerminated(glsl);
     void* dksh = nullptr;
     size_t size = 0;
-    int ok = 0;
-    {
-        std::lock_guard lock(GlobalUamCompileMutex());
-        ok = uam_compile_dksh(stage == ShaderStage::Vertex ? 0 : 4, nulTerminated.c_str(), &dksh, &size);
-    }
+    // uam_compile_dksh is internally thread-safe (uam-switch-perf.patch), so boot
+    // precompile workers run concurrently across all 3 application cores without
+    // serializing on GlobalUamCompileMutex().
+    const int ok = uam_compile_dksh(stage == ShaderStage::Vertex ? 0 : 4, nulTerminated.c_str(), &dksh, &size);
     if (ok == 0 || dksh == nullptr || size == 0U) {
         if (dksh != nullptr) uam_free(dksh);
         return false;

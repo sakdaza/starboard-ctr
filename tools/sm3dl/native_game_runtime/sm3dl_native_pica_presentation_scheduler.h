@@ -248,10 +248,10 @@ public:
   // leave out what only draws the 3DS's lower screen
   // (sm3dl_native_bottom_screen_skip.h). Native-memory work is untouched.
   void SetSkipBottomScreen(bool enabled) noexcept {
-    mSkipBottomScreen = enabled;
+    mSkipBottomScreen.store(enabled, std::memory_order_relaxed);
   }
   [[nodiscard]] bool SkipBottomScreen() const noexcept {
-    return mSkipBottomScreen;
+    return mSkipBottomScreen.load(std::memory_order_relaxed);
   }
   // Whether non-primary display transfers (e.g. an off-screen lower display
   // whose output is not presented via a modal or corner overlay this frame)
@@ -336,7 +336,8 @@ private:
         1U, std::memory_order_relaxed);
   }
   void PlanBottomSkip(const Sm3dlPicaVisualFrameViewSample &sample,
-                      uint64_t renderTargetNamespace, bool presentation);
+                      uint64_t renderTargetNamespace, bool presentation,
+                      bool skipBottomScreen);
   void PlanDeadUpperSkip(const Sm3dlPicaVisualFrameViewSample &sample,
                          bool presentation);
 
@@ -361,7 +362,7 @@ private:
   std::map<uint64_t, Sm3dlPicaDisplayTransferSubmission>
       mLatestNonPrimaryTransfers;
   std::optional<Sm3dlPicaDisplayTransferSubmission> mLastPresentedTopTransfer;
-  bool mSkipBottomScreen = false;
+  std::atomic<bool> mSkipBottomScreen{false};
   bool mBottomDisplayTransferNeeded = true;
   bool mBottomDisplayHeld = false;
   bool mNonPrimarySnapshotsInvalidated = false;
@@ -369,7 +370,7 @@ private:
   size_t mFreshNonPrimaryNextSlot = 0U;
   std::atomic<uint32_t> mFreshNonPrimaryTransferCount{0U};
   std::vector<BottomSkipDraw> mBottomSkipDraws;
-  std::vector<BottomSkipRange> mBottomSkipFills;
+  std::vector<BottomSkipFill> mBottomSkipFills;
   std::vector<BottomSkipTransfer> mBottomSkipTransfers;
   std::vector<BottomSkipRange> mBottomSkipScratch;
   BottomSkipPlan mBottomSkip;

@@ -70,6 +70,7 @@ struct Deko3dBackendCounters {
     uint64_t PicaShadowProducersSkipped = 0; // FragmentOperationMode 3 (no image store yet)
     uint64_t PicaNoEffectSkipped = 0;
     uint64_t PicaDepthOnlyDraws = 0; // config/depth_prepass
+    uint64_t PicaNormquatGsDraws = 0; // embedded pica_normquat alignment GS draws
     uint64_t PicaTransfers = 0;
     uint64_t PicaTransfersRepeated = 0; // identical copy of an unchanged source (GL lean)
     uint64_t PicaTransfersDirect = 0;   // no copy: the scanout samples the target itself
@@ -82,6 +83,12 @@ struct Deko3dBackendCounters {
     uint64_t PicaNoEarlyZAlphaTestVertices = 0;
     uint64_t PicaNoEarlyZFragDepthDraws = 0;   // draws writing explicit gl_FragDepth (no early_fragment_tests)
     uint64_t PicaNoEarlyZFragDepthVertices = 0;
+    uint64_t PicaNoEarlyZFragDepthWBufDraws = 0;
+    uint64_t PicaNoEarlyZFragDepthShadowDraws = 0;
+    uint64_t PicaNoEarlyZFragDepthOorDraws = 0;
+    uint64_t PicaNoEarlyZFragDepthInRangeDraws = 0;
+    uint64_t PicaDepthBiasFoldedDraws = 0;     // polygon-offset draws folded into HW Z24S8 depth bias
+    uint64_t PicaZcullBarriers = 0;            // standalone ZCULL invalidation barriers emitted by PicaZcullTracker
     uint64_t PicaFusedSmaaPostFastGi1Passes = 0;
     uint64_t PicaFusedSmaaPostFastGi2Passes = 0;
     uint64_t PicaFusedSmaaPostFastNoGiPasses = 0;
@@ -442,6 +449,13 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mScanoutPostSmaaFastGi1Fragment = nullptr;  // AO=0, Debug=0, LR=0, FarCas=0, Gamma=1, GI=1
     const DkShader* mScanoutPostSmaaFastGi2Fragment = nullptr;  // AO=0, Debug=0, LR=0, FarCas=0, Gamma=1, GI=2
     const DkShader* mDepthOnlyFragment = nullptr; // config/depth_prepass
+    const DkShader* mPicaNormquatAlignGeometry = nullptr; // embedded normquat alignment GS
+    uint8_t mNormquatGsMode = Deko3d::kDeko3dNormquatGsModeAuto; // config/deko3d_normquat_gs
+    // Tracks whether the GPU queue currently has a geometry shader bound.
+    // Deko3D queue shader state persists across command list submissions, so
+    // this MUST only be cleared when UnbindPicaGeometryShaderIfActive() emits
+    // dkCmdBufBindShaders(cmd, DkStageFlag_Geometry, nullptr, 0) or at Shutdown().
+    bool mGeometryShaderBound = false;
     uint32_t mLinearClampSampler = 0;
     uint32_t mNearestClampSampler = 0; // the post pass's depth taps
     bool mCullInvert = false;    // config/deko3d_cull_invert
@@ -494,6 +508,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         bool ShadersValid = false;
         const DkShader* VertexShader = nullptr;
         const DkShader* FragmentShader = nullptr;
+        const DkShader* GeometryShader = nullptr;
         bool LastDrawUsedUber = false;
         bool VertexUboValid = false;
         DkGpuAddr VertexUboGpu = DK_GPU_ADDR_INVALID;
@@ -528,8 +543,9 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         uint8_t StencilRef = 0;
         uint8_t StencilCompareMask = 0;
         bool RasterValid = false;
-        bool DepthBias = false; // rasterizer state with the depth-only bias bound
+        bool DepthBias = false; // rasterizer state with depth bias enabled (depth-only or folded polygon offset)
         bool DepthBiasValueSet = false;
+        float DepthBiasUnits = 0.0F;
         DkFace CullMode = DkFace_None;
         DkFrontFace FrontFace = DkFrontFace_CCW;
         bool ViewportValid = false;
@@ -618,6 +634,14 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     }
     Deko3dDrawStateCache mDrawState;
     Deko3d::PicaZcullTracker mZcullTracker;
+    struct ExplicitDepthSampleKey {
+        uint32_t DepthRangeBits = 0U;
+        uint32_t NearPlaneBits = 0U;
+        uint8_t Flags = 0U;
+    };
+    static constexpr uint32_t kMaxExplicitDepthSamples = 12U;
+    std::array<ExplicitDepthSampleKey, kMaxExplicitDepthSamples> mExplicitDepthSamples{};
+    uint32_t mExplicitDepthSampleCount = 0U;
     uint32_t mPackMissFragLogs = 0U;
     // GPU marks: the draws recorded since the last mark tested stencil
     // (Deko3d::Device::GpuMark::Stencil). MarkDrawRun closes the run.
@@ -646,6 +670,13 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     std::array<uint64_t, 4> mTraceLightingFrameHashes{};
     void MaybeTraceLightingDraw(const GfxNativePicaDrawView& draw, const Deko3d::PicaTarget& target,
                                 bool isLowerPass, bool noColorShader, uint8_t colorMask);
+    void UnbindPicaGeometryShaderIfActive(DkCmdBuf cmd) noexcept {
+        if (mGeometryShaderBound) {
+            dkCmdBufBindShaders(cmd, DkStageFlag_Geometry, nullptr, 0);
+            mGeometryShaderBound = false;
+            mDrawState.GeometryShader = nullptr;
+        }
+    }
     // Every viewport goes through here: deko3d 0.5.0 always flips clip-space
     // y in the viewport (y up, like GL) while OriginUpperLeft stores row 0 at
     // the top, so NDC -1 landed on the last row. A NegativeY viewport swizzle

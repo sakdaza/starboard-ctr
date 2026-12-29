@@ -305,6 +305,8 @@ void GfxRenderingAPIDeko3d::Shutdown() {
         mZcullTracker.ResetFrame();
         mResources.Shutdown();
         mResourcesFrame = ~0ULL;
+        mPicaNormquatAlignGeometry = nullptr;
+        mGeometryShaderBound = false;
         mShaders.Shutdown();
         mDevice.Destroy();
         mDeviceReady = false;
@@ -1464,8 +1466,11 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
             ? (mCounters.PicaFusedSmaaPostPasses - smaaFastPasses)
             : 0U;
     Deko3d::Log("pica census (%s): alpha_zero_drop=%llu(v=%llu) alpha_zero_skipped=%llu(v=%llu) "
-                "no_earlyz_alpha=%llu(v=%llu) no_earlyz_depth=%llu(v=%llu) "
-                "smaa_post(fast_gi1=%llu fast_gi2=%llu fast_nogi=%llu no_ao=%llu other=%llu)",
+                "no_earlyz_alpha=%llu(v=%llu) "
+                "no_earlyz_depth=%llu(v=%llu wbuf=%llu shadow=%llu oor=%llu in_range=%llu) "
+                "depth_bias_folded=%llu zcull_barriers=%llu "
+                "smaa_post(fast_gi1=%llu fast_gi2=%llu fast_nogi=%llu no_ao=%llu other=%llu) "
+                "normquat_gs=%llu",
                 when,
                 static_cast<unsigned long long>(mCounters.PicaDrawsAlphaZeroDrop),
                 static_cast<unsigned long long>(mCounters.PicaDrawsAlphaZeroDropVertices),
@@ -1475,11 +1480,18 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(mCounters.PicaNoEarlyZAlphaTestVertices),
                 static_cast<unsigned long long>(mCounters.PicaNoEarlyZFragDepthDraws),
                 static_cast<unsigned long long>(mCounters.PicaNoEarlyZFragDepthVertices),
+                static_cast<unsigned long long>(mCounters.PicaNoEarlyZFragDepthWBufDraws),
+                static_cast<unsigned long long>(mCounters.PicaNoEarlyZFragDepthShadowDraws),
+                static_cast<unsigned long long>(mCounters.PicaNoEarlyZFragDepthOorDraws),
+                static_cast<unsigned long long>(mCounters.PicaNoEarlyZFragDepthInRangeDraws),
+                static_cast<unsigned long long>(mCounters.PicaDepthBiasFoldedDraws),
+                static_cast<unsigned long long>(mCounters.PicaZcullBarriers),
                 static_cast<unsigned long long>(mCounters.PicaFusedSmaaPostFastGi1Passes),
                 static_cast<unsigned long long>(mCounters.PicaFusedSmaaPostFastGi2Passes),
                 static_cast<unsigned long long>(mCounters.PicaFusedSmaaPostFastNoGiPasses),
                 static_cast<unsigned long long>(mCounters.PicaFusedSmaaPostNoAoPasses),
-                static_cast<unsigned long long>(smaaOtherPasses));
+                static_cast<unsigned long long>(smaaOtherPasses),
+                static_cast<unsigned long long>(mCounters.PicaNormquatGsDraws));
     const Deko3d::DepthPrepassCensusSnapshot pre = Deko3d::ReadDepthPrepassCensus();
     if (pre.Pictures != 0U || pre.EligibleDraws != 0U || pre.AfterStencilDraws != 0U) {
         Deko3d::Log("pica prepass_census (%s): pics=%llu segs=%llu post_stencil_segs=%llu post_stencil_draws=%llu "

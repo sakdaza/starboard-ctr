@@ -1781,6 +1781,7 @@ int main() {
             uint64_t CanonicalPipelineId = 999U;
             size_t VertexArtifactsSize = 999U;
             bool FragmentLightingEnabled = true;
+            bool DrawFragmentLightingEnabled = false;
             Sm3dl::Renderer::PicaCompositionDomain Domain =
                 Sm3dl::Renderer::PicaCompositionDomain::Unknown;
             Sm3dl::Renderer::PicaCompositionLayer Layer =
@@ -1802,6 +1803,7 @@ int main() {
                 CanonicalPipelineId = draw.CanonicalPipelineId;
                 VertexArtifactsSize = draw.VertexArtifacts.size();
                 FragmentLightingEnabled = draw.FragmentFeatures.FragmentLightingEnabled;
+                DrawFragmentLightingEnabled = draw.FragmentLightingEnabled;
                 Domain = draw.CompositionDomain;
                 Layer = draw.Composition.Layer;
                 TemporalReg = std::string(draw.TemporalVertexProgram.PreviousRegisterState);
@@ -1836,6 +1838,7 @@ int main() {
                     minCap.FsUboBytes == Fast::Sm3dl::kPicaPackedFragmentUniformSize &&
                     minCap.CanonicalPipelineId == 0U && minCap.VertexArtifactsSize == 0U &&
                     !minCap.FragmentLightingEnabled &&
+                    minCap.DrawFragmentLightingEnabled &&
                     minCap.TemporalReg == "min_tp_reg" &&
                     minCap.Domain == Sm3dl::Renderer::PicaCompositionDomain::Scene &&
                     minCap.Layer == Sm3dl::Renderer::PicaCompositionLayer::TransparentWorld,
@@ -3282,11 +3285,15 @@ int main() {
         struct CaptureVertexUniformBackend final : Sm3dl::Renderer::PicaRenderBackend {
             std::vector<uint8_t> Vertex;
             const uint8_t* VertexPtr = nullptr;
+            bool NormquatCanonicalized = false;
+            bool FragmentLightingEnabled = false;
             bool SubmitPicaDraw(const Sm3dl::Renderer::PicaDrawView& draw,
                                 std::string*) override {
                 VertexPtr = draw.VertexUniformBytes.data();
                 Vertex.assign(draw.VertexUniformBytes.begin(),
                               draw.VertexUniformBytes.end());
+                NormquatCanonicalized = draw.NormquatCanonicalized;
+                FragmentLightingEnabled = draw.FragmentLightingEnabled;
                 return true;
             }
             bool ClearPicaRenderTarget(uint64_t, uint32_t, std::string*) override { return true; }
@@ -3336,8 +3343,9 @@ int main() {
             id.CanonicalizeVertexNormalQuaternion = false;
             StarboardCtr::SetTitleIdentity(id);
             Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(cap, litPlan, &error), error);
-            Require(readPackedCanon() == 0 && readPackedPad() == 0U,
-                    "title flag off must pack canonicalize_normquat=0");
+            Require(readPackedCanon() == 0 && readPackedPad() == 0U &&
+                        !cap.NormquatCanonicalized && cap.FragmentLightingEnabled,
+                    "title flag off must pack canonicalize_normquat=0 and expose NormquatCanonicalized=false");
             Require(cap.VertexPtr == reinterpret_cast<const uint8_t*>(&litPlan.VertexShader.Uniforms),
                     "title flag off with matching header must hit zero-copy path");
         }
@@ -3350,8 +3358,9 @@ int main() {
 
             // 2a. Lit non-bump non-tangent draw -> 1 (falls back to scratch when state had 0).
             Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(cap, litPlan, &error), error);
-            Require(readPackedCanon() == 1 && readPackedPad() == 0U,
-                    "lit non-bump non-tangent draw must pack canonicalize_normquat=1");
+            Require(readPackedCanon() == 1 && readPackedPad() == 0U &&
+                        cap.NormquatCanonicalized && cap.FragmentLightingEnabled,
+                    "lit non-bump non-tangent draw must pack canonicalize_normquat=1 and expose NormquatCanonicalized=true");
             Require(cap.VertexPtr != reinterpret_cast<const uint8_t*>(&litPlan.VertexShader.Uniforms),
                     "mismatched CanonicalizeNormquat=0 vs canon=1 must pack into scratch");
 
@@ -3367,8 +3376,8 @@ int main() {
             auto unlitPlan = litPlan;
             unlitPlan.FragmentFeatures.FragmentLightingEnabled = false;
             Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(cap, unlitPlan, &error), error);
-            Require(readPackedCanon() == 0,
-                    "unlit draw must pack canonicalize_normquat=0");
+            Require(readPackedCanon() == 0 && !cap.NormquatCanonicalized && !cap.FragmentLightingEnabled,
+                    "unlit draw must pack canonicalize_normquat=0 and expose FragmentLightingEnabled=false");
 
             // 2d. Bump-mapped draws (NormalMap=1 and TangentMap=2) -> 0.
             auto bumpNormalPlan = litPlan;
@@ -3387,8 +3396,8 @@ int main() {
             bumpFeaturePlan.FragmentFeatures.FragmentLighting.BumpMode =
                 Sm3dl::Renderer::PicaFragmentLightingBumpMode::NormalMap;
             Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(cap, bumpFeaturePlan, &error), error);
-            Require(readPackedCanon() == 0,
-                    "FragmentFeatures BumpMode!=None must pack canonicalize_normquat=0");
+            Require(readPackedCanon() == 0 && !cap.NormquatCanonicalized && cap.FragmentLightingEnabled,
+                    "FragmentFeatures BumpMode!=None must pack canonicalize_normquat=0 and expose NormquatCanonicalized=false");
 
             // 2e. Anisotropic envConfig=8 with enabled CosinePhi (input 5) LUT -> 0.
             auto anisoPlan = litPlan;

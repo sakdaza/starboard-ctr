@@ -1685,11 +1685,17 @@ bool NativeA32WindowSession::RunFrame() {
   // level), at the strength the lower screen's fade leaves, and through the
   // map's fade at a world change.
   const auto uiOverlayStart = FastClockNow();
+  bool drewMenuShortcutHintPre = false;
   if (guiFrameActive && showMenuShortcutHint) {
     const auto ovShortcutPre = computeOverlayVisibility();
     if (!(ovShortcutPre.ModalOpen && titleProfile.OverlayStyledModalChrome)) {
+      const bool bootModalPrefersTopLeftHint =
+          Sm3dlNativeGame::SettingsMenu::BootModalShortcutHintTopLeft(
+              titleProfile.OverlayStyledModalChrome,
+              titleProfile.OverlayBootLayout.VerticalBias);
       Sm3dlNativeGame::SettingsMenuRuntime::DrawMenuShortcutHint(
-          width, height, shortcutHintAlpha);
+          width, height, shortcutHintAlpha, bootModalPrefersTopLeftHint);
+      drewMenuShortcutHintPre = true;
     }
   }
   if (guiFrameActive && dockedFocusVisual.has_value()) {
@@ -3882,10 +3888,12 @@ bool NativeA32WindowSession::RunFrame() {
             if (ovPost.AutoModalActive) {
               lastAutoModalChromeSpec = spec;
             }
-            if (showMenuShortcutHint) {
+            if (showMenuShortcutHint &&
+                !(drewMenuShortcutHintPre && activeLayoutPost.DimAlphaScale <= 0.0F)) {
               Sm3dlNativeGame::SettingsMenuRuntime::DrawMenuShortcutHint(
                   width, height, shortcutHintAlpha,
-                  activeLayoutPost.VerticalBias < 0.35F);
+                  Sm3dlNativeGame::SettingsMenu::ModalShortcutHintTopLeft(
+                      activeLayoutPost.VerticalBias));
             }
           } else {
             auto *ovList = ImGui::GetForegroundDrawList();

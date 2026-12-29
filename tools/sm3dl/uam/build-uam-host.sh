@@ -5,6 +5,7 @@
 # UAM_SOURCE must be a checkout prepared by fetch-uam.sh (with uam-switch-library.patch).
 set -euo pipefail
 
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SRC=${1:?usage: build-uam-host.sh UAM_SOURCE WORK OUT_DIR [--arch arm64|x86_64]}
 WORK=${2:?usage: build-uam-host.sh UAM_SOURCE WORK OUT_DIR [--arch arm64|x86_64]}
 OUT=${3:?usage: build-uam-host.sh UAM_SOURCE WORK OUT_DIR [--arch arm64|x86_64]}
@@ -118,7 +119,17 @@ EOF
   fi
 fi
 
-meson setup "$WORK/build" "$SRC" "${MESON_ARGS[@]}" > "$WORK/meson.log" 2>&1 \
+# Apply uam-switch-perf.patch on a working copy so SM3DL_UAM_IDENTITY (hashed
+# from fetch-uam.sh + uam-switch-library.patch) stays unchanged and $SRC stays clean.
+cp -a "$SRC" "$WORK/src"
+if [ -f "$HERE/uam-switch-perf.patch" ]; then
+  if ! patch -d "$WORK/src" -p1 -R --dry-run -s < "$HERE/uam-switch-perf.patch" >/dev/null 2>&1; then
+    patch -d "$WORK/src" -p1 --forward < "$HERE/uam-switch-perf.patch" > "$WORK/patch.log" 2>&1 \
+      || { cat "$WORK/patch.log" >&2; exit 1; }
+  fi
+fi
+
+meson setup "$WORK/build" "$WORK/src" "${MESON_ARGS[@]}" > "$WORK/meson.log" 2>&1 \
   || { tail -40 "$WORK/meson.log" >&2; exit 1; }
 
 JOBS=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
@@ -126,5 +137,5 @@ ninja -C "$WORK/build" -j "$JOBS" libuam.a > "$WORK/ninja.log" 2>&1 \
   || { grep -m10 -A5 -i "error:" "$WORK/ninja.log" >&2 || tail -40 "$WORK/ninja.log" >&2; exit 1; }
 
 cp "$WORK/build/libuam.a" "$OUT/lib/libuam.a"
-cp "$SRC/source/uam_api.h" "$OUT/include/uam_api.h"
+cp "$WORK/src/source/uam_api.h" "$OUT/include/uam_api.h"
 echo "host uam: $(du -h "$OUT/lib/libuam.a" | cut -f1) ($OUT/lib/libuam.a)"

@@ -1497,6 +1497,9 @@ bool WithSm3dlPicaVulkanDrawView(
          plan.FragmentFeatures.FragmentLighting.BumpTextureUnit < 3U)
             ? static_cast<uint8_t>(1U << plan.FragmentFeatures.FragmentLighting.BumpTextureUnit)
             : 0U;
+    draw.FragmentLightingEnabled =
+        !replaceFragmentShader && plan.FragmentFeatures.FragmentLightingEnabled;
+    draw.NormquatCanonicalized = canonicalizeNormquat;
     if (!minimalView) {
         draw.FragmentFeatures.SurfaceColorResponse = plan.FragmentFeatures.SurfaceColorResponse;
         draw.FragmentFeatures.SchemaVersion =

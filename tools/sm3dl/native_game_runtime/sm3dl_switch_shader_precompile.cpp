@@ -3958,6 +3958,152 @@ double EstimatePrecompileRemainingSeconds(size_t doneVert,
     return static_cast<double>(remVert) * avgVert + static_cast<double>(remFrag) * avgFrag;
 }
 
+double EstimateParallelPrecompileRemainingSeconds(size_t doneVert,
+                                                  size_t remVert,
+                                                  double vertCpuElapsedSec,
+                                                  size_t doneFrag,
+                                                  size_t remFrag,
+                                                  double fragCpuElapsedSec,
+                                                  double wallElapsedSec,
+                                                  size_t workerCount) noexcept {
+    const double remCpuSec = EstimatePrecompileRemainingSeconds(
+        doneVert, remVert, vertCpuElapsedSec, doneFrag, remFrag, fragCpuElapsedSec);
+    if (remCpuSec <= 0.0) {
+        return 0.0;
+    }
+    const size_t clampedWorkers = std::max<size_t>(1U, workerCount);
+    if (clampedWorkers == 1U || wallElapsedSec <= 0.0) {
+        return remCpuSec;
+    }
+    const double totalCpuSec = std::max(0.0, vertCpuElapsedSec) + std::max(0.0, fragCpuElapsedSec);
+    if (totalCpuSec <= 0.0) {
+        return remCpuSec;
+    }
+    const double observedParallelism =
+        std::clamp(totalCpuSec / wallElapsedSec, 1.0, static_cast<double>(clampedWorkers));
+    return remCpuSec / observedParallelism;
+}
+
+ParallelPrecompileWorkPoolResult ExecuteParallelPrecompileWorkPool(
+    const std::vector<const StaticPrecompileShaderJob*>& pending,
+    const std::unordered_set<uint64_t>* prewarmKeys,
+    const PrecompileBootBudget& budget,
+    size_t workerCount,
+    const std::filesystem::path& partPath,
+    std::vector<CompiledShaderBlob>& outCompiled,
+    const std::function<bool(Fast::Deko3d::ShaderStage stage,
+                             std::string_view glsl,
+                             std::vector<uint8_t>& outDksh)>& compileStage,
+    std::atomic<bool>* cancelFlag,
+    size_t batchFlushSize) {
+    ParallelPrecompileWorkPoolResult result{};
+    if (pending.empty() || !compileStage) {
+        return result;
+    }
+    const size_t effectiveWorkers =
+        std::min<size_t>(std::max<size_t>(1U, workerCount), pending.size());
+    const size_t flushThreshold = std::max<size_t>(1U, batchFlushSize);
+    const auto compileStart = std::chrono::steady_clock::now();
+
+    std::atomic<size_t> nextIndex{0U};
+    std::atomic<size_t> hotFragCompiled{0U};
+    std::atomic<bool> budgetReached{false};
+    std::atomic<size_t> compiledOk{0U};
+    std::atomic<size_t> compiledFailed{0U};
+    std::atomic<size_t> doneVert{0U};
+    std::atomic<size_t> doneFrag{0U};
+    std::mutex sharedMutex;
+    std::mutex partFileMutex;
+    std::vector<CompiledShaderBlob> sharedBatch;
+    sharedBatch.reserve(flushThreshold);
+
+    auto runWorker = [&]() {
+        for (;;) {
+            if ((cancelFlag != nullptr && cancelFlag->load(std::memory_order_acquire)) ||
+                budgetReached.load(std::memory_order_acquire)) {
+                break;
+            }
+            const size_t i = nextIndex.fetch_add(1U, std::memory_order_relaxed);
+            if (i >= pending.size()) {
+                break;
+            }
+            const StaticPrecompileShaderJob* job = pending[i];
+            if (job == nullptr) {
+                continue;
+            }
+            const bool isMustKeep = IsMustKeepUpdatePrecompileJob(job, prewarmKeys);
+            const double compileElapsedBefore =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - compileStart).count();
+            if (ShouldStopPrecompileForBudget(
+                    budget, compileElapsedBefore, isMustKeep,
+                    hotFragCompiled.load(std::memory_order_acquire))) {
+                budgetReached.store(true, std::memory_order_release);
+                break;
+            }
+            std::vector<uint8_t> dksh;
+            bool ok = false;
+            if (compileStage(job->Stage, job->Glsl, dksh)) {
+                const auto scratch = Fast::Deko3d::DkshPerWarpScratchBytes(dksh);
+                ok = scratch.has_value() && *scratch <= Fast::Deko3d::kPerWarpScratchBytes;
+            }
+            std::vector<CompiledShaderBlob> flushBatch;
+            if (ok) {
+                {
+                    std::lock_guard<std::mutex> lock(sharedMutex);
+                    sharedBatch.push_back({job->Stage, job->Key, dksh});
+                    outCompiled.push_back({job->Stage, job->Key, std::move(dksh)});
+                    if (sharedBatch.size() >= flushThreshold) {
+                        flushBatch.swap(sharedBatch);
+                        sharedBatch.reserve(flushThreshold);
+                    }
+                }
+                compiledOk.fetch_add(1U, std::memory_order_relaxed);
+                if (job->Stage == Fast::Deko3d::ShaderStage::Fragment &&
+                    job->PriorityWeight < 1000000U) {
+                    hotFragCompiled.fetch_add(1U, std::memory_order_release);
+                }
+            } else {
+                compiledFailed.fetch_add(1U, std::memory_order_relaxed);
+            }
+            if (job->Stage == Fast::Deko3d::ShaderStage::Vertex) {
+                doneVert.fetch_add(1U, std::memory_order_relaxed);
+            } else {
+                doneFrag.fetch_add(1U, std::memory_order_relaxed);
+            }
+            if (!flushBatch.empty() && !partPath.empty()) {
+                std::lock_guard<std::mutex> fileLock(partFileMutex);
+                (void)AppendPartialPrecompileLog(partPath, flushBatch);
+            }
+        }
+    };
+
+    if (effectiveWorkers == 1U) {
+        runWorker();
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(effectiveWorkers);
+        for (size_t w = 0U; w < effectiveWorkers; ++w) {
+            workers.emplace_back(runWorker);
+        }
+        for (auto& t : workers) {
+            t.join();
+        }
+    }
+
+    if (!sharedBatch.empty() && !partPath.empty()) {
+        (void)AppendPartialPrecompileLog(partPath, sharedBatch);
+        sharedBatch.clear();
+    }
+
+    result.CompiledOk = compiledOk.load(std::memory_order_relaxed);
+    result.CompiledFailed = compiledFailed.load(std::memory_order_relaxed);
+    result.DoneVert = doneVert.load(std::memory_order_relaxed);
+    result.DoneFrag = doneFrag.load(std::memory_order_relaxed);
+    result.Cancelled = (cancelFlag != nullptr && cancelFlag->load(std::memory_order_acquire));
+    result.BudgetReached = budgetReached.load(std::memory_order_acquire);
+    return result;
+}
+
 std::string FormatPrecompileEta(double remainingSeconds) {
     const unsigned totalSec = static_cast<unsigned>(std::max(1.0, std::ceil(remainingSeconds)));
     char buf[32];
@@ -4460,9 +4606,10 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
         }
     }
 
-    // Run UAM compilation on a dedicated 4 MiB stack thread (libnx main/std::thread
-    // stacks are too small for Mesa/uam GLSL recursion) while checking appletMainLoop()
-    // so HOME -> Close exits promptly. Note: the update compile budget starts
+    // Run UAM compilation across 3 dedicated 4 MiB stack worker threads spanning
+    // Cores 0, 1, and 2 (libnx main/std::thread stacks are too small for Mesa/UAM
+    // GLSL recursion) while the main thread pumps appletMainLoop() every 25ms and
+    // updates SwitchLoadingScreen cleanly. Note: the update compile budget starts
     // strictly AFTER extraction & reuse so scanning never starves shader compiles.
     struct CompileCtx {
         const std::vector<const StaticPrecompileShaderJob*>* Pending = nullptr;
@@ -4474,11 +4621,21 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
         size_t MustKeepPending = 0U;
         bool UpdatingExistingPack = false;
         PrecompileBootBudget Budget{};
+        std::chrono::steady_clock::time_point CompileStart{};
         std::atomic<bool> Cancel{false};
         std::atomic<bool> BudgetReached{false};
-        std::atomic<bool> Done{false};
+        std::atomic<size_t> NextIndex{0U};
+        std::atomic<size_t> RemainingWorkers{0U};
+        std::atomic<size_t> HotFragCompiled{0U};
         std::atomic<size_t> CompiledOk{0U};
         std::atomic<size_t> CompiledFailed{0U};
+        std::mutex SharedMutex;
+        std::mutex PartFileMutex;
+        std::vector<CompiledShaderBlob> SharedBatch;
+        size_t DoneVert = 0U;
+        size_t DoneFrag = 0U;
+        double VertCpuElapsedSec = 0.0;
+        double FragCpuElapsedSec = 0.0;
     };
 
     CompileCtx ctx;
@@ -4491,172 +4648,229 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     ctx.MustKeepPending = mustKeepPendingCount;
     ctx.UpdatingExistingPack = isUpdatePass;
     ctx.Budget = bootBudget;
+    ctx.SharedBatch.reserve(64U);
 
     if (!pending.empty()) {
+        const size_t total = std::max<size_t>(1U, ctx.TotalJobs);
+        const size_t pendingTotal = pending.size();
+        size_t pendingVert = 0U;
+        size_t pendingFrag = 0U;
+        for (const StaticPrecompileShaderJob* j : pending) {
+            if (j->Stage == Fast::Deko3d::ShaderStage::Vertex) {
+                ++pendingVert;
+            } else {
+                ++pendingFrag;
+            }
+        }
+
+        ctx.CompileStart = std::chrono::steady_clock::now();
+
         auto workerEntry = [](void* arg) {
             auto* c = static_cast<CompileCtx*>(arg);
-            std::vector<CompiledShaderBlob> batch;
-            batch.reserve(64U);
-            const size_t total = std::max<size_t>(1U, c->TotalJobs);
-            const size_t pendingTotal = c->Pending->size();
-            size_t pendingVert = 0U;
-            size_t pendingFrag = 0U;
-            for (const StaticPrecompileShaderJob* j : *c->Pending) {
-                if (j->Stage == Fast::Deko3d::ShaderStage::Vertex) {
-                    ++pendingVert;
-                } else {
-                    ++pendingFrag;
+            const size_t pendingCount = c->Pending->size();
+            for (;;) {
+                if (c->Cancel.load(std::memory_order_acquire) ||
+                    c->BudgetReached.load(std::memory_order_acquire)) {
+                    break;
                 }
-            }
-            size_t doneVert = 0U;
-            size_t doneFrag = 0U;
-            size_t hotFragCompiled = 0U;
-            double vertElapsedSec = 0.0;
-            double fragElapsedSec = 0.0;
-            const auto compileStart = std::chrono::steady_clock::now();
-            auto lastUiUpdate = compileStart - std::chrono::milliseconds(200);
-            for (size_t i = 0U; i < pendingTotal; ++i) {
-                if (c->Cancel.load(std::memory_order_acquire)) break;
+                const size_t i = c->NextIndex.fetch_add(1U, std::memory_order_relaxed);
+                if (i >= pendingCount) {
+                    break;
+                }
                 const StaticPrecompileShaderJob* job = (*c->Pending)[i];
                 const bool isMustKeep = IsMustKeepUpdatePrecompileJob(job, c->PrewarmKeys);
                 const auto iterStart = std::chrono::steady_clock::now();
                 const double compileElapsedBefore =
-                    std::chrono::duration<double>(iterStart - compileStart).count();
-                if (ShouldStopPrecompileForBudget(c->Budget, compileElapsedBefore,
-                                                  isMustKeep, hotFragCompiled)) {
+                    std::chrono::duration<double>(iterStart - c->CompileStart).count();
+                if (ShouldStopPrecompileForBudget(
+                        c->Budget, compileElapsedBefore, isMustKeep,
+                        c->HotFragCompiled.load(std::memory_order_acquire))) {
                     c->BudgetReached.store(true, std::memory_order_release);
                     break;
                 }
                 std::vector<uint8_t> dksh;
+                bool ok = false;
                 if (Fast::Deko3d::CompileGlslStageToDksh(job->Stage, job->Glsl, dksh)) {
                     const auto scratch = Fast::Deko3d::DkshPerWarpScratchBytes(dksh);
-                    if (scratch.has_value() && *scratch <= Fast::Deko3d::kPerWarpScratchBytes) {
-                        batch.push_back({job->Stage, job->Key, dksh});
+                    ok = scratch.has_value() && *scratch <= Fast::Deko3d::kPerWarpScratchBytes;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                const double stageSec = std::chrono::duration<double>(now - iterStart).count();
+                std::vector<CompiledShaderBlob> flushBatch;
+                {
+                    std::lock_guard<std::mutex> lock(c->SharedMutex);
+                    if (ok) {
+                        c->SharedBatch.push_back({job->Stage, job->Key, dksh});
                         c->Compiled->push_back({job->Stage, job->Key, std::move(dksh)});
-                        c->CompiledOk.fetch_add(1U, std::memory_order_relaxed);
-                        if (job->Stage == Fast::Deko3d::ShaderStage::Fragment &&
-                            job->PriorityWeight < 1000000U) {
-                            ++hotFragCompiled;
+                        if (c->SharedBatch.size() >= 64U) {
+                            flushBatch.swap(c->SharedBatch);
+                            c->SharedBatch.reserve(64U);
                         }
+                    }
+                    if (job->Stage == Fast::Deko3d::ShaderStage::Vertex) {
+                        ++c->DoneVert;
+                        c->VertCpuElapsedSec += stageSec;
                     } else {
-                        c->CompiledFailed.fetch_add(1U, std::memory_order_relaxed);
+                        ++c->DoneFrag;
+                        c->FragCpuElapsedSec += stageSec;
+                    }
+                }
+                if (ok) {
+                    c->CompiledOk.fetch_add(1U, std::memory_order_relaxed);
+                    if (job->Stage == Fast::Deko3d::ShaderStage::Fragment &&
+                        job->PriorityWeight < 1000000U) {
+                        c->HotFragCompiled.fetch_add(1U, std::memory_order_release);
                     }
                 } else {
                     c->CompiledFailed.fetch_add(1U, std::memory_order_relaxed);
                 }
-                const auto now = std::chrono::steady_clock::now();
-                const double stageSec = std::chrono::duration<double>(now - iterStart).count();
-                if (job->Stage == Fast::Deko3d::ShaderStage::Vertex) {
-                    ++doneVert;
-                    vertElapsedSec += stageSec;
-                } else {
-                    ++doneFrag;
-                    fragElapsedSec += stageSec;
-                }
-                if (batch.size() >= 64U) {
-                    (void)AppendPartialPrecompileLog(*c->PartPath, batch);
-                    batch.clear();
-                }
-                const bool isLast = (i + 1U == pendingTotal);
-                if (isLast || (now - lastUiUpdate) >= std::chrono::milliseconds(100)) {
-                    lastUiUpdate = now;
-                    const size_t compiledThisRun = i + 1U;
-                    const double compileElapsedNow =
-                        std::chrono::duration<double>(now - compileStart).count();
-                    char detail[112];
-                    float progressRatio = 0.0F;
-                    if (c->Budget.MaxWallSeconds > 0.0) {
-                        const size_t minTarget =
-                            std::min(pendingTotal, c->MustKeepPending + c->Budget.MinHotFragments);
-                        size_t estimatedTarget = std::min(pendingTotal, std::max<size_t>(minTarget, 400U));
-                        if (compiledThisRun >= 8U && compileElapsedNow >= 0.5) {
-                            const double rate = static_cast<double>(compiledThisRun) / compileElapsedNow;
-                            const size_t projected = static_cast<size_t>(
-                                std::ceil(rate * c->Budget.MaxWallSeconds));
-                            estimatedTarget = std::min(
-                                pendingTotal, std::max({compiledThisRun, minTarget, projected}));
-                        }
-                        const float countRatio = estimatedTarget > 0U
-                            ? std::clamp(static_cast<float>(compiledThisRun) /
-                                             static_cast<float>(estimatedTarget),
-                                         0.0F, 1.0F)
-                            : 1.0F;
-                        const float timeRatio = static_cast<float>(
-                            std::clamp(compileElapsedNow / c->Budget.MaxWallSeconds, 0.0, 1.0));
-                        const float floorCap =
-                            (compiledThisRun < minTarget)
-                                ? std::min(0.92F, std::max(countRatio, timeRatio * 0.85F))
-                                : std::max(countRatio, timeRatio);
-                        progressRatio = isLast ? 1.0F : std::clamp(floorCap, 0.0F, 0.99F);
-                        const size_t remainingTarget =
-                            estimatedTarget > compiledThisRun ? (estimatedTarget - compiledThisRun) : 0U;
-                        if (compiledThisRun >= 8U && remainingTarget > 0U && compileElapsedNow >= 0.5) {
-                            double remSec = EstimatePrecompileRemainingSeconds(
-                                doneVert, pendingVert - doneVert, vertElapsedSec,
-                                doneFrag, pendingFrag - doneFrag, fragElapsedSec);
-                            const double remCap =
-                                std::max(0.0, c->Budget.MaxWallSeconds - compileElapsedNow);
-                            if (compiledThisRun >= minTarget) {
-                                remSec = std::min(remSec, remCap);
-                            } else if (compileElapsedNow > 0.1) {
-                                const double minRem =
-                                    static_cast<double>(minTarget - compiledThisRun) *
-                                    (compileElapsedNow / static_cast<double>(compiledThisRun));
-                                remSec = std::min(remSec, std::max(remCap, minRem));
-                            }
-                            const std::string etaText = FormatPrecompileEta(remSec);
-                            std::snprintf(detail, sizeof(detail), "Compiling shaders: %zu / %zu (%s)",
-                                          compiledThisRun, estimatedTarget, etaText.c_str());
-                        } else {
-                            std::snprintf(detail, sizeof(detail), "Compiling shaders: %zu / %zu",
-                                          compiledThisRun, estimatedTarget);
-                        }
-                    } else {
-                        const size_t doneNow = c->AlreadyDone + compiledThisRun;
-                        progressRatio = std::clamp(
-                            static_cast<float>(compiledThisRun) /
-                                static_cast<float>(std::max<size_t>(1U, pendingTotal)),
-                            0.0F, 1.0F);
-                        const size_t remaining = pendingTotal - compiledThisRun;
-                        if (compiledThisRun >= 8U && remaining > 0U && compileElapsedNow >= 0.5) {
-                            const double remSec = EstimatePrecompileRemainingSeconds(
-                                doneVert, pendingVert - doneVert, vertElapsedSec,
-                                doneFrag, pendingFrag - doneFrag, fragElapsedSec);
-                            const std::string etaText = FormatPrecompileEta(remSec);
-                            std::snprintf(detail, sizeof(detail), "Compiling shaders: %zu / %zu (%s)",
-                                          doneNow, total, etaText.c_str());
-                        } else {
-                            std::snprintf(detail, sizeof(detail), "Compiling shaders: %zu / %zu",
-                                          doneNow, total);
-                        }
-                    }
-                    const float barFrac = 0.25F + 0.67F * std::clamp(progressRatio, 0.0F, 1.0F);
-                    SwitchLoadingScreen::Instance().SetProgress(barFrac, detail);
+                if (!flushBatch.empty()) {
+                    std::lock_guard<std::mutex> fileLock(c->PartFileMutex);
+                    (void)AppendPartialPrecompileLog(*c->PartPath, flushBatch);
                 }
             }
-            if (!batch.empty()) {
-                (void)AppendPartialPrecompileLog(*c->PartPath, batch);
-                batch.clear();
-            }
-            c->Done.store(true, std::memory_order_release);
+            c->RemainingWorkers.fetch_sub(1U, std::memory_order_acq_rel);
         };
 
-        Thread worker{};
-        if (R_SUCCEEDED(threadCreate(&worker, workerEntry, &ctx, nullptr, 4U << 20, 0x2C, -2)) &&
-            R_SUCCEEDED(svcSetThreadCoreMask(worker.handle, -1, 0x7)) &&
-            R_SUCCEEDED(threadStart(&worker))) {
-            while (!ctx.Done.load(std::memory_order_acquire)) {
-                if (!appletMainLoop()) {
-                    ctx.Cancel.store(true, std::memory_order_release);
-                    break;
+        const size_t targetWorkers = std::min<size_t>(kSwitchPrecompileWorkerCount, pendingTotal);
+        std::array<Thread, kSwitchPrecompileWorkerCount> workers{};
+        std::array<bool, kSwitchPrecompileWorkerCount> started{};
+        size_t startedCount = 0U;
+        for (size_t w = 0U; w < targetWorkers; ++w) {
+            const int idealCore = static_cast<int>(w % 3U);
+            if (R_SUCCEEDED(threadCreate(&workers[w], workerEntry, &ctx, nullptr,
+                                         4U << 20, 0x2C, idealCore))) {
+                (void)svcSetThreadCoreMask(workers[w].handle, -1, 0x7);
+                ctx.RemainingWorkers.fetch_add(1U, std::memory_order_acq_rel);
+                if (R_SUCCEEDED(threadStart(&workers[w]))) {
+                    started[w] = true;
+                    ++startedCount;
+                } else {
+                    ctx.RemainingWorkers.fetch_sub(1U, std::memory_order_acq_rel);
+                    threadClose(&workers[w]);
                 }
-                svcSleepThread(25'000'000ULL);
             }
-            threadWaitForExit(&worker);
-            threadClose(&worker);
-        } else {
-            std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE failed to start 4 MiB compile thread\n");
+        }
+        if (startedCount == 0U) {
+            std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE failed to start 4 MiB compile threads\n");
             return true;
+        }
+
+        auto updateLoadingProgress = [&](bool forceFinal) {
+            size_t doneVert = 0U;
+            size_t doneFrag = 0U;
+            double vertCpuSec = 0.0;
+            double fragCpuSec = 0.0;
+            {
+                std::lock_guard<std::mutex> lock(ctx.SharedMutex);
+                doneVert = ctx.DoneVert;
+                doneFrag = ctx.DoneFrag;
+                vertCpuSec = ctx.VertCpuElapsedSec;
+                fragCpuSec = ctx.FragCpuElapsedSec;
+            }
+            const size_t compiledThisRun = doneVert + doneFrag;
+            const double compileElapsedNow =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - ctx.CompileStart).count();
+            const bool isLast = forceFinal || (compiledThisRun >= pendingTotal);
+            char detail[112];
+            float progressRatio = 0.0F;
+            if (ctx.Budget.MaxWallSeconds > 0.0) {
+                const size_t minTarget =
+                    std::min(pendingTotal, ctx.MustKeepPending + ctx.Budget.MinHotFragments);
+                size_t estimatedTarget = std::min(pendingTotal, std::max<size_t>(minTarget, 400U));
+                if (compiledThisRun >= 8U && compileElapsedNow >= 0.5) {
+                    const double rate = static_cast<double>(compiledThisRun) / compileElapsedNow;
+                    const size_t projected = static_cast<size_t>(
+                        std::ceil(rate * ctx.Budget.MaxWallSeconds));
+                    estimatedTarget = std::min(
+                        pendingTotal, std::max({compiledThisRun, minTarget, projected}));
+                }
+                const float countRatio = estimatedTarget > 0U
+                    ? std::clamp(static_cast<float>(compiledThisRun) /
+                                     static_cast<float>(estimatedTarget),
+                                 0.0F, 1.0F)
+                    : 1.0F;
+                const float timeRatio = static_cast<float>(
+                    std::clamp(compileElapsedNow / ctx.Budget.MaxWallSeconds, 0.0, 1.0));
+                const float floorCap =
+                    (compiledThisRun < minTarget)
+                        ? std::min(0.92F, std::max(countRatio, timeRatio * 0.85F))
+                        : std::max(countRatio, timeRatio);
+                progressRatio = isLast ? 1.0F : std::clamp(floorCap, 0.0F, 0.99F);
+                const size_t remainingTarget =
+                    estimatedTarget > compiledThisRun ? (estimatedTarget - compiledThisRun) : 0U;
+                if (!isLast && compiledThisRun >= 8U && remainingTarget > 0U && compileElapsedNow >= 0.5) {
+                    double remSec = EstimateParallelPrecompileRemainingSeconds(
+                        doneVert, pendingVert > doneVert ? (pendingVert - doneVert) : 0U, vertCpuSec,
+                        doneFrag, pendingFrag > doneFrag ? (pendingFrag - doneFrag) : 0U, fragCpuSec,
+                        compileElapsedNow, startedCount);
+                    const double remCap =
+                        std::max(0.0, ctx.Budget.MaxWallSeconds - compileElapsedNow);
+                    if (compiledThisRun >= minTarget) {
+                        remSec = std::min(remSec, remCap);
+                    } else if (compileElapsedNow > 0.1) {
+                        const double minRem =
+                            static_cast<double>(minTarget - compiledThisRun) *
+                            (compileElapsedNow / static_cast<double>(compiledThisRun));
+                        remSec = std::min(remSec, std::max(remCap, minRem));
+                    }
+                    const std::string etaText = FormatPrecompileEta(remSec);
+                    std::snprintf(detail, sizeof(detail), "Compiling shaders: %zu / %zu (%s)",
+                                  compiledThisRun, estimatedTarget, etaText.c_str());
+                } else {
+                    std::snprintf(detail, sizeof(detail), "Compiling shaders: %zu / %zu",
+                                  compiledThisRun, estimatedTarget);
+                }
+            } else {
+                const size_t doneNow = ctx.AlreadyDone + compiledThisRun;
+                progressRatio = std::clamp(
+                    static_cast<float>(compiledThisRun) /
+                        static_cast<float>(std::max<size_t>(1U, pendingTotal)),
+                    0.0F, 1.0F);
+                const size_t remaining =
+                    pendingTotal > compiledThisRun ? (pendingTotal - compiledThisRun) : 0U;
+                if (!isLast && compiledThisRun >= 8U && remaining > 0U && compileElapsedNow >= 0.5) {
+                    const double remSec = EstimateParallelPrecompileRemainingSeconds(
+                        doneVert, pendingVert > doneVert ? (pendingVert - doneVert) : 0U, vertCpuSec,
+                        doneFrag, pendingFrag > doneFrag ? (pendingFrag - doneFrag) : 0U, fragCpuSec,
+                        compileElapsedNow, startedCount);
+                    const std::string etaText = FormatPrecompileEta(remSec);
+                    std::snprintf(detail, sizeof(detail), "Compiling shaders: %zu / %zu (%s)",
+                                  doneNow, total, etaText.c_str());
+                } else {
+                    std::snprintf(detail, sizeof(detail), "Compiling shaders: %zu / %zu",
+                                  doneNow, total);
+                }
+            }
+            const float barFrac = 0.25F + 0.67F * std::clamp(progressRatio, 0.0F, 1.0F);
+            SwitchLoadingScreen::Instance().SetProgress(barFrac, detail);
+        };
+
+        auto lastUiUpdate = ctx.CompileStart - std::chrono::milliseconds(200);
+        while (ctx.RemainingWorkers.load(std::memory_order_acquire) > 0U) {
+            if (!appletMainLoop()) {
+                ctx.Cancel.store(true, std::memory_order_release);
+                break;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if ((now - lastUiUpdate) >= std::chrono::milliseconds(100)) {
+                lastUiUpdate = now;
+                updateLoadingProgress(false);
+            }
+            svcSleepThread(25'000'000ULL);
+        }
+        for (size_t w = 0U; w < targetWorkers; ++w) {
+            if (started[w]) {
+                threadWaitForExit(&workers[w]);
+                threadClose(&workers[w]);
+            }
+        }
+        if (!ctx.SharedBatch.empty()) {
+            (void)AppendPartialPrecompileLog(partPath, ctx.SharedBatch);
+            ctx.SharedBatch.clear();
+        }
+        if (!ctx.Cancel.load(std::memory_order_acquire)) {
+            updateLoadingProgress(true);
         }
     }
 

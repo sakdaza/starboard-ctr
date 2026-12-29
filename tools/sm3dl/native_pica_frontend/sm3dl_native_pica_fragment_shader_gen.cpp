@@ -506,6 +506,109 @@ ResolvedFragmentDialect ResolveFragmentDialect(Sm3dlPicaFastMathDialect dialect)
     }
 }
 
+struct SpecializedStagePlan {
+    std::array<uint8_t, 3> ColorSources{};
+    std::array<uint8_t, 3> AlphaSources{};
+    std::array<uint8_t, 3> ColorModifiers{};
+    std::array<uint8_t, 3> AlphaModifiers{};
+    uint8_t ColorOperation = 0U;
+    uint8_t AlphaOperation = 0U;
+    uint8_t ColorInputMask = 0U;
+    uint8_t AlphaInputMask = 0U;
+    uint32_t ColorScale = 1U;
+    uint32_t AlphaScale = 1U;
+    bool RawWriteBufRgb = false;
+    bool RawWriteBufAlpha = false;
+    bool PassThroughRgb = false;
+    bool PassThroughAlpha = false;
+    bool ComputeRgb = false;
+    bool ComputeAlpha = false;
+    bool WriteBufRgb = false;
+    bool WriteBufAlpha = false;
+    bool AdvanceBufRgb = false;
+    bool AdvanceBufAlpha = false;
+};
+
+// Strictly proven pre-lighting early alpha-kill eligibility for depth-writing
+// lit cutouts on v10 Deko3D: hoisted alpha evaluation and discard run before
+// fragment lighting and RGB TEV stages whenever alpha depends exclusively on
+// non-lighting, non-proctex, non-RGB-combiner inputs and RGB stages observe
+// the exact same combiner_output.a / combiner_buffer.a values.
+bool CanHoistPicaEarlyAlphaKill(
+    bool parametric,
+    bool useV10Deko3d,
+    bool effectiveAlphaTest,
+    bool materialLighting,
+    uint8_t fragmentOperationMode,
+    bool procTexEnabled,
+    bool liveProcTex,
+    bool shadowProcTexReferenced,
+    const std::array<SpecializedStagePlan, 6>& stages) noexcept {
+    if (parametric || !useV10Deko3d || !effectiveAlphaTest || !materialLighting ||
+        fragmentOperationMode == 3U) {
+        return false;
+    }
+    // Procedural texture sampling uses dFdx/dFdy; never execute it after discard.
+    if (procTexEnabled && (liveProcTex || shadowProcTexReferenced)) {
+        return false;
+    }
+    const auto colorModReadsAlpha = [](uint8_t mod) noexcept {
+        return (mod & 0xEU) == 2U;
+    };
+    for (size_t stage = 0U; stage < stages.size(); ++stage) {
+        const auto& sp = stages[stage];
+        if (sp.ComputeAlpha) {
+            // DOT3_RGBA derives alpha from RGB dot product.
+            if (sp.ColorOperation == 7U) {
+                return false;
+            }
+            for (size_t inp = 0U; inp < 3U; ++inp) {
+                if ((sp.AlphaInputMask & (1U << inp)) == 0U) {
+                    continue;
+                }
+                const uint8_t src = sp.AlphaSources[inp];
+                const uint8_t mod = sp.AlphaModifiers[inp];
+                if (src == 0x1U || src == 0x2U || src == 0x6U) {
+                    return false;
+                }
+                if ((src == 0xFU || src == 0xDU) && mod >= 2U) {
+                    return false;
+                }
+                if (src != 0x0U && src != 0x3U && src != 0x4U && src != 0x5U &&
+                    src != 0xDU && src != 0xEU && src != 0xFU) {
+                    return false;
+                }
+            }
+        }
+        if (sp.ComputeRgb) {
+            for (size_t inp = 0U; inp < 3U; ++inp) {
+                if ((sp.ColorInputMask & (1U << inp)) == 0U) {
+                    continue;
+                }
+                const uint8_t src = sp.ColorSources[inp];
+                const uint8_t mod = sp.ColorModifiers[inp];
+                if (!colorModReadsAlpha(mod)) {
+                    continue;
+                }
+                if (src == 0xFU) {
+                    for (size_t later = stage; later < stages.size(); ++later) {
+                        if (stages[later].ComputeAlpha) {
+                            return false;
+                        }
+                    }
+                } else if (src == 0xDU) {
+                    for (size_t later = stage; later < stages.size(); ++later) {
+                        if (stages[later].AdvanceBufAlpha) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 bool Sm3dlPicaFragmentDepthIsRasterDepth(const Sm3dlPicaDecodedDrawState& state, Sm3dlPicaTevMode mode) {
@@ -531,8 +634,7 @@ bool Sm3dlPicaFragmentDepthCanFoldToViewport(
     if (state.Viewport.DepthRange == -1.0F && state.Viewport.NearPlane == 0.0F) {
         return true;
     }
-    const uint32_t fogMode = packet.Registers[0x0E0U] & 7U;
-    if (fogMode != 0U || usesBeforeDepthHook) {
+    if (usesBeforeDepthHook) {
         return false;
     }
     const float nearZ = state.Viewport.NearPlane;
@@ -540,7 +642,15 @@ bool Sm3dlPicaFragmentDepthCanFoldToViewport(
     if (!std::isfinite(nearZ) || !std::isfinite(farZ)) {
         return false;
     }
-    return nearZ >= 0.0F && nearZ <= 1.0F && farZ >= 0.0F && farZ <= 1.0F;
+    if (nearZ >= 0.0F && nearZ <= 1.0F && farZ >= 0.0F && farZ <= 1.0F) {
+        return true;
+    }
+    const uint32_t fogMode = packet.Registers[0x0E0U] & 7U;
+    if (fogMode != 0U) {
+        return false;
+    }
+    return state.Viewport.DepthRange == -1.0F &&
+           std::fabs(nearZ) <= kSm3dlPicaMaxFoldedDepthBiasNearPlane;
 }
 
 bool Sm3dlPicaFragmentOutputAlphaDead(
@@ -1168,29 +1278,6 @@ bool GenerateSm3dlPicaFragmentShader(
                                   : "vec4 pica_native_texture3() { return vec4(0.0); }\n");
         source << Fast::Renderer3ds::PicaTextureSelectionProgram;
     }
-    struct SpecializedStagePlan {
-        std::array<uint8_t, 3> ColorSources{};
-        std::array<uint8_t, 3> AlphaSources{};
-        std::array<uint8_t, 3> ColorModifiers{};
-        std::array<uint8_t, 3> AlphaModifiers{};
-        uint8_t ColorOperation = 0U;
-        uint8_t AlphaOperation = 0U;
-        uint8_t ColorInputMask = 0U;
-        uint8_t AlphaInputMask = 0U;
-        uint32_t ColorScale = 1U;
-        uint32_t AlphaScale = 1U;
-        bool RawWriteBufRgb = false;
-        bool RawWriteBufAlpha = false;
-        bool PassThroughRgb = false;
-        bool PassThroughAlpha = false;
-        bool ComputeRgb = false;
-        bool ComputeAlpha = false;
-        bool WriteBufRgb = false;
-        bool WriteBufAlpha = false;
-        bool AdvanceBufRgb = false;
-        bool AdvanceBufAlpha = false;
-    };
-
     bool supported = true;
     std::array<SpecializedStagePlan, 6> stages{};
     if (parametric) {
@@ -1477,12 +1564,34 @@ bool GenerateSm3dlPicaFragmentShader(
     // the same compiled program another text (another shader to compile).
     const bool liveFragmentLighting = lightingLiveness.Any();
     const bool materialLighting = fragmentLighting && liveFragmentLighting;
+    const bool hoistEarlyAlphaKill = CanHoistPicaEarlyAlphaKill(
+        parametric, useV10Deko3d, effectiveAlphaTest, materialLighting,
+        state.OutputMerger.FragmentOperationMode, procTexEnabled, liveProcTex,
+        shadowProcTexReferenced, stages);
+    const auto isSampleableUnit = [&](size_t unit) noexcept {
+        return unit < 3U && state.Textures[unit].Enabled &&
+               !(unit == 0U && state.Textures[0].Type >= 5U);
+    };
+    std::string effectiveBumpTextureSample = bumpTextureSample;
+    std::string effectiveShadowTextureSample = shadowTextureSample;
+    if (hoistEarlyAlphaKill) {
+        if (lighting.BumpMode != Fast::Sm3dl::PicaLightingBumpMode::None &&
+            isSampleableUnit(lighting.BumpTextureUnit)) {
+            effectiveBumpTextureSample =
+                "pica_tex_sample" + std::to_string(lighting.BumpTextureUnit);
+        }
+        if (lighting.ShadowFactorEnabled &&
+            isSampleableUnit(lighting.ShadowTextureUnit)) {
+            effectiveShadowTextureSample =
+                "pica_tex_sample" + std::to_string(lighting.ShadowTextureUnit);
+        }
+    }
     if (materialLighting) {
         const Sm3dlPicaFragmentLightingLiveness effectiveLiveness =
             (fastMathV9 && !parametric) ? lightingLiveness
                                         : Sm3dlPicaFragmentLightingLiveness{};
         if (!GenerateSm3dlPicaFragmentLightingSource(
-                packet, bumpTextureSample, shadowTextureSample,
+                packet, effectiveBumpTextureSample, effectiveShadowTextureSample,
                 lightingDeclarations,
                 lightingMainBody, error, purpose, parametric, fastMathV8,
                 effectiveLiveness, useV10Deko3d)) {
@@ -1512,6 +1621,19 @@ bool GenerateSm3dlPicaFragmentShader(
              lightingMainBody.find("pica_shadow_factor") != std::string::npos)) {
             hooks.SampledTextureMask |= static_cast<uint8_t>(
                 1U << lighting.ShadowTextureUnit);
+        }
+    }
+    uint8_t hoistedTexMask = liveTevTexMask;
+    if (hoistEarlyAlphaKill) {
+        if (lighting.BumpMode != Fast::Sm3dl::PicaLightingBumpMode::None &&
+            isSampleableUnit(lighting.BumpTextureUnit) &&
+            lightingMainBody.find(effectiveBumpTextureSample) != std::string::npos) {
+            hoistedTexMask |= static_cast<uint8_t>(1U << lighting.BumpTextureUnit);
+        }
+        if (lighting.ShadowFactorEnabled &&
+            isSampleableUnit(lighting.ShadowTextureUnit) &&
+            lightingMainBody.find(effectiveShadowTextureSample) != std::string::npos) {
+            hoistedTexMask |= static_cast<uint8_t>(1U << lighting.ShadowTextureUnit);
         }
     }
     source << lightingDeclarations;
@@ -1545,6 +1667,76 @@ bool GenerateSm3dlPicaFragmentShader(
         source << "    vec4 next_combiner_buffer = vec4(0.0);\n";
     }
     source << "    vec4 combiner_output = vec4(0.0);\n";
+    const auto appendScaledRgb = [&](size_t stageIdx, uint32_t scale) {
+        if (scale == 1U) {
+            source << "color_output_" << stageIdx;
+        } else {
+            source << "clamp(color_output_" << stageIdx << " * " << scale
+                   << ".0, vec3(0.0), vec3(1.0))";
+        }
+    };
+    const auto appendScaledAlpha = [&](size_t stageIdx, uint32_t scale, bool fromDotRgba) {
+        if (fromDotRgba) {
+            if (scale == 1U) {
+                source << "color_output_" << stageIdx << ".r";
+            } else {
+                source << "clamp(color_output_" << stageIdx << ".r * " << scale
+                       << ".0, 0.0, 1.0)";
+            }
+        } else {
+            if (scale == 1U) {
+                source << "alpha_output_" << stageIdx;
+            } else {
+                source << "clamp(alpha_output_" << stageIdx << " * " << scale
+                       << ".0, 0.0, 1.0)";
+            }
+        }
+    };
+    if (hoistEarlyAlphaKill) {
+        // Sample all live textures in uniform control flow before discard so
+        // 2x2 quad mip gradients and texture_lod_bias stay bit-exact.
+        for (size_t unit = 0; unit < 3U; ++unit) {
+            if ((hoistedTexMask & (1U << unit)) == 0U ||
+                !isSampleableUnit(unit)) {
+                continue;
+            }
+            bool sampleOk = true;
+            source << "    vec4 pica_tex_sample" << unit << " = "
+                   << TextureSampleExpression(unit, state, sampleOk) << ";\n";
+        }
+        for (size_t stage = 0; stage < kTevStageRegisters.size(); ++stage) {
+            const auto& sp = stages[stage];
+            if (sp.ComputeAlpha) {
+                std::array<std::string, 3> alphaValues;
+                for (size_t input = 0; input < 3U; ++input) {
+                    if ((sp.AlphaInputMask & (1U << input)) == 0U) continue;
+                    bool modOk = true;
+                    const std::string_view srcExpr = HoistedSourceExpressionView(
+                        sp.AlphaSources[input], stage, state, procTexEnabled);
+                    alphaValues[input] = AlphaModifier(srcExpr, sp.AlphaModifiers[input], modOk);
+                }
+                bool opOk = true;
+                const std::string alphaResult = AlphaOperation(
+                    sp.AlphaOperation, alphaValues[0], alphaValues[1], alphaValues[2], opOk);
+                source << "    " << tevPrec << "float alpha_output_" << stage
+                       << " = byteround1(clamp(" << alphaResult
+                       << ", 0.0, 1.0));\n";
+                source << "    combiner_output.a = ";
+                appendScaledAlpha(stage, sp.AlphaScale, false);
+                source << ";\n";
+            }
+            if (sp.AdvanceBufAlpha) {
+                source << "    combiner_buffer.a = next_combiner_buffer.a;\n";
+            }
+            if (sp.WriteBufAlpha) {
+                source << "    next_combiner_buffer.a = combiner_output.a;\n";
+            }
+        }
+        source << "    float pica_early_alpha = combiner_output.a;\n"
+                  "    int alpha_byte = int(pica_early_alpha * 255.0);\n"
+                  "    if (" << AlphaDiscardCondition(alphaFunction)
+               << ") discard;\n";
+    }
     source << lightingMainBody;
     source << "    // SM3DL_PICA_LIGHTING_EXTENSION_POINT";
     hooks.Offsets[static_cast<size_t>(
@@ -1560,49 +1752,31 @@ bool GenerateSm3dlPicaFragmentShader(
         if (hooks.Has(Sm3dl::Renderer::PicaShaderSemantic::PrimaryColorConsumed) &&
             !livePrimaryRgb && !livePrimaryAlpha &&
             lightingMainBody.find("rounded_primary_color") == std::string::npos) {
-            // Keep rounded_primary_color referenced when an un-live TEV stage set PrimaryColorConsumed.
-            source << "    combiner_output = vec4(rounded_primary_color.a * 0.0);\n";
+            // Keep rounded_primary_color referenced when an un-live TEV stage set PrimaryColorConsumed,
+            // without clobbering hoisted combiner_output.a.
+            source << (hoistEarlyAlphaKill
+                           ? "    combiner_output.rgb = vec3(rounded_primary_color.a * 0.0);\n"
+                           : "    combiner_output = vec4(rounded_primary_color.a * 0.0);\n");
         }
-        for (size_t unit = 0; unit < 3U; ++unit) {
-            if ((liveTevTexMask & (1U << unit)) == 0U ||
-                !state.Textures[unit].Enabled ||
-                (unit == 0U && state.Textures[0].Type >= 5U)) {
-                continue;
-            }
-            bool sampleOk = true;
-            source << "    vec4 pica_tex_sample" << unit << " = "
-                   << TextureSampleExpression(unit, state, sampleOk) << ";\n";
-        }
-        if (liveProcTex && procTexEnabled) {
-            source << "    vec4 pica_proctex_sample = pica_sample_proctex();\n";
-        }
-        const auto appendScaledRgb = [&](size_t stageIdx, uint32_t scale) {
-            if (scale == 1U) {
-                source << "color_output_" << stageIdx;
-            } else {
-                source << "clamp(color_output_" << stageIdx << " * " << scale
-                       << ".0, vec3(0.0), vec3(1.0))";
-            }
-        };
-        const auto appendScaledAlpha = [&](size_t stageIdx, uint32_t scale, bool fromDotRgba) {
-            if (fromDotRgba) {
-                if (scale == 1U) {
-                    source << "color_output_" << stageIdx << ".r";
-                } else {
-                    source << "clamp(color_output_" << stageIdx << ".r * " << scale
-                           << ".0, 0.0, 1.0)";
+        if (!hoistEarlyAlphaKill) {
+            for (size_t unit = 0; unit < 3U; ++unit) {
+                if ((liveTevTexMask & (1U << unit)) == 0U ||
+                    !isSampleableUnit(unit)) {
+                    continue;
                 }
-            } else {
-                if (scale == 1U) {
-                    source << "alpha_output_" << stageIdx;
-                } else {
-                    source << "clamp(alpha_output_" << stageIdx << " * " << scale
-                           << ".0, 0.0, 1.0)";
-                }
+                bool sampleOk = true;
+                source << "    vec4 pica_tex_sample" << unit << " = "
+                       << TextureSampleExpression(unit, state, sampleOk) << ";\n";
             }
-        };
+            if (liveProcTex && procTexEnabled) {
+                source << "    vec4 pica_proctex_sample = pica_sample_proctex();\n";
+            }
+        }
         for (size_t stage = 0; stage < kTevStageRegisters.size(); ++stage) {
             const auto& sp = stages[stage];
+            const bool emitAlphaHere = sp.ComputeAlpha && !hoistEarlyAlphaKill;
+            const bool advanceBufAlphaHere = sp.AdvanceBufAlpha && !hoistEarlyAlphaKill;
+            const bool writeBufAlphaHere = sp.WriteBufAlpha && !hoistEarlyAlphaKill;
             if (sp.ComputeRgb) {
                 std::array<std::string, 3> colorValues;
                 for (size_t input = 0; input < 3U; ++input) {
@@ -1619,7 +1793,7 @@ bool GenerateSm3dlPicaFragmentShader(
                        << " = byteround3(clamp(" << colorResult
                        << ", vec3(0.0), vec3(1.0)));\n";
             }
-            if (sp.ComputeAlpha && sp.ColorOperation != 7U) {
+            if (emitAlphaHere && sp.ColorOperation != 7U) {
                 std::array<std::string, 3> alphaValues;
                 for (size_t input = 0; input < 3U; ++input) {
                     if ((sp.AlphaInputMask & (1U << input)) == 0U) continue;
@@ -1635,7 +1809,7 @@ bool GenerateSm3dlPicaFragmentShader(
                        << " = byteround1(clamp(" << alphaResult
                        << ", 0.0, 1.0));\n";
             }
-            if (sp.ComputeRgb && sp.ComputeAlpha) {
+            if (sp.ComputeRgb && emitAlphaHere) {
                 source << "    combiner_output = vec4(";
                 appendScaledRgb(stage, sp.ColorScale);
                 source << ", ";
@@ -1645,24 +1819,27 @@ bool GenerateSm3dlPicaFragmentShader(
                 source << "    combiner_output.rgb = ";
                 appendScaledRgb(stage, sp.ColorScale);
                 source << ";\n";
-            } else if (sp.ComputeAlpha) {
+            } else if (emitAlphaHere) {
                 source << "    combiner_output.a = ";
                 appendScaledAlpha(stage, sp.AlphaScale, sp.ColorOperation == 7U);
                 source << ";\n";
             }
-            if (sp.AdvanceBufRgb && sp.AdvanceBufAlpha) {
+            if (sp.AdvanceBufRgb && advanceBufAlphaHere) {
                 source << "    combiner_buffer = next_combiner_buffer;\n";
             } else if (sp.AdvanceBufRgb) {
                 source << "    combiner_buffer.rgb = next_combiner_buffer.rgb;\n";
-            } else if (sp.AdvanceBufAlpha) {
+            } else if (advanceBufAlphaHere) {
                 source << "    combiner_buffer.a = next_combiner_buffer.a;\n";
             }
             if (sp.WriteBufRgb) {
                 source << "    next_combiner_buffer.rgb = combiner_output.rgb;\n";
             }
-            if (sp.WriteBufAlpha) {
+            if (writeBufAlphaHere) {
                 source << "    next_combiner_buffer.a = combiner_output.a;\n";
             }
+        }
+        if (hoistEarlyAlphaKill) {
+            source << "    combiner_output.a = pica_early_alpha;\n";
         }
     }
 
@@ -1719,7 +1896,7 @@ bool GenerateSm3dlPicaFragmentShader(
                   "            (alpha_fn == 7u && (" << AlphaDiscardCondition(7U) << "));\n"
                   "        if (alpha_discard) discard;\n"
                   "    }\n";
-    } else if (effectiveAlphaTest) {
+    } else if (effectiveAlphaTest && !hoistEarlyAlphaKill) {
         source << "    int alpha_byte = int(combiner_output.a * 255.0);\n"
                << "    if (" << AlphaDiscardCondition(alphaFunction)
                << ") discard;\n";

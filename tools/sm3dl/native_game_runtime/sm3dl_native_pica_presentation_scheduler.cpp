@@ -163,6 +163,7 @@ static BottomSkipDraw BottomSkipDrawOf(const Plan &plan) {
     BottomSkipDraw draw;
     draw.FramebufferWidth = framebuffer.Width;
     draw.FramebufferHeight = framebuffer.Height;
+    draw.SubmissionId = plan.SubmissionId;
     const uint64_t pixels =
         static_cast<uint64_t>(framebuffer.Width) * framebuffer.Height;
     if (framebuffer.ColorPhysicalAddress != 0U)
@@ -237,9 +238,10 @@ static bool TransferOutputRead(const Sm3dlPicaVisualFrameViewSample &sample,
 
 void Sm3dlPicaPresentationScheduler::PlanBottomSkip(
     const Sm3dlPicaVisualFrameViewSample &sample, uint64_t renderTargetNamespace,
-    bool presentation) {
+    bool presentation, bool skipBottomScreen) {
   mBottomSkip.Active = false;
-  if (!mSkipBottomScreen || !presentation)
+  mBottomSkip.SharedTargetTrailing = false;
+  if (!skipBottomScreen || !presentation)
     return;
   mBottomSkipDraws.clear();
   bool anyBottom = false;
@@ -273,17 +275,40 @@ void Sm3dlPicaPresentationScheduler::PlanBottomSkip(
     return;
   }
   mBottomSkipFills.clear();
-  for (const auto &fill : sample.MemoryFills)
+  for (const auto &fill : sample.MemoryFills) {
+    const uint64_t orderId =
+        fill.OrderCompletionId != 0U ? fill.OrderCompletionId : fill.CompletionId;
     mBottomSkipFills.push_back(
-        {fill.StartPhysicalAddress, fill.EndPhysicalAddress});
-  const auto extent = [](uint32_t address, uint32_t size,
-                         uint32_t textureCopyBytes) -> BottomSkipRange {
-    // Display transfer: size = height << 16 | width; 4 bytes per pixel
-    // bounds every format. TextureCopy: its byte count.
+        {{fill.StartPhysicalAddress, fill.EndPhysicalAddress},
+         fill.BeforeDrawSubmissionId,
+         orderId});
+  }
+  const auto formatBpp = [](uint32_t fmt) noexcept -> uint64_t {
+    return fmt == 0U ? 4U : (fmt == 1U ? 3U : (fmt <= 4U ? 2U : 4U));
+  };
+  const auto inputExtent = [&](uint32_t address, uint32_t size, uint32_t flags,
+                               uint32_t textureCopyBytes) -> BottomSkipRange {
+    if (address == 0U) return {};
+    const uint64_t bpp = formatBpp((flags >> 8U) & 7U);
     const uint64_t bytes =
         textureCopyBytes != 0U
             ? textureCopyBytes
-            : static_cast<uint64_t>(size & 0xFFFFU) * (size >> 16U) * 4U;
+            : static_cast<uint64_t>(size & 0xFFFFU) * (size >> 16U) * bpp;
+    return {address, BottomSkipEnd(address, bytes == 0U ? 1U : bytes)};
+  };
+  const auto outputExtent = [&](uint32_t address, uint32_t size, uint32_t flags,
+                                uint32_t textureCopyBytes) -> BottomSkipRange {
+    if (address == 0U) return {};
+    const uint32_t scaling = (flags >> 24U) & 3U;
+    const uint32_t hShift = scaling != 0U ? 1U : 0U;
+    const uint32_t vShift = scaling == 2U ? 1U : 0U;
+    const uint32_t outW = (size & 0xFFFFU) >> hShift;
+    const uint32_t outH = (size >> 16U) >> vShift;
+    const uint64_t bpp = formatBpp((flags >> 12U) & 7U);
+    const uint64_t bytes =
+        textureCopyBytes != 0U
+            ? textureCopyBytes
+            : static_cast<uint64_t>(outW) * outH * bpp;
     return {address, BottomSkipEnd(address, bytes == 0U ? 1U : bytes)};
   };
   mBottomSkipTransfers.clear();
@@ -292,23 +317,27 @@ void Sm3dlPicaPresentationScheduler::PlanBottomSkip(
     topAmongTransfers =
         topAmongTransfers || SameTransfer(transfer, sample.TopTransfer);
     mBottomSkipTransfers.push_back(
-        {extent(transfer.InputPhysicalAddress, transfer.Transfer.InputSize,
-                transfer.Transfer.TextureCopyBytes),
-         extent(transfer.OutputPhysicalAddress, transfer.Transfer.OutputSize,
-                transfer.Transfer.TextureCopyBytes),
+        {inputExtent(transfer.InputPhysicalAddress, transfer.Transfer.InputSize,
+                     transfer.Transfer.Flags, transfer.Transfer.TextureCopyBytes),
+         outputExtent(transfer.OutputPhysicalAddress, transfer.Transfer.OutputSize,
+                      transfer.Transfer.Flags, transfer.Transfer.TextureCopyBytes),
          SameTransfer(transfer, sample.TopTransfer) ||
              transfer.Transfer.TextureCopyBytes != 0U ||
-             !transfer.InputCopyReferences.empty()});
+             !transfer.InputCopyReferences.empty(),
+         transfer.AfterDrawSubmissionId,
+         transfer.CompletionId});
   }
   // Submitted apart when not among them (Execute): it must see it too.
   if (!topAmongTransfers) {
     const auto &top = sample.TopTransfer;
     mBottomSkipTransfers.push_back(
-        {extent(top.InputPhysicalAddress, top.Transfer.InputSize,
-                top.Transfer.TextureCopyBytes),
-         extent(top.OutputPhysicalAddress, top.Transfer.OutputSize,
-                top.Transfer.TextureCopyBytes),
-         true});
+        {inputExtent(top.InputPhysicalAddress, top.Transfer.InputSize,
+                     top.Transfer.Flags, top.Transfer.TextureCopyBytes),
+         outputExtent(top.OutputPhysicalAddress, top.Transfer.OutputSize,
+                      top.Transfer.Flags, top.Transfer.TextureCopyBytes),
+         true,
+         top.AfterDrawSubmissionId,
+         top.CompletionId});
   }
   PlanBottomScreenSkip(mBottomSkipDraws, mBottomSkipFills,
                        mBottomSkipTransfers, mBottomSkipScratch, mBottomSkip);
@@ -1492,11 +1521,22 @@ bool Sm3dlPicaPresentationScheduler::Execute(
   const bool presentation =
       kind != Sm3dlPicaPresentationExecutionKind::DependencyFlush &&
       kind != Sm3dlPicaPresentationExecutionKind::NativeFrame;
-  PlanBottomSkip(sample, renderTargetNamespace, presentation);
+  const bool skipBottomScreen = mSkipBottomScreen.load(std::memory_order_relaxed);
+  PlanBottomSkip(sample, renderTargetNamespace, presentation, skipBottomScreen);
   PlanDeadUpperSkip(sample, presentation);
   const auto skipDraw = [&](size_t index) {
     return (mBottomSkip.Active && mBottomSkip.SkipDraw[index] != 0U) ||
            (mDeadUpperSkip.Active && mDeadUpperSkip.SkipDraw[index] != 0U);
+  };
+  const auto colorTargetDrawnInSample = [&](uint32_t colorAddress) noexcept -> bool {
+    if (colorAddress == 0U) return false;
+    for (size_t i = 0U; i < sample.Draws.size(); ++i) {
+      if (skipDraw(i) || sample.Draws[i].BasePlan == nullptr) continue;
+      if (sample.Draws[i].BasePlan->State.Framebuffer.ColorPhysicalAddress == colorAddress) {
+        return true;
+      }
+    }
+    return false;
   };
 
   // The order the draws are issued in: native order, or with the sky moved
@@ -1984,7 +2024,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     // Out of a lower target skipped in an earlier sample: no GPU image to
     // copy (the backend threw "source is missing"). Left out, and that
     // target is drawn from now on.
-    if (mSkipBottomScreen &&
+    if ((skipBottomScreen || mBottomSkipTracker.HasSkipped()) &&
         mBottomSkipTracker.ForTransfer(
             renderTargetNamespace, transfer.InputPhysicalAddress,
             SameTransfer(transfer, sample.TopTransfer) ||
@@ -2242,7 +2282,9 @@ bool Sm3dlPicaPresentationScheduler::Execute(
   // not in this sample's DisplayTransfers and already holds a valid snapshot
   // (e.g. triple-buffered upper swaps across wantCompose true->false): letting
   // Deko3D CoW-preserve it prevents lower-screen passes from clobbering it.
-  if (present && presentation && !mSkipBottomScreen) {
+  const bool topWrittenByKeptDraw =
+      colorTargetDrawnInSample(effectiveTop.InputPhysicalAddress);
+  if (present && presentation && (!skipBottomScreen || topWrittenByKeptDraw)) {
     if (effectiveTop.InputPhysicalAddress != 0U &&
         !topAlreadySnapshottedFromPriorFrame) {
       backend.DiscardSupersededPrimarySnapshot(
@@ -2397,10 +2439,16 @@ bool Sm3dlPicaPresentationScheduler::Execute(
 #endif
     }
     if (skipDraw(drawIndex)) {
-      ++mStats.SkippedBottomDraws;
-      mBottomSkipDrawCount.fetch_add(1U, std::memory_order_relaxed);
-      mBottomSkipTracker.Skipped(renderTargetNamespace,
-                                 draw.State.Framebuffer.ColorPhysicalAddress);
+      if (mBottomSkip.Active && mBottomSkip.SkipDraw[drawIndex] != 0U) {
+        ++mStats.SkippedBottomDraws;
+        mBottomSkipDrawCount.fetch_add(1U, std::memory_order_relaxed);
+        const uint32_t skippedColorAddr =
+            draw.State.Framebuffer.ColorPhysicalAddress;
+        if (!mBottomSkip.SharedTargetTrailing ||
+            !colorTargetDrawnInSample(skippedColorAddr)) {
+          mBottomSkipTracker.Skipped(renderTargetNamespace, skippedColorAddr);
+        }
+      }
     } else {
     if (topNeedsPreLowerSnapshot && !topSnapshotExecuted &&
         (topTargetWrittenByUpperDraw || topPriorSnapshotLiveOnly) &&
@@ -2420,7 +2468,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
         }
       }
     }
-    if (mSkipBottomScreen)
+    if (skipBottomScreen || mBottomSkipTracker.HasSkipped())
       mBottomSkipTracker.Drawn(renderTargetNamespace,
                                draw.State.Framebuffer.ColorPhysicalAddress);
     auto overrides = drawView.Overrides();

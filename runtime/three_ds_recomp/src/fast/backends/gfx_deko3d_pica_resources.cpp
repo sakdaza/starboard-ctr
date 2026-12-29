@@ -3969,7 +3969,7 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
                                                    bool* multiLevelOut, bool smooth2dArtwork,
                                                    int8_t* samplerLodBiasQuartersOut,
                                                    const PicaImageKey* srcImageKey, uint8_t srcMipLevels,
-                                                   bool srcImageCompressed) {
+                                                   bool srcImageCompressed, bool alphaTestCutout) {
     if (outLastUsedFrame != nullptr) {
         *outLastUsedFrame = nullptr;
     }
@@ -3994,7 +3994,7 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
     const uint32_t targetMipLevels =
         useDynamicPool ? 1U : ResolveScaleForceStaticMipLevels(dstW, dstH, is2dUi);
     const PicaSamplerKey outSamplerKey = MakeScaleForceOutputSamplerKey(
-        view, dstW, dstH, targetMipLevels, /*dynamicAtlasLodBias=*/false);
+        view, dstW, dstH, targetMipLevels, /*dynamicAtlasLodBias=*/false, alphaTestCutout);
     if (multiLevelOut != nullptr && targetMipLevels > 1U) {
         *multiLevelOut = true;
     }
@@ -4354,8 +4354,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     const uint8_t upscaleModeCode =
         wantGpuScaleForceBase ? 3U : (wantUpscale ? (isWorldUpscale ? 2U : 1U) : 0U);
     const bool nativeBumpMipBoost = isBumpMap && levels > 1U;
-    const uint8_t textureKeyUpscaleMode =
-        PackPicaTextureKeyMode(upscaleModeCode, effectiveDrsLodBias, smooth2dArtworkBase, nativeBumpMipBoost);
+    const bool scaleForceAlphaTestCutout = isAlphaTestDissolve && mFrameGpuScaleForceActive;
+    const uint8_t textureKeyUpscaleMode = PackPicaTextureKeyMode(
+        upscaleModeCode, effectiveDrsLodBias, smooth2dArtworkBase, nativeBumpMipBoost, scaleForceAlphaTestCutout);
     const PicaTextureKey key = MakePicaTextureKey(view, contentHash, textureKeyUpscaleMode);
     const size_t l1Slot = TextureL1Index(contentHash, key);
     {
@@ -4440,7 +4441,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     view, contentHash, replTex.ImageSlot, replTex.PackSourceId, replTex.ColorTransformMatched,
                     /*isReplacement=*/true, /*addrDynamic=*/false, &sfLastUsed, &sfDeferred, is2dUi,
                     &sfMultiLevel, /*smooth2dArtwork=*/false, &sfLodBiasQuarters,
-                    &replSrcKey, replSrcMips, replSrcCompressed)) {
+                    &replSrcKey, replSrcMips, replSrcCompressed, isAlphaTestDissolve)) {
                 if (sfMultiLevel) {
                     if (multiLevelReplacementOut != nullptr) {
                         *multiLevelReplacementOut = true;
@@ -4478,7 +4479,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     view, contentHash, nativeTex.ImageSlot, /*packSourceId=*/0U, nativeTex.ColorTransformMatched,
                     /*isReplacement=*/false, worldAddrDynamic, &sfLastUsed, &sfDeferred, is2dUi,
                     &sfMultiLevel, smooth2dArtworkBase, &sfLodBiasQuarters,
-                    &imageKey, nativeSrcMips, nativeSrcCompressed)) {
+                    &imageKey, nativeSrcMips, nativeSrcCompressed, isAlphaTestDissolve)) {
                 if (sfMultiLevel) {
                     if (multiLevelReplacementOut != nullptr) {
                         *multiLevelReplacementOut = true;

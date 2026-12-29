@@ -4891,8 +4891,15 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
                 staticMipOutKey.Mip == PicaMipFilter::Linear && staticMipOutKey.MinLevel == 0U &&
                 staticMipOutKey.MaxLevel == 4U &&
                 staticMipOutKey.DrsLodBiasQuarters == Fast::Deko3d::kScaleForceStaticWorldLodBiasQuarters &&
-                Fast::Deko3d::kScaleForceStaticWorldLodBiasQuarters == -4,
-            "static 3D ScaleForce mipmapped sampler applies -1.00 (-4 quarters) LOD bias for crisp 4x world detail");
+                Fast::Deko3d::kScaleForceStaticWorldLodBiasQuarters == -2,
+            "static 3D ScaleForce mipmapped sampler applies -0.50 (-2 quarters) LOD bias for crisp 4x world detail");
+    const PicaSamplerKey staticAlphaCutoutMipOutKey =
+        MakeScaleForceOutputSamplerKey(staticTex, 512U, 512U, 5U, false, true);
+    Require(staticAlphaCutoutMipOutKey.Mip == PicaMipFilter::Linear &&
+                staticAlphaCutoutMipOutKey.DrsLodBiasQuarters ==
+                    Fast::Deko3d::kScaleForceStaticWorldAlphaTestLodBiasQuarters &&
+                Fast::Deko3d::kScaleForceStaticWorldAlphaTestLodBiasQuarters == 0,
+            "alpha-tested cutout static ScaleForce sampler uses neutral 0.00 LOD bias to avoid Nyquist shimmer");
     const PicaSamplerKey staticSingleMipOutKey = MakeScaleForceOutputSamplerKey(staticTex, 512U, 512U, 1U, false);
     Require(staticSingleMipOutKey.Mip == PicaMipFilter::None && staticSingleMipOutKey.DrsLodBiasQuarters == 0,
             "single-mip static ScaleForce output sampler keeps neutral 0 LOD bias");
@@ -8293,61 +8300,108 @@ int main() {
         Require(aResized.InvalidateBefore && !aResized.InvalidateAfter,
                 "recreated depth image handle must invalidate ZCULL");
 
-        // Compare direction flip (<0 -> >0) with depth write -> invalidate before AND after!
+        // Compare direction flip (<0 -> >0) with depth write -> invalidate before and defer post-draw invalidation!
         PicaZcullDrawInfo revDirDraw = resizedDraw;
         revDirDraw.DkDepthCompareOp = kDkGequal;
         const auto aFlip = zcull.PrepareDraw(revDirDraw);
-        Require(aFlip.InvalidateBefore && aFlip.InvalidateAfter,
-                "compare direction flip (<0 <-> >0) with depth write must invalidate ZCULL");
+        Require(aFlip.InvalidateBefore && !aFlip.InvalidateAfter && zcull.PendingInvalidate,
+                "compare direction flip (<0 <-> >0) with depth write invalidates before and arms deferred post-invalidate");
 
-        // Unconditional depth write (!DepthTestEnabled && DepthWriteEnabled -> Always+write) -> invalidate after!
-        PicaZcullDrawInfo alwaysWriteDraw = revDirDraw;
+        // Next normal draw consumes the deferred post-draw invalidation cleanly.
+        PicaZcullDrawInfo normalLess = resizedDraw;
+        normalLess.DkDepthCompareOp = kDkLess;
+        const auto aConsumeFlip = zcull.PrepareDraw(normalLess);
+        Require(aConsumeFlip.InvalidateBefore && !aConsumeFlip.InvalidateAfter && !zcull.PendingInvalidate,
+                "next depth draw must consume deferred post-draw ZCULL invalidation once");
+        const auto aCleanLess = zcull.PrepareDraw(normalLess);
+        Require(!aCleanLess.InvalidateBefore && !aCleanLess.InvalidateAfter,
+                "subsequent monotonic Less draw needs no ZCULL invalidation");
+
+        // Unconditional depth write (!DepthTestEnabled && DepthWriteEnabled -> Always+write) -> defer post-invalidate!
+        PicaZcullDrawInfo alwaysWriteDraw = normalLess;
         alwaysWriteDraw.DepthTestEnabled = false;
         alwaysWriteDraw.DepthWriteEnabled = true;
         const auto aAlways = zcull.PrepareDraw(alwaysWriteDraw);
-        Require(!aAlways.InvalidateBefore && aAlways.InvalidateAfter,
-                "!DepthTestEnabled && DepthWriteEnabled (Always write) must invalidate ZCULL after draw");
+        Require(!aAlways.InvalidateBefore && !aAlways.InvalidateAfter && zcull.PendingInvalidate,
+                "!DepthTestEnabled && DepthWriteEnabled (Always write) must arm deferred ZCULL invalidation");
 
-        // NotEqual depth write -> invalidate after!
-        PicaZcullDrawInfo neqWriteDraw = resizedDraw;
+        // Depth-inert draw between hazard and next depth draw must NOT consume PendingInvalidate.
+        PicaZcullDrawInfo inertDraw = normalLess;
+        inertDraw.DepthTestEnabled = false;
+        inertDraw.DepthWriteEnabled = false;
+        inertDraw.StencilEnabled = false;
+        const auto aInert = zcull.PrepareDraw(inertDraw);
+        Require(!aInert.InvalidateBefore && !aInert.InvalidateAfter && zcull.PendingInvalidate,
+                "depth/stencil-inert draw must preserve deferred PendingInvalidate");
+        const auto aConsumeAlways = zcull.PrepareDraw(normalLess);
+        Require(aConsumeAlways.InvalidateBefore && !aConsumeAlways.InvalidateAfter && !zcull.PendingInvalidate,
+                "next depth-using draw after inert draw must emit deferred ZCULL invalidation");
+
+        // NotEqual depth write -> defer post-invalidate!
+        PicaZcullDrawInfo neqWriteDraw = normalLess;
         neqWriteDraw.DepthTestEnabled = true;
         neqWriteDraw.DepthWriteEnabled = true;
         neqWriteDraw.DkDepthCompareOp = kDkNotEqual;
         const auto aNeq = zcull.PrepareDraw(neqWriteDraw);
-        Require(!aNeq.InvalidateBefore && aNeq.InvalidateAfter,
-                "NotEqual depth write must invalidate ZCULL after draw");
+        Require(!aNeq.InvalidateBefore && !aNeq.InvalidateAfter && zcull.PendingInvalidate,
+                "NotEqual depth write must arm deferred ZCULL invalidation");
+        const auto aConsumeNeq = zcull.PrepareDraw(normalLess);
+        Require(aConsumeNeq.InvalidateBefore && !aConsumeNeq.InvalidateAfter && !zcull.PendingInvalidate,
+                "next depth draw consumes deferred NotEqual ZCULL invalidation");
 
-        // Shader writing gl_FragDepth -> invalidate BEFORE and AFTER!
-        PicaZcullDrawInfo fragDepthDraw = resizedDraw;
-        fragDepthDraw.DkDepthCompareOp = kDkLess;
+        // Read-only-Z gl_FragDepth draw: invalidates BEFORE only (never modifies depth/stencil -> no deferred post-invalidate!).
+        PicaZcullDrawInfo readOnlyFragDepth = normalLess;
+        readOnlyFragDepth.DepthWriteEnabled = false;
+        readOnlyFragDepth.ShaderWritesFragDepth = true;
+        const auto aRoFragDepth = zcull.PrepareDraw(readOnlyFragDepth);
+        Require(aRoFragDepth.InvalidateBefore && !aRoFragDepth.InvalidateAfter && !zcull.PendingInvalidate,
+                "read-only-Z gl_FragDepth draw invalidates before only and never arms post-draw invalidation");
+        const auto aAfterRoFragDepth = zcull.PrepareDraw(normalLess);
+        Require(!aAfterRoFragDepth.InvalidateBefore && !aAfterRoFragDepth.InvalidateAfter,
+                "normal draw after read-only-Z gl_FragDepth needs zero extra ZCULL barrier");
+
+        // Depth-writing gl_FragDepth draws: coalesce back-to-back hazards into 1 barrier per draw (never 2)!
+        PicaZcullDrawInfo fragDepthDraw = normalLess;
+        fragDepthDraw.DepthWriteEnabled = true;
         fragDepthDraw.ShaderWritesFragDepth = true;
-        const auto aFragDepth = zcull.PrepareDraw(fragDepthDraw);
-        Require(aFragDepth.InvalidateBefore && aFragDepth.InvalidateAfter,
-                "gl_FragDepth draw must invalidate ZCULL both before and after");
+        const auto aFragDepth1 = zcull.PrepareDraw(fragDepthDraw);
+        const auto aFragDepth2 = zcull.PrepareDraw(fragDepthDraw);
+        Require(aFragDepth1.InvalidateBefore && !aFragDepth1.InvalidateAfter &&
+                    aFragDepth2.InvalidateBefore && !aFragDepth2.InvalidateAfter && zcull.PendingInvalidate,
+                "back-to-back depth-writing gl_FragDepth draws coalesce into a single pre-draw barrier each");
+        // Full-alloc extremal depth clear absorbs deferred PendingInvalidate for free!
+        Require(!zcull.OnDepthClear(true, 202ULL, true, /*isFullAlloc=*/true, 1.0F) && !zcull.PendingInvalidate,
+                "full-alloc extremal depth clear must absorb deferred PendingInvalidate without extra barrier");
+        const auto aAfterAbsorbedClear = zcull.PrepareDraw(normalLess);
+        Require(!aAfterAbsorbedClear.InvalidateBefore && !aAfterAbsorbedClear.InvalidateAfter,
+                "normal draw after absorbed full-alloc clear needs zero ZCULL barrier");
 
         // Stencil enabled + WriteMask!=0 + Pass!=Keep ONLY (Fail=Keep, DepthFail=Keep) -> NO invalidate!
-        PicaZcullDrawInfo stencilPassOnly = resizedDraw;
-        stencilPassOnly.DkDepthCompareOp = kDkLess;
+        PicaZcullDrawInfo stencilPassOnly = normalLess;
         stencilPassOnly.StencilEnabled = true;
         stencilPassOnly.StencilWriteMask = 0xFFU;
         stencilPassOnly.StencilFailOrDepthFailModifies = false;
         const auto aStencilPass = zcull.PrepareDraw(stencilPassOnly);
-        Require(!aStencilPass.InvalidateBefore && !aStencilPass.InvalidateAfter,
+        Require(!aStencilPass.InvalidateBefore && !aStencilPass.InvalidateAfter && !zcull.PendingInvalidate,
                 "stencil Pass-only modification (Fail=Keep, DepthFail=Keep) must not invalidate ZCULL");
 
-        // Stencil enabled + WriteMask!=0 + DepthFail!=Keep -> invalidate BEFORE and AFTER!
+        // Stencil enabled + WriteMask!=0 + DepthFail!=Keep -> invalidate BEFORE and defer post-invalidate!
         PicaZcullDrawInfo stencilDepthFail = stencilPassOnly;
         stencilDepthFail.StencilFailOrDepthFailModifies = true;
         const auto aStencilDf = zcull.PrepareDraw(stencilDepthFail);
-        Require(aStencilDf.InvalidateBefore && aStencilDf.InvalidateAfter,
-                "stencil DepthFail!=Keep with writeMask!=0 must invalidate ZCULL before and after");
+        Require(aStencilDf.InvalidateBefore && !aStencilDf.InvalidateAfter && zcull.PendingInvalidate,
+                "stencil DepthFail!=Keep with writeMask!=0 invalidates before and arms deferred post-invalidate");
 
-        // Scissored / partial depth clear -> must invalidate!
-        Require(zcull.OnDepthClear(true, 202ULL, true, /*isFullAlloc=*/false, 1.0F),
-                "scissored/partial depth clear must invalidate ZCULL");
+        // Scissored / partial depth clear while PendingInvalidate is armed -> returns true AND keeps PendingInvalidate
+        // so the next depth draw still drains in-flight fragments via DkBarrier_Fragments | Zcull.
+        Require(zcull.OnDepthClear(true, 202ULL, true, /*isFullAlloc=*/false, 1.0F) && zcull.PendingInvalidate,
+                "scissored/partial depth clear must invalidate ZCULL and preserve pending fragment-drain invalidation");
+        const auto aAfterPartialClear = zcull.PrepareDraw(normalLess);
+        Require(aAfterPartialClear.InvalidateBefore && !aAfterPartialClear.InvalidateAfter && !zcull.PendingInvalidate,
+                "draw after partial clear with deferred hazard must drain fragments and clear PendingInvalidate");
 
         // Mid-range non-extremal depth clear (0.5) -> must invalidate!
-        Require(zcull.OnDepthClear(true, 202ULL, true, /*isFullAlloc=*/true, 0.5F),
+        Require(zcull.OnDepthClear(true, 202ULL, true, /*isFullAlloc=*/true, 0.5F) && !zcull.PendingInvalidate,
                 "mid-range non-extremal depth clear (0.5) must invalidate ZCULL");
 
         // Full-alloc extremal clear resets compare direction so switching direction after clear needs NO barrier.
@@ -8365,26 +8419,62 @@ int main() {
         Require(aAfterResolve.InvalidateBefore && !aAfterResolve.InvalidateAfter,
                 "depth MSAA resolve/external write must invalidate ZCULL before next draw");
 
-        // 4. PlanPicaViewportDepth invariants.
+        // 4. PlanPicaViewportDepth invariants (in-range viewport fold + hardware Z24S8 polygon-offset depth bias).
         const auto vpDef = PlanPicaViewportDepth(-1.0F, 0.0F, true, 0U, true, true, false);
-        Require(vpDef.Folded && vpDef.Near == 0.0F && vpDef.Far == 1.0F,
-                "default (-1, 0) Z-buffer depth always folds to [0, 1] even with fog/BeforeDepth");
+        Require(vpDef.Folded && vpDef.Near == 0.0F && vpDef.Far == 1.0F && !vpDef.UseDepthBias &&
+                    vpDef.DepthBiasUnits == 0.0F,
+                "default (-1, 0) Z-buffer depth always folds to [0, 1] without depth bias");
         const auto vpAffine = PlanPicaViewportDepth(-0.5F, 0.25F, true, 0U, false, false, true);
         Require(vpAffine.Folded && std::fabs(vpAffine.Near - 0.25F) < 1e-6F &&
-                    std::fabs(vpAffine.Far - 0.75F) < 1e-6F,
+                    std::fabs(vpAffine.Far - 0.75F) < 1e-6F && !vpAffine.UseDepthBias,
                 "in-range affine depth (-0.5, 0.25) folds to near=0.25, far=0.75");
+        const auto vpFogAffine = PlanPicaViewportDepth(-0.5F, 0.25F, true, 0U, true, false, true);
+        Require(vpFogAffine.Folded && std::fabs(vpFogAffine.Near - 0.25F) < 1e-6F &&
+                    std::fabs(vpFogAffine.Far - 0.75F) < 1e-6F && !vpFogAffine.UseDepthBias,
+                "fogged in-range affine depth (-0.5, 0.25) folds cleanly to viewport [0.25, 0.75]");
         const auto vpRev = PlanPicaViewportDepth(1.0F, 1.0F, true, 0U, false, false, true);
         Require(vpRev.Folded && std::fabs(vpRev.Near - 1.0F) < 1e-6F &&
-                    std::fabs(vpRev.Far - 0.0F) < 1e-6F,
+                    std::fabs(vpRev.Far - 0.0F) < 1e-6F && !vpRev.UseDepthBias,
                 "reversed-Z in-range depth (+1.0, 1.0) folds to near=1.0, far=0.0");
+        const auto vpNegBias1 = PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, false, false, true);
+        Require(vpNegBias1.Folded && vpNegBias1.Near == 0.0F && vpNegBias1.Far == 1.0F &&
+                    vpNegBias1.UseDepthBias && std::fabs(vpNegBias1.DepthBiasUnits - (-256.0F)) < 1e-4F,
+                "negative polygon offset -1.5258789e-5 folds to HW depth bias -256.0 Z24 units");
+        const auto vpNegBias2 = PlanPicaViewportDepth(-1.0F, -4.58e-5F, true, 0U, false, false, true);
+        Require(vpNegBias2.Folded && vpNegBias2.Near == 0.0F && vpNegBias2.Far == 1.0F &&
+                    vpNegBias2.UseDepthBias &&
+                    std::fabs(vpNegBias2.DepthBiasUnits - (-4.58e-5F * 16777216.0F)) < 1e-3F,
+                "negative polygon offset -4.58e-5 folds to HW depth bias ~-768.4 Z24 units");
+        const auto vpPosBias = PlanPicaViewportDepth(-1.0F, 3.0517578125e-5F, true, 0U, false, false, true);
+        Require(vpPosBias.Folded && vpPosBias.Near == 0.0F && vpPosBias.Far == 1.0F &&
+                    vpPosBias.UseDepthBias && std::fabs(vpPosBias.DepthBiasUnits - 512.0F) < 1e-4F,
+                "positive polygon offset +3.0517578125e-5 folds to HW depth bias +512.0 Z24 units");
+        const auto vpFogBias = PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, true, false, true);
+        Require(!vpFogBias.Folded && !vpFogBias.UseDepthBias,
+                "fogged polygon-offset draw must stay explicit so fog sees exact nearPlane");
+        const auto vpNonZ24Bias = PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, false, false, true, false);
+        Require(!vpNonZ24Bias.Folded && !vpNonZ24Bias.UseDepthBias,
+                "non-Z24 depth format must reject Z24 depth-bias folding");
+        const auto vpMaxBias = PlanPicaViewportDepth(-1.0F, -0.015625F, true, 0U, false, false, true);
+        Require(vpMaxBias.Folded && vpMaxBias.UseDepthBias &&
+                    std::fabs(vpMaxBias.DepthBiasUnits - (-262144.0F)) < 1e-2F,
+                "boundary polygon offset -0.015625 folds cleanly to HW depth bias");
         Require(!PlanPicaViewportDepth(-0.5F, 0.25F, false, 0U, false, false, true).Folded &&
-                    !PlanPicaViewportDepth(-0.5F, 0.25F, true, 0U, true, false, true).Folded &&
+                    !PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, false, 0U, false, false, true).Folded &&
+                    !PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, false, 0U, false, false, true).UseDepthBias &&
                     !PlanPicaViewportDepth(-0.5F, 0.25F, true, 0U, false, true, true).Folded &&
+                    !PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, false, true, true).Folded &&
                     !PlanPicaViewportDepth(-0.5F, 0.25F, true, 0U, false, false, false).Folded &&
+                    !PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, false, false, false).Folded &&
                     !PlanPicaViewportDepth(-0.5F, 0.25F, true, 3U, false, false, true).Folded &&
-                    !PlanPicaViewportDepth(-1.0F, -1e-5F, true, 0U, false, false, true).Folded &&
-                    !PlanPicaViewportDepth(-1.0F, 1.0F, true, 0U, false, false, true).Folded,
-                "PlanPicaViewportDepth must reject W-buffer, fog, BeforeDepth, shadow mode, and out-of-range");
+                    !PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 3U, false, false, true).Folded &&
+                    !PlanPicaViewportDepth(-1.0F, -0.25F, true, 0U, false, false, true).Folded &&
+                    !PlanPicaViewportDepth(-1.0F, -0.25F, true, 0U, false, false, true).UseDepthBias &&
+                    !PlanPicaViewportDepth(-1.0F, 1.0F, true, 0U, false, false, true).Folded &&
+                    !PlanPicaViewportDepth(-1.0F, 1.0F, true, 0U, false, false, true).UseDepthBias &&
+                    !PlanPicaViewportDepth(-0.5F, -1e-5F, true, 0U, false, false, true).Folded &&
+                    !PlanPicaViewportDepth(-1.0F, std::numeric_limits<float>::quiet_NaN(), true, 0U, false, false, true).Folded,
+                "PlanPicaViewportDepth must reject W-buffer, BeforeDepth, shadow mode, allowNonDefaultFold=false, and out-of-range");
 
         // 5. PicaRopAlphaThresholdTable exact 256-entry verification + PlanPicaRopAlphaTest.
         const auto& alphaTable = PicaRopAlphaThresholdTable();
@@ -9131,7 +9221,8 @@ int main() {
                     "TraceLightingMaxLinesPerFrame balances per-frame lines within 200-line log cap");
           }
 
-          // (e) MakeScaleForceOutputSamplerKey applies -4 quarters (-1.00) on multi-mip static world targets.
+          // (e) MakeScaleForceOutputSamplerKey applies -2 quarters (-0.50) on opaque multi-mip static world targets
+          //     and 0 quarters (0.00) on alpha-tested cutout targets, with L1 key isolation in PackPicaTextureKeyMode.
           Fast::Renderer3ds::PicaTextureView floorTex{};
           floorTex.Width = 128U;
           floorTex.Height = 128U;
@@ -9139,13 +9230,25 @@ int main() {
           floorTex.NativeWrapS = 2U;
           floorTex.NativeWrapT = 2U;
           const auto staticFloorKey = MakeScaleForceOutputSamplerKey(floorTex, 512U, 512U, 5U, false);
+          const auto cutoutFoliageKey = MakeScaleForceOutputSamplerKey(floorTex, 512U, 512U, 5U, false, true);
           const auto dynAtlasKey = MakeScaleForceOutputSamplerKey(floorTex, 4096U, 4096U, 3U, true);
           const auto singleMipKey = MakeScaleForceOutputSamplerKey(floorTex, 128U, 128U, 1U, false);
-          Require(staticFloorKey.DrsLodBiasQuarters == -4 &&
+          Require(staticFloorKey.DrsLodBiasQuarters == -2 &&
                       staticFloorKey.DrsLodBiasQuarters == kScaleForceStaticWorldLodBiasQuarters &&
+                      cutoutFoliageKey.DrsLodBiasQuarters == 0 &&
+                      cutoutFoliageKey.DrsLodBiasQuarters ==
+                          Fast::Deko3d::kScaleForceStaticWorldAlphaTestLodBiasQuarters &&
                       dynAtlasKey.DrsLodBiasQuarters == kScaleForceDynamicAtlasLodBiasQuarters &&
                       singleMipKey.DrsLodBiasQuarters == 0,
-                  "MakeScaleForceOutputSamplerKey applies -4 quarters (-1.00) on multi-mip static world textures");
+                  "MakeScaleForceOutputSamplerKey applies -2 quarters on opaque static world and 0 on alpha-test cutouts");
+          const auto opaqueL1Key = MakePicaTextureKey(
+              floorTex, 0xCAFE1234ULL, PackPicaTextureKeyMode(3U, 0, false, false, false));
+          const auto cutoutL1Key = MakePicaTextureKey(
+              floorTex, 0xCAFE1234ULL, PackPicaTextureKeyMode(3U, 0, false, false, true));
+          Require(!(opaqueL1Key == cutoutL1Key) &&
+                      (PackPicaTextureKeyMode(3U, 0, false, false, true) & 0x40U) != 0U &&
+                      (PackPicaTextureKeyMode(3U, 0, false, false, false) & 0x40U) == 0U,
+                  "PackPicaTextureKeyMode bit 6 isolates opaque vs alpha-test cutout ScaleForce L1 cache entries");
         }
         // Wave 24: whole-draw provably-alpha-zero TEV analysis, fused SMAA+post
         // specialization permutation selector, and depth-prepass census atomics.
@@ -10231,6 +10334,152 @@ int main() {
             view.TevProgram = &kStereoProg;
             Require(!IsPicaTevTextureUnitProvablyZeroWeight(view, 1U),
                     "Wave 27B: truncated FragmentUniformBytes conservatively returns false");
+          }
+
+          // Wave 28A: Embedded pica_normquat alignment Geometry Shader planner & DKSH verification.
+          {
+            using Fast::Deko3d::Deko3dNormquatGsModeName;
+            using Fast::Deko3d::DkshLayoutValid;
+            using Fast::Deko3d::DkshPerWarpScratchBytes;
+            using Fast::Deko3d::IsPicaTriangleTopologyForNormquatGs;
+            using Fast::Deko3d::kDeko3dNormquatGsModeAllLit;
+            using Fast::Deko3d::kDeko3dNormquatGsModeAuto;
+            using Fast::Deko3d::kDeko3dNormquatGsModeBumpOnly;
+            using Fast::Deko3d::kDeko3dNormquatGsModeOff;
+            using Fast::Deko3d::kDkshMagic;
+            using Fast::Deko3d::kPicaNormquatAlignGeometryDksh;
+            using Fast::Deko3d::ParseDeko3dNormquatGsConfig;
+            using Fast::Deko3d::ShouldUsePicaNormquatAlignGeometryShader;
+            using Fast::Renderer3ds::PicaTopology;
+
+            // 1) Config parser and mode names.
+            static_assert(ParseDeko3dNormquatGsConfig(false, "") == kDeko3dNormquatGsModeAuto);
+            static_assert(ParseDeko3dNormquatGsConfig(true, "") == kDeko3dNormquatGsModeAuto);
+            static_assert(ParseDeko3dNormquatGsConfig(true, "0") == kDeko3dNormquatGsModeOff);
+            static_assert(ParseDeko3dNormquatGsConfig(true, "off") == kDeko3dNormquatGsModeOff);
+            static_assert(ParseDeko3dNormquatGsConfig(true, "  OFF \r\n") == kDeko3dNormquatGsModeOff);
+            static_assert(ParseDeko3dNormquatGsConfig(true, "1") == kDeko3dNormquatGsModeAuto);
+            static_assert(ParseDeko3dNormquatGsConfig(true, "auto") == kDeko3dNormquatGsModeAuto);
+            static_assert(ParseDeko3dNormquatGsConfig(true, "2") == kDeko3dNormquatGsModeBumpOnly);
+            static_assert(ParseDeko3dNormquatGsConfig(true, "bump") == kDeko3dNormquatGsModeBumpOnly);
+            static_assert(ParseDeko3dNormquatGsConfig(true, "BUMP_ONLY") == kDeko3dNormquatGsModeBumpOnly);
+            static_assert(ParseDeko3dNormquatGsConfig(true, "3") == kDeko3dNormquatGsModeAllLit);
+            static_assert(ParseDeko3dNormquatGsConfig(true, "all") == kDeko3dNormquatGsModeAllLit);
+            static_assert(ParseDeko3dNormquatGsConfig(true, "AllLit") == kDeko3dNormquatGsModeAllLit);
+            static_assert(ParseDeko3dNormquatGsConfig(true, "garbage") == kDeko3dNormquatGsModeAuto);
+            Require(std::string_view(Deko3dNormquatGsModeName(kDeko3dNormquatGsModeOff)) == "off" &&
+                        std::string_view(Deko3dNormquatGsModeName(kDeko3dNormquatGsModeAuto)) == "auto" &&
+                        std::string_view(Deko3dNormquatGsModeName(kDeko3dNormquatGsModeBumpOnly)) == "bump" &&
+                        std::string_view(Deko3dNormquatGsModeName(kDeko3dNormquatGsModeAllLit)) == "all",
+                    "Wave 28A: Deko3dNormquatGsModeName labels match modes");
+
+            // 2) Topology eligibility: Triangles(0), TriangleStrip(1), TriangleFan(2) yes; GeometryShader(3) no.
+            static_assert(IsPicaTriangleTopologyForNormquatGs(PicaTopology::TriangleList));
+            static_assert(IsPicaTriangleTopologyForNormquatGs(PicaTopology::TriangleStrip));
+            static_assert(IsPicaTriangleTopologyForNormquatGs(PicaTopology::TriangleFan));
+            static_assert(!IsPicaTriangleTopologyForNormquatGs(PicaTopology::GeometryShader));
+
+            // 3) Mode Off: always false.
+            for (const PicaTopology topo : {PicaTopology::TriangleList, PicaTopology::TriangleStrip,
+                                            PicaTopology::TriangleFan, PicaTopology::GeometryShader}) {
+              for (const bool canon : {false, true}) {
+                for (const uint8_t bump : {uint8_t{0U}, uint8_t{1U}, uint8_t{2U}, uint8_t{4U}}) {
+                  Require(!ShouldUsePicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeOff, false, false, false, true, canon, bump, topo, 0.0F),
+                          "Wave 28A: Off mode never enables normquat GS");
+                }
+              }
+            }
+
+            // 4) Mode Auto: uncanonicalized lit draws OR any bump-mapped lit draw on triangle topologies.
+            for (const PicaTopology topo : {PicaTopology::TriangleList, PicaTopology::TriangleStrip,
+                                            PicaTopology::TriangleFan}) {
+              Require(ShouldUsePicaNormquatAlignGeometryShader(
+                          kDeko3dNormquatGsModeAuto, false, false, false, true, false, 0U, topo, 0.0F) &&
+                          ShouldUsePicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeAuto, false, false, false, true, false, 1U, topo, 0.0F) &&
+                          ShouldUsePicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeAuto, false, false, false, true, false, 2U, topo, 0.0F) &&
+                          !ShouldUsePicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeAuto, false, false, false, true, true, 0U, topo, 0.0F) &&
+                          ShouldUsePicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeAuto, false, false, false, true, true, 1U, topo, 0.0F) &&
+                          ShouldUsePicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeAuto, false, false, false, true, true, 2U, topo, 0.0F),
+                      "Wave 28A: Auto mode enables GS for uncanonicalized lit draws and bump-mapped lit draws");
+            }
+
+            // 5) Mode BumpOnly: only lit triangle draws with bumpTextureSlotMask != 0.
+            for (const PicaTopology topo : {PicaTopology::TriangleList, PicaTopology::TriangleStrip,
+                                            PicaTopology::TriangleFan}) {
+              Require(!ShouldUsePicaNormquatAlignGeometryShader(
+                          kDeko3dNormquatGsModeBumpOnly, false, false, false, true, false, 0U, topo, 0.0F) &&
+                          !ShouldUsePicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeBumpOnly, false, false, false, true, true, 0U, topo, 0.0F) &&
+                          ShouldUsePicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeBumpOnly, false, false, false, true, false, 1U, topo, 0.0F) &&
+                          ShouldUsePicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeBumpOnly, false, false, false, true, true, 2U, topo, 0.0F),
+                      "Wave 28A: BumpOnly mode enables GS iff bumpTextureSlotMask != 0");
+            }
+
+            // 6) Mode AllLit: all lit triangle draws regardless of canonicalization or bump mask.
+            for (const PicaTopology topo : {PicaTopology::TriangleList, PicaTopology::TriangleStrip,
+                                            PicaTopology::TriangleFan}) {
+              Require(ShouldUsePicaNormquatAlignGeometryShader(
+                          kDeko3dNormquatGsModeAllLit, false, false, false, true, false, 0U, topo, 0.0F) &&
+                          ShouldUsePicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeAllLit, false, false, false, true, true, 0U, topo, 0.0F) &&
+                          ShouldUsePicaNormquatAlignGeometryShader(
+                              kDeko3dNormquatGsModeAllLit, false, false, false, true, true, 2U, topo, 0.0F),
+                      "Wave 28A: AllLit mode enables GS on all lit triangle draws");
+            }
+
+            // 7) Disqualifiers across Auto, BumpOnly, AllLit, plus unknown mode.
+            for (const uint8_t mode : {kDeko3dNormquatGsModeAuto, kDeko3dNormquatGsModeBumpOnly,
+                                       kDeko3dNormquatGsModeAllLit}) {
+              Require(!ShouldUsePicaNormquatAlignGeometryShader(
+                          mode, true, false, false, true, false, 2U, PicaTopology::TriangleList, 0.0F) &&
+                          !ShouldUsePicaNormquatAlignGeometryShader(
+                              mode, false, true, false, true, false, 2U, PicaTopology::TriangleList, 0.0F) &&
+                          !ShouldUsePicaNormquatAlignGeometryShader(
+                              mode, false, false, true, true, false, 2U, PicaTopology::TriangleList, 0.0F) &&
+                          !ShouldUsePicaNormquatAlignGeometryShader(
+                              mode, false, false, false, false, false, 2U, PicaTopology::TriangleList, 0.0F) &&
+                          !ShouldUsePicaNormquatAlignGeometryShader(
+                              mode, false, false, false, true, false, 2U, PicaTopology::GeometryShader, 0.0F) &&
+                          !ShouldUsePicaNormquatAlignGeometryShader(
+                              mode, false, false, false, true, false, 2U, PicaTopology::TriangleList, 1.5F) &&
+                          !ShouldUsePicaNormquatAlignGeometryShader(
+                              mode, false, false, false, true, false, 2U, PicaTopology::TriangleList,
+                              std::numeric_limits<float>::quiet_NaN()),
+                      "Wave 28A: noColorShader, depthOnly, is2dUi, unlit, GeometryShader topology, and glyph outline always disable normquat GS");
+            }
+            Require(!ShouldUsePicaNormquatAlignGeometryShader(
+                        99U, false, false, false, true, false, 2U, PicaTopology::TriangleList, 0.0F),
+                    "Wave 28A: unknown mode safely disables normquat GS");
+
+            // 8) Embedded kPicaNormquatAlignGeometryDksh binary verification:
+            //    valid DKSH layout, geometry stage (type == 2), 0 per-warp scratch, compact GPRs (<= 32).
+            const std::span<const uint8_t> gsDksh(kPicaNormquatAlignGeometryDksh);
+            Require(DkshLayoutValid(gsDksh) && gsDksh.size() <= 4096U,
+                    "Wave 28A: kPicaNormquatAlignGeometryDksh must have valid DKSH layout within 4 KiB");
+            const auto gsScratch = DkshPerWarpScratchBytes(gsDksh);
+            Require(gsScratch.has_value() && *gsScratch == 0U,
+                    "Wave 28A: kPicaNormquatAlignGeometryDksh must use 0 per-warp scratch bytes");
+            uint32_t dkshHdr[6]{};
+            std::memcpy(dkshHdr, gsDksh.data(), sizeof(dkshHdr));
+            Require(dkshHdr[0] == kDkshMagic && dkshHdr[1] >= 24U && dkshHdr[2] >= dkshHdr[1] + 24U &&
+                        dkshHdr[3] > 0U && dkshHdr[2] + dkshHdr[3] <= gsDksh.size() &&
+                        dkshHdr[4] >= dkshHdr[1] && dkshHdr[5] == 1U,
+                    "Wave 28A: kPicaNormquatAlignGeometryDksh header geometry valid");
+            uint32_t progHdr[6]{};
+            std::memcpy(progHdr, gsDksh.data() + dkshHdr[4], sizeof(progHdr));
+            const uint32_t progType = progHdr[0];
+            const uint32_t numGprs = progHdr[2];
+            const uint32_t scratchBytes = progHdr[5];
+            Require(progType == 2U && numGprs > 0U && numGprs <= 32U && scratchBytes == 0U,
+                    "Wave 28A: kPicaNormquatAlignGeometryDksh must be Geometry stage (type=2), <=32 GPRs, 0 scratch");
           }
         }
       }

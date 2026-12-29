@@ -20,7 +20,7 @@
 
 namespace Sm3dlNativeGame {
 
-inline constexpr uint32_t kSwitchShaderPrecompileRecipeVersion = 11U;
+inline constexpr uint32_t kSwitchShaderPrecompileRecipeVersion = 12U;
 inline constexpr uint32_t kSwitchShaderPrecompileFastV8RecipeVersion = 8U;
 inline constexpr uint32_t kSwitchShaderPrecompileFastV9RecipeVersion = 9U;
 inline constexpr uint32_t kSwitchShaderPrecompileFastV10RecipeVersion = 10U;
@@ -49,8 +49,8 @@ struct PrecompileBootBudget {
     size_t MinHotFragments = 0U; // minimum specialized fragments before early stop
 };
 
-// Seamless update policy: existing recipe 2..10 packs continue booting with 0s
-// wait and zero background churn on Auto. A full v11 rebuild on boot runs ONLY
+// Seamless update policy: existing recipe 2..11 packs continue booting with 0s
+// wait and zero background churn on Auto. A full v12 rebuild on boot runs ONLY
 // when explicitly triggered via config/shader_fast_v8=1 (ForceV8, e.g. from
 // Settings -> Display -> Graphics -> Rebuild Shader Cache).
 [[nodiscard]] constexpr bool ShouldForceBootShaderUpgrade(
@@ -342,6 +342,10 @@ void PrioritizeAndCapBackgroundUpgradeJobs(std::vector<const StaticPrecompileSha
     uint32_t minCompatibleRecipeVersion,
     uint32_t currentRecipeVersion = kSwitchShaderPrecompileRecipeVersion);
 
+// Number of concurrent UAM compiler worker threads spawned on Switch during
+// boot precompile across all 3 application cores (Cores 0, 1, 2).
+inline constexpr size_t kSwitchPrecompileWorkerCount = 3U;
+
 // Estimates remaining precompile seconds accounting for vertex stages being
 // substantially heavier than fragment stages (~4x on Switch A57) so the initial
 // ETA does not overestimate by 4x while compiling the opening vertex batch.
@@ -351,6 +355,43 @@ void PrioritizeAndCapBackgroundUpgradeJobs(std::vector<const StaticPrecompileSha
                                                         size_t doneFrag,
                                                         size_t remFrag,
                                                         double fragElapsedSec) noexcept;
+
+// Estimates remaining wall-clock seconds when multiple workers compile in
+// parallel by scaling total CPU-time remaining by the observed effective
+// parallelism clamped to [1.0, workerCount].
+[[nodiscard]] double EstimateParallelPrecompileRemainingSeconds(size_t doneVert,
+                                                                size_t remVert,
+                                                                double vertCpuElapsedSec,
+                                                                size_t doneFrag,
+                                                                size_t remFrag,
+                                                                double fragCpuElapsedSec,
+                                                                double wallElapsedSec,
+                                                                size_t workerCount) noexcept;
+
+struct ParallelPrecompileWorkPoolResult {
+    size_t CompiledOk = 0U;
+    size_t CompiledFailed = 0U;
+    size_t DoneVert = 0U;
+    size_t DoneFrag = 0U;
+    bool Cancelled = false;
+    bool BudgetReached = false;
+};
+
+// Host-testable multi-worker work-stealing batch execution engine mirroring the
+// Switch 3-core precompile pool (atomic work stealing, mutex-guarded compiled
+// output, decoupled 64-entry partial-log flushing, cancellation, and budget cap).
+ParallelPrecompileWorkPoolResult ExecuteParallelPrecompileWorkPool(
+    const std::vector<const StaticPrecompileShaderJob*>& pending,
+    const std::unordered_set<uint64_t>* prewarmKeys,
+    const PrecompileBootBudget& budget,
+    size_t workerCount,
+    const std::filesystem::path& partPath,
+    std::vector<CompiledShaderBlob>& outCompiled,
+    const std::function<bool(Fast::Deko3d::ShaderStage stage,
+                             std::string_view glsl,
+                             std::vector<uint8_t>& outDksh)>& compileStage,
+    std::atomic<bool>* cancelFlag = nullptr,
+    size_t batchFlushSize = 64U);
 
 // Formats remaining shader precompile seconds cleanly as "~45s left" or
 // "~2m 15s left" (pure 7-bit ASCII).
@@ -496,7 +537,7 @@ struct BackgroundShaderUpgradeStats {
 };
 
 // Joinable, time-sliced background worker that upgrades an existing
-// recipe 2..10 deko3d-fast.pack to the current fast-math recipe completely
+// recipe 2..11 deko3d-fast.pack to the current fast-math recipe completely
 // offline into deko3d-fast.v8.part + precompile-fast.v8.part.stamp with zero
 // shared rendering mutexes, active 60 FPS frame-pacing yield gating, chunked
 // SD pack reads/writes, thread-isolated dialect codegen, resumable partial

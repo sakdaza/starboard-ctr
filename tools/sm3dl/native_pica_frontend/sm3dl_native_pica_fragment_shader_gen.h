@@ -129,9 +129,15 @@ struct Sm3dlPicaGeneratedFragmentShader {
 bool Sm3dlPicaFragmentDepthIsRasterDepth(const Sm3dlPicaDecodedDrawState& state,
                                          Sm3dlPicaTevMode mode = Sm3dlPicaTevMode::Specialized);
 
+// Maximum |NearPlane| (1/64 = +/- 262,144 Z24S8 units) folded to hardware
+// polygon-offset depth bias when DepthRange == -1.0F.
+inline constexpr float kSm3dlPicaMaxFoldedDepthBiasNearPlane = 0.015625F;
+
 // True when a specialized program's affine PICA Z-buffer depth can be folded
-// into hardware viewport near/far (either default scale=-1, offset=0, or
-// non-default in-range [0, 1] without fog or BeforeDepth hook).
+// into hardware viewport near/far or hardware depth bias (either default
+// scale=-1, offset=0, or non-default in-range [0, 1], or polygon-offset
+// DepthRange=-1 with |NearPlane| <= kSm3dlPicaMaxFoldedDepthBiasNearPlane,
+// including fogged draws, without a BeforeDepth hook).
 bool Sm3dlPicaFragmentDepthCanFoldToViewport(
     const Sm3dlPicaDrawPacket& packet,
     const Sm3dlPicaDecodedDrawState& state,

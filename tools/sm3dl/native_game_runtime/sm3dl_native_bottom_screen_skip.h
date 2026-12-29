@@ -58,12 +58,21 @@ struct BottomSkipDraw {
   BottomSkipRange Color;
   BottomSkipRange Depth;
   std::array<BottomSkipRange, 3> Textures{};
+  uint64_t SubmissionId = 0U;
+};
+
+struct BottomSkipFill {
+  BottomSkipRange Range;
+  uint64_t BeforeDrawSubmissionId = 0U;
+  uint64_t OrderCompletionId = 0U;
 };
 
 struct BottomSkipTransfer {
   BottomSkipRange Input;
   BottomSkipRange Output;
   bool Top = false; // the sample's top-screen transfer
+  uint64_t AfterDrawSubmissionId = 0U;
+  uint64_t CompletionId = 0U;
 };
 
 // Why a sample with lower-screen draws kept them (perf.txt bottom_skip:).
@@ -103,6 +112,9 @@ enum class BottomSkipReason : uint8_t {
 
 struct BottomSkipPlan {
   bool Active = false; // something is skipped
+  // True when lower draws were skipped as a strict trailing pass on a shared
+  // color/depth target written earlier by the upper screen.
+  bool SharedTargetTrailing = false;
   BottomSkipReason Reason = BottomSkipReason::NoBottom;
   std::vector<uint8_t> SkipDraw;
   std::vector<uint8_t> SkipFill;
@@ -124,38 +136,50 @@ struct BottomSkipPlan {
 }
 
 // Fills `plan` (its vectors keep their capacity across calls).
+// Handles both disjoint lower targets and strict trailing lower passes on a
+// shared color/depth target (when every lower draw occurs strictly after all
+// non-bottom draws and every kept transfer reading the shared target runs
+// strictly before the trailing lower pass starts).
 inline void PlanBottomScreenSkip(const std::vector<BottomSkipDraw> &draws,
-                                 const std::vector<BottomSkipRange> &fills,
+                                 const std::vector<BottomSkipFill> &fills,
                                  const std::vector<BottomSkipTransfer> &transfers,
                                  std::vector<BottomSkipRange> &bottomScratch,
                                  BottomSkipPlan &plan) {
   plan.Active = false;
+  plan.SharedTargetTrailing = false;
   plan.Reason = BottomSkipReason::NoBottom;
   plan.SkippedDraws = 0U;
   plan.SkipDraw.assign(draws.size(), 0U);
   plan.SkipFill.assign(fills.size(), 0U);
   plan.SkipTransfer.assign(transfers.size(), 0U);
-  // Color ranges first, then depth ranges (colorCount splits them).
-  bottomScratch.clear();
-  for (const auto &draw : draws) {
-    if (IsBottomScreenFramebuffer(draw.FramebufferWidth,
-                                  draw.FramebufferHeight) &&
-        !draw.Color.Empty())
-      bottomScratch.push_back(draw.Color);
-  }
-  const size_t colorCount = bottomScratch.size();
-  for (const auto &draw : draws) {
-    if (IsBottomScreenFramebuffer(draw.FramebufferWidth,
-                                  draw.FramebufferHeight) &&
-        !draw.Depth.Empty())
-      bottomScratch.push_back(draw.Depth);
-  }
-  if (bottomScratch.empty())
-    return;
-  const auto isBottom = [](const BottomSkipDraw &draw) {
+  const auto isBottom = [](const BottomSkipDraw &draw) noexcept {
     return IsBottomScreenFramebuffer(draw.FramebufferWidth,
                                      draw.FramebufferHeight);
   };
+  // Color ranges first, then depth ranges (colorCount splits them).
+  bool anyBottom = false;
+  bool anyOther = false;
+  bottomScratch.clear();
+  for (const auto &draw : draws) {
+    if (isBottom(draw)) {
+      anyBottom = true;
+      if (!draw.Color.Empty())
+        bottomScratch.push_back(draw.Color);
+    } else {
+      anyOther = true;
+    }
+  }
+  const size_t colorCount = bottomScratch.size();
+  for (const auto &draw : draws) {
+    if (isBottom(draw) && !draw.Depth.Empty())
+      bottomScratch.push_back(draw.Depth);
+  }
+  if (!anyBottom || bottomScratch.empty())
+    return;
+  if (!anyOther) {
+    plan.Reason = BottomSkipReason::KeptEmpty;
+    return;
+  }
   const auto touchesBottom = [&](const BottomSkipRange &range) {
     for (const auto &bottom : bottomScratch) {
       if (bottom.Overlaps(range))
@@ -184,7 +208,21 @@ inline void PlanBottomScreenSkip(const std::vector<BottomSkipDraw> &draws,
     }
     return false;
   };
-  const auto refuse = [&](BottomSkipReason reason) { plan.Reason = reason; };
+  const auto writtenOutside = [&](const BottomSkipRange &range) {
+    for (const auto &draw : draws) {
+      if (isBottom(draw))
+        continue;
+      if (draw.Color.Overlaps(range) || draw.Depth.Overlaps(range))
+        return true;
+    }
+    return false;
+  };
+  const auto refuse = [&](BottomSkipReason reason) {
+    plan.Reason = reason;
+    plan.SkipTransfer.assign(transfers.size(), 0U);
+  };
+  bool colorShared = false;
+  bool depthShared = false;
   for (size_t index = 0U; index < bottomScratch.size(); ++index) {
     const auto &bottom = bottomScratch[index];
     const bool color = index < colorCount;
@@ -200,15 +238,69 @@ inline void PlanBottomScreenSkip(const std::vector<BottomSkipDraw> &draws,
       // depth values are only ever tested by lower-screen draws, and a
       // clear that also covers the upper use is kept (fills below).
       if (color && (draw.Color.Overlaps(bottom) || draw.Depth.Overlaps(bottom)))
-        return refuse(BottomSkipReason::ColorShared);
+        colorShared = true;
       if (!color && draw.Color.Overlaps(bottom))
-        return refuse(BottomSkipReason::DepthShared);
+        depthShared = true;
     }
+  }
+  bool sharedTrailing = false;
+  size_t firstBottomDraw = draws.size();
+  uint64_t firstBottomSubId = 0U;
+  uint64_t lastBottomSubId = 0U;
+  if (colorShared || depthShared) {
+    const BottomSkipReason sharedReason =
+        colorShared ? BottomSkipReason::ColorShared
+                    : BottomSkipReason::DepthShared;
+    for (size_t i = 0U; i < draws.size(); ++i) {
+      if (isBottom(draws[i])) {
+        firstBottomDraw = i;
+        break;
+      }
+    }
+    if (firstBottomDraw == 0U || firstBottomDraw >= draws.size())
+      return refuse(sharedReason);
+    // Strict trailing-pass invariant: at least one non-bottom draw precedes
+    // firstBottomDraw, every draw from firstBottomDraw onward is a bottom
+    // draw, and SubmissionIds are non-zero and strictly ordered across the
+    // non-bottom -> bottom boundary.
+    const uint64_t lastTopSubId = draws[firstBottomDraw - 1U].SubmissionId;
+    firstBottomSubId = draws[firstBottomDraw].SubmissionId;
+    if (lastTopSubId == 0U || firstBottomSubId <= lastTopSubId)
+      return refuse(sharedReason);
+    for (size_t i = 0U; i < firstBottomDraw; ++i) {
+      if (draws[i].SubmissionId == 0U || draws[i].SubmissionId > lastTopSubId)
+        return refuse(sharedReason);
+    }
+    lastBottomSubId = firstBottomSubId;
+    for (size_t i = firstBottomDraw; i < draws.size(); ++i) {
+      if (!isBottom(draws[i]) || draws[i].SubmissionId < firstBottomSubId)
+        return refuse(sharedReason);
+      if (draws[i].SubmissionId > lastBottomSubId)
+        lastBottomSubId = draws[i].SubmissionId;
+    }
+    sharedTrailing = true;
   }
   for (size_t index = 0U; index < transfers.size(); ++index) {
     const auto &transfer = transfers[index];
     if (!touchesBottom(transfer.Input))
       continue;
+    if (sharedTrailing && transfer.AfterDrawSubmissionId != 0U &&
+        transfer.AfterDrawSubmissionId < firstBottomSubId) {
+      // Transfer executes strictly before the trailing bottom pass begins.
+      // Keep it as long as every overlapping bottom range is written by the
+      // preceding non-bottom pass (never an unrelated disjoint lower target).
+      bool touchesUnwrittenBottom = false;
+      for (const auto &bottom : bottomScratch) {
+        if (bottom.Overlaps(transfer.Input) && !writtenOutside(bottom)) {
+          touchesUnwrittenBottom = true;
+          break;
+        }
+      }
+      if (touchesUnwrittenBottom)
+        return refuse(transfer.Top ? BottomSkipReason::TransferTop
+                                   : BottomSkipReason::TransferInto);
+      continue;
+    }
     // Out of the lower target: starts inside it (the extent is an upper
     // bound). One that only runs into it reads it from elsewhere.
     const BottomSkipRange start{transfer.Input.Begin,
@@ -221,19 +313,82 @@ inline void PlanBottomScreenSkip(const std::vector<BottomSkipDraw> &draws,
       return refuse(BottomSkipReason::TransferUsed);
     plan.SkipTransfer[index] = 1U;
   }
+  for (size_t index = 0U; index < transfers.size(); ++index) {
+    if (plan.SkipTransfer[index] == 0U)
+      continue;
+    const auto &skipped = transfers[index];
+    for (size_t otherIdx = 0U; otherIdx < transfers.size(); ++otherIdx) {
+      if (otherIdx == index || plan.SkipTransfer[otherIdx] != 0U)
+        continue;
+      if (transfers[otherIdx].Input.Overlaps(skipped.Output))
+        return refuse(BottomSkipReason::TransferUsed);
+    }
+  }
   for (size_t index = 0U; index < draws.size(); ++index) {
     if (isBottom(draws[index])) {
       plan.SkipDraw[index] = 1U;
       ++plan.SkippedDraws;
     }
   }
-  // Only fills nothing else touches (a clear of a shared depth stays).
+  const auto fillRunsBeforeKeptTransfer = [&](const BottomSkipFill &fill) {
+    for (size_t ti = 0U; ti < transfers.size(); ++ti) {
+      if (plan.SkipTransfer[ti] != 0U)
+        continue;
+      const auto &t = transfers[ti];
+      if (t.AfterDrawSubmissionId == 0U)
+        return true;
+      if (fill.BeforeDrawSubmissionId <= t.AfterDrawSubmissionId)
+        return true;
+      if (fill.BeforeDrawSubmissionId == t.AfterDrawSubmissionId + 1U &&
+          fill.OrderCompletionId != 0U && t.CompletionId != 0U &&
+          fill.OrderCompletionId <= t.CompletionId)
+        return true;
+    }
+    return false;
+  };
+  const auto insideBottomOrSharedTarget = [&](const BottomSkipRange &range) {
+    if (insideBottom(range))
+      return true;
+    for (const auto &bottom : bottomScratch) {
+      if (range.Begin != bottom.Begin || !bottom.Overlaps(range))
+        continue;
+      for (size_t i = 0U; i < firstBottomDraw; ++i) {
+        if ((draws[i].Color.Overlaps(bottom) && draws[i].Color.Contains(range)) ||
+            (draws[i].Depth.Overlaps(bottom) && draws[i].Depth.Contains(range)))
+          return true;
+      }
+    }
+    return false;
+  };
+  // Only fills nothing else touches, or trailing clears strictly after all
+  // non-bottom draws and kept transfers that only clear the skipped lower pass.
   for (size_t index = 0U; index < fills.size(); ++index) {
-    if (insideBottom(fills[index]) && !usedOutside(fills[index]))
+    const auto &fill = fills[index];
+    if (insideBottom(fill.Range) && !usedOutside(fill.Range)) {
       plan.SkipFill[index] = 1U;
+    } else if (sharedTrailing &&
+               fill.BeforeDrawSubmissionId >= firstBottomSubId &&
+               fill.BeforeDrawSubmissionId <= lastBottomSubId &&
+               insideBottomOrSharedTarget(fill.Range) &&
+               !fillRunsBeforeKeptTransfer(fill)) {
+      plan.SkipFill[index] = 1U;
+    }
   }
   plan.Active = true;
+  plan.SharedTargetTrailing = sharedTrailing;
   plan.Reason = BottomSkipReason::Skipped;
+}
+
+inline void PlanBottomScreenSkip(const std::vector<BottomSkipDraw> &draws,
+                                 const std::vector<BottomSkipRange> &fills,
+                                 const std::vector<BottomSkipTransfer> &transfers,
+                                 std::vector<BottomSkipRange> &bottomScratch,
+                                 BottomSkipPlan &plan) {
+  std::vector<BottomSkipFill> orderedFills;
+  orderedFills.reserve(fills.size());
+  for (const auto &range : fills)
+    orderedFills.push_back({range, 0U, 0U});
+  PlanBottomScreenSkip(draws, orderedFills, transfers, bottomScratch, plan);
 }
 
 // Menus (save, pause, file select, items/map) come from the lower screen:
@@ -305,6 +460,7 @@ public:
     ++mSkippedTransfers;
     return TransferAction::Skip;
   }
+  [[nodiscard]] bool HasSkipped() const noexcept { return !mSkipped.empty(); }
   [[nodiscard]] uint64_t SkippedTransfers() const noexcept {
     return mSkippedTransfers;
   }

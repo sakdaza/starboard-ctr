@@ -57,6 +57,13 @@ struct PicaDrawView {
     // bump/tangent maps (GPUREG_LIGHTING_CONFIG0). Populated even for
     // minimalView backends so texture upscalers never corrupt normal maps.
     uint8_t BumpTextureSlotMask = 0;
+    // True when PICA fragment lighting is active on this draw. Populated even
+    // for minimalView backends so lightweight passes (such as the Deko3D
+    // normquat-alignment geometry shader) know whether pica_normquat is used.
+    bool FragmentLightingEnabled = false;
+    // True when the vertex shader already canonicalizes pica_normquat into a
+    // single hemisphere for this draw. Populated even for minimalView backends.
+    bool NormquatCanonicalized = false;
     // Optional pre-canonicalization (v6) or normal full vertex shader GLSL used
     // as a zero-wait fallback while a primary vertex shader compiles in the
     // background.

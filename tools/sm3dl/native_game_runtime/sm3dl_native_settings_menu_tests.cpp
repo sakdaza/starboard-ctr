@@ -6933,6 +6933,29 @@ int main() {
         }
     }
 
+    // Top-aligned styled boot modals (VerticalBias < 0.35) anchor the Settings
+    // shortcut hint pill at top-left on both pre-modal title frames and modal
+    // frames so it never jumps from bottom-left to top-left on transition.
+    {
+        Require(ModalShortcutHintTopLeft(0.0F) &&
+                    ModalShortcutHintTopLeft(0.025F) &&
+                    ModalShortcutHintTopLeft(0.05F) &&
+                    ModalShortcutHintTopLeft(0.349F),
+                "Top-aligned modal layouts (VerticalBias < 0.35) must place shortcut hint at top-left");
+        Require(!ModalShortcutHintTopLeft(0.35F) &&
+                    !ModalShortcutHintTopLeft(0.50F) &&
+                    !ModalShortcutHintTopLeft(0.89F),
+                "Centered and bottom-biased modal layouts (VerticalBias >= 0.35) must keep shortcut hint bottom-left");
+        Require(BootModalShortcutHintTopLeft(true, 0.05F) &&
+                    BootModalShortcutHintTopLeft(true, 0.025F),
+                "Styled top-aligned boot modal must keep pre-modal title shortcut hint at top-left");
+        Require(!BootModalShortcutHintTopLeft(false, 0.05F) &&
+                    !BootModalShortcutHintTopLeft(false, 0.50F) &&
+                    !BootModalShortcutHintTopLeft(true, 0.50F) &&
+                    !BootModalShortcutHintTopLeft(true, 0.35F),
+                "Unstyled single-screen and centered modal profiles must keep shortcut hint at bottom-left");
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");
     return gFailures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

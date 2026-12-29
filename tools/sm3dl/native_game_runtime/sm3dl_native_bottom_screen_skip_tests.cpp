@@ -970,6 +970,180 @@ void TestDeadUpperSkipPrunesPostBounceEye2AndNonRawTransfers() {
         plan.SkipFill[3] == 1U);
 }
 
+void TestOrderedSharedTargetTrailingBottomPassSkipped() {
+  // Shared color + depth framebuffer (typical 6 MiB VRAM layout):
+  //   Fill 0 (sub 10): clear top color + depth
+  //   Draws 0..1 (sub 10, 11): upper 240x400 scene -> kTopColor / kTopDepth
+  //   Transfer 0 (after sub 11, cid 100): Top LCD reads kTopColor
+  //   Fill 1 (before sub 12, order 101): clear 240x320 lower color at kTopColor
+  //   Fill 2 (before sub 12, order 102): clear 240x400 shared color at kTopColor
+  //   Fill 3 (before sub 12, order 103): clear 240x320 lower depth at kTopDepth
+  //   Draws 2..3 (sub 12, 13): trailing 240x320 lower draws -> kTopColor / kTopDepth
+  //   Transfer 1 (after sub 13, cid 104): Bottom LCD reads kTopColor -> kBottomDisplay
+  constexpr uint32_t kUpperBytes = 240U * 400U * 4U;
+  constexpr uint32_t kLowerBytes = 240U * 320U * 4U;
+
+  BottomSkipDraw top0 = TopDraw();
+  top0.FramebufferWidth = 240U;
+  top0.FramebufferHeight = 400U;
+  top0.Color = Range(kTopColor, kUpperBytes);
+  top0.Depth = Range(kTopDepth, kUpperBytes);
+  top0.SubmissionId = 10U;
+
+  BottomSkipDraw top1 = top0;
+  top1.SubmissionId = 11U;
+
+  BottomSkipDraw bot0 = BottomDraw();
+  bot0.Color = Range(kTopColor, kLowerBytes);
+  bot0.Depth = Range(kTopDepth, kLowerBytes);
+  bot0.SubmissionId = 12U;
+
+  BottomSkipDraw bot1 = bot0;
+  bot1.SubmissionId = 13U;
+
+  std::vector<BottomSkipDraw> draws{top0, top1, bot0, bot1};
+  std::vector<BottomSkipFill> fills{
+      {Range(kTopColor, kUpperBytes), 10U, 90U},   // [0] leading top clear: KEPT
+      {Range(kTopColor, kLowerBytes), 12U, 101U},  // [1] trailing 240x320 color clear: SKIPPED
+      {Range(kTopColor, kUpperBytes), 12U, 102U},  // [2] trailing shared-size color clear: SKIPPED
+      {Range(kTopDepth, kLowerBytes), 12U, 103U},  // [3] trailing depth clear: SKIPPED
+      {Range(kTopColor, kLowerBytes), 14U, 105U},  // [4] post-bottom fill (after last bottom draw): KEPT
+  };
+  std::vector<BottomSkipTransfer> transfers{
+      {Range(kTopColor, kUpperBytes), Range(kTopDisplay, kUpperBytes), true, 11U, 100U},
+      {Range(kTopColor, kLowerBytes), Range(kBottomDisplay, kLowerBytes), false, 13U, 104U},
+  };
+
+  std::vector<BottomSkipRange> scratch;
+  BottomSkipPlan plan;
+  PlanBottomScreenSkip(draws, fills, transfers, scratch, plan);
+  CHECK(plan.Active);
+  CHECK(plan.SharedTargetTrailing);
+  CHECK(plan.Reason == BottomSkipReason::Skipped);
+  CHECK(plan.SkippedDraws == 2U);
+  CHECK(plan.SkipDraw[0] == 0U && plan.SkipDraw[1] == 0U &&
+        plan.SkipDraw[2] == 1U && plan.SkipDraw[3] == 1U);
+  CHECK(plan.SkipTransfer[0] == 0U && plan.SkipTransfer[1] == 1U);
+  CHECK(plan.SkipFill[0] == 0U && plan.SkipFill[1] == 1U &&
+        plan.SkipFill[2] == 1U && plan.SkipFill[3] == 1U &&
+        plan.SkipFill[4] == 0U);
+
+  // If a fill at boundary (BeforeDrawSubmissionId == topTransfer.AfterDrawSubmissionId + 1)
+  // has OrderCompletionId <= topTransfer.CompletionId, it ran BEFORE the top transfer and
+  // MUST be kept!
+  fills[1].OrderCompletionId = 99U;
+  PlanBottomScreenSkip(draws, fills, transfers, scratch, plan);
+  CHECK(plan.Active);
+  CHECK(plan.SkipFill[1] == 0U);
+  CHECK(plan.SkipFill[2] == 1U);
+}
+
+void TestOrderedSharedTargetInterleavedTopRefused() {
+  constexpr uint32_t kUpperBytes = 240U * 400U * 4U;
+  constexpr uint32_t kLowerBytes = 240U * 320U * 4U;
+
+  BottomSkipDraw top0 = TopDraw();
+  top0.FramebufferWidth = 240U;
+  top0.FramebufferHeight = 400U;
+  top0.Color = Range(kTopColor, kUpperBytes);
+  top0.Depth = Range(kTopDepth, kUpperBytes);
+  top0.SubmissionId = 10U;
+
+  BottomSkipDraw bot0 = BottomDraw();
+  bot0.Color = Range(kTopColor, kLowerBytes);
+  bot0.Depth = Range(kTopDepth, kLowerBytes);
+  bot0.SubmissionId = 11U;
+
+  BottomSkipDraw topAfterBot = top0;
+  topAfterBot.SubmissionId = 12U;
+
+  std::vector<BottomSkipDraw> draws{top0, bot0, topAfterBot};
+  std::vector<BottomSkipFill> fills{};
+  std::vector<BottomSkipTransfer> transfers{
+      {Range(kTopColor, kUpperBytes), Range(kTopDisplay, kUpperBytes), true, 10U, 100U},
+      {Range(kTopColor, kLowerBytes), Range(kBottomDisplay, kLowerBytes), false, 11U, 101U},
+  };
+
+  std::vector<BottomSkipRange> scratch;
+  BottomSkipPlan plan;
+  PlanBottomScreenSkip(draws, fills, transfers, scratch, plan);
+  CHECK(!plan.Active);
+  CHECK(!plan.SharedTargetTrailing);
+  CHECK(plan.Reason == BottomSkipReason::ColorShared);
+}
+
+void TestOrderedSharedTargetTopTransferAfterBottomRefused() {
+  constexpr uint32_t kUpperBytes = 240U * 400U * 4U;
+  constexpr uint32_t kLowerBytes = 240U * 320U * 4U;
+
+  BottomSkipDraw top0 = TopDraw();
+  top0.FramebufferWidth = 240U;
+  top0.FramebufferHeight = 400U;
+  top0.Color = Range(kTopColor, kUpperBytes);
+  top0.Depth = Range(kTopDepth, kUpperBytes);
+  top0.SubmissionId = 10U;
+
+  BottomSkipDraw bot0 = BottomDraw();
+  bot0.Color = Range(kTopColor, kLowerBytes);
+  bot0.Depth = Range(kTopDepth, kLowerBytes);
+  bot0.SubmissionId = 11U;
+
+  std::vector<BottomSkipDraw> draws{top0, bot0};
+  std::vector<BottomSkipFill> fills{};
+  // Top transfer runs AFTER bot0 (AfterDrawSubmissionId == 11 >= firstBottomSubId 11):
+  // MUST refuse with TransferTop!
+  std::vector<BottomSkipTransfer> transfers{
+      {Range(kTopColor, kUpperBytes), Range(kTopDisplay, kUpperBytes), true, 11U, 100U},
+      {Range(kTopColor, kLowerBytes), Range(kBottomDisplay, kLowerBytes), false, 11U, 101U},
+  };
+
+  std::vector<BottomSkipRange> scratch;
+  BottomSkipPlan plan;
+  PlanBottomScreenSkip(draws, fills, transfers, scratch, plan);
+  CHECK(!plan.Active);
+  CHECK(plan.Reason == BottomSkipReason::TransferTop);
+
+  // Unknown order (AfterDrawSubmissionId == 0) on top transfer MUST also refuse!
+  transfers[0].AfterDrawSubmissionId = 0U;
+  PlanBottomScreenSkip(draws, fills, transfers, scratch, plan);
+  CHECK(!plan.Active);
+  CHECK(plan.Reason == BottomSkipReason::TransferTop);
+
+  // Top draw sampling shared target as texture MUST refuse with TextureRead!
+  transfers[0].AfterDrawSubmissionId = 10U;
+  draws[0].Textures[1] = Range(kTopColor, 0x1000U);
+  PlanBottomScreenSkip(draws, fills, transfers, scratch, plan);
+  CHECK(!plan.Active);
+  CHECK(plan.Reason == BottomSkipReason::TextureRead);
+}
+
+void TestBottomOnlyMenuSampleRefusedKeptEmpty() {
+  std::vector<BottomSkipDraw> draws{BottomDraw(), BottomDraw()};
+  draws[0].SubmissionId = 1U;
+  draws[1].SubmissionId = 2U;
+  std::vector<BottomSkipFill> fills{
+      {Range(kBottomColor, 240U * 320U * 4U), 1U, 10U},
+  };
+  std::vector<BottomSkipTransfer> transfers{
+      {Range(kBottomColor, 240U * 320U * 4U),
+       Range(kBottomDisplay, 320U * 240U * 4U), false, 2U, 11U},
+  };
+
+  std::vector<BottomSkipRange> scratch;
+  BottomSkipPlan plan;
+  PlanBottomScreenSkip(draws, fills, transfers, scratch, plan);
+  CHECK(!plan.Active);
+  CHECK(plan.Reason == BottomSkipReason::KeptEmpty);
+  CHECK(plan.SkippedDraws == 0U);
+  CHECK(plan.SkipDraw[0] == 0U && plan.SkipDraw[1] == 0U);
+
+  BottomSkipMenuGate gate;
+  CHECK(gate.Observe(true) == BottomSkipReason::KeptEmpty);
+  for (uint32_t i = 0U; i < BottomSkipMenuGate::kHoldSamples; ++i)
+    CHECK(gate.Observe(false) == BottomSkipReason::KeptMenu);
+  CHECK(gate.Observe(false) == BottomSkipReason::Skipped);
+}
+
 } // namespace
 
 int main() {
@@ -987,6 +1161,10 @@ int main() {
   TestSharedDepthStillSkips();
   TestUnreadLowerTransferKeepsSkipping();
   TestReasons();
+  TestOrderedSharedTargetTrailingBottomPassSkipped();
+  TestOrderedSharedTargetInterleavedTopRefused();
+  TestOrderedSharedTargetTopTransferAfterBottomRefused();
+  TestBottomOnlyMenuSampleRefusedKeptEmpty();
   TestDeadUpperSkipPrunesOrphanRightEyeWithoutLcdTransfer();
   TestDeadUpperSkipHandlesPingPongBounceEpochs();
   TestDeadUpperSkipKeepsPrimaryDoubleBufferedTopAndLiftedHud();

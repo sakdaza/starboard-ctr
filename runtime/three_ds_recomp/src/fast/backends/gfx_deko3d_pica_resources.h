@@ -801,7 +801,7 @@ class PicaResources {
                                         bool* multiLevelOut = nullptr, bool smooth2dArtwork = false,
                                         int8_t* samplerLodBiasQuartersOut = nullptr,
                                         const PicaImageKey* srcImageKey = nullptr, uint8_t srcMipLevels = 1U,
-                                        bool srcImageCompressed = false);
+                                        bool srcImageCompressed = false, bool alphaTestCutout = false);
     void TrackAndSupersedeDynamicAddress(const PicaTextureAddressKey& addrKey, const PicaImageKey& imageKey,
                                          uint64_t entryBytes);
     void Evict();

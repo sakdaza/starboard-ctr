@@ -1518,6 +1518,21 @@ struct TitleRowPlacement {
     return (base > minLift ? base : minLift) + extraStackOffset;
 }
 
+// VerticalBias threshold below which a top-aligned centered boot/modal layout
+// leaves the bottom strip open for upper-screen banners (such as a save-slot
+// preview bar), anchoring the shortcut hint pill at top-left so it never jumps
+// across corners between pre-modal title frames and the boot modal itself.
+inline constexpr float kTopAlignedModalVerticalBiasThreshold = 0.35F;
+
+[[nodiscard]] constexpr bool ModalShortcutHintTopLeft(float verticalBias) noexcept {
+    return verticalBias < kTopAlignedModalVerticalBiasThreshold;
+}
+
+[[nodiscard]] constexpr bool BootModalShortcutHintTopLeft(
+    bool overlayStyledModalChrome, float bootLayoutVerticalBias) noexcept {
+    return overlayStyledModalChrome && ModalShortcutHintTopLeft(bootLayoutVerticalBias);
+}
+
 // Unified geometry shared by ALL bottom-left / corner status pills
 // ("Updating shaders", "Updating shaders (42%)", "Shaders updated (restart to apply)",
 // "Update available: ...", and the "(L3) + (R3) Settings" shortcut hint pill) so

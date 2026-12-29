@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -509,7 +510,9 @@ void RunSyntheticTests() {
             for (const auto& j : singleJobs) {
                 if (j.Stage != Fast::Deko3d::ShaderStage::Fragment) continue;
                 const uint8_t flags = Fast::Deko3d::ComputeCanonicalShaderStageFlags(j.Stage, j.Glsl);
-                const bool isBchMat = j.Glsl.find("pica_bump_sample = pica_sample_texture0(") != std::string::npos;
+                const bool isBchMat =
+                    j.Glsl.find("pica_bump_sample = pica_sample_texture0(") != std::string::npos ||
+                    j.Glsl.find("pica_bump_sample = pica_tex_sample0;") != std::string::npos;
                 if (isBchMat) {
                     if (flags == 0x1cU) singleSaw0x1c = true;
                     if (flags == 0x1dU) singleSaw0x1d = true;
@@ -565,7 +568,8 @@ void RunSyntheticTests() {
             bool recurSawPt2FogExplicit = false;
             for (const auto& j : recurJobs) {
                 if (j.Stage != Fast::Deko3d::ShaderStage::Fragment) continue;
-                if (j.Glsl.find("pica_bump_sample = pica_sample_texture0(") == std::string::npos) continue;
+                if (j.Glsl.find("pica_bump_sample = pica_sample_texture0(") == std::string::npos &&
+                    j.Glsl.find("pica_bump_sample = pica_tex_sample0;") == std::string::npos) continue;
                 const bool hasFog = j.Glsl.find("float fog_factor") != std::string::npos;
                 if (hasFog) {
                     recurSawFog = true;
@@ -1052,19 +1056,19 @@ void RunSyntheticTests() {
     //    into a 300s blocking boot wait, aligns runtime v7/v8/v9 fast-math dialect
     //    to the on-disk pack, and caps any update recompile at <= 15s.
     {
-        Require(Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion == 11U &&
+        Require(Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion == 12U &&
                     Sm3dlNativeGame::kSwitchShaderPrecompileFastV8RecipeVersion == 8U &&
                     Sm3dlNativeGame::kSwitchShaderPrecompileFastV9RecipeVersion == 9U &&
                     Sm3dlNativeGame::kSwitchShaderPrecompileFastV10RecipeVersion == 10U,
-                "kSwitchShaderPrecompileRecipeVersion must be 11U");
+                "kSwitchShaderPrecompileRecipeVersion must be 12U");
         Require(Sm3dlNativeGame::kSwitchShaderPrecompileFastCodegenMinVersion == 2U &&
                     Sm3dlNativeGame::kSwitchShaderPrecompileMinCompatibleRecipeVersion == 2U &&
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true) == 2U &&
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, true) == 2U &&
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(6U, true) == 6U &&
-                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true, true) == 11U &&
-                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, true, true) == 11U &&
-                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(12U, true, true) == 12U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true, true) == 12U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, true, true) == 12U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(13U, true, true) == 13U &&
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, false) == 2U &&
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, false) == 2U,
                 "EffectiveMinCompatibleShaderRecipeVersion must preserve recipe >= 2 compatibility by default");
@@ -1149,6 +1153,7 @@ void RunSyntheticTests() {
                     !Sm3dlNativeGame::ResolveFastMathV10Mode(true, true, 9U) &&
                     Sm3dlNativeGame::ResolveFastMathV10Mode(true, true, 10U) &&
                     Sm3dlNativeGame::ResolveFastMathV10Mode(true, true, 11U) &&
+                    Sm3dlNativeGame::ResolveFastMathV10Mode(true, true, 12U) &&
                     Sm3dlNativeGame::ResolveFastMathV10Mode(true, false, 0U) &&
                     !Sm3dlNativeGame::ResolveFastMathV10Mode(false, false, 0U) &&
                     Sm3dlNativeGame::ResolveFastMathV10Mode(
@@ -1200,8 +1205,8 @@ void RunSyntheticTests() {
         Sm3dlNativeGame::SetActiveShaderPackRecipeVersion(9U);
         Require(Sm3dlNativeGame::ActiveShaderPackRecipeVersion() == 9U,
                 "ActiveShaderPackRecipeVersion must record active recipe");
-        Sm3dlNativeGame::SetActiveShaderPackRecipeVersion(11U);
-        Require(Sm3dlNativeGame::ActiveShaderPackRecipeVersion() == 11U,
+        Sm3dlNativeGame::SetActiveShaderPackRecipeVersion(12U);
+        Require(Sm3dlNativeGame::ActiveShaderPackRecipeVersion() == 12U,
                 "ActiveShaderPackRecipeVersion must update to latest recipe after rebuild");
         Sm3dlNativeGame::SetActiveShaderPackRecipeVersion(0U);
 
@@ -1604,13 +1609,13 @@ void RunSyntheticTests() {
             using Sm3dlNativeGame::FastMathV8Override;
             using Sm3dlNativeGame::ShouldStartBackgroundV8Upgrade;
 
-            // (a) Trigger matrix: recipe 2..10 upgrade to recipe=11; no-op on recipe 11 or disabled modes.
-            for (uint32_t r = 2U; r <= 10U; ++r) {
+            // (a) Trigger matrix: recipe 2..11 upgrade to recipe=12; no-op on recipe 12 or disabled modes.
+            for (uint32_t r = 2U; r <= 11U; ++r) {
                 Require(ShouldStartBackgroundV8Upgrade(true, true, true, true, true, r, FastMathV8Override::Auto),
-                        "background upgrade must trigger for recipe 2..10 fast-math packs");
+                        "background upgrade must trigger for recipe 2..11 fast-math packs");
             }
-            Require(!ShouldStartBackgroundV8Upgrade(true, true, true, true, true, 11U, FastMathV8Override::Auto),
-                    "background upgrade must be a no-op when already on recipe=11");
+            Require(!ShouldStartBackgroundV8Upgrade(true, true, true, true, true, 12U, FastMathV8Override::Auto),
+                    "background upgrade must be a no-op when already on recipe=12");
             Require(!ShouldStartBackgroundV8Upgrade(true, true, true, true, true, 1U, FastMathV8Override::Auto),
                     "background v8 upgrade must not trigger below min compatible recipe");
             Require(!ShouldStartBackgroundV8Upgrade(false, true, true, true, true, 6U, FastMathV8Override::Auto),
@@ -2141,7 +2146,7 @@ void RunSyntheticTests() {
             uint32_t newRecipe = 0U;
             Require(Sm3dlNativeGame::ParseShaderPrecompileStampRecipeVersion(newStampLine, newRecipe) &&
                         newRecipe == Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion,
-                    "swapped stamp after v9->v11 background upgrade must be recipe=11");
+                    "swapped stamp after v9->v12 background upgrade must be recipe=12");
 
             // 10. Crash-recovery swap path + chunked >256 KiB pack read + progress text formatting.
             {
@@ -2311,6 +2316,113 @@ void RunSyntheticTests() {
                 }
             }
         }
+    }
+
+    // 25. Multi-worker parallel ETA scaling and work-stealing batch execution tests.
+    {
+        // 1-worker parallel ETA matches single-worker ETA identically.
+        const double singleEta = Sm3dlNativeGame::EstimatePrecompileRemainingSeconds(
+            10U, 20U, 1.0, 100U, 300U, 2.5);
+        const double par1Eta = Sm3dlNativeGame::EstimateParallelPrecompileRemainingSeconds(
+            10U, 20U, 1.0, 100U, 300U, 2.5, 3.5, 1U);
+        Require(std::abs(singleEta - par1Eta) < 1e-6,
+                "1-worker parallel ETA must match single-worker ETA");
+
+        // 3 workers achieving 2.8x CPU-to-wall throughput must scale remaining ETA by 1/2.8.
+        // totalCpu = 1.0 + 2.5 = 3.5s, wall = 1.25s => observedParallelism = 2.8.
+        const double par3Eta = Sm3dlNativeGame::EstimateParallelPrecompileRemainingSeconds(
+            10U, 20U, 1.0, 100U, 300U, 2.5, 1.25, 3U);
+        const double expectedPar3 = singleEta / 2.8;
+        Require(std::abs(par3Eta - expectedPar3) < 1e-6,
+                "3-worker parallel ETA must divide CPU ETA by observed parallelism");
+
+        // Observed parallelism must clamp to [1.0, workerCount].
+        const double parClampedHigh = Sm3dlNativeGame::EstimateParallelPrecompileRemainingSeconds(
+            10U, 20U, 1.0, 100U, 300U, 2.5, 0.1, 3U);
+        Require(std::abs(parClampedHigh - (singleEta / 3.0)) < 1e-6,
+                "parallel ETA must clamp observed parallelism to workerCount");
+        const double parClampedLow = Sm3dlNativeGame::EstimateParallelPrecompileRemainingSeconds(
+            10U, 20U, 1.0, 100U, 300U, 2.5, 10.0, 3U);
+        Require(std::abs(parClampedLow - singleEta) < 1e-6,
+                "parallel ETA must not drop below 1.0x parallelism");
+        Require(Sm3dlNativeGame::EstimateParallelPrecompileRemainingSeconds(
+                    10U, 0U, 1.0, 100U, 0U, 2.5, 1.25, 3U) == 0.0,
+                "parallel ETA with 0 remaining jobs must be 0.0");
+
+        // 3-worker work-stealing batch execution: exact completeness, zero duplicates,
+        // decoupled 64-entry partial-log flushing, and exact recovery.
+        std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> poolJobs;
+        std::vector<const Sm3dlNativeGame::StaticPrecompileShaderJob*> poolPtrs;
+        poolJobs.reserve(200U);
+        poolPtrs.reserve(200U);
+        for (size_t i = 0U; i < 200U; ++i) {
+            Sm3dlNativeGame::StaticPrecompileShaderJob job{};
+            job.Stage = (i < 20U) ? Fast::Deko3d::ShaderStage::Vertex
+                                  : Fast::Deko3d::ShaderStage::Fragment;
+            job.Key = 0x50000000ULL + static_cast<uint64_t>(i);
+            job.PriorityWeight = static_cast<uint32_t>(200U - i);
+            job.Glsl = "// synthetic job " + std::to_string(i);
+            poolJobs.push_back(std::move(job));
+        }
+        for (const auto& j : poolJobs) {
+            poolPtrs.push_back(&j);
+        }
+        const std::filesystem::path parPartPath = tmpDir / "parallel_pool.part";
+        std::filesystem::remove(parPartPath, ec);
+        std::vector<Sm3dlNativeGame::CompiledShaderBlob> parCompiled;
+        std::atomic<size_t> invocations{0U};
+        const auto res = Sm3dlNativeGame::ExecuteParallelPrecompileWorkPool(
+            poolPtrs, nullptr, Sm3dlNativeGame::PrecompileBootBudget{false, 0.0, 0U},
+            Sm3dlNativeGame::kSwitchPrecompileWorkerCount, parPartPath, parCompiled,
+            [&](Fast::Deko3d::ShaderStage, std::string_view glsl, std::vector<uint8_t>& outDksh) {
+                invocations.fetch_add(1U, std::memory_order_relaxed);
+                outDksh = MakeSyntheticDksh(1024U, static_cast<uint8_t>(glsl.size() & 0xFFU));
+                return true;
+            },
+            nullptr, 64U);
+        Require(!res.Cancelled && !res.BudgetReached, "parallel pool must complete normally");
+        Require(res.CompiledOk == 200U && res.CompiledFailed == 0U && invocations.load() == 200U,
+                "parallel pool must execute every job exactly once");
+        Require(res.DoneVert == 20U && res.DoneFrag == 180U,
+                "parallel pool stage counters mismatch");
+        Require(parCompiled.size() == 200U, "parallel pool compiled vector size mismatch");
+        std::unordered_set<uint64_t> seenPoolKeys;
+        for (const auto& b : parCompiled) {
+            Require(seenPoolKeys.insert(b.Key).second, "parallel pool produced duplicate key");
+        }
+        std::vector<Sm3dlNativeGame::CompiledShaderBlob> recoveredPool;
+        const size_t recCount =
+            Sm3dlNativeGame::LoadPartialPrecompileLog(parPartPath, recoveredPool);
+        Require(recCount == 200U && recoveredPool.size() == 200U,
+                "parallel pool partial log must recover all 200 batched entries");
+
+        // Cancellation test: cancel mid-run from compiler callback and ensure clean stop + saved prefix.
+        const std::filesystem::path cancelPartPath = tmpDir / "parallel_cancel.part";
+        std::filesystem::remove(cancelPartPath, ec);
+        std::vector<Sm3dlNativeGame::CompiledShaderBlob> cancelCompiled;
+        std::atomic<bool> cancelFlag{false};
+        std::atomic<size_t> cancelCount{0U};
+        const auto cancelRes = Sm3dlNativeGame::ExecuteParallelPrecompileWorkPool(
+            poolPtrs, nullptr, Sm3dlNativeGame::PrecompileBootBudget{false, 0.0, 0U},
+            3U, cancelPartPath, cancelCompiled,
+            [&](Fast::Deko3d::ShaderStage, std::string_view, std::vector<uint8_t>& outDksh) {
+                const size_t n = cancelCount.fetch_add(1U, std::memory_order_relaxed) + 1U;
+                if (n >= 15U) {
+                    cancelFlag.store(true, std::memory_order_release);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                outDksh = MakeSyntheticDksh(1024U, 0x42U);
+                return true;
+            },
+            &cancelFlag, 8U);
+        Require(cancelRes.Cancelled, "parallel pool must report cancellation");
+        Require(cancelRes.CompiledOk < 200U && cancelRes.CompiledOk >= 15U,
+                "parallel pool cancellation must stop promptly after cancel flag");
+        std::vector<Sm3dlNativeGame::CompiledShaderBlob> cancelRecovered;
+        const size_t cancelRec =
+            Sm3dlNativeGame::LoadPartialPrecompileLog(cancelPartPath, cancelRecovered);
+        Require(cancelRec == cancelRes.CompiledOk,
+                "parallel pool cancellation must flush all completed shaders to partial log");
     }
 
     std::filesystem::remove_all(tmpDir, ec);

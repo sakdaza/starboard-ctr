@@ -118,15 +118,17 @@ inline constexpr float kPicaDrsMaxAnisotropy = 4.0F;
 }
 
 // Packs the 2-bit upscale mode (0..3), 2-bit DRS LOD bias magnitude (0..3),
-// smooth-2D-artwork flag (bit 4), and native multi-mip bump-map flag (bit 5)
-// into PicaTextureKey::UpscaleMode without growing the 32-byte L1 key.
+// smooth-2D-artwork flag (bit 4), native multi-mip bump-map flag (bit 5),
+// and alpha-test cutout flag (bit 6) into PicaTextureKey::UpscaleMode without
+// growing the 32-byte L1 key.
 [[nodiscard]] constexpr uint8_t PackPicaTextureKeyMode(uint8_t upscaleMode, int8_t drsLodBiasQuarters,
                                                        bool smooth2dArtwork = false,
-                                                       bool bumpMapMipBoost = false) noexcept {
+                                                       bool bumpMapMipBoost = false,
+                                                       bool alphaTestCutout = false) noexcept {
     const int clamped = std::clamp<int>(drsLodBiasQuarters, static_cast<int>(kPicaMinDrsLodBiasQuarters), 0);
     const uint8_t biasCode = static_cast<uint8_t>(-clamped) & 0x3U;
     return static_cast<uint8_t>((upscaleMode & 0x3U) | (biasCode << 2U) | (smooth2dArtwork ? 0x10U : 0U) |
-                                (bumpMapMipBoost ? 0x20U : 0U));
+                                (bumpMapMipBoost ? 0x20U : 0U) | (alphaTestCutout ? 0x40U : 0U));
 }
 
 // Hardware anisotropic filtering (config/deko3d_aniso: "0" off, "2"/"4"/"8"/
@@ -2138,12 +2140,19 @@ struct PicaZcullDrawActions {
 //      recreated images after dock/scale change) that was not immediately
 //      full-cleared invalidates ZCULL before the draw.
 //   2. Any depth write with Always (!depthTest && depthWrite -> Always),
-//      NotEqual, or opposite compare direction invalidates ZCULL after the
-//      draw; any compare direction flip (<0 <-> >0) invalidates before.
+//      NotEqual, or opposite compare direction arms a deferred post-draw
+//      invalidation; any compare direction flip (<0 <-> >0) invalidates before.
 //   3. Draws whose fragment shader writes gl_FragDepth (including all uber
-//      programs) or whose stencil state has writeMask != 0 with
-//      Fail != Keep || DepthFail != Keep invalidate both before and after.
-//   4. Depth MSAA resolve, depth blit/upload, scissored/partial depth clear,
+//      programs) invalidate before; they arm deferred post-draw invalidation
+//      only when DepthWriteEnabled is true (read-only-Z FragDepth draws never
+//      modify depth/stencil). Stencil draws with writeMask != 0 and
+//      Fail != Keep || DepthFail != Keep invalidate before and arm deferred
+//      post-draw invalidation.
+//   4. Deferred post-draw invalidations fire lazily right before the next
+//      depth/stencil-using draw (coalescing back-to-back hazards into a single
+//      barrier and getting absorbed for free by full-alloc extremal depth
+//      clears or frame resets).
+//   5. Depth MSAA resolve, depth blit/upload, scissored/partial depth clear,
 //      or mid-range (non-0.0/1.0) depth clear invalidate cleanly; full-alloc
 //      extremal clears reset CompareDir to 0 without an extra barrier.
 struct PicaZcullTracker {
@@ -2179,7 +2188,9 @@ struct PicaZcullTracker {
             PendingInvalidate = false;
             return false;
         }
-        PendingInvalidate = false;
+        // Keep PendingInvalidate intact if a prior draw deferred a
+        // DkBarrier_Fragments | Zcull drain, because the caller's immediate
+        // partial/mid-range clear barrier uses DkBarrier_None.
         return true;
     }
 
@@ -2203,7 +2214,7 @@ struct PicaZcullTracker {
             return {};
         }
         bool invBefore = PendingInvalidate;
-        bool invAfter = false;
+        bool needsPostInvalidate = false;
 
         const bool depthImageChanged =
             (LastDepthImageId != info.DepthImageId) || (LastDepthIsMsaa != info.DepthIsMsaa);
@@ -2223,7 +2234,9 @@ struct PicaZcullTracker {
             info.StencilEnabled && info.StencilWriteMask != 0U && info.StencilFailOrDepthFailModifies;
         if (info.ShaderWritesFragDepth || stencilUnsafe) {
             invBefore = true;
-            invAfter = true;
+        }
+        if ((info.ShaderWritesFragDepth && info.DepthWriteEnabled) || stencilUnsafe) {
+            needsPostInvalidate = true;
         }
 
         if (info.DepthWriteEnabled) {
@@ -2231,61 +2244,84 @@ struct PicaZcullTracker {
                 !info.DepthTestEnabled || effCompareOp == 8U /* Always */ ||
                 effCompareOp == 6U /* NotEqual */ || compareFlipped;
             if (writeBreaksZcull) {
-                invAfter = true;
+                needsPostInvalidate = true;
             }
         }
 
         LastDepthImageId = info.DepthImageId;
         LastDepthIsMsaa = info.DepthIsMsaa;
-        PendingInvalidate = false;
         InvalidatedForCurrentDraw = invBefore;
-        if (invAfter) {
+        if (needsPostInvalidate) {
+            PendingInvalidate = true;
             LastCompareDir = 0;
-        } else if (dir != 0) {
-            LastCompareDir = dir;
+        } else {
+            PendingInvalidate = false;
+            if (dir != 0) {
+                LastCompareDir = dir;
+            }
         }
-        return {invBefore, invAfter};
+        return {invBefore, false};
     }
 };
 
 // ---- safe in-range affine depth_scale / depth_offset viewport folding ------
 
+// Maximum |NearPlane| for folding PICA polygon-offset draws (DepthRange == -1,
+// small non-zero NearPlane) into hardware dkCmdBufSetDepthBias on Z24S8.
+// On Maxwell GM20B, libdeko3d's dkCmdBufSetDepthBias scales constantFactor by
+// 2.0 before writing NV9097_SET_DEPTH_BIAS, so 1.0 constantFactor unit equals
+// 1 / 2^24 (exact Z24S8 LSB, hardware-clamped to [0, 1] before Early-Z/ZCULL).
+inline constexpr float kPicaMaxFoldedDepthBiasNearPlane = 0.015625F;
+inline constexpr float kPicaZ24DepthBiasUnitsPerUnit = 16777216.0F;
+
 struct PicaViewportDepthPlan {
     bool Folded = false;
     float Near = 0.0F;
     float Far = 1.0F;
+    bool UseDepthBias = false;
+    float DepthBiasUnits = 0.0F;
 
     bool operator==(const PicaViewportDepthPlan&) const = default;
 };
 
 // Folds PICA affine Z-buffer transform (pica_depth = -u * depthRange + nearPlane,
 // u = -z/w in [0, 1]) into DkViewport::near = nearPlane, far = nearPlane - depthRange
+// (or hardware Z24S8 depth bias when depthRange == -1.0 and |nearPlane| <= 1/64)
 // strictly when:
 //   1. zBuffering is true (never W-buffering) and fragmentOperationMode != 3
 //   2. Default (-1.0, 0.0) always folds to [0, 1] (bit-identical to gl_FragCoord.z)
-//   3. Non-default folds ONLY when allowNonDefaultFold is true, !fogEnabled,
-//      !usesBeforeDepthHook, and both near and far are finite and in [0.0, 1.0].
+//   3. Non-default folds ONLY when allowNonDefaultFold is true and
+//      !usesBeforeDepthHook:
+//      (a) both near and far are finite and in [0.0, 1.0] -> DkViewport [near, far], OR
+//      (b) !fogEnabled, z24DepthFormat, depthRange == -1.0 and
+//          0 < |nearPlane| <= kPicaMaxFoldedDepthBiasNearPlane
+//          -> DkViewport [0, 1] + hardware depth bias (nearPlane * 2^24 units).
 [[nodiscard]] inline PicaViewportDepthPlan PlanPicaViewportDepth(
     float depthRange, float nearPlane, bool zBuffering, uint8_t fragmentOperationMode,
-    bool fogEnabled, bool usesBeforeDepthHook, bool allowNonDefaultFold) noexcept {
+    bool fogEnabled, bool usesBeforeDepthHook, bool allowNonDefaultFold,
+    bool z24DepthFormat = true) noexcept {
     if (fragmentOperationMode == 3U || !zBuffering) {
-        return {false, 0.0F, 1.0F};
+        return {false, 0.0F, 1.0F, false, 0.0F};
     }
     if (depthRange == -1.0F && nearPlane == 0.0F) {
-        return {true, 0.0F, 1.0F};
+        return {true, 0.0F, 1.0F, false, 0.0F};
     }
-    if (!allowNonDefaultFold || fogEnabled || usesBeforeDepthHook) {
-        return {false, 0.0F, 1.0F};
+    if (!allowNonDefaultFold || usesBeforeDepthHook) {
+        return {false, 0.0F, 1.0F, false, 0.0F};
     }
     if (!std::isfinite(depthRange) || !std::isfinite(nearPlane)) {
-        return {false, 0.0F, 1.0F};
+        return {false, 0.0F, 1.0F, false, 0.0F};
     }
     const float nearZ = nearPlane;
     const float farZ = nearPlane - depthRange;
-    if (!std::isfinite(farZ) || nearZ < 0.0F || nearZ > 1.0F || farZ < 0.0F || farZ > 1.0F) {
-        return {false, 0.0F, 1.0F};
+    if (std::isfinite(farZ) && nearZ >= 0.0F && nearZ <= 1.0F && farZ >= 0.0F && farZ <= 1.0F) {
+        return {true, nearZ, farZ, false, 0.0F};
     }
-    return {true, nearZ, farZ};
+    if (!fogEnabled && z24DepthFormat && depthRange == -1.0F && nearPlane != 0.0F &&
+        std::fabs(nearPlane) <= kPicaMaxFoldedDepthBiasNearPlane) {
+        return {true, 0.0F, 1.0F, true, nearPlane * kPicaZ24DepthBiasUnitsPerUnit};
+    }
+    return {false, 0.0F, 1.0F, false, 0.0F};
 }
 
 // ---- exact 256-entry ROP alpha-test threshold table & planner --------------
@@ -4350,11 +4386,14 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
 // and 0% crisp Mip0. Biasing by -0.75 keeps ~75% Mip0 sharpness at 720p while
 // still transitioning smoothly to Mip1/Mip2 on zoomed-out cameras.
 inline constexpr int8_t kScaleForceDynamicAtlasLodBiasQuarters = -3;
-// Negative sampler LOD bias (-1.00 = -4 quarters) for multi-mip static 4x
-// ScaleForce 3D world textures: 4x upscaling adds +2.0 mip octaves, so -1.00
-// recovers 1 full octave of crisp grain/strata detail while staying 1 full
-// octave inside Nyquist on 720p handheld and oblique surfaces.
-inline constexpr int8_t kScaleForceStaticWorldLodBiasQuarters = -4;
+// Moderate negative sampler LOD bias (-0.50 = -2 quarters) for multi-mip
+// opaque static 4x ScaleForce 3D world textures: keeps crisp grain/strata
+// detail on 720p handheld and oblique surfaces without oversampling past
+// Nyquist or inflating texture cache footprint.
+inline constexpr int8_t kScaleForceStaticWorldLodBiasQuarters = -2;
+// Neutral sampler LOD bias (0.00 = 0 quarters) for multi-mip alpha-tested
+// cutout textures so pure trilinear mip selection avoids binary cutout shimmer.
+inline constexpr int8_t kScaleForceStaticWorldAlphaTestLodBiasQuarters = 0;
 
 enum class ScaleForceMipSource : uint8_t {
     DownsamplePrevMip,
@@ -4410,11 +4449,14 @@ struct ScaleForceStaticMipStep {
                                                                       uint32_t dstWidth,
                                                                       uint32_t dstHeight,
                                                                       uint32_t mipLevels = 1U,
-                                                                      bool dynamicAtlasLodBias = true) noexcept {
+                                                                      bool dynamicAtlasLodBias = true,
+                                                                      bool alphaTestCutout = false) noexcept {
     PicaSamplerKey key = MakePicaReplacementSamplerKey(texture, dstWidth, dstHeight, mipLevels, 0);
     if (mipLevels > 1U) {
-        key.DrsLodBiasQuarters = dynamicAtlasLodBias ? kScaleForceDynamicAtlasLodBiasQuarters
-                                                     : kScaleForceStaticWorldLodBiasQuarters;
+        key.DrsLodBiasQuarters = alphaTestCutout
+                                     ? kScaleForceStaticWorldAlphaTestLodBiasQuarters
+                                     : (dynamicAtlasLodBias ? kScaleForceDynamicAtlasLodBiasQuarters
+                                                            : kScaleForceStaticWorldLodBiasQuarters);
     }
     return key;
 }
@@ -6473,6 +6515,108 @@ inline void EncodePicaFloatLut256x25(std::span<const uint32_t> lightingEntries,
         }
     }
     return outBytes;
+}
+
+// ---- normquat alignment geometry shader (config/deko3d_normquat_gs) ---------
+
+inline constexpr uint8_t kDeko3dNormquatGsModeOff = 0U;
+inline constexpr uint8_t kDeko3dNormquatGsModeAuto = 1U;
+inline constexpr uint8_t kDeko3dNormquatGsModeBumpOnly = 2U;
+inline constexpr uint8_t kDeko3dNormquatGsModeAllLit = 3U;
+
+[[nodiscard]] constexpr const char* Deko3dNormquatGsModeName(uint8_t mode) noexcept {
+    switch (mode) {
+        case kDeko3dNormquatGsModeOff: return "off";
+        case kDeko3dNormquatGsModeAuto: return "auto";
+        case kDeko3dNormquatGsModeBumpOnly: return "bump";
+        case kDeko3dNormquatGsModeAllLit: return "all";
+        default: return "unknown";
+    }
+}
+
+[[nodiscard]] constexpr uint8_t ParseDeko3dNormquatGsConfig(bool configPresent,
+                                                            std::string_view content) noexcept {
+    if (!configPresent) {
+        return kDeko3dNormquatGsModeAuto;
+    }
+    const size_t newline = content.find_first_of("\r\n");
+    if (newline != std::string_view::npos) {
+        content = content.substr(0U, newline);
+    }
+    while (!content.empty() && (content.front() == ' ' || content.front() == '\t')) {
+        content.remove_prefix(1U);
+    }
+    while (!content.empty() && (content.back() == ' ' || content.back() == '\t')) {
+        content.remove_suffix(1U);
+    }
+    if (content.empty()) {
+        return kDeko3dNormquatGsModeAuto;
+    }
+    const auto is = [&](std::string_view token) noexcept -> bool {
+        if (content.size() != token.size()) {
+            return false;
+        }
+        for (size_t i = 0U; i < token.size(); ++i) {
+            const char c = content[i];
+            const char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+            if (lower != token[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (is("0") || is("off") || is("false") || is("none")) {
+        return kDeko3dNormquatGsModeOff;
+    }
+    if (is("2") || is("bump") || is("bumponly") || is("bump_only")) {
+        return kDeko3dNormquatGsModeBumpOnly;
+    }
+    if (is("3") || is("all") || is("alllit") || is("all_lit") || is("lit")) {
+        return kDeko3dNormquatGsModeAllLit;
+    }
+    if (is("1") || is("auto") || is("on") || is("true")) {
+        return kDeko3dNormquatGsModeAuto;
+    }
+    return kDeko3dNormquatGsModeAuto;
+}
+
+[[nodiscard]] constexpr bool IsPicaTriangleTopologyForNormquatGs(
+    Renderer3ds::PicaTopology topology) noexcept {
+    return topology == Renderer3ds::PicaTopology::TriangleList ||
+           topology == Renderer3ds::PicaTopology::TriangleStrip ||
+           topology == Renderer3ds::PicaTopology::TriangleFan;
+}
+
+// Decides whether a PICA draw should bind the embedded Deko3D geometry shader
+// that aligns per-triangle pica_normquat hemispheres to vertex 0 before
+// rasterization:
+//   - 0 (Off): never bind
+//   - 1 (Auto, default): bind on uncanonicalized lit triangle draws and any
+//     lit bump-mapped triangle draw (bumpTextureSlotMask != 0)
+//   - 2 (BumpOnly): bind only on lit bump-mapped triangle draws
+//   - 3 (AllLit): bind on all lit triangle draws
+// Requires a real color-shaded non-UI non-outline lit triangle draw (Triangles,
+// TriangleStrip, or TriangleFan; never GeometryShader primitives).
+[[nodiscard]] constexpr bool ShouldUsePicaNormquatAlignGeometryShader(
+    uint8_t mode, bool noColorShader, bool depthOnly, bool is2dUi,
+    bool fragmentLightingEnabled, bool normquatCanonicalized,
+    uint8_t bumpTextureSlotMask, Renderer3ds::PicaTopology topology,
+    float glyphOutline = 0.0F) noexcept {
+    if (mode == kDeko3dNormquatGsModeOff || noColorShader || depthOnly || is2dUi ||
+        !fragmentLightingEnabled || !IsPicaTriangleTopologyForNormquatGs(topology) ||
+        !(glyphOutline == 0.0F)) {
+        return false;
+    }
+    switch (mode) {
+        case kDeko3dNormquatGsModeAuto:
+            return !normquatCanonicalized || (bumpTextureSlotMask & 0x07U) != 0U;
+        case kDeko3dNormquatGsModeBumpOnly:
+            return (bumpTextureSlotMask & 0x07U) != 0U;
+        case kDeko3dNormquatGsModeAllLit:
+            return true;
+        default:
+            return false;
+    }
 }
 
 } // namespace Fast::Deko3d

@@ -32,6 +32,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <string>
 #include <string_view>
 #if defined(__SWITCH__)
 #include <switch.h>
@@ -143,6 +145,32 @@ struct PresentedTimestampQueue {
 };
 
 PresentedTimestampQueue gPresentedTimestamps;
+
+// config/skip_bottom_screen (desktop SM3DL_SKIP_BOTTOM_SCREEN): default ON
+// ("auto"), skipping hidden 240x320 lower-screen passes when the Switch display
+// does not present the 3DS lower framebuffer. Write "0", "off", or "false" to
+// disable as a kill-switch.
+bool SkipBottomScreenConfigured() {
+  static const bool configured = [] {
+#if defined(__SWITCH__)
+    std::ifstream file(
+        StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(
+            "skip_bottom_screen"));
+    if (!file) return true;
+    std::string word;
+    if (!(file >> word)) return true;
+    return word != "0" && word != "off" && word != "OFF" &&
+           word != "false" && word != "FALSE";
+#else
+    const char *value = std::getenv("SM3DL_SKIP_BOTTOM_SCREEN");
+    if (value == nullptr) return true;
+    const std::string_view word(value);
+    return word != "0" && word != "off" && word != "OFF" &&
+           word != "false" && word != "FALSE";
+#endif
+  }();
+  return configured;
+}
 }  // namespace
 
 PairedPictureHeadroom &LastPairedPictureHeadroom() noexcept {
@@ -698,6 +726,16 @@ void NativeA32WindowSession::PresentVisualFrame(
     const bool bottomDisplayNeeded =
         ovPresent.ModalOpen || presentCornerNow || titleOverlayWantsLowerScreen ||
         lowerOverlayPrewarm;
+    // Skip hidden 240x320 lower-screen passes only when the lower screen is
+    // genuinely absent from every Switch display path (no modal/split/overlay,
+    // no corner PiP/minimap, no title overlay region/Fresh/Held lower picture,
+    // no boot/auto-modal prewarm, no boot phase, and no active touch cursor).
+    const bool skipBottomScreenNow =
+        SkipBottomScreenConfigured() &&
+        !bottomDisplayNeeded &&
+        !ovPresent.CornerVisible &&
+        !ovPresent.BootPhase &&
+        !bottomScreenCursorActive;
     const bool skipUnframedSwitchModalFrame =
         ovPresent.ModalOpen &&
         titleProfile.OverlayStyledModalChrome &&
@@ -921,7 +959,7 @@ void NativeA32WindowSession::PresentVisualFrame(
         clearedStepBottomPresents = true;
         renderStream.Submit([&, topSelection, topPresentRect, completedFrame, supersededFrames,
                              frameActors,
-                             bottomDisplayNeeded, holdLowerPicture,
+                             bottomDisplayNeeded, holdLowerPicture, skipBottomScreenNow,
                              livePreviewMenuPaused, liveDisplayRev, liveHudScale, liveHideHud,
                              presentationElapsedSeconds,
                              visualInterpolationAlpha, frameCount = frameCount,
@@ -932,6 +970,7 @@ void NativeA32WindowSession::PresentVisualFrame(
         picaPresentationScheduler.SetBottomDisplayTransferNeeded(
             bottomDisplayNeeded);
         picaPresentationScheduler.SetBottomDisplayHeld(holdLowerPicture);
+        picaPresentationScheduler.SetSkipBottomScreen(skipBottomScreenNow);
         gLastStepTopPresentRect = topPresentRect;
         lastStepBottomPresents.clear();
         ScopedTopPresentRect topRectScope(topPresentRect);
@@ -1773,6 +1812,7 @@ void NativeA32WindowSession::PresentVisualFrame(
                presentationElapsedSeconds,
                guestReferences = CollectGuestCopyReferences()] {
                 if (rendererFrameSkipped) return;
+                picaPresentationScheduler.SetSkipBottomScreen(false);
                 guestCopyReferences = guestReferences;
                 if (drainedCompletedFrame != nullptr) {
                   if (drainedSupersededFrames != nullptr) {

@@ -3154,17 +3154,60 @@ int main(int argc, char** argv) {
                     "v8 dialect must preserve shader discard for read-only-Z/S alpha-tested draws");
         }
 
-        // Explicit depth buffer write (out-of-range non-zero depth offset): omits early_fragment_tests.
+        // Polygon-offset NearPlane with DepthRange == -1.0F and
+        // |NearPlane| <= kSm3dlPicaMaxFoldedDepthBiasNearPlane folds to
+        // fixed-function raster depth (hardware depth bias), matching the
+        // precompiled raster-depth StateKey and keeping early_fragment_tests.
         pkt->Registers[0x104U] = 0U;
-        auto explicitSt = st;
-        explicitSt.Viewport.NearPlane = -3.0517578125e-05F;
-        Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsDepthWrite;
-        Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, explicitSt, fsDepthWrite, &err), err);
-        Require(fsDepthWrite.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
-                    fsDepthWrite.Source.find("gl_FragDepth") != std::string::npos,
-                "fast-math fragment shader with out-of-range depth offset must write gl_FragDepth and omit early_fragment_tests");
+        {
+            auto polyBiasNegSt = st;
+            polyBiasNegSt.Viewport.DepthRange = -1.0F;
+            polyBiasNegSt.Viewport.NearPlane = -3.0517578125e-05F;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsPolyBiasNeg;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, polyBiasNegSt, fsPolyBiasNeg, &err), err);
+            Require(fsPolyBiasNeg.Source.find("layout(early_fragment_tests) in;") != std::string::npos &&
+                        fsPolyBiasNeg.Source.find("gl_FragDepth") == std::string::npos &&
+                        fsPolyBiasNeg.StateKey == fsFast.StateKey,
+                    "polygon-offset NearPlane=-3.05e-5 with DepthRange=-1 must fold to viewport/depth-bias and share raster-depth key");
 
-        // Wave 13B-2: Safe in-range affine viewport depth folding.
+            auto polyBiasBoundPosSt = st;
+            polyBiasBoundPosSt.Viewport.DepthRange = -1.0F;
+            polyBiasBoundPosSt.Viewport.NearPlane = Sm3dlNativeGame::kSm3dlPicaMaxFoldedDepthBiasNearPlane;
+            auto polyBiasBoundNegSt = st;
+            polyBiasBoundNegSt.Viewport.DepthRange = -1.0F;
+            polyBiasBoundNegSt.Viewport.NearPlane = -Sm3dlNativeGame::kSm3dlPicaMaxFoldedDepthBiasNearPlane;
+            Require(Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, polyBiasBoundPosSt) &&
+                        Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, polyBiasBoundNegSt),
+                    "polygon-offset boundary +/-kSm3dlPicaMaxFoldedDepthBiasNearPlane must fold");
+
+            // Out-of-range explicit depth writes MUST keep gl_FragDepth and omit early_fragment_tests.
+            auto explicitNegSt = st;
+            explicitNegSt.Viewport.DepthRange = -1.0F;
+            explicitNegSt.Viewport.NearPlane = -0.25F;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsDepthWriteNeg;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, explicitNegSt, fsDepthWriteNeg, &err), err);
+            Require(fsDepthWriteNeg.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
+                        fsDepthWriteNeg.Source.find("gl_FragDepth") != std::string::npos,
+                    "out-of-range NearPlane=-0.25 must write gl_FragDepth and omit early_fragment_tests");
+
+            auto explicitFarSt = st;
+            explicitFarSt.Viewport.DepthRange = -1.0F;
+            explicitFarSt.Viewport.NearPlane = 1.0F;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsDepthWriteFar;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, explicitFarSt, fsDepthWriteFar, &err), err);
+            Require(fsDepthWriteFar.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
+                        fsDepthWriteFar.Source.find("gl_FragDepth") != std::string::npos,
+                    "out-of-range NearPlane=1.0 DepthRange=-1.0 (farZ=2.0) must write gl_FragDepth");
+
+            auto nonUnitRangeNegSt = st;
+            nonUnitRangeNegSt.Viewport.DepthRange = -0.5F;
+            nonUnitRangeNegSt.Viewport.NearPlane = -3.0517578125e-05F;
+            Require(!Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, nonUnitRangeNegSt),
+                    "negative NearPlane with DepthRange != -1.0F must NOT fold to depth bias");
+        }
+
+        // Wave 13B-2 + Wave 28D-2: Safe in-range affine viewport & polygon-offset depth folding
+        // (including fogged draws; still rejected for BeforeDepth hook, W-buffer, and shadow mode).
         {
             auto foldedSt = st;
             foldedSt.Viewport.DepthRange = -0.5F;
@@ -3174,7 +3217,7 @@ int main(int argc, char** argv) {
             Require(fsFolded.Source.find("layout(early_fragment_tests) in;") != std::string::npos &&
                         fsFolded.Source.find("gl_FragDepth") == std::string::npos &&
                         fsFolded.StateKey == fsFast.StateKey,
-                    "v9 in-range affine depth (-0.5, 0.25) without fog must fold to viewport and share raster-depth key");
+                    "v9 in-range affine depth (-0.5, 0.25) must fold to viewport and share raster-depth key");
 
             auto revFoldedSt = st;
             revFoldedSt.Viewport.DepthRange = 1.0F;
@@ -3183,16 +3226,39 @@ int main(int argc, char** argv) {
             Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, revFoldedSt, fsRevFolded, &err), err);
             Require(fsRevFolded.Source.find("layout(early_fragment_tests) in;") != std::string::npos &&
                         fsRevFolded.Source.find("gl_FragDepth") == std::string::npos,
-                    "v9 reversed-Z in-range depth (+1.0, 1.0) without fog must fold to viewport");
+                    "v9 reversed-Z in-range depth (+1.0, 1.0) must fold to viewport");
 
-            // With fog enabled, non-default affine depth MUST keep explicit gl_FragDepth!
+            // Fogged in-range affine depth AND fogged polygon-offset depth BOTH fold cleanly:
+            // PICA fog reads pica_depth = gl_FragCoord.z directly after HW viewport/depth-bias.
             auto fogPkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>(*pkt);
             fogPkt->Registers[0x0E0U] = 5U;
-            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsFogExplicit;
-            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*fogPkt, foldedSt, fsFogExplicit, &err), err);
-            Require(fsFogExplicit.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
-                        fsFogExplicit.Source.find("gl_FragDepth") != std::string::npos,
-                    "fogged non-default affine depth must NOT fold to viewport");
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsFogInRange;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*fogPkt, foldedSt, fsFogInRange, &err), err);
+            Require(fsFogInRange.Source.find("layout(early_fragment_tests) in;") != std::string::npos &&
+                        fsFogInRange.Source.find("gl_FragDepth") == std::string::npos &&
+                        fsFogInRange.Source.find("float pica_depth = gl_FragCoord.z;") != std::string::npos,
+                    "fogged in-range affine depth must fold to viewport");
+
+            // Fogged polygon-offset depth keeps explicit gl_FragDepth so fog LUT indexing
+            // sees the exact nearPlane offset (HW polygon offset applies post-fragment-shader).
+            auto fogBiasSt = st;
+            fogBiasSt.Viewport.DepthRange = -1.0F;
+            fogBiasSt.Viewport.NearPlane = -3.0517578125e-05F;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsFogBias;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*fogPkt, fogBiasSt, fsFogBias, &err), err);
+            Require(fsFogBias.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
+                        fsFogBias.Source.find("gl_FragDepth =") != std::string::npos,
+                    "fogged polygon-offset depth must keep explicit gl_FragDepth for exact fog LUT indexing");
+
+            // BeforeDepth hook still forces explicit depth for non-default viewport/bias,
+            // while default (-1.0, 0.0) always folds.
+            Require(Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(
+                        *fogPkt, st, Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized, true) &&
+                        !Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(
+                            *fogPkt, foldedSt, Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized, true) &&
+                        !Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(
+                            *fogPkt, fogBiasSt, Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized, true),
+                    "BeforeDepth hook must prevent non-default viewport/depth-bias folding");
 
             // W-buffering MUST keep explicit gl_FragDepth!
             auto wBufSt = foldedSt;
@@ -3537,6 +3603,208 @@ int main(int argc, char** argv) {
             std::memcpy(&negZeroCheckBits, &packedLit.Position[4][0], sizeof(negZeroCheckBits));
             Require(negZeroCheckBits == 0U && std::abs(packedLit.Position[4][1] - 1.0F) < 1.0e-6F,
                     "CPU normalized directional light must scrub -0.0f components");
+        }
+
+        // Wave 28D-2: Pre-lighting early alpha-kill (hoisted discard) for depth-writing
+        // lit cutouts under v10 Deko3D, with strict derivative and TEV-dependency safety.
+        {
+            auto makeLitCutout = [&]() {
+                auto cutoutPkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>(*pkt);
+                cutoutPkt->Registers[0x080U] = 1U;          // tex0 enabled
+                cutoutPkt->Registers[0x08FU] = 1U;          // fragment lighting enabled
+                cutoutPkt->Registers[0x0E0U] = 5U;          // fog enabled
+                cutoutPkt->Registers[0x104U] = 1U | (6U << 4U) | (0x80U << 8U); // alpha > 128
+                cutoutPkt->Registers[0x1C2U] = 1U;          // 2 lights
+                cutoutPkt->Registers[0x1D9U] = 0x00000010U; // light0, light1
+                cutoutPkt->Registers[0x1C4U] = 0xFF00FFFFU; // D0/D1 LUTs enabled
+                cutoutPkt->Registers[0x149U] = 1U;
+                cutoutPkt->Registers[0x159U] = 1U;
+                // Stage 0: RGB = tex0(3) * FragmentPrimary(1), Alpha = tex0(3) * VertexPrimary(0)
+                cutoutPkt->Registers[0x0C0U] = 0x00030013U;
+                cutoutPkt->Registers[0x0C1U] = 0x00000000U;
+                cutoutPkt->Registers[0x0C2U] = 0x00010001U; // Modulate RGB, Modulate Alpha
+                // Stage 1: RGB = Previous(F) + FragmentSecondary(2), Alpha = Previous(F) passthrough
+                cutoutPkt->Registers[0x0C8U] = 0x000F002FU;
+                cutoutPkt->Registers[0x0C9U] = 0x00000000U;
+                cutoutPkt->Registers[0x0CAU] = 0x00000002U; // Add RGB, Replace Alpha
+                for (uint16_t passBase : {uint16_t{0x0D0U}, uint16_t{0x0D8U},
+                                          uint16_t{0x0F0U}, uint16_t{0x0F8U}}) {
+                    cutoutPkt->Registers[passBase] = 0x000F000FU;
+                    cutoutPkt->Registers[passBase + 1U] = 0U;
+                    cutoutPkt->Registers[passBase + 2U] = 0U;
+                }
+                return cutoutPkt;
+            };
+            auto cutoutSt = st;
+            cutoutSt.Textures[0].Enabled = true;
+            cutoutSt.Textures[0].Type = 0U;
+            cutoutSt.OutputMerger.Depth.WriteEnabled = true;
+
+            // (a) Standard lit cutout under ForceFastV10: tex0 fetch, alpha TEV, and
+            //     discard MUST hoist strictly BEFORE lighting and RGB TEV, without
+            //     duplicating discard or alpha_output_0, while preserving hook validity.
+            auto cutoutPkt = makeLitCutout();
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsHoisted;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                        *cutoutPkt, cutoutSt, fsHoisted, &err,
+                        Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
+                        Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                        Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10),
+                    err);
+            const size_t tex0Pos = fsHoisted.Source.find("vec4 pica_tex_sample0 = ");
+            const size_t alphaPos = fsHoisted.Source.find("float alpha_output_0 = ");
+            const size_t discardPos = fsHoisted.Source.find("discard;");
+            const size_t lightStartPos = fsHoisted.Source.find("pica_diffuse_sum");
+            const size_t lightHookPos = fsHoisted.Source.find("SM3DL_PICA_LIGHTING_EXTENSION_POINT");
+            const size_t rgbPos = fsHoisted.Source.find("vec3 color_output_0 = ");
+            const size_t earlyAssignPos = fsHoisted.Source.find("combiner_output.a = pica_early_alpha;");
+            Require(tex0Pos != std::string::npos && alphaPos != std::string::npos &&
+                        discardPos != std::string::npos && lightStartPos != std::string::npos &&
+                        lightHookPos != std::string::npos && rgbPos != std::string::npos &&
+                        earlyAssignPos != std::string::npos &&
+                        tex0Pos < alphaPos && alphaPos < discardPos &&
+                        discardPos < lightStartPos && lightStartPos < lightHookPos &&
+                        lightHookPos < rgbPos && rgbPos < earlyAssignPos,
+                    "v10 lit cutout must hoist tex0 + alpha TEV + discard strictly before lighting and RGB TEV");
+            Require(fsHoisted.Source.find("discard;", discardPos + 8U) == std::string::npos &&
+                        fsHoisted.Source.find("alpha_output_0", alphaPos + 20U) != std::string::npos &&
+                        fsHoisted.Source.find("float alpha_output_0", alphaPos + 1U) == std::string::npos &&
+                        fsHoisted.Source.find("layout(early_fragment_tests) in;") == std::string::npos,
+                    "hoisted lit cutout must emit discard and alpha_output_0 once and omit early_fragment_tests");
+            Require(fsHoisted.Hooks.ValidFor(fsHoisted.Source) &&
+                        fsHoisted.Hooks.Offset(Sm3dl::Renderer::PicaShaderHook::PicaLighting) < earlyAssignPos &&
+                        earlyAssignPos < fsHoisted.Hooks.Offset(Sm3dl::Renderer::PicaShaderHook::AfterNativeTev) &&
+                        fsHoisted.Hooks.Offset(Sm3dl::Renderer::PicaShaderHook::AfterNativeTev) <=
+                            fsHoisted.Hooks.Offset(Sm3dl::Renderer::PicaShaderHook::BeforeDepth),
+                    "hoisted lit cutout must maintain valid monotonic hook offsets with combiner_output.a inside TEV region");
+
+            // (b) Bump-mapped lit cutout (tex1 sampled ONLY by bump lighting): tex1 MUST
+            //     also hoist BEFORE discard so 2x2 quad mip gradients stay bit-exact!
+            auto bumpCutoutPkt = makeLitCutout();
+            bumpCutoutPkt->Registers[0x080U] = 3U; // tex0 + tex1 enabled
+            bumpCutoutPkt->Registers[0x1C3U] = (1U << 28U) | (1U << 22U); // BumpMode=NormalMap(1), BumpUnit=1
+            auto bumpCutoutSt = cutoutSt;
+            bumpCutoutSt.Textures[1].Enabled = true;
+            bumpCutoutSt.Textures[1].Type = 0U;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsBumpHoisted;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                        *bumpCutoutPkt, bumpCutoutSt, fsBumpHoisted, &err,
+                        Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
+                        Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                        Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10),
+                    err);
+            const size_t bumpTex1Pos = fsBumpHoisted.Source.find("vec4 pica_tex_sample1 = pica_sample_texture1(");
+            const size_t bumpDiscardPos = fsBumpHoisted.Source.find("discard;");
+            const size_t bumpUsePos = fsBumpHoisted.Source.find("vec4 pica_bump_sample = pica_tex_sample1;");
+            Require(bumpTex1Pos != std::string::npos && bumpDiscardPos != std::string::npos &&
+                        bumpUsePos != std::string::npos &&
+                        bumpTex1Pos < bumpDiscardPos && bumpDiscardPos < bumpUsePos &&
+                        fsBumpHoisted.Source.find("pica_sample_texture", bumpDiscardPos) == std::string::npos &&
+                        fsBumpHoisted.Hooks.SamplesTexture(0U) && fsBumpHoisted.Hooks.SamplesTexture(1U),
+                    "bump-mapped lit cutout must hoist bump texture fetch before discard with zero post-discard texture fetches");
+
+            // (c) RGB reading stage-0 Previous.a when stages 1..5 pass alpha through: safe to hoist!
+            auto rgbReadsFinalAlphaPkt = makeLitCutout();
+            // Stage 1 RGB = mix(Previous(F).rgb, Const1(E).rgb, Previous(F).aaa) (mod2 = 2 -> .aaa)
+            rgbReadsFinalAlphaPkt->Registers[0x0C8U] = 0x000F0FEFU;
+            rgbReadsFinalAlphaPkt->Registers[0x0C9U] = 0x00000200U;
+            rgbReadsFinalAlphaPkt->Registers[0x0CAU] = 0x00000004U; // Interpolate RGB, Replace Alpha (passthrough)
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsRgbFinalAlpha;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                        *rgbReadsFinalAlphaPkt, cutoutSt, fsRgbFinalAlpha, &err,
+                        Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
+                        Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                        Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10),
+                    err);
+            Require(fsRgbFinalAlpha.Source.find("discard;") <
+                        fsRgbFinalAlpha.Source.find("SM3DL_PICA_LIGHTING_EXTENSION_POINT") &&
+                        fsRgbFinalAlpha.Source.find("combiner_output = vec4(rounded_primary_color.a * 0.0);") ==
+                            std::string::npos,
+                    "RGB reading unchanged Previous.a in later stage must still hoist early alpha-kill without clobbering combiner_output.a");
+
+            // (d) Strict negative guards: MUST NOT hoist when alpha depends on lighting,
+            //     Previous/Buffer RGB, DOT3_RGBA, procedural texture, mutated Previous.a,
+            //     or non-v10/non-Deko3D/Parametric dialects.
+            auto assertNotHoisted = [&](const Sm3dlNativeGame::Sm3dlPicaDrawPacket& p,
+                                        const Sm3dlNativeGame::Sm3dlPicaDecodedDrawState& s,
+                                        Sm3dlNativeGame::Sm3dlPicaTevMode m,
+                                        Sm3dlNativeGame::Sm3dlPicaFastMathDialect d,
+                                        std::string_view label) {
+                Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsNeg;
+                Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                            p, s, fsNeg, &err,
+                            Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::RuntimeDraw, m, d),
+                        err);
+                const size_t dPos = fsNeg.Source.find("discard;");
+                const size_t lPos = fsNeg.Source.find("SM3DL_PICA_LIGHTING_EXTENSION_POINT");
+                Require(dPos != std::string::npos && lPos != std::string::npos && dPos > lPos, label);
+            };
+
+            // Alpha reads FragmentPrimaryColor (0x1)
+            auto alphaLit1Pkt = makeLitCutout();
+            alphaLit1Pkt->Registers[0x0C0U] = 0x00010013U;
+            assertNotHoisted(*alphaLit1Pkt, cutoutSt, Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                             Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10,
+                             "alpha reading FragmentPrimaryColor must NOT hoist discard before lighting");
+
+            // Alpha reads FragmentSecondaryColor (0x2)
+            auto alphaLit2Pkt = makeLitCutout();
+            alphaLit2Pkt->Registers[0x0C0U] = 0x00020013U;
+            assertNotHoisted(*alphaLit2Pkt, cutoutSt, Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                             Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10,
+                             "alpha reading FragmentSecondaryColor must NOT hoist discard before lighting");
+
+            // Alpha reads Previous.r (src=0xF, alpha mod=2)
+            auto alphaPrevRgbPkt = makeLitCutout();
+            alphaPrevRgbPkt->Registers[0x0C8U] = 0x000F002FU;
+            alphaPrevRgbPkt->Registers[0x0C9U] = 0x00002000U; // alpha input 0 modifier = 2 (.r)
+            assertNotHoisted(*alphaPrevRgbPkt, cutoutSt, Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                             Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10,
+                             "alpha reading Previous.r must NOT hoist discard before lighting");
+
+            // Stage uses DOT3_RGBA (color op = 7)
+            auto dot3RgbaPkt = makeLitCutout();
+            dot3RgbaPkt->Registers[0x0C2U] = 0x00000007U;
+            assertNotHoisted(*dot3RgbaPkt, cutoutSt, Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                             Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10,
+                             "DOT3_RGBA stage must NOT hoist discard before lighting");
+
+            // Procedural texture (tex3) enabled and referenced in RGB
+            auto procTexCutoutPkt = makeLitCutout();
+            procTexCutoutPkt->Registers[0x080U] = 1U | (1U << 10U) | (1U << 8U);
+            procTexCutoutPkt->Registers[0x0A8U] = 1U | (1U << 3U);
+            procTexCutoutPkt->Registers[0x0ACU] = 128U << 11U;
+            procTexCutoutPkt->Registers[0x0ADU] = 0U;
+            procTexCutoutPkt->Registers[0x0C8U] = 0x000F006FU; // RGB stage 1 reads tex3 (0x6)
+            assertNotHoisted(*procTexCutoutPkt, cutoutSt, Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                             Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10,
+                             "cutout sampling procedural texture tex3 must NOT hoist discard before lighting");
+
+            // Stage 1 RGB reads Previous.a while stage 2 mutates alpha
+            auto rgbMutatedAlphaPkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>(*rgbReadsFinalAlphaPkt);
+            rgbMutatedAlphaPkt->Registers[0x0D0U] = 0x00EF000FU; // stage 2 alpha = Previous * Const2
+            rgbMutatedAlphaPkt->Registers[0x0D2U] = 0x00010000U;
+            assertNotHoisted(*rgbMutatedAlphaPkt, cutoutSt, Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                             Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10,
+                             "RGB reading Previous.a before a later alpha stage mutates it must NOT hoist");
+
+            // ForceFastV9, ForceExact, Parametric, and non-Deko3D must NOT hoist
+            assertNotHoisted(*cutoutPkt, cutoutSt, Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                             Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV9,
+                             "ForceFastV9 must preserve legacy post-TEV discard");
+            assertNotHoisted(*cutoutPkt, cutoutSt, Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                             Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceExact,
+                             "ForceExact must preserve post-TEV discard");
+            assertNotHoisted(*cutoutPkt, cutoutSt, Sm3dlNativeGame::Sm3dlPicaTevMode::Parametric,
+                             Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10,
+                             "Parametric uber must preserve post-TEV discard");
+            {
+                Sm3dlNativeGame::TevExpressions::SetFragmentDeko3dHwFeaturesEnabled(false);
+                assertNotHoisted(*cutoutPkt, cutoutSt, Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                                 Sm3dlNativeGame::Sm3dlPicaFastMathDialect::GlobalDefault,
+                                 "non-Deko3D backend must NOT hoist early alpha-kill");
+                Sm3dlNativeGame::TevExpressions::ResetFragmentDeko3dHwFeaturesOverride();
+            }
         }
     }
 
