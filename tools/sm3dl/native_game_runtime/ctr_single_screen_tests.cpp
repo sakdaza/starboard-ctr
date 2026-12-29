@@ -10695,6 +10695,94 @@ void TestCutscenePhotoWidescreenFrame() {
                         Near(b2.Draws[2].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F),
                     "Wave 21A/22: WinWipeRingC/WipeMario/WipeLuigi BEFORE WinWipeRingLT at RadiusY=568 must keep fillsView=false");
         }
+
+        // Wave 23: Story postcard dismiss iris wipe (A press on Luigi/Koopa/Boo card).
+        // Character layers (128x128 / 128x256 / 256x256) drawn BEFORE WinFrame MUST stay
+        // stretched (FloatUniforms[5][1] == 1.0F) even when mPrevUpperIris.RadiusY > 0,
+        // while WinWipeRingC drawn AFTER WinFrame stays unstretched (1.0F / kWide).
+        auto makeExactPhotoFrame = [&]() {
+            std::vector<float> verts;
+            verts.reserve(24U * 4U);
+            auto pushQuad = [&](float x0, float y0, float x1, float y1) {
+                const float pts[6][2] = {
+                    {x0, y0}, {x1, y0}, {x0, y1},
+                    {x1, y0}, {x1, y1}, {x0, y1},
+                };
+                for (const auto& p : pts) {
+                    verts.push_back(p[0]);
+                    verts.push_back(p[1]);
+                    verts.push_back(-1.0F);
+                    verts.push_back(1.0F);
+                }
+            };
+            pushQuad(-1.0F, -1.0F, -0.92F, 1.0F);
+            pushQuad(0.92F, -1.0F, 1.0F, 1.0F);
+            pushQuad(-0.92F, -1.0F, 0.92F, -0.92F);
+            pushQuad(-0.92F, 0.92F, 0.92F, 1.0F);
+            const uint32_t vboOff = unkVboOff;
+            unkVboOff += static_cast<uint32_t>((verts.size() * sizeof(float) + 63U) & ~63U);
+            Require(unknownFix.Memory.WriteBytes(
+                        kGuestBase + vboOff,
+                        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(verts.data()),
+                                                 verts.size() * sizeof(float))),
+                    "write wave23 exact photo WinFrame vertices");
+            Sm3dlPicaDrawPacket pkt = makeUnkLayoutDraw(-1.0F, -1.0F, 1.0F, 1.0F, 24U, 8U, 8U);
+            pkt.Registers[0x203U] = vboOff;
+            return pkt;
+        };
+        const auto photoWinFrame = makeExactPhotoFrame();
+        const auto picKoopa = makeUnkLayoutDraw(-0.4F, -0.7F, 0.4F, -0.1F, 6U, 128U, 128U);
+        const auto picLuigi = makeUnkLayoutDraw(-0.5F, -0.4F, 0.5F, 0.4F, 6U, 128U, 256U);
+        const auto picBoo = makeUnkLayoutDraw(-0.4F, 0.2F, 0.4F, 0.8F, 6U, 256U, 256U);
+
+        // Prime postcard + closing iris (Frame 3): establishes mPrevUpperPhotoFrameActive and mPrevUpperIris.
+        unkStream.Fill();
+        unkStream.Draw(picKoopa);
+        unkStream.Draw(picLuigi);
+        unkStream.Draw(picBoo);
+        unkStream.Draw(photoWinFrame);
+        unkStream.Draw(ringCFull);
+        unkStream.Draw(irisLt568);
+        unkStream.Interrupt();
+        unkStream.Transfer(kColorOffset, kLeftFramebufferOffsets[0], kUpperTransferSize);
+        unkStream.Fill();
+        unkStream.Draw(MakeDraw(UpperQuad, Pass::Upper));
+        unkStream.Interrupt();
+        unkStream.Transfer(kColorOffset, kRightFramebufferOffsets[0], kUpperTransferSize);
+        unkStream.Fill();
+        unkStream.Draw(MakeDraw(UpperQuad, Pass::Lower));
+        unkStream.Interrupt();
+        unkStream.Transfer(kLowerTransferInputOffset, kLowerFramebufferOffset, kLowerTransferSize);
+        (void)unknownFix.Queue->TakePendingBatch();
+
+        // Frame 4: both mPrevUpperPhotoFrameActive and mPrevUpperIris are active.
+        unkStream.Fill();
+        unkStream.Draw(picKoopa);
+        unkStream.Draw(picLuigi);
+        unkStream.Draw(picBoo);
+        unkStream.Draw(photoWinFrame);
+        unkStream.Draw(ringCFull);
+        unkStream.Draw(irisLt540);
+        unkStream.Interrupt();
+        unkStream.Transfer(kColorOffset, kLeftFramebufferOffsets[1], kUpperTransferSize);
+        unkStream.Fill();
+        unkStream.Draw(MakeDraw(UpperQuad, Pass::Upper));
+        unkStream.Interrupt();
+        unkStream.Transfer(kColorOffset, kRightFramebufferOffsets[1], kUpperTransferSize);
+        unkStream.Fill();
+        unkStream.Draw(MakeDraw(UpperQuad, Pass::Lower));
+        unkStream.Interrupt();
+        unkStream.Transfer(kLowerTransferInputOffset, kLowerFramebufferOffset, kLowerTransferSize);
+        {
+            const auto b4 = unknownFix.Queue->TakePendingBatch();
+            Require(b4.Draws.size() >= 6U &&
+                        Near(b4.Draws[0].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F) &&
+                        Near(b4.Draws[1].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F) &&
+                        Near(b4.Draws[2].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F) &&
+                        Near(b4.Draws[3].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F) &&
+                        Near(b4.Draws[4].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F),
+                    "Wave 23: postcard characters before WinFrame stay stretched 16:9 during iris wipe while post-WinFrame WinWipeRingC stays 1:1");
+        }
     }
 }
 

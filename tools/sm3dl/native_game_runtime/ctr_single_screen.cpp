@@ -2232,6 +2232,15 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                 (mUpperScene == CtrSingleScreenScene::PhotoAlbumMenu ||
                  mUpperPhotoFrameSeenThisFrame || mPrevUpperPhotoFrameActive ||
                  mUpperBookWipeSeenThisFrame);
+            // On a story/album postcard, character layers (PicLuigi, PicKoopa,
+            // PicTeresa, etc. using 128x128/128x256/256x256 sprites) draw before
+            // the white WinFrame (mUpperPhotoFrameSeenThisFrame), while the
+            // closing iris wipe (WinWipeRingC + WinWipeRingLT) draws after it.
+            // Keep pre-WinFrame postcard layers stretched with photoCardScene so
+            // pressing A never snaps characters horizontally by 15/16 mid-fade.
+            const bool irisMaskPhase =
+                irisActive && (!photoCardScene || mUpperPhotoFrameSeenThisFrame ||
+                               mUpperIris.RadiusY > 0.0F);
             if (!coinShinePiece &&
                 !(layoutPiece &&
                   (mUpperModalWindowActive || mTitleCenteredLogoThisFrame ||
@@ -2267,7 +2276,7 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                                 fillsView = true;
                             }
                         }
-                    } else if (irisActive && isLayoutProj &&
+                    } else if (irisMaskPhase && isLayoutProj &&
                                st.Textures[0].Enabled && !st.Textures[1].Enabled && !st.Textures[2].Enabled &&
                                ((st.Textures[0].Width == 128U &&
                                  (st.Textures[0].Height == 128U || st.Textures[0].Height == 256U)) ||
@@ -2289,7 +2298,7 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                         // because while sliding in horizontally its leading edge sits
                         // inside (-1, +1) NDC Y, where cornersOnly bails out early.
                         const bool mayBeBookCover =
-                            wide && isLayoutProj && !irisActive && vertexCount <= 6U &&
+                            wide && isLayoutProj && !irisMaskPhase && vertexCount <= 6U &&
                             st.Textures[0].Enabled && st.Textures[0].Width == 16U &&
                             st.Textures[0].Height == 16U;
                         const NdcBounds bounds = MeasureNdc(draw, st, /*cornersOnly=*/!mayBeBookCover);
@@ -2304,15 +2313,15 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                                         ((bounds.MinY <= -0.995F && bounds.MaxY >= 0.995F) ||
                                          (bounds.MinX <= -0.995F && bounds.MaxX >= 0.995F &&
                                           (bounds.MinY >= 1.0F || bounds.MaxY <= -1.0F)) ||
-                                         (isLayoutProj && !irisActive &&
+                                         (isLayoutProj && !irisMaskPhase &&
                                           (bounds.MinY >= 0.995F || bounds.MaxY <= -0.995F)));
                         }
                     }
                 }
-            } else if (photoCardScene && !irisActive) {
+            } else if (photoCardScene && !irisMaskPhase) {
                 fillsView = true;
             }
-            if (!fillsView && wide && isLayoutProj && !coinShinePiece && !irisActive &&
+            if (!fillsView && wide && isLayoutProj && !coinShinePiece && !irisMaskPhase &&
                 vertexCount > kMaximumScreenQuadVertices && vertexCount <= 256U &&
                 EnsureScratchDecoded(draw)) {
                 const NdcBounds bounds = MeasureNdc(draw, mScratchDecodedState, /*cornersOnly=*/false);
