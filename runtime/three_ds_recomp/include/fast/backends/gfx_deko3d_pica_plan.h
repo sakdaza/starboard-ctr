@@ -24,8 +24,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -286,15 +288,15 @@ inline constexpr float kPicaReplacementMinFragmentLodBias = -0.5F;
 [[nodiscard]] inline bool ClampPicaReplacementFragmentLodBias(
     std::span<const uint8_t> fragmentUniformBytes, uint8_t multiLevelReplacementMask,
     std::array<float, 4>& patchedOut,
-    std::array<int8_t, 3> samplerLodBiasQuarters = {0, 0, 0}) noexcept {
+    std::array<int8_t, 3> samplerLodBiasQuarters = {0, 0, 0},
+    size_t lodBiasOffset = Sm3dl::kPicaPackedFragmentTextureLodBiasOffset) noexcept {
     if ((multiLevelReplacementMask & 0x7U) == 0U) {
         return false;
     }
-    constexpr size_t kOffset = Sm3dl::kPicaPackedFragmentTextureLodBiasOffset;
-    if (fragmentUniformBytes.size() < kOffset + sizeof(patchedOut)) {
+    if (fragmentUniformBytes.size() < lodBiasOffset + sizeof(patchedOut)) {
         return false;
     }
-    std::memcpy(patchedOut.data(), fragmentUniformBytes.data() + kOffset, sizeof(patchedOut));
+    std::memcpy(patchedOut.data(), fragmentUniformBytes.data() + lodBiasOffset, sizeof(patchedOut));
     bool changed = false;
     for (size_t slot = 0U; slot < 3U; ++slot) {
         if ((multiLevelReplacementMask & (1U << slot)) == 0U) {
@@ -2705,6 +2707,8 @@ class PicaUniformDedupCache {
             mOverflow->Meta.SentBytes = 0U;
         }
         mExternalPtrs.fill(nullptr);
+        mExternalGenPtrs.fill(nullptr);
+        mExternalGens.fill(0U);
         mHasExternalPtr = false;
         mHash.fill(kEmptyBucket);
         mSlotPos.fill(kEmptySlotPos);
@@ -2722,6 +2726,8 @@ class PicaUniformDedupCache {
         for (size_t i = 0U; i < Slots; ++i) {
             if (mExternalPtrs[i] != nullptr) {
                 mExternalPtrs[i] = nullptr;
+                mExternalGenPtrs[i] = nullptr;
+                mExternalGens[i] = 0U;
                 mMeta[i].Frame = ~0ULL;
                 mMeta[i].Address = UINT64_MAX;
                 mMeta[i].SentBytes = 0U;
@@ -2786,7 +2792,7 @@ class PicaUniformDedupCache {
         if (checkMain && mHasExternalPtr && bytes.data() != nullptr) {
             const uint8_t* const targetPtr = bytes.data();
             const size_t hotIdx = multiSlot ? mLastHit : 0U;
-            if (mExternalPtrs[hotIdx] == targetPtr) {
+            if (mExternalPtrs[hotIdx] == targetPtr && ExternalPtrAlive(hotIdx)) {
                 const SlotMeta& meta = mMeta[hotIdx];
                 if (meta.Frame == frame && meta.Address != invalidAddress && meta.BlockBytes == blockBytes &&
                     meta.SentBytes >= send && meta.BoundSize >= size) {
@@ -2795,7 +2801,7 @@ class PicaUniformDedupCache {
             }
             if (multiSlot) {
                 for (size_t idx = 0U; idx < Slots; ++idx) {
-                    if (idx == hotIdx || mExternalPtrs[idx] != targetPtr) {
+                    if (idx == hotIdx || mExternalPtrs[idx] != targetPtr || !ExternalPtrAlive(idx)) {
                         continue;
                     }
                     const SlotMeta& meta = mMeta[idx];
@@ -2856,7 +2862,7 @@ class PicaUniformDedupCache {
         if (checkMain) {
             const auto slotPayload = [&](size_t idx) noexcept -> const uint8_t* {
                 if (mExternalPtrs[idx] != nullptr) {
-                    return mExternalPtrs[idx];
+                    return ExternalPtrAlive(idx) ? mExternalPtrs[idx] : nullptr;
                 }
                 return mPayloads != nullptr ? (*mPayloads)[idx].data() : nullptr;
             };
@@ -2912,7 +2918,8 @@ class PicaUniformDedupCache {
 
     void Remember(uint64_t frame, uint64_t address, uint32_t boundSize, size_t blockBytes,
                   std::span<const uint8_t> bytes, size_t copy, bool multiSlot = true,
-                  const ProbeWords* precomputedProbes = nullptr, bool borrowExternalPtr = false) {
+                  const ProbeWords* precomputedProbes = nullptr, bool borrowExternalPtr = false,
+                  const uint64_t* externalGenPtr = nullptr, uint64_t externalGen = 0U) {
         if (copy > bytes.size()) {
             return;
         }
@@ -2931,13 +2938,16 @@ class PicaUniformDedupCache {
             meta.ExactTailWord = probes.Tail;
         };
         if (copy <= MaxBytes) {
-            const bool canBorrow = borrowExternalPtr && copy != 0U && bytes.data() != nullptr;
+            const bool canBorrow = borrowExternalPtr && copy != 0U && bytes.data() != nullptr &&
+                                   (externalGenPtr == nullptr || *externalGenPtr == externalGen);
             if (!canBorrow && mPayloads == nullptr) [[unlikely]] {
                 mPayloads = std::make_unique<std::array<std::array<uint8_t, MaxBytes>, Slots>>();
             }
             if (mHashFrame != frame) {
                 if (mHasExternalPtr) {
                     mExternalPtrs.fill(nullptr);
+                    mExternalGenPtrs.fill(nullptr);
+                    mExternalGens.fill(0U);
                     mHasExternalPtr = false;
                 }
                 if constexpr (Slots > 4U) {
@@ -2985,9 +2995,13 @@ class PicaUniformDedupCache {
             fillMeta(meta);
             if (canBorrow) {
                 mExternalPtrs[idx] = bytes.data();
+                mExternalGenPtrs[idx] = externalGenPtr;
+                mExternalGens[idx] = externalGen;
                 mHasExternalPtr = true;
             } else {
                 mExternalPtrs[idx] = nullptr;
+                mExternalGenPtrs[idx] = nullptr;
+                mExternalGens[idx] = 0U;
                 if (copy != 0U) {
                     std::memcpy((*mPayloads)[idx].data(), bytes.data(), copy);
                 }
@@ -3051,8 +3065,15 @@ class PicaUniformDedupCache {
         std::array<uint8_t, OverflowMaxBytes == 0U ? 1U : OverflowMaxBytes> Bytes{};
     };
 
+    [[nodiscard]] bool ExternalPtrAlive(size_t idx) const noexcept {
+        const uint64_t* const genPtr = mExternalGenPtrs[idx];
+        return genPtr == nullptr || *genPtr == mExternalGens[idx];
+    }
+
     std::array<SlotMeta, Slots> mMeta{};
     std::array<const uint8_t*, Slots> mExternalPtrs{};
+    std::array<const uint64_t*, Slots> mExternalGenPtrs{};
+    std::array<uint64_t, Slots> mExternalGens{};
     std::array<uint8_t, kHashBuckets> mHash{};
     std::array<uint16_t, Slots> mSlotPos{};
     std::array<uint16_t, Slots> mSlotNaturalBucket{};
@@ -5975,6 +5996,125 @@ inline constexpr uint32_t kPicaFloatLutIdentityTexel =
 [[nodiscard]] inline uint32_t PackRg16FloatTexel(float r, float g) noexcept {
     return static_cast<uint32_t>(FloatToHalfBits(r)) |
            (static_cast<uint32_t>(FloatToHalfBits(g)) << 16U);
+}
+
+// Deterministic 64-bit content hash over the 256 fog LUT floats (128 value/diff
+// pairs = 1,024 B). Returns 0 iff every bit is zero so all-zero fog tables map
+// to identity 0; otherwise returns a non-zero hash distinct from UINT64_MAX.
+[[nodiscard]] inline uint64_t ComputePicaFogLutContentHash(std::span<const float> entries) noexcept {
+    if (entries.empty()) {
+        return 0ULL;
+    }
+    const auto* bytes = reinterpret_cast<const uint8_t*>(entries.data());
+    const size_t totalBytes = entries.size() * sizeof(float);
+    uint64_t accOr = 0ULL;
+    uint64_t h0 = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(totalBytes);
+    uint64_t h1 = 0xBF58476D1CE4E5B9ULL;
+    size_t offset = 0U;
+    for (; offset + 16U <= totalBytes; offset += 16U) {
+        uint64_t w0 = 0ULL;
+        uint64_t w1 = 0ULL;
+        std::memcpy(&w0, bytes + offset, 8U);
+        std::memcpy(&w1, bytes + offset + 8U, 8U);
+        accOr |= w0 | w1;
+        h0 = (h0 ^ w0) * 0x9E3779B97F4A7C15ULL;
+        h0 ^= h0 >> 29U;
+        h1 = (h1 ^ w1) * 0xBF58476D1CE4E5B9ULL;
+        h1 ^= h1 >> 31U;
+    }
+    for (; offset + 8U <= totalBytes; offset += 8U) {
+        uint64_t w0 = 0ULL;
+        std::memcpy(&w0, bytes + offset, 8U);
+        accOr |= w0;
+        h0 = (h0 ^ w0) * 0x9E3779B97F4A7C15ULL;
+        h0 ^= h0 >> 29U;
+    }
+    for (; offset < totalBytes; ++offset) {
+        accOr |= bytes[offset];
+        h0 = (h0 ^ bytes[offset]) * 0x9E3779B97F4A7C15ULL;
+    }
+    if (accOr == 0ULL) {
+        return 0ULL;
+    }
+    uint64_t h = h0 ^ (h1 * 0x94D049BB133111EBULL);
+    h ^= h >> 30U;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27U;
+    h *= 0x94D049BB133111EBULL;
+    h ^= h >> 31U;
+    if (h == 0ULL || h == std::numeric_limits<uint64_t>::max()) {
+        h = 1ULL;
+    }
+    return h;
+}
+
+// In-place FloatLut DkImage recycling policy for animated fog / dynamic LUTs.
+// kPicaFloatLutSafeRecycleFrames (>= 4, strictly above kFramesInFlight == 2)
+// guarantees no in-flight GPU draw can sample an overwritten LUT image.
+inline constexpr uint64_t kPicaFloatLutSafeRecycleFrames = 4U;
+inline constexpr size_t kPicaFloatLutSoftCap = 64U;
+inline constexpr size_t kPicaFloatLutHardCap = 128U;
+inline constexpr uint32_t kPicaFloatLutTransientMaxFrames = 2U;
+inline constexpr uint64_t kPicaFloatLutStaticIdleFrames = 16U;
+
+struct PicaFloatLutSlotMeta {
+    uint64_t LastUsedFrame = 0U;
+    uint32_t DistinctFramesUsed = 1U;
+};
+
+[[nodiscard]] constexpr bool IsPicaFloatLutSlotSafeToRecycle(
+    uint64_t lastUsedFrame, uint64_t currentFrame,
+    uint64_t safeFrames = kPicaFloatLutSafeRecycleFrames) noexcept {
+    return currentFrame > lastUsedFrame && (currentFrame - lastUsedFrame) >= safeFrames;
+}
+
+// Selects an inactive FloatLut DkImage slot to recycle in-place via UploadLevel
+// when the cache reaches softCap. Strongly prefers transient animated entries
+// (DistinctFramesUsed <= transientMaxFrames) oldest-first so persistent static
+// scene LUTs stay cached without thrashing. Returns std::nullopt when no entry
+// is safely past safeFrames (or below softCap), preserving zero-hazard growth.
+[[nodiscard]] inline std::optional<size_t> SelectPicaFloatLutRecycleVictim(
+    std::span<const PicaFloatLutSlotMeta> slots, uint64_t currentFrame,
+    size_t softCap = kPicaFloatLutSoftCap, size_t hardCap = kPicaFloatLutHardCap,
+    uint64_t safeFrames = kPicaFloatLutSafeRecycleFrames,
+    uint32_t transientMaxFrames = kPicaFloatLutTransientMaxFrames,
+    uint64_t staticIdleFrames = kPicaFloatLutStaticIdleFrames) noexcept {
+    if (slots.size() < softCap) {
+        return std::nullopt;
+    }
+    bool foundTransient = false;
+    size_t bestTransientIdx = 0U;
+    uint64_t bestTransientFrame = std::numeric_limits<uint64_t>::max();
+    bool foundStatic = false;
+    size_t bestStaticIdx = 0U;
+    uint64_t bestStaticFrame = std::numeric_limits<uint64_t>::max();
+    const bool atHardCap = slots.size() >= hardCap;
+    for (size_t i = 0U; i < slots.size(); ++i) {
+        const auto& slot = slots[i];
+        if (!IsPicaFloatLutSlotSafeToRecycle(slot.LastUsedFrame, currentFrame, safeFrames)) {
+            continue;
+        }
+        if (slot.DistinctFramesUsed <= transientMaxFrames) {
+            if (!foundTransient || slot.LastUsedFrame < bestTransientFrame) {
+                foundTransient = true;
+                bestTransientIdx = i;
+                bestTransientFrame = slot.LastUsedFrame;
+            }
+        } else if (atHardCap || (currentFrame - slot.LastUsedFrame) >= staticIdleFrames) {
+            if (!foundStatic || slot.LastUsedFrame < bestStaticFrame) {
+                foundStatic = true;
+                bestStaticIdx = i;
+                bestStaticFrame = slot.LastUsedFrame;
+            }
+        }
+    }
+    if (foundTransient) {
+        return bestTransientIdx;
+    }
+    if (foundStatic) {
+        return bestStaticIdx;
+    }
+    return std::nullopt;
 }
 
 [[nodiscard]] constexpr uint64_t ComputePicaFloatLutCacheKey(uint64_t lightingHash, bool lightingValid,

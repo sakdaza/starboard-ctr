@@ -461,6 +461,7 @@ class PicaResources {
         uint8_t ReplacementLevels = 1;
         uint64_t Bytes = 0;
         uint64_t LastUsedFrame = 0;
+        uint32_t DistinctFramesUsed = 1U;
         uint32_t LastPhysicalAddress = 0;
         uint64_t PackHash = 0;          // texture pack identity while its image is still being decoded
         bool PackPending = false;
@@ -733,6 +734,8 @@ class PicaResources {
         }
         mLastFloatLutValid = false;
         mLastFloatLutEntry = nullptr;
+        mLastFloatLutFogHashValid = false;
+        mLastFloatLutFogPtr = nullptr;
     }
 
     void InvalidateL1Caches() noexcept {
@@ -1015,6 +1018,12 @@ class PicaResources {
     std::vector<PicaImageKey> mTextureEvictions;
     std::vector<uint64_t> mLutEvictions;
     std::vector<uint64_t> mFloatLutEvictions;
+    std::vector<PicaFloatLutSlotMeta> mFloatLutRecycleMetaScratch;
+    std::vector<uint64_t> mFloatLutRecycleKeyScratch;
+    const float* mLastFloatLutFogPtr = nullptr;
+    uint64_t mLastFloatLutFogRawIdentity = 0U;
+    uint64_t mLastFloatLutFogContentHash = 0U;
+    bool mLastFloatLutFogHashValid = false;
     uint64_t mTextureBytes = 0;
     uint64_t mLutBytes = 0;
     uint64_t mFloatLutBytes = 0;

@@ -3,6 +3,8 @@
 #include "sm3dl_native_pica_presentation_scheduler.h"
 #include "starboard_title_identity.h"
 
+#include "fast/backends/gfx_deko3d_pica_plan.h"
+#include "fast/backends/gfx_deko3d_shader_pack.h"
 #include "fast/sm3dl/pica_uniform_layout.h"
 #include "fast/renderer3ds/pica_texture_copy_pins.h"
 #include "fast/renderer3ds/pica_vulkan_device_profile.h"
@@ -3757,6 +3759,165 @@ int main() {
                     sched.Stats().PrepassCensus.PostStencilSegments == 1U &&
                     sched.Stats().PrepassCensus.PostStencilPrepassDraws == 2U,
                 "scheduler stats must record segmented prepass counts accurately");
+    }
+
+    // Direct-compact v10 fragment UBO packing + FogLut content hashing +
+    // generation-tracked frame-stable borrow pointers.
+    {
+        struct CaptureCompactBackend final : Sm3dl::Renderer::PicaRenderBackend {
+            bool Minimal = true;
+            [[nodiscard]] bool UsesMinimalPicaDrawView() const noexcept override {
+                return Minimal;
+            }
+            std::vector<uint8_t> FsUbo;
+            bool Compact = false;
+            bool FrameStable = false;
+            uint64_t Gen = 0U;
+            const uint64_t* GenPtr = nullptr;
+            std::vector<float> FogEntries;
+            uint64_t FogIdentity = 0U;
+            bool FogAvailable = false;
+
+            bool SubmitPicaDraw(const Sm3dl::Renderer::PicaDrawView& draw,
+                                std::string*) override {
+                FsUbo.assign(draw.FragmentUniformBytes.begin(),
+                             draw.FragmentUniformBytes.end());
+                Compact = draw.FragmentUniformBytesCompact;
+                FrameStable = draw.FragmentUniformBytesFrameStable;
+                Gen = draw.FragmentUniformGeneration;
+                GenPtr = draw.FragmentUniformGenerationPtr;
+                FogEntries.assign(draw.FogLut.Entries.begin(),
+                                  draw.FogLut.Entries.end());
+                FogIdentity = draw.FogLut.Identity;
+                FogAvailable = draw.FogLut.IdentityAvailable;
+                return true;
+            }
+            bool ClearPicaRenderTarget(uint64_t, uint32_t,
+                                       std::string*) override { return true; }
+            bool SubmitPicaMemoryFill(
+                const Sm3dl::Renderer::PicaMemoryFillView&,
+                std::string*) override { return true; }
+            bool SubmitPicaDisplayTransfer(
+                const Sm3dl::Renderer::PicaDisplayTransferView&,
+                std::string*) override { return true; }
+        } cap;
+
+        Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan compactPlan = firstPlan;
+        compactPlan.SharedUberFragmentShaderSource.reset();
+        compactPlan.FragmentShader.PrewarmedStageFlags =
+            Fast::Deko3d::kShaderStageFlagCompactFragmentUbo |
+            Fast::Deko3d::kShaderStageFlagFloatLut;
+        compactPlan.FragmentShader.Uniforms.ProgramRevision =
+            Sm3dlNativeGame::kSm3dlPicaProgramUnusedRevision;
+        compactPlan.FragmentShader.Uniforms.LightingRevision = 424242U;
+        for (size_t i = 0U; i < 6U; ++i) {
+            compactPlan.FragmentShader.Uniforms.TevConstants[i] = {
+                0.1F * static_cast<float>(i + 1U),
+                0.2F * static_cast<float>(i + 1U),
+                0.3F * static_cast<float>(i + 1U),
+                0.4F * static_cast<float>(i + 1U)};
+        }
+        compactPlan.FragmentShader.Uniforms.CombinerBufferColor = {
+            0.25F, 0.5F, 0.75F, 1.0F};
+        compactPlan.FragmentShader.Uniforms.AlphaReference = 128;
+        compactPlan.State.Viewport.DepthRange = -1.0F;
+        compactPlan.State.Viewport.NearPlane = 0.0625F;
+        compactPlan.State.Viewport.ZBuffering = false;
+        compactPlan.FragmentShader.Uniforms.FogColor = {0.9F, 0.4F, 0.2F, 1.0F};
+        compactPlan.FragmentShader.Uniforms.TextureLodBias = {1.5F, -0.75F, 0.25F, 0.0F};
+        for (size_t i = 0U; i < 8U; ++i) {
+            const float f = static_cast<float>(i + 1U) * 0.125F;
+            compactPlan.FragmentShader.Uniforms.Lighting.Specular0[i] = {f, f + 0.1F, f + 0.2F, 1.0F};
+            compactPlan.FragmentShader.Uniforms.Lighting.Specular1[i] = {f + 0.3F, f, 0.5F, 0.25F};
+            compactPlan.FragmentShader.Uniforms.Lighting.Diffuse[i] = {1.0F - f, f, 0.25F, 1.0F};
+            compactPlan.FragmentShader.Uniforms.Lighting.Ambient[i] = {0.1F, 0.2F, f, 1.0F};
+            compactPlan.FragmentShader.Uniforms.Lighting.Position[i] = {f * 10.0F, -f * 5.0F, 3.0F, 1.0F};
+            compactPlan.FragmentShader.Uniforms.Lighting.SpotDirection[i] = {0.0F, -1.0F, f, 0.0F};
+            compactPlan.FragmentShader.Uniforms.Lighting.Attenuation[i] = {0.05F, f, 0.0F, 0.0F};
+        }
+        compactPlan.FragmentShader.Uniforms.Lighting.GlobalAmbient = {0.3F, 0.2F, 0.1F, 1.0F};
+        compactPlan.FragmentShader.Uniforms.ShadowTextureBias = 17;
+        compactPlan.FragmentShader.Uniforms.ShadowOrthographic = 1;
+        compactPlan.FragmentShader.Uniforms.ShadowBiasConstant = 0.0125F;
+        compactPlan.FragmentShader.Uniforms.ShadowBiasLinear = 0.03125F;
+        for (size_t i = 0U; i < 128U; ++i) {
+            compactPlan.FragmentShader.Uniforms.FogLut.Mutable()[i] = {
+                static_cast<float>(i) / 128.0F, -0.005F * static_cast<float>(i)};
+        }
+
+        // Legacy pack (Minimal = false) + PackCompactPicaFragmentUniforms must
+        // match direct-compact packing (Minimal = true) byte-for-byte.
+        cap.Minimal = false;
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(cap, compactPlan, &error), error);
+        Require(!cap.Compact &&
+                    cap.FsUbo.size() == Fast::Sm3dl::kPicaPackedFragmentUniformSize,
+                "non-minimal backend must continue receiving legacy full fragment UBO");
+        const std::vector<uint8_t> legacyBytes = cap.FsUbo;
+        std::array<uint8_t, Fast::Sm3dl::kPicaPackedFragmentCompactUniformSize> expectedCompact{};
+        const size_t packedSize = Fast::Deko3d::PackCompactPicaFragmentUniforms(
+            legacyBytes, expectedCompact.data(), expectedCompact.size());
+        Require(packedSize == expectedCompact.size(), "PackCompactPicaFragmentUniforms size mismatch");
+
+        cap.Minimal = true;
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(cap, compactPlan, &error), error);
+        Require(cap.Compact && cap.FrameStable && cap.Gen != 0U &&
+                    cap.GenPtr != nullptr && *cap.GenPtr == cap.Gen &&
+                    cap.FsUbo.size() == Fast::Sm3dl::kPicaPackedFragmentCompactUniformSize,
+                "direct-compact v10 path must emit 1,088 B compact frame-stable UBO");
+        Require(std::memcmp(cap.FsUbo.data(), expectedCompact.data(),
+                            expectedCompact.size()) == 0,
+                "direct-compact v10 fragment UBO must be byte-for-byte identical to legacy + PackCompactPicaFragmentUniforms");
+        Require(cap.FogAvailable &&
+                    cap.FogEntries.size() == Fast::Renderer3ds::kPicaFogLutFloatCount &&
+                    cap.FogIdentity != 0U,
+                "direct-compact path must still provide full FogLut entries and content hash");
+
+        // ClampPicaReplacementFragmentLodBias on direct-compact bytes (offset 144)
+        // must produce identical clamped lanes to legacy bytes (offset 1168).
+        std::array<float, 4> legacyClamped{};
+        std::array<float, 4> compactClamped{};
+        const bool legDidClamp = Fast::Deko3d::ClampPicaReplacementFragmentLodBias(
+            legacyBytes, 0x3U, legacyClamped, {-2, 0, 0},
+            Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset);
+        const bool cmpDidClamp = Fast::Deko3d::ClampPicaReplacementFragmentLodBias(
+            cap.FsUbo, 0x3U, compactClamped, {-2, 0, 0},
+            Fast::Sm3dl::kPicaPackedFragmentCompactTextureLodBiasOffset);
+        Require(legDidClamp && cmpDidClamp && legacyClamped == compactClamped,
+                "ClampPicaReplacementFragmentLodBias must match between legacy and direct-compact UBOs");
+
+        // Distinct FogLut instances (different MutationIdentity) holding identical
+        // float content must produce the exact same content-hashed FogLut.Identity.
+        const uint64_t firstFogIdentity = cap.FogIdentity;
+        const uint64_t firstCompactGen = cap.Gen;
+        auto clonedFogPlan = compactPlan;
+        Sm3dlNativeGame::Sm3dlPicaFragmentUniformState::FogLutType freshFog;
+        freshFog.Mutable() = compactPlan.FragmentShader.Uniforms.FogLut.Values();
+        Require(freshFog.MutationIdentity() !=
+                    compactPlan.FragmentShader.Uniforms.FogLut.MutationIdentity(),
+                "test setup expected distinct FogLut MutationIdentity");
+        clonedFogPlan.FragmentShader.Uniforms.FogLut = freshFog;
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(cap, clonedFogPlan, &error), error);
+        Require(cap.FogIdentity == firstFogIdentity,
+                "identical FogLut content with different MutationIdentity must reuse content hash");
+        Require(cap.Gen == firstCompactGen,
+                "compact v10 UBO generation must be unaffected by FogLut-only identity churn");
+
+        // Exceeding 32 distinct compact materials must evict slots and bump Generation cleanly.
+        const uint64_t* trackedGenPtr = cap.GenPtr;
+        const uint64_t trackedGenBefore = *trackedGenPtr;
+        bool observedEvictionBump = false;
+        for (uint32_t m = 0U; m < 80U; ++m) {
+            auto matPlan = compactPlan;
+            matPlan.FragmentShader.Uniforms.TevConstants[0][0] =
+                static_cast<float>(m + 10U) * 0.03125F;
+            matPlan.FragmentShader.Uniforms.LightingRevision = 500000U + m;
+            Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(cap, matPlan, &error), error);
+            if (*trackedGenPtr != trackedGenBefore) {
+                observedEvictionBump = true;
+            }
+        }
+        Require(observedEvictionBump,
+                "evicting a 32-slot compact cache entry must advance its slot Generation");
     }
 
     std::cout << "sm3dl_native_pica_vulkan_bridge_tests: ok\n";

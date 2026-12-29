@@ -3800,6 +3800,163 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Grouped 0x2C0+/0x2CB+/0x2D5+ config+data runs, 0x238+ sub-buffer jumps,
+    // and Page 14/22 FIFO side-table isolation: writing FIFO config/data ports
+    // must NOT dirty Page 14 or Page 22 in paged register snapshots, while
+    // ReadPicaRegister() and CaptureState()/RestoreState() still return the
+    // exact last written / auto-incremented values and match the slow path.
+    {
+        struct CaptureSink final : Sm3dlNativeGame::Sm3dlPicaPacketSink {
+            bool SubmitHardwareRegisterWrite(
+                const Sm3dlNativeGame::Sm3dlPicaHardwareRegisterWrite&,
+                std::string*) override {
+                return true;
+            }
+            bool SubmitDrawPacket(const Sm3dlNativeGame::Sm3dlPicaDrawPacket& pkt,
+                                  std::string*) override {
+                Draws.push_back(pkt);
+                return true;
+            }
+            std::vector<Sm3dlNativeGame::Sm3dlPicaDrawPacket> Draws;
+        };
+        CaptureSink fastSink;
+        CaptureSink refSink;
+        auto fastFe = std::make_unique<Sm3dlNativeGame::Sm3dlNativePicaFrontend>(&fastSink);
+        auto refFe = std::make_unique<Sm3dlNativeGame::Sm3dlNativePicaFrontend>(&refSink);
+        fastFe->SetDiagnosticHistoryEnabled(false);
+        fastFe->SetInPlaceDrawPackets(true);
+
+        // Sub-buffer target reached via grouped 0x238+ jump (SIZE0..JUMP0).
+        std::vector<uint32_t> subBuf{
+            0x00000007U, 0x000F01C2U, // real Page 14 register (outside FIFO)
+            1U, 0x000F022EU,          // draw 0 (initial snapshot)
+        };
+        auto installJumpReader = [&](Sm3dlNativeGame::Sm3dlNativePicaFrontend& fe) {
+            fe.SetCommandBufferViewReader(
+                [&](uint32_t physAddr, uint32_t byteSize,
+                    std::span<const uint32_t>& outWords, uint32_t& outGuest) {
+                    if (physAddr != 0x20004000U ||
+                        byteSize != subBuf.size() * sizeof(uint32_t)) {
+                        return false;
+                    }
+                    outWords = subBuf;
+                    outGuest = 0x14004000U;
+                    return true;
+                });
+        };
+        installJumpReader(*fastFe);
+        installJumpReader(*refFe);
+
+        // Kick list with grouped 0x238+ (0x238..0x23C = SIZE0, SIZE1, ADDR0, ADDR1, JUMP0).
+        const std::vector<uint32_t> jumpKick{
+            static_cast<uint32_t>((subBuf.size() * sizeof(uint32_t)) / 8U),
+            0x804F0238U,
+            0U,
+            0x20004000U >> 3U,
+            0U,
+            1U,
+        };
+        Sm3dlNativeGame::Sm3dlGspCommandPacket jumpCmd{};
+        jumpCmd.Control = 1U;
+        jumpCmd.Parameters[0] = 0x14001000U;
+        jumpCmd.Parameters[1] = static_cast<uint32_t>(jumpKick.size() * sizeof(uint32_t));
+        std::string err;
+        Require(fastFe->SubmitGspCommand(jumpCmd, jumpKick, &err) &&
+                    refFe->SubmitGspCommand(jumpCmd, jumpKick, &err),
+                err);
+        Require(fastSink.Draws.size() == 1U && refSink.Draws.size() == 1U,
+                "grouped 0x238+ jump did not execute sub-buffer draw");
+
+        const uint64_t regCopyBytesBefore = fastFe->PagedRegisterCopyBytes();
+        const uint16_t page14Before = fastSink.Draws[0].Registers.PageSlot(14U);
+        const uint16_t page22Before = fastSink.Draws[0].Registers.PageSlot(22U);
+        Require(page14Before != 0U && page22Before == 0U,
+                "initial draw should have Page 14 live (0x1C2) and Page 22 empty");
+
+        // Now upload grouped 0x2C0+ (float32 uniform config + 8 data words = 2 vec4s),
+        // grouped 0x2CB+ (program config + 4 data words), grouped 0x2D5+ (swizzle config
+        // + 4 data words), and Page 14 lighting LUT config 0x1C5 + data 0x1C8..0x1CB,
+        // then trigger draw 1 with the same 0x22E value (1U).
+        std::vector<uint32_t> fifoList;
+        // Grouped 0x2C0..0x2C8 (extra = 8, 2 float32 vec4s at rows 10 and 11).
+        fifoList.push_back(0x8000000AU);
+        fifoList.push_back(0x808F02C0U);
+        const std::array<uint32_t, 8> floatWords{
+            std::bit_cast<uint32_t>(4.0F), std::bit_cast<uint32_t>(3.0F),
+            std::bit_cast<uint32_t>(2.0F), std::bit_cast<uint32_t>(1.0F),
+            std::bit_cast<uint32_t>(8.0F), std::bit_cast<uint32_t>(7.0F),
+            std::bit_cast<uint32_t>(6.0F), std::bit_cast<uint32_t>(5.0F)};
+        fifoList.insert(fifoList.end(), floatWords.begin(), floatWords.end());
+        // Grouped 0x2CB..0x2CF (extra = 4, program words at offset 20).
+        fifoList.push_back(20U);
+        fifoList.push_back(0x804F02CBU);
+        fifoList.insert(fifoList.end(), {0x11111111U, 0x22222222U, 0x33333333U, 0x44444444U});
+        // Grouped 0x2D5..0x2D9 (extra = 4, swizzle words at offset 30).
+        fifoList.push_back(30U);
+        fifoList.push_back(0x804F02D5U);
+        fifoList.insert(fifoList.end(), {0x55555555U, 0x66666666U, 0x77777777U, 0x88888888U});
+        // Page 14 lighting LUT config 0x1C5 + grouped data 0x1C8..0x1CB.
+        fifoList.push_back((2U << 8U) | 5U);
+        fifoList.push_back(0x000F01C5U);
+        fifoList.push_back(0x00000A01U);
+        fifoList.push_back(0x803F01C8U);
+        fifoList.insert(fifoList.end(), {0x00000A02U, 0x00000A03U, 0x00000A04U});
+        fifoList.push_back(0U); // align to 8-byte command boundary
+        // Trigger draw 1 with unchanged value 1U.
+        fifoList.push_back(1U);
+        fifoList.push_back(0x000F022EU);
+
+        Sm3dlNativeGame::Sm3dlGspCommandPacket fifoCmd{};
+        fifoCmd.Control = 1U;
+        fifoCmd.Parameters[0] = 0x14002000U;
+        fifoCmd.Parameters[1] = static_cast<uint32_t>(fifoList.size() * sizeof(uint32_t));
+        Require(fastFe->SubmitGspCommand(fifoCmd, fifoList, &err) &&
+                    refFe->SubmitGspCommand(fifoCmd, fifoList, &err),
+                err);
+        Require(fastSink.Draws.size() == 2U && refSink.Draws.size() == 2U,
+                "FIFO upload test did not submit draw 1");
+        Require(fastFe->PagedRegisterCopyBytes() == regCopyBytesBefore &&
+                    fastSink.Draws[1].Registers.PageSlot(14U) == page14Before &&
+                    fastSink.Draws[1].Registers.PageSlot(22U) == 0U,
+                "grouped 0x2C0+/0x2CB+/0x2D5+ and Page 14 FIFO writes must not dirty Page 14 or Page 22");
+        Require(fastFe->ReadPicaRegister(0x2C0U) == (0x80000000U | 12U) &&
+                    fastFe->ReadPicaRegister(0x2C1U) == floatWords[0] &&
+                    fastFe->ReadPicaRegister(0x2C8U) == floatWords[7] &&
+                    fastFe->ReadPicaRegister(0x2CBU) == 24U &&
+                    fastFe->ReadPicaRegister(0x2CCU) == 0x11111111U &&
+                    fastFe->ReadPicaRegister(0x2CFU) == 0x44444444U &&
+                    fastFe->ReadPicaRegister(0x2D5U) == 34U &&
+                    fastFe->ReadPicaRegister(0x2D6U) == 0x55555555U &&
+                    fastFe->ReadPicaRegister(0x2D9U) == 0x88888888U &&
+                    fastFe->ReadPicaRegister(0x1C5U) == ((2U << 8U) | 9U) &&
+                    fastFe->ReadPicaRegister(0x1C8U) == 0x00000A01U &&
+                    fastFe->ReadPicaRegister(0x1CBU) == 0x00000A04U,
+                "ReadPicaRegister() must return exact last written and auto-incremented FIFO words");
+        Require(fastSink.Draws[1].Registers.BitEquals(refSink.Draws[1].Registers) &&
+                    fastSink.Draws[1].VertexShader.FloatUniforms.BitEquals(
+                        refSink.Draws[1].VertexShader.FloatUniforms) &&
+                    fastSink.Draws[1].VertexShader.Program.Values() ==
+                        refSink.Draws[1].VertexShader.Program.Values() &&
+                    fastSink.Draws[1].VertexShader.Swizzles.Values() ==
+                        refSink.Draws[1].VertexShader.Swizzles.Values() &&
+                    fastSink.Draws[1].LightingLuts->PackedEntries ==
+                        refSink.Draws[1].LightingLuts->PackedEntries,
+                "grouped fast FIFO/jump path diverged from slow reference path");
+        auto fastState = fastFe->CaptureState();
+        auto refState = refFe->CaptureState();
+        fastState.erase("diagnostic_history_enabled");
+        refState.erase("diagnostic_history_enabled");
+        Require(fastState.dump() == refState.dump(),
+                "CaptureState() after FIFO side-table writes must match reference state");
+        auto restoredFe = std::make_unique<Sm3dlNativeGame::Sm3dlNativePicaFrontend>();
+        Require(restoredFe->RestoreState(fastFe->CaptureState(), &err), err);
+        Require(restoredFe->ReadPicaRegister(0x2C0U) == (0x80000000U | 12U) &&
+                    restoredFe->ReadPicaRegister(0x2C8U) == floatWords[7] &&
+                    restoredFe->ReadPicaRegister(0x1C5U) == ((2U << 8U) | 9U) &&
+                    restoredFe->ReadPicaRegister(0x1CBU) == 0x00000A04U,
+                "RestoreState() must preserve FIFO side-table registers");
+    }
+
     std::cout << "sm3dl_native_pica_frontend_tests: ok\n";
     return 0;
 }

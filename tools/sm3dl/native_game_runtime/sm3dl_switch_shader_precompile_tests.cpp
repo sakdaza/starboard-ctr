@@ -560,27 +560,157 @@ void RunSyntheticTests() {
             bool recurSawPt1Explicit = false;
             bool recurSawPt2Explicit = false;
             bool recurSawPt2DirExplicit = false;
+            bool recurSawPt1FogExplicit = false;
+            bool recurSawPtDirFogExplicit = false;
+            bool recurSawPt2FogExplicit = false;
             for (const auto& j : recurJobs) {
                 if (j.Stage != Fast::Deko3d::ShaderStage::Fragment) continue;
                 if (j.Glsl.find("pica_bump_sample = pica_sample_texture0(") == std::string::npos) continue;
-                if (j.Glsl.find("float fog_factor") != std::string::npos) {
+                const bool hasFog = j.Glsl.find("float fog_factor") != std::string::npos;
+                if (hasFog) {
                     recurSawFog = true;
                 }
                 const bool hasExplicit = j.Glsl.find("gl_FragDepth =") != std::string::npos;
                 if (!hasExplicit) continue;
                 const bool pt0 = j.Glsl.find("lighting_position[0].xyz + pica_view") != std::string::npos;
                 const bool pt1 = j.Glsl.find("lighting_position[1].xyz + pica_view") != std::string::npos;
+                const bool dir1 = j.Glsl.find("lighting_position[1].xyz;") != std::string::npos;
                 const bool hasL1 = j.Glsl.find("lighting_position[1]") != std::string::npos;
                 const bool dir2 = j.Glsl.find("lighting_position[2].xyz;") != std::string::npos;
                 const bool hasL2 = j.Glsl.find("lighting_position[2]") != std::string::npos;
-                if (pt0 && !hasL1) recurSawPt1Explicit = true;
-                if (pt0 && pt1 && !hasL2) recurSawPt2Explicit = true;
+                if (pt0 && !hasL1) {
+                    recurSawPt1Explicit = true;
+                    if (hasFog) recurSawPt1FogExplicit = true;
+                }
+                if (pt0 && dir1 && !hasL2 && hasFog) {
+                    recurSawPtDirFogExplicit = true;
+                }
+                if (pt0 && pt1 && !hasL2) {
+                    recurSawPt2Explicit = true;
+                    if (hasFog) recurSawPt2FogExplicit = true;
+                }
                 if (pt0 && pt1 && dir2) recurSawPt2DirExplicit = true;
             }
             Require(recurSawFog,
                     "Wave 25C: recurring BCH materials with fogMode==0 must emit a fog=5 variant");
             Require(recurSawPt1Explicit && recurSawPt2Explicit && recurSawPt2DirExplicit,
                     "Wave 25C: recurring BCH materials must emit explicit gl_FragDepth variants for pt1, pt2, and pt2Dir");
+            Require(recurSawPt1FogExplicit && recurSawPtDirFogExplicit && recurSawPt2FogExplicit,
+                    "Wave 25D: recurring BCH materials must emit fogged explicit-depth variants for pt1, ptDir, and pt2");
+        }
+
+        // 4d. Wave 25D SPBD explicit-depth + NW4F FLYT mat1 extraction & malformed-input safety.
+        {
+            // SPBD explicit depth: the earlier advJobs fixture (which includes SPBD with
+            // MATC alpha-test) must emit explicit gl_FragDepth for SPBD particles (flags=0x15 / 0x14).
+            bool sawSpbdExplicitDepth = false;
+            for (const auto& j : advJobs) {
+                if (j.Stage != Fast::Deko3d::ShaderStage::Fragment) continue;
+                if (j.Glsl.find("pica_tex_sample0.r") != std::string::npos &&
+                    j.Glsl.find("gl_FragDepth =") != std::string::npos) {
+                    sawSpbdExplicitDepth = true;
+                    break;
+                }
+            }
+            Require(sawSpbdExplicitDepth,
+                    "Wave 25D: SPBD particle shaders must emit explicit gl_FragDepth variants");
+
+            // Synthetic NW4F CTR BFLYT ("FLYT") with mat1 containing:
+            //   mat0: 2-texture colorMode=5 (SUBTRACT), alphaMode=1 (MODULATE), hasAlphaCompare (GEQUAL)
+            //   mat1: 2-texture colorMode=2 (ADD), alphaMode=0 (REPLACE)
+            // Plus a truncated/malformed FLYT file to verify safe rejection without crashing.
+            std::vector<uint8_t> mat0(0x28U, 0U);
+            std::memcpy(mat0.data(), "sub_mat", 7U);
+            // flags: tex=2 (2), srt=2 (2<<2), tgen=2 (2<<4), tev=1 (1<<6), hasAlphaCompare (1<<9)
+            const uint32_t mat0Flags = 2U | (2U << 2U) | (2U << 4U) | (1U << 6U) | (1U << 9U);
+            writeU32At(mat0, 0x24U, mat0Flags);
+            mat0.resize(0x28U + 2U * 4U + 2U * 20U + 2U * 8U, 0U);
+            mat0.push_back(5U); mat0.push_back(1U); mat0.push_back(0U); mat0.push_back(0U); // tev[0]: SUBTRACT, MODULATE
+            pushLe32(mat0, 5U); // AlphaCompare::Condition = 5 (GEqual -> PICA 0x71)
+            pushLe32(mat0, 0x3E800000U); // ref = 0.25f
+
+            std::vector<uint8_t> mat1(0x28U, 0U);
+            std::memcpy(mat1.data(), "add_rep", 7U);
+            const uint32_t mat1Flags = 2U | (2U << 2U) | (2U << 4U) | (1U << 6U);
+            writeU32At(mat1, 0x24U, mat1Flags);
+            mat1.resize(0x28U + 2U * 4U + 2U * 20U + 2U * 8U, 0U);
+            mat1.push_back(2U); mat1.push_back(0U); mat1.push_back(0U); mat1.push_back(0U); // tev[0]: ADD, REPLACE
+
+            const uint32_t mat0Rel = 12U + 2U * 4U;
+            const uint32_t mat1Rel = mat0Rel + static_cast<uint32_t>(mat0.size());
+            const uint32_t mat1SecSize = mat1Rel + static_cast<uint32_t>(mat1.size());
+
+            std::vector<uint8_t> flyt;
+            flyt.insert(flyt.end(), {'F', 'L', 'Y', 'T'});
+            pushLe16(flyt, 0xFEFFU); // BOM
+            pushLe16(flyt, 0x14U);   // headerSize
+            pushLe32(flyt, 0x03000000U); // version
+            pushLe32(flyt, 0x14U + mat1SecSize); // fileSize
+            pushLe16(flyt, 1U); // sectionCount
+            pushLe16(flyt, 0U); // pad
+            flyt.insert(flyt.end(), {'m', 'a', 't', '1'});
+            pushLe32(flyt, mat1SecSize);
+            pushLe16(flyt, 2U); // matCount
+            pushLe16(flyt, 0U);
+            pushLe32(flyt, mat0Rel);
+            pushLe32(flyt, mat1Rel);
+            flyt.insert(flyt.end(), mat0.begin(), mat0.end());
+            flyt.insert(flyt.end(), mat1.begin(), mat1.end());
+
+            // Malformed FLYT with bogus section size / out-of-range material offset.
+            std::vector<uint8_t> badFlyt;
+            badFlyt.insert(badFlyt.end(), {'F', 'L', 'Y', 'T'});
+            pushLe16(badFlyt, 0xFEFFU);
+            pushLe16(badFlyt, 0x14U);
+            pushLe32(badFlyt, 0x03000000U);
+            pushLe32(badFlyt, 0x20U);
+            pushLe16(badFlyt, 5U);
+            pushLe16(badFlyt, 0U);
+            badFlyt.insert(badFlyt.end(), {'m', 'a', 't', '1'});
+            pushLe32(badFlyt, 0x10U);
+            pushLe16(badFlyt, 4U);
+            pushLe16(badFlyt, 0U);
+            pushLe32(badFlyt, 0xFFFFU);
+
+            const std::filesystem::path flytDir = tmpDir / "flyt_wave25d";
+            std::filesystem::create_directories(flytDir, ec);
+            {
+                std::ofstream out(flytDir / "ui_layout.bflyt", std::ios::binary);
+                out.write(reinterpret_cast<const char*>(flyt.data()), static_cast<std::streamsize>(flyt.size()));
+            }
+            {
+                std::ofstream out(flytDir / "bad_layout.bflyt", std::ios::binary);
+                out.write(reinterpret_cast<const char*>(badFlyt.data()), static_cast<std::streamsize>(badFlyt.size()));
+            }
+
+            Sm3dlNativeGame::StaticPrecompileExtractOptions flytV10Opts{};
+            flytV10Opts.FastMathDialect = Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10;
+            flytV10Opts.SingleThreaded = true;
+            std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> flytJobs;
+            Require(Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
+                        flytDir, {}, flytJobs, flytV10Opts, nullptr, &err),
+                    ("Wave 25D FLYT extract failed: " + err).c_str());
+
+            bool sawSubtractMat = false;
+            bool sawSubtractExplicit0x15 = false;
+            bool sawFlag0x15 = false;
+            bool sawFlag0x16 = false;
+            bool sawFlag0x17 = false;
+            for (const auto& j : flytJobs) {
+                if (j.Stage != Fast::Deko3d::ShaderStage::Fragment) continue;
+                const uint8_t flags = Fast::Deko3d::ComputeCanonicalShaderStageFlags(j.Stage, j.Glsl);
+                if (flags == 0x15U) sawFlag0x15 = true;
+                if (flags == 0x16U) sawFlag0x16 = true;
+                if (flags == 0x17U) sawFlag0x17 = true;
+                if (j.Glsl.find("combiner_buffer.rgb - combiner_output.rgb") != std::string::npos) {
+                    sawSubtractMat = true;
+                    if (flags == 0x15U) sawSubtractExplicit0x15 = true;
+                }
+            }
+            Require(sawSubtractMat && sawSubtractExplicit0x15,
+                    "Wave 25D: FLYT mat1 SUBTRACT + GEqual alpha-compare material must emit explicit-depth flags=0x15 shader");
+            Require(sawFlag0x15 && sawFlag0x16 && sawFlag0x17,
+                    "Wave 25D: FLYT extraction must cover unlit flags=0x15, 0x16, and 0x17 variants");
         }
     }
 

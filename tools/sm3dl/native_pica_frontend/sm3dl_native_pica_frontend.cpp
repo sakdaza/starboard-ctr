@@ -94,14 +94,61 @@ constexpr std::array<bool, kPicaRegisterCount> kRegisterWriteHasEffect = [] {
     return effect;
 }();
 
+// Side-table slot mapping for write-only FIFO config/data registers on Page 14
+// (0x1C5, 0x1C8..0x1CF) and Page 22 (0x2C0..0x2C8, 0x2CB..0x2D3, 0x2D5..0x2DD).
+// No downstream draw/plan/backend code reads these registers from snapshots;
+// storing them outside mPicaRegisters avoids dirtying Page 14 and Page 22 on
+// every uniform, program, swizzle, or lighting LUT upload.
+constexpr uint8_t kNoFifoSideTableSlot = 0xFFU;
+constexpr uint8_t kFifoSlotLightingLutConfig = 0U;
+constexpr uint8_t kFifoSlotLightingLutDataBegin = 1U;
+constexpr uint8_t kFifoSlotVshFloatUniformConfig = 9U;
+constexpr uint8_t kFifoSlotVshFloatUniformDataBegin = 10U;
+constexpr uint8_t kFifoSlotVshProgramConfig = 18U;
+constexpr uint8_t kFifoSlotVshProgramDataBegin = 19U;
+constexpr uint8_t kFifoSlotVshSwizzleConfig = 27U;
+constexpr uint8_t kFifoSlotVshSwizzleDataBegin = 28U;
+
+constexpr std::array<uint8_t, kPicaRegisterCount> kFifoSideTableSlot = [] {
+    std::array<uint8_t, kPicaRegisterCount> table{};
+    table.fill(kNoFifoSideTableSlot);
+    table[kPicaLightingLutConfig] = kFifoSlotLightingLutConfig;
+    for (size_t i = 0U; i < 8U; ++i) {
+        table[kPicaLightingLutDataBegin + i] =
+            static_cast<uint8_t>(kFifoSlotLightingLutDataBegin + i);
+    }
+    table[kPicaVertexShaderBase + 0x10U] = kFifoSlotVshFloatUniformConfig;
+    for (size_t i = 0U; i < 8U; ++i) {
+        table[kPicaVertexShaderBase + 0x11U + i] =
+            static_cast<uint8_t>(kFifoSlotVshFloatUniformDataBegin + i);
+    }
+    table[kPicaVertexShaderBase + 0x1BU] = kFifoSlotVshProgramConfig;
+    for (size_t i = 0U; i < 8U; ++i) {
+        table[kPicaVertexShaderBase + 0x1CU + i] =
+            static_cast<uint8_t>(kFifoSlotVshProgramDataBegin + i);
+    }
+    table[kPicaVertexShaderBase + 0x25U] = kFifoSlotVshSwizzleConfig;
+    for (size_t i = 0U; i < 8U; ++i) {
+        table[kPicaVertexShaderBase + 0x26U + i] =
+            static_cast<uint8_t>(kFifoSlotVshSwizzleDataBegin + i);
+    }
+    return table;
+}();
+
 // Unified 1-byte-per-register dispatch table (768 B total, replacing separate
 // kPureStoreRunMax and kRegisterCommandHandler tables):
-//   0:       slow command (side effect without a fast batch handler)
-//   1..250:  consecutive pure-store run length starting at id
-//   251..254: fast command handlers (VertexProgram, VertexFloatUniform,
-//             DefaultAttribute, LightingLut)
+//   0:        slow command (side effect without a fast batch handler)
+//   1..242:   consecutive pure-store run length starting at id
+//   243..254: fast command handlers (CommandBufferConfig, FIFO configs,
+//             VertexBoolIntUniform, ProcTexLut, FogLut, VertexProgram,
+//             VertexFloatUniform, DefaultAttribute, LightingLut)
 constexpr uint8_t kRegDispatchSlow = 0U;
-constexpr uint8_t kRegDispatchMaxPureRun = 247U;
+constexpr uint8_t kRegDispatchMaxPureRun = 242U;
+constexpr uint8_t kRegDispatchCommandBufferConfig = 243U;
+constexpr uint8_t kRegDispatchLightingLutConfig = 244U;
+constexpr uint8_t kRegDispatchVertexFloatUniformConfig = 245U;
+constexpr uint8_t kRegDispatchVertexProgramConfig = 246U;
+constexpr uint8_t kRegDispatchVertexSwizzleConfig = 247U;
 constexpr uint8_t kRegDispatchVertexBoolIntUniform = 248U;
 constexpr uint8_t kRegDispatchProcTexLut = 249U;
 constexpr uint8_t kRegDispatchFogLut = 250U;
@@ -112,10 +159,15 @@ constexpr uint8_t kRegDispatchLightingLut = 254U;
 
 constexpr std::array<uint8_t, kPicaRegisterCount> kRegDispatch = [] {
     std::array<uint8_t, kPicaRegisterCount> table{};
+    const auto breaksPureRun = [&](size_t id) {
+        return kRegisterWriteHasEffect[id] ||
+               kFifoSideTableSlot[id] != kNoFifoSideTableSlot ||
+               (id >= kPicaCommandBufferSize0 && id < kPicaCommandBufferJump0);
+    };
     uint16_t suffix = 0U;
     for (size_t idx = kPicaRegisterCount; idx > 0U; --idx) {
         const size_t id = idx - 1U;
-        if (kRegisterWriteHasEffect[id]) {
+        if (breaksPureRun(id)) {
             suffix = 0U;
         } else {
             suffix = suffix < kRegDispatchMaxPureRun
@@ -127,6 +179,12 @@ constexpr std::array<uint8_t, kPicaRegisterCount> kRegDispatch = [] {
     const auto range = [&](size_t first, size_t last, uint8_t value) {
         for (size_t id = first; id <= last; ++id) table[id] = value;
     };
+    range(kPicaCommandBufferSize0, kPicaCommandBufferJump0 - 1U,
+          kRegDispatchCommandBufferConfig);
+    table[kPicaLightingLutConfig] = kRegDispatchLightingLutConfig;
+    table[kPicaVertexShaderBase + 0x10U] = kRegDispatchVertexFloatUniformConfig;
+    table[kPicaVertexShaderBase + 0x1BU] = kRegDispatchVertexProgramConfig;
+    table[kPicaVertexShaderBase + 0x25U] = kRegDispatchVertexSwizzleConfig;
     range(kPicaVertexShaderBase + 0x00U, kPicaVertexShaderBase + 0x04U,
           kRegDispatchVertexBoolIntUniform);
     range(kPicaProcTexLutDataBegin, kPicaProcTexLutDataEnd,
@@ -150,15 +208,18 @@ static_assert([] {
     uint16_t suffix = 0U;
     for (size_t idx = kPicaRegisterCount; idx > 0U; --idx) {
         const size_t id = idx - 1U;
-        if (kRegisterWriteHasEffect[id]) {
+        const bool breaks =
+            kRegisterWriteHasEffect[id] ||
+            kFifoSideTableSlot[id] != kNoFifoSideTableSlot ||
+            (id >= kPicaCommandBufferSize0 && id < kPicaCommandBufferJump0);
+        if (breaks) {
             suffix = 0U;
         } else {
             ++suffix;
             if (suffix > maxRun) maxRun = suffix;
         }
         const uint8_t d = kRegDispatch[id];
-        if (d >= 1U && d <= kRegDispatchMaxPureRun &&
-            kRegisterWriteHasEffect[id]) {
+        if (d >= 1U && d <= kRegDispatchMaxPureRun && breaks) {
             return false;
         }
     }
@@ -698,8 +759,10 @@ void Sm3dlNativePicaFrontend::ApplyShaderStageRegisterSideEffects(
     }
     if (offset >= kFloatUniformDataBeginOffset &&
         offset <= kFloatUniformDataEndOffset) {
-        const uint32_t setup = mPicaRegisters[stageBase +
-                                               kFloatUniformSetupOffset];
+        const uint32_t setup =
+            isVertexStage
+                ? mFifoRegisters[kFifoSlotVshFloatUniformConfig]
+                : mPicaRegisters[stageBase + kFloatUniformSetupOffset];
         const bool float32 = (setup & 0x80000000U) != 0U;
         uniformQueue.Words[uniformQueue.Count++] = writeValue;
         const size_t requiredWords = float32 ? 4U : 3U;
@@ -719,20 +782,28 @@ void Sm3dlNativePicaFrontend::ApplyShaderStageRegisterSideEffects(
                 }
             }
             uniformQueue.Count = 0;
-            SetPicaRegister(stageBase + kFloatUniformSetupOffset,
-                            (setup & 0x80000000U) |
-                                static_cast<uint32_t>((index + 1U) & 0x7FU));
+            const uint32_t nextSetup =
+                (setup & 0x80000000U) |
+                static_cast<uint32_t>((index + 1U) & 0x7FU);
+            if (isVertexStage) {
+                mFifoRegisters[kFifoSlotVshFloatUniformConfig] = nextSetup;
+            } else {
+                SetPicaRegister(stageBase + kFloatUniformSetupOffset, nextSetup);
+            }
         }
         return;
     }
     if (offset >= kProgramDataBeginOffset &&
         offset <= kProgramDataEndOffset) {
-        const size_t index = mPicaRegisters[stageBase + kProgramOffsetOffset];
+        const size_t index =
+            isVertexStage
+                ? mFifoRegisters[kFifoSlotVshProgramConfig]
+                : mPicaRegisters[stageBase + kProgramOffsetOffset];
         if (index < shader.Program.size()) {
             // A word that already has this value is left alone: writing it
             // would copy the 16 KiB table when a draw holds it and change
             // its mutation identity, and titles upload the same program
-            // again and again (SM3DL: about ten times per frame).
+            // again and again.
             if (std::as_const(shader.Program)[index] != writeValue) {
                 shader.Program[index] = writeValue;
             }
@@ -744,14 +815,22 @@ void Sm3dlNativePicaFrontend::ApplyShaderStageRegisterSideEffects(
                 target.ProgramWordCount =
                     std::max(target.ProgramWordCount, index + 1U);
             });
-            SetPicaRegister(stageBase + kProgramOffsetOffset,
-                            static_cast<uint32_t>(index + 1U));
+            if (isVertexStage) {
+                mFifoRegisters[kFifoSlotVshProgramConfig] =
+                    static_cast<uint32_t>(index + 1U);
+            } else {
+                SetPicaRegister(stageBase + kProgramOffsetOffset,
+                                static_cast<uint32_t>(index + 1U));
+            }
         }
         return;
     }
     if (offset >= kSwizzleDataBeginOffset &&
         offset <= kSwizzleDataEndOffset) {
-        const size_t index = mPicaRegisters[stageBase + kSwizzleOffsetOffset];
+        const size_t index =
+            isVertexStage
+                ? mFifoRegisters[kFifoSlotVshSwizzleConfig]
+                : mPicaRegisters[stageBase + kSwizzleOffsetOffset];
         if (index < shader.Swizzles.size()) {
             // As for the program words above.
             if (std::as_const(shader.Swizzles)[index] != writeValue) {
@@ -766,8 +845,13 @@ void Sm3dlNativePicaFrontend::ApplyShaderStageRegisterSideEffects(
                 target.SwizzleWordCount =
                     std::max(target.SwizzleWordCount, index + 1U);
             });
-            SetPicaRegister(stageBase + kSwizzleOffsetOffset,
-                            static_cast<uint32_t>(index + 1U));
+            if (isVertexStage) {
+                mFifoRegisters[kFifoSlotVshSwizzleConfig] =
+                    static_cast<uint32_t>(index + 1U);
+            } else {
+                SetPicaRegister(stageBase + kSwizzleOffsetOffset,
+                                static_cast<uint32_t>(index + 1U));
+            }
         }
     }
 }
@@ -994,7 +1078,7 @@ void Sm3dlNativePicaFrontend::WriteLightingLutWords(
     std::span<const uint32_t> head, std::span<const uint32_t> values) {
     constexpr size_t kMaximumPendingWords = 2048U;
     const size_t totalCount = head.size() + values.size();
-    const uint32_t config = mPicaRegisters[kPicaLightingLutConfig];
+    const uint32_t config = mFifoRegisters[kFifoSlotLightingLutConfig];
     const size_t index = config & 0xFFU;
     const size_t table = (config >> 8U) & 0x1FU;
     if (table < Sm3dlPicaLightingLutState::TableCount && totalCount != 0U) {
@@ -1044,9 +1128,9 @@ void Sm3dlNativePicaFrontend::WriteLightingLutWords(
             }
         }
     }
-    SetPicaRegister(kPicaLightingLutConfig,
-                    (config & 0xFFFFFF00U) |
-                        static_cast<uint32_t>((index + totalCount) & 0xFFU));
+    mFifoRegisters[kFifoSlotLightingLutConfig] =
+        (config & 0xFFFFFF00U) |
+        static_cast<uint32_t>((index + totalCount) & 0xFFU);
 }
 
 void Sm3dlNativePicaFrontend::WriteLightingLutWord(uint32_t writeValue) {
@@ -1066,12 +1150,14 @@ bool Sm3dlNativePicaFrontend::ApplyLightingLutRun(
         return false;
     }
     WriteLightingLutWords({}, values);
+    const size_t slotOffset =
+        kFifoSlotLightingLutDataBegin + (first - kPicaLightingLutDataBegin);
     if (grouped) {
         for (size_t index = 0; index < values.size(); ++index) {
-            SetPicaRegister(first + index, values[index]);
+            mFifoRegisters[slotOffset + index] = values[index];
         }
     } else {
-        SetPicaRegister(first, values.back());
+        mFifoRegisters[slotOffset] = values.back();
     }
     return true;
 }
@@ -1086,14 +1172,16 @@ bool Sm3dlNativePicaFrontend::ApplyLightingLutCommand(
         return false;
     }
     WriteLightingLutWords({&value, 1U}, extraWords);
+    const size_t slotOffset =
+        kFifoSlotLightingLutDataBegin + (registerId - kPicaLightingLutDataBegin);
     if (grouped) {
-        SetPicaRegister(registerId, value);
+        mFifoRegisters[slotOffset] = value;
         for (size_t index = 0; index < extraWords.size(); ++index) {
-            SetPicaRegister(registerId + 1U + index, extraWords[index]);
+            mFifoRegisters[slotOffset + 1U + index] = extraWords[index];
         }
     } else {
-        SetPicaRegister(registerId,
-                        extraWords.empty() ? value : extraWords.back());
+        mFifoRegisters[slotOffset] =
+            extraWords.empty() ? value : extraWords.back();
     }
     return true;
 }
@@ -1102,7 +1190,6 @@ bool Sm3dlNativePicaFrontend::ApplyLightingLutCommand(
 // complete a vector at the uniform index, which advances.
 void Sm3dlNativePicaFrontend::WriteVertexFloatUniformWords(
     std::span<const uint32_t> head, std::span<const uint32_t> values) {
-    constexpr uint16_t kSetup = kPicaVertexShaderBase + 0x10U;
     // As ApplyShaderRegisterSideEffects: the geometry shader shares the
     // vertex shader's uniforms unless it runs on its own (these registers
     // do not change within the command).
@@ -1114,7 +1201,7 @@ void Sm3dlNativePicaFrontend::WriteVertexFloatUniformWords(
     }
     const bool mirrorNow = mirror && !mGeometryShaderMirrored;
     PackedAttributeQueue& queue = mVertexUniformQueue;
-    const uint32_t setup = mPicaRegisters[kSetup];
+    const uint32_t setup = mFifoRegisters[kFifoSlotVshFloatUniformConfig];
     const uint32_t setupHigh = setup & 0x80000000U;
     const bool float32 = setupHigh != 0U;
     const size_t requiredWords = float32 ? 4U : 3U;
@@ -1331,7 +1418,7 @@ void Sm3dlNativePicaFrontend::WriteVertexFloatUniformWords(
     if (mirrorNow) {
         mDirtyGeometryFloatPagesMask = dirtyGeom;
     }
-    SetPicaRegister(kSetup, setupHigh | (index & 0x7FU));
+    mFifoRegisters[kFifoSlotVshFloatUniformConfig] = setupHigh | (index & 0x7FU);
 }
 
 bool Sm3dlNativePicaFrontend::ApplyVertexFloatUniformRun(
@@ -1350,13 +1437,15 @@ bool Sm3dlNativePicaFrontend::ApplyVertexFloatUniformRun(
         return false;
     }
     WriteVertexFloatUniformWords({}, values);
-    // Each data register keeps the last word written to it.
+    // Each data register keeps the last word written to it in the FIFO side-table.
+    const size_t slotOffset =
+        kFifoSlotVshFloatUniformDataBegin + (first - kDataBegin);
     if (grouped) {
         for (size_t index = 0; index < values.size(); ++index) {
-            SetPicaRegister(first + index, values[index]);
+            mFifoRegisters[slotOffset + index] = values[index];
         }
     } else {
-        SetPicaRegister(first, values.back());
+        mFifoRegisters[slotOffset] = values.back();
     }
     return true;
 }
@@ -1372,15 +1461,17 @@ bool Sm3dlNativePicaFrontend::ApplyVertexFloatUniformCommand(
         return false;
     }
     WriteVertexFloatUniformWords({&value, 1U}, extraWords);
-    // Each data register keeps the last word written to it.
+    // Each data register keeps the last word written to it in the FIFO side-table.
+    const size_t slotOffset =
+        kFifoSlotVshFloatUniformDataBegin + (registerId - kDataBegin);
     if (grouped) {
-        SetPicaRegister(registerId, value);
+        mFifoRegisters[slotOffset] = value;
         for (size_t index = 0; index < extraWords.size(); ++index) {
-            SetPicaRegister(registerId + 1U + index, extraWords[index]);
+            mFifoRegisters[slotOffset + 1U + index] = extraWords[index];
         }
     } else {
-        SetPicaRegister(registerId,
-                        extraWords.empty() ? value : extraWords.back());
+        mFifoRegisters[slotOffset] =
+            extraWords.empty() ? value : extraWords.back();
     }
     return true;
 }
@@ -1571,11 +1662,11 @@ void Sm3dlNativePicaFrontend::ApplyProgramTableRun(
 void Sm3dlNativePicaFrontend::ApplyProgramTableWords(
     bool program, std::span<const uint32_t> head,
     std::span<const uint32_t> extras) {
-    const uint16_t offsetRegister =
-        program ? kVertexProgramOffset : kVertexSwizzleOffset;
+    const uint8_t offsetSlot =
+        program ? kFifoSlotVshProgramConfig : kFifoSlotVshSwizzleConfig;
     // Word by word: a word at an offset inside the table is written and the
     // offset advances; at the end of the table the rest does nothing.
-    const size_t index = mPicaRegisters[offsetRegister];
+    const size_t index = mFifoRegisters[offsetSlot];
     const size_t tableSize = mVertexShader.Program.size();
     if (index >= tableSize) {
         return;
@@ -1603,7 +1694,7 @@ void Sm3dlNativePicaFrontend::ApplyProgramTableWords(
     if (mirror && !mGeometryShaderMirrored) {
         apply(mGeometryShader);
     }
-    SetPicaRegister(offsetRegister, static_cast<uint32_t>(index + count));
+    mFifoRegisters[offsetSlot] = static_cast<uint32_t>(index + count);
 }
 
 bool Sm3dlNativePicaFrontend::ApplyVertexProgramRun(
@@ -1623,13 +1714,18 @@ bool Sm3dlNativePicaFrontend::ApplyVertexProgramRun(
         return false;
     }
     ApplyProgramTableWords(program, {}, values);
-    // Each data register keeps the last word written to it.
+    // Each data register keeps the last word written to it in the FIFO side-table.
+    const size_t dataBegin =
+        program ? kVertexProgramDataBegin : kVertexSwizzleDataBegin;
+    const size_t slotBase =
+        program ? kFifoSlotVshProgramDataBegin : kFifoSlotVshSwizzleDataBegin;
+    const size_t slotOffset = slotBase + (first - dataBegin);
     if (grouped) {
         for (size_t word = 0; word < values.size(); ++word) {
-            SetPicaRegister(first + word, values[word]);
+            mFifoRegisters[slotOffset + word] = values[word];
         }
     } else {
-        SetPicaRegister(first, values.back());
+        mFifoRegisters[slotOffset] = values.back();
     }
     return true;
 }
@@ -1648,14 +1744,19 @@ bool Sm3dlNativePicaFrontend::ApplyVertexProgramCommand(
         return false;
     }
     ApplyProgramTableWords(program, {&value, 1U}, extraWords);
-    // Each data register keeps the last word written to it.
-    SetPicaRegister(registerId, value);
+    // Each data register keeps the last word written to it in the FIFO side-table.
+    const size_t dataBegin =
+        program ? kVertexProgramDataBegin : kVertexSwizzleDataBegin;
+    const size_t slotBase =
+        program ? kFifoSlotVshProgramDataBegin : kFifoSlotVshSwizzleDataBegin;
+    const size_t slotOffset = slotBase + (registerId - dataBegin);
+    mFifoRegisters[slotOffset] = value;
     if (grouped) {
         for (size_t word = 0; word < extraWords.size(); ++word) {
-            SetPicaRegister(registerId + 1U + word, extraWords[word]);
+            mFifoRegisters[slotOffset + 1U + word] = extraWords[word];
         }
     } else if (!extraWords.empty()) {
-        SetPicaRegister(registerId, extraWords.back());
+        mFifoRegisters[slotOffset] = extraWords.back();
     }
     return true;
 }
@@ -2500,7 +2601,155 @@ bool Sm3dlNativePicaFrontend::ExecuteCommandListFast(
             if (disp > kRegDispatchMaxPureRun && extraDataLength <= remaining) {
                 const std::span<const uint32_t> commandExtras(p, extraDataLength);
                 bool handled = false;
+                bool jumped = false;
                 switch (disp) {
+                case kRegDispatchCommandBufferConfig:
+                    if (!grouped || extraDataLength == 0U) {
+                        const uint32_t srcVal = extraDataLength == 0U
+                                                    ? value
+                                                    : commandExtras.back();
+                        if (parameterMask == 0xFU) {
+                            SetPicaRegister(registerId, srcVal);
+                        } else {
+                            const uint32_t mask =
+                                kExpandedParameterMasks[parameterMask];
+                            SetPicaRegister(
+                                registerId,
+                                (regs[registerId] & ~mask) | (srcVal & mask));
+                        }
+                        handled = true;
+                    } else if (parameterMask == 0xFU &&
+                               registerId + extraDataLength <=
+                                   kPicaCommandBufferJump1) {
+                        uint32_t dirtyPages = mDirtyRegisterPagesMask;
+                        const auto writeReg = [&](size_t id, uint32_t val) {
+                            const uint32_t old = regs[id];
+                            regs[id] = val;
+                            dirtyPages |=
+                                static_cast<uint32_t>(val != old)
+                                << (id >> Sm3dlPicaRegisterFile::PageShift);
+                        };
+                        writeReg(registerId, value);
+                        for (uint32_t i = 0U; i < extraDataLength; ++i) {
+                            writeReg(registerId + 1U + i, commandExtras[i]);
+                        }
+                        mDirtyRegisterPagesMask = dirtyPages;
+                        const uint32_t lastReg =
+                            static_cast<uint32_t>(registerId) + extraDataLength;
+                        if (lastReg >= kPicaCommandBufferJump0) {
+                            const uint32_t channel =
+                                lastReg - kPicaCommandBufferJump0;
+                            if (!PerformCommandBufferJump(
+                                    channel, jumpCount, commandListWords,
+                                    commandListAddress, error)) {
+                                return false;
+                            }
+                            words = commandListWords.data();
+                            end = words + commandListWords.size();
+                            p = words;
+                            jumped = true;
+                        }
+                        handled = true;
+                    }
+                    break;
+                case kRegDispatchLightingLutConfig:
+                    if (!grouped || extraDataLength == 0U) {
+                        const uint32_t srcVal = extraDataLength == 0U
+                                                    ? value
+                                                    : commandExtras.back();
+                        if (parameterMask == 0xFU) {
+                            mFifoRegisters[kFifoSlotLightingLutConfig] = srcVal;
+                        } else {
+                            const uint32_t mask =
+                                kExpandedParameterMasks[parameterMask];
+                            mFifoRegisters[kFifoSlotLightingLutConfig] =
+                                (mFifoRegisters[kFifoSlotLightingLutConfig] &
+                                 ~mask) |
+                                (srcVal & mask);
+                        }
+                        handled = true;
+                    }
+                    break;
+                case kRegDispatchVertexFloatUniformConfig:
+                    if (!grouped || extraDataLength == 0U) {
+                        const uint32_t srcVal = extraDataLength == 0U
+                                                    ? value
+                                                    : commandExtras.back();
+                        if (parameterMask == 0xFU) {
+                            mFifoRegisters[kFifoSlotVshFloatUniformConfig] =
+                                srcVal;
+                        } else {
+                            const uint32_t mask =
+                                kExpandedParameterMasks[parameterMask];
+                            mFifoRegisters[kFifoSlotVshFloatUniformConfig] =
+                                (mFifoRegisters
+                                     [kFifoSlotVshFloatUniformConfig] &
+                                 ~mask) |
+                                (srcVal & mask);
+                        }
+                        handled = true;
+                    } else if (parameterMask == 0xFU && extraDataLength <= 8U) {
+                        mFifoRegisters[kFifoSlotVshFloatUniformConfig] = value;
+                        WriteVertexFloatUniformWords({}, commandExtras);
+                        for (uint32_t i = 0U; i < extraDataLength; ++i) {
+                            mFifoRegisters[kFifoSlotVshFloatUniformDataBegin +
+                                           i] = commandExtras[i];
+                        }
+                        handled = true;
+                    }
+                    break;
+                case kRegDispatchVertexProgramConfig:
+                    if (!grouped || extraDataLength == 0U) {
+                        const uint32_t srcVal = extraDataLength == 0U
+                                                    ? value
+                                                    : commandExtras.back();
+                        if (parameterMask == 0xFU) {
+                            mFifoRegisters[kFifoSlotVshProgramConfig] = srcVal;
+                        } else {
+                            const uint32_t mask =
+                                kExpandedParameterMasks[parameterMask];
+                            mFifoRegisters[kFifoSlotVshProgramConfig] =
+                                (mFifoRegisters[kFifoSlotVshProgramConfig] &
+                                 ~mask) |
+                                (srcVal & mask);
+                        }
+                        handled = true;
+                    } else if (parameterMask == 0xFU && extraDataLength <= 8U) {
+                        mFifoRegisters[kFifoSlotVshProgramConfig] = value;
+                        ApplyProgramTableWords(true, {}, commandExtras);
+                        for (uint32_t i = 0U; i < extraDataLength; ++i) {
+                            mFifoRegisters[kFifoSlotVshProgramDataBegin + i] =
+                                commandExtras[i];
+                        }
+                        handled = true;
+                    }
+                    break;
+                case kRegDispatchVertexSwizzleConfig:
+                    if (!grouped || extraDataLength == 0U) {
+                        const uint32_t srcVal = extraDataLength == 0U
+                                                    ? value
+                                                    : commandExtras.back();
+                        if (parameterMask == 0xFU) {
+                            mFifoRegisters[kFifoSlotVshSwizzleConfig] = srcVal;
+                        } else {
+                            const uint32_t mask =
+                                kExpandedParameterMasks[parameterMask];
+                            mFifoRegisters[kFifoSlotVshSwizzleConfig] =
+                                (mFifoRegisters[kFifoSlotVshSwizzleConfig] &
+                                 ~mask) |
+                                (srcVal & mask);
+                        }
+                        handled = true;
+                    } else if (parameterMask == 0xFU && extraDataLength <= 8U) {
+                        mFifoRegisters[kFifoSlotVshSwizzleConfig] = value;
+                        ApplyProgramTableWords(false, {}, commandExtras);
+                        for (uint32_t i = 0U; i < extraDataLength; ++i) {
+                            mFifoRegisters[kFifoSlotVshSwizzleDataBegin + i] =
+                                commandExtras[i];
+                        }
+                        handled = true;
+                    }
+                    break;
                 case kRegDispatchVertexBoolIntUniform:
                     if (parameterMask == 0xFU &&
                         (!grouped || registerId + extraDataLength <=
@@ -2681,25 +2930,19 @@ bool Sm3dlNativePicaFrontend::ExecuteCommandListFast(
                                          kPicaVertexShaderBase + 0x18U)) {
                         WriteVertexFloatUniformWords({&value, 1U},
                                                      commandExtras);
+                        const size_t slotOffset =
+                            kFifoSlotVshFloatUniformDataBegin +
+                            (registerId - (kPicaVertexShaderBase + 0x11U));
                         if (!grouped) {
-                            SetPicaRegister(registerId,
-                                            extraDataLength == 0U
-                                                ? value
-                                                : commandExtras.back());
+                            mFifoRegisters[slotOffset] =
+                                extraDataLength == 0U ? value
+                                                      : commandExtras.back();
                         } else {
-                            uint32_t dirtyPages = mDirtyRegisterPagesMask;
-                            const auto writeReg = [&](size_t id, uint32_t val) {
-                                const uint32_t old = regs[id];
-                                regs[id] = val;
-                                dirtyPages |=
-                                    static_cast<uint32_t>(val != old)
-                                    << (id >> Sm3dlPicaRegisterFile::PageShift);
-                            };
-                            writeReg(registerId, value);
+                            mFifoRegisters[slotOffset] = value;
                             for (size_t i = 0; i < extraDataLength; ++i) {
-                                writeReg(registerId + 1U + i, commandExtras[i]);
+                                mFifoRegisters[slotOffset + 1U + i] =
+                                    commandExtras[i];
                             }
-                            mDirtyRegisterPagesMask = dirtyPages;
                         }
                         handled = true;
                     }
@@ -2709,25 +2952,19 @@ bool Sm3dlNativePicaFrontend::ExecuteCommandListFast(
                         (!grouped || registerId + extraDataLength <=
                                          kPicaLightingLutDataEnd)) {
                         WriteLightingLutWords({&value, 1U}, commandExtras);
+                        const size_t slotOffset =
+                            kFifoSlotLightingLutDataBegin +
+                            (registerId - kPicaLightingLutDataBegin);
                         if (!grouped) {
-                            SetPicaRegister(registerId,
-                                            extraDataLength == 0U
-                                                ? value
-                                                : commandExtras.back());
+                            mFifoRegisters[slotOffset] =
+                                extraDataLength == 0U ? value
+                                                      : commandExtras.back();
                         } else {
-                            uint32_t dirtyPages = mDirtyRegisterPagesMask;
-                            const auto writeReg = [&](size_t id, uint32_t val) {
-                                const uint32_t old = regs[id];
-                                regs[id] = val;
-                                dirtyPages |=
-                                    static_cast<uint32_t>(val != old)
-                                    << (id >> Sm3dlPicaRegisterFile::PageShift);
-                            };
-                            writeReg(registerId, value);
+                            mFifoRegisters[slotOffset] = value;
                             for (size_t i = 0; i < extraDataLength; ++i) {
-                                writeReg(registerId + 1U + i, commandExtras[i]);
+                                mFifoRegisters[slotOffset + 1U + i] =
+                                    commandExtras[i];
                             }
-                            mDirtyRegisterPagesMask = dirtyPages;
                         }
                         handled = true;
                     }
@@ -2746,7 +2983,9 @@ bool Sm3dlNativePicaFrontend::ExecuteCommandListFast(
                     break;
                 }
                 if (handled) {
-                    p += extraDataLength;
+                    if (!jumped) {
+                        p += extraDataLength;
+                    }
                     continue;
                 }
             } else if (disp != kRegDispatchSlow &&
@@ -2865,15 +3104,28 @@ bool Sm3dlNativePicaFrontend::ExecuteCommandListFast(
         return address < candidate.EndAddress ? &candidate : nullptr;
     };
 
+    const auto storeRegisterMasked = [&](uint16_t id, uint32_t writeValue,
+                                         uint32_t mask) -> uint32_t {
+        const uint8_t fifoSlot = kFifoSideTableSlot[id];
+        if (fifoSlot != kNoFifoSideTableSlot) {
+            const uint32_t finalValue =
+                (mFifoRegisters[fifoSlot] & ~mask) | (writeValue & mask);
+            mFifoRegisters[fifoSlot] = finalValue;
+            return finalValue;
+        }
+        const uint32_t finalValue =
+            (mPicaRegisters[id] & ~mask) | (writeValue & mask);
+        SetPicaRegister(id, finalValue);
+        return finalValue;
+    };
+
     const auto applyWrite = [&](uint16_t id, uint32_t writeValue,
                                 uint32_t offsetWords) -> bool {
         const bool supported = id < kPicaRegisterCount;
         uint32_t finalValue = writeValue;
         if (supported) {
             const uint32_t mask = kExpandedParameterMasks[parameterMask];
-            finalValue =
-                (mPicaRegisters[id] & ~mask) | (writeValue & mask);
-            SetPicaRegister(id, finalValue);
+            finalValue = storeRegisterMasked(id, writeValue, mask);
             if (id != kPicaTriggerDraw && id != kPicaTriggerDrawIndexed &&
                 id != kPicaCommandBufferJump0 &&
                 id != kPicaCommandBufferJump1 && id != kPicaIrqRequest) {
@@ -3011,8 +3263,7 @@ bool Sm3dlNativePicaFrontend::ExecuteCommandListFast(
                !diagnostic;
     };
     if (storesOnly(registerId)) {
-        SetPicaRegister(registerId, (mPicaRegisters[registerId] & ~storeMask) |
-                                        (value & storeMask));
+        (void)storeRegisterMasked(registerId, value, storeMask);
     } else if (!applyWrite(registerId, value, valueOffset)) {
         return false;
     }
@@ -3036,9 +3287,7 @@ bool Sm3dlNativePicaFrontend::ExecuteCommandListFast(
                 registerId + (grouped ? index + 1U : 0U));
             const uint32_t extraValue = words[cursor++];
             if (storesOnly(extraRegister)) {
-                SetPicaRegister(extraRegister,
-                                (mPicaRegisters[extraRegister] & ~storeMask) |
-                                    (extraValue & storeMask));
+                (void)storeRegisterMasked(extraRegister, extraValue, storeMask);
             } else if (!applyWrite(extraRegister, extraValue, extraOffset)) {
                 return false;
             }
@@ -3084,9 +3333,14 @@ Sm3dlNativePicaFrontend::TakePendingWrites() {
 
 std::optional<uint32_t> Sm3dlNativePicaFrontend::ReadPicaRegister(
     uint16_t registerId) const {
-    return registerId < mPicaRegisters.size()
-               ? std::optional<uint32_t>(mPicaRegisters[registerId])
-               : std::nullopt;
+    if (registerId >= mPicaRegisters.size()) {
+        return std::nullopt;
+    }
+    const uint8_t fifoSlot = kFifoSideTableSlot[registerId];
+    if (fifoSlot != kNoFifoSideTableSlot) {
+        return mFifoRegisters[fifoSlot];
+    }
+    return mPicaRegisters[registerId];
 }
 
 std::span<const Sm3dlGspCommandPacket>
@@ -3152,6 +3406,12 @@ Sm3dlNativePicaFrontend::CaptureRawStateSnapshot() const {
     auto raw = std::make_shared<RawStateSnapshot>();
     raw->HardwareRegisters.assign(mHardwareRegisters.begin(), mHardwareRegisters.end());
     raw->PicaRegisters = mPicaRegisters;
+    for (size_t id = 0U; id < kPicaRegisterCount; ++id) {
+        const uint8_t fifoSlot = kFifoSideTableSlot[id];
+        if (fifoSlot != kNoFifoSideTableSlot) {
+            raw->PicaRegisters[id] = mFifoRegisters[fifoSlot];
+        }
+    }
     raw->VertexShader = mVertexShader;
     raw->VertexFloatUniforms = mVertexFloatUniforms;
     raw->GeometryShaderMirrored = mGeometryShaderMirrored;
@@ -3287,6 +3547,14 @@ bool Sm3dlNativePicaFrontend::RestoreState(const nlohmann::json& state,
         }
 
         mHardwareRegisters = std::move(hardwareRegisters);
+        mFifoRegisters.fill(0U);
+        for (size_t id = 0U; id < kPicaRegisterCount; ++id) {
+            const uint8_t fifoSlot = kFifoSideTableSlot[id];
+            if (fifoSlot != kNoFifoSideTableSlot) {
+                mFifoRegisters[fifoSlot] = picaRegisters[id];
+                picaRegisters[id] = 0U;
+            }
+        }
         mPicaRegisters = picaRegisters;
         mRegisterWriter.Invalidate();
         mPagedRegisters = Sm3dlPicaRegisterFile{};

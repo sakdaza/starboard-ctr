@@ -838,30 +838,41 @@ class Sm3dlPicaPagedArray final {
         return mSlab->Pages[mSlots[page]];
     }
 
-    void CopyTo(Array& out) const noexcept {
+    void CopyTo(Array& out, size_t maxPages = PageCount) const noexcept {
+        const size_t limit = maxPages < PageCount ? maxPages : PageCount;
         const Value* const base = mBase;
         const uint16_t* const slots = mSlots.data();
         Value* const dst = out.data();
-        for (size_t page = 0; page < PageCount; ++page) {
+        for (size_t page = 0; page < limit; ++page) {
             std::memcpy(dst + (page << PageShift),
                         base + (size_t{slots[page]} << PageShift),
                         sizeof(Page));
         }
     }
 
-    // Copies all pages into `out` and records the bitmask of non-zero pages
-    // (slot != 0) in `nonZeroPageMask`. When `prevMaskValid` is true, pages
-    // whose slot is 0 in both source and `out` skip memset without dirtying
-    // `out`'s cache lines.
+    // Copies up to `maxPages` pages into `out` and records the bitmask of
+    // non-zero pages (slot != 0) in `nonZeroPageMask`. When `prevMaskValid` is
+    // true, pages whose slot is 0 in both source and `out` skip memset without
+    // dirtying `out`'s cache lines. Bits for untouched high pages (`>= maxPages`)
+    // are preserved so a later larger copy still clears stale data in `out`.
     void CopyToTrackingZeroPages(Array& out, uint32_t& nonZeroPageMask,
-                                 bool prevMaskValid) const noexcept
+                                 bool prevMaskValid,
+                                 size_t maxPages = PageCount) const noexcept
         requires(PageCount <= 32U) {
+        const size_t limit = maxPages < PageCount ? maxPages : PageCount;
         const Value* const base = mBase;
         const uint16_t* const slots = mSlots.data();
         Value* const dst = out.data();
-        const uint32_t clearMask = prevMaskValid ? nonZeroPageMask : ~0U;
-        uint32_t newMask = 0U;
-        for (size_t page = 0; page < PageCount; ++page) {
+        constexpr uint32_t kAllPagesMask =
+            PageCount == 32U ? ~uint32_t{0U}
+                             : ((uint32_t{1U} << PageCount) - 1U);
+        const uint32_t clearMask =
+            prevMaskValid ? (nonZeroPageMask & kAllPagesMask) : kAllPagesMask;
+        const uint32_t touchedMask =
+            limit >= PageCount ? kAllPagesMask
+                               : ((uint32_t{1U} << limit) - 1U);
+        uint32_t newMask = clearMask & ~touchedMask;
+        for (size_t page = 0; page < limit; ++page) {
             const uint16_t slot = slots[page];
             const uint32_t bit = uint32_t{1U} << page;
             if (slot != 0U) {
@@ -1806,6 +1817,13 @@ class Sm3dlNativePicaFrontend {
     std::unordered_map<uint32_t, uint32_t> mHardwareRegisters;
     std::vector<Sm3dlPicaHardwareRegisterWrite> mPendingWrites;
     std::array<uint32_t, 0x300> mPicaRegisters{};
+    // Write-only FIFO config and data port registers on Pages 14 and 22
+    // (0x1C5, 0x1C8..0x1CF, 0x2C0..0x2C8, 0x2CB..0x2D3, 0x2D5..0x2DD).
+    // Kept outside mPicaRegisters so high-frequency uploads never dirty
+    // Page 14 or Page 22 in the paged register snapshots while ReadPicaRegister
+    // and savestate capture/restore remain exact.
+    static constexpr size_t kFifoSideTableCount = 36U;
+    std::array<uint32_t, kFifoSideTableCount> mFifoRegisters{};
     Sm3dlPicaRegisterFile::Writer mRegisterWriter;
     Sm3dlPicaRegisterFile mPagedRegisters;
     uint32_t mDirtyRegisterPagesMask = 0xFFFFFFU;

@@ -194,7 +194,8 @@ void PopulateSm3dlPicaVertexUniformState(
     Sm3dlPicaVertexUniformState& uniforms,
     int32_t flipViewport = -1,
     uint32_t* nonZeroFloatPageMask = nullptr,
-    bool prevFloatPageMaskValid = false) noexcept;
+    bool prevFloatPageMaskValid = false,
+    uint32_t usedUniformBytes = 0U) noexcept;
 
 Sm3dlPicaVertexUniformState BuildSm3dlPicaVertexUniformState(
     const Sm3dlPicaDrawPacket& packet);

@@ -513,6 +513,8 @@ bool NativeA32WindowSession::RunFrame() {
     guestCompositionPolicy = requestedCompositionPolicy;
     guestInterpolationEnabled = requestedInterpolationEnabled;
     if (previousInterpolationEnabled != requestedInterpolationEnabled) {
+      picaPlanBuilder.SetComputeStrictIdentities(
+          requestedInterpolationEnabled && !StarboardCtr::GetTitleHooks().Native60Hz);
       lastSubmittedPrePrepareSeq = 0U;
     }
     renderStream.Submit([&, requestedPresentationPolicy,

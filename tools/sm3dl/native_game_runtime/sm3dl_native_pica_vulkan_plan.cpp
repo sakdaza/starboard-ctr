@@ -1133,16 +1133,25 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         AssignSharedPtr(plan.VertexShader.TemporalProgram,
                         vertexEntry->TemporalProgram);
         AssignSharedPtr(plan.VertexShader.Blueprint, vertexEntry->Blueprint);
+        const uint32_t activeVtxUniformBytes =
+            (minimalPlan && shaderCache != nullptr &&
+             shaderCache->SkipTemporalProgram &&
+             plan.VertexShader.PrewarmedUsedUniformBytes != 0U)
+                ? std::max(
+                      plan.VertexShader.PrewarmedUsedUniformBytes,
+                      plan.VertexShader.PositionOnlyPrewarmedUsedUniformBytes)
+                : 0U;
         if constexpr (ConsumeResources) {
             PopulateSm3dlPicaVertexUniformState(
                 submission.Packet, plan.VertexShader.Uniforms,
                 submission.State.Framebuffer.Flipped ? 1 : 0,
                 &plan.VertexFloatUniformNonZeroPageMask,
-                prevFloatPageMaskValid);
+                prevFloatPageMaskValid, activeVtxUniformBytes);
         } else {
             PopulateSm3dlPicaVertexUniformState(
                 submission.Packet, plan.VertexShader.Uniforms,
-                submission.State.Framebuffer.Flipped ? 1 : 0);
+                submission.State.Framebuffer.Flipped ? 1 : 0,
+                nullptr, false, activeVtxUniformBytes);
         }
         ++shaderCache->VertexHits;
     } else {
@@ -1224,16 +1233,26 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                     plan.VertexShader.UsesAddressRegister;
                 vertexEntry->CodeWords = plan.VertexShader.CodeWords;
             }
+            const uint32_t activeVtxUniformBytes =
+                (minimalPlan && shaderCache != nullptr &&
+                 shaderCache->SkipTemporalProgram &&
+                 plan.VertexShader.PrewarmedUsedUniformBytes != 0U)
+                    ? std::max(
+                          plan.VertexShader.PrewarmedUsedUniformBytes,
+                          plan.VertexShader
+                              .PositionOnlyPrewarmedUsedUniformBytes)
+                    : 0U;
             if constexpr (ConsumeResources) {
                 PopulateSm3dlPicaVertexUniformState(
                     submission.Packet, plan.VertexShader.Uniforms,
                     submission.State.Framebuffer.Flipped ? 1 : 0,
                     &plan.VertexFloatUniformNonZeroPageMask,
-                    prevFloatPageMaskValid);
+                    prevFloatPageMaskValid, activeVtxUniformBytes);
             } else {
                 PopulateSm3dlPicaVertexUniformState(
                     submission.Packet, plan.VertexShader.Uniforms,
-                    submission.State.Framebuffer.Flipped ? 1 : 0);
+                    submission.State.Framebuffer.Flipped ? 1 : 0,
+                    nullptr, false, activeVtxUniformBytes);
             }
             ++shaderCache->VertexHits;
         } else {
@@ -1306,16 +1325,26 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 if (plan.VertexShader.TemporalProgram != nullptr) {
                     plan.VertexShader.TemporalProgram.reset();
                 }
+                const uint32_t activeVtxUniformBytes =
+                    (minimalPlan && shaderCache != nullptr &&
+                     shaderCache->SkipTemporalProgram &&
+                     plan.VertexShader.PrewarmedUsedUniformBytes != 0U)
+                        ? std::max(
+                              plan.VertexShader.PrewarmedUsedUniformBytes,
+                              plan.VertexShader
+                                  .PositionOnlyPrewarmedUsedUniformBytes)
+                        : 0U;
                 if constexpr (ConsumeResources) {
                     PopulateSm3dlPicaVertexUniformState(
                         submission.Packet, plan.VertexShader.Uniforms,
                         submission.State.Framebuffer.Flipped ? 1 : 0,
                         &plan.VertexFloatUniformNonZeroPageMask,
-                        prevFloatPageMaskValid);
+                        prevFloatPageMaskValid, activeVtxUniformBytes);
                 } else {
                     PopulateSm3dlPicaVertexUniformState(
                         submission.Packet, plan.VertexShader.Uniforms,
-                        submission.State.Framebuffer.Flipped ? 1 : 0);
+                        submission.State.Framebuffer.Flipped ? 1 : 0,
+                        nullptr, false, activeVtxUniformBytes);
                 }
                 Sm3dlPicaVulkanCachedShaderSource cachedVtxEntry{};
                 cachedVtxEntry.Identity = plan.VertexShader.SourceIdentity;

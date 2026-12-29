@@ -430,7 +430,8 @@ bool HasPrecompileExtUtf16Le(std::span<const uint8_t> nameBytes) noexcept {
            EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".gar") ||
            EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".lzs") ||
            EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".zsi") ||
-           EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".cmb");
+           EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".cmb") ||
+           EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".bflyt");
 }
 
 bool HasPrecompileExtPath(const std::filesystem::path& path) {
@@ -441,7 +442,8 @@ bool HasPrecompileExtPath(const std::filesystem::path& path) {
     return ext == ".szs" || ext == ".sarc" || ext == ".bsm" || ext == ".shbin" ||
            ext == ".bcsdr" || ext == ".bcres" || ext == ".bcmdl" ||
            ext == ".bch" || ext == ".arc" || ext == ".bshdat" ||
-           ext == ".gar" || ext == ".lzs" || ext == ".zsi" || ext == ".cmb";
+           ext == ".gar" || ext == ".lzs" || ext == ".zsi" || ext == ".cmb" ||
+           ext == ".bflyt";
 }
 
 struct RomfsSzsExtent {
@@ -791,6 +793,17 @@ void FinalizeBchMaterial(const DeferredBchMaterial& mat,
         }
         if (lightOn) {
             const uint32_t altWeight = mat.Weight > 0U ? mat.Weight : 0U;
+            const bool emitFoggedPointLights = recurringBch && (reg0E0 & 7U) == 0U;
+            auto emitPointVariant = [&](RegMap variant, bool emitDepth, bool allowFogged) {
+                SortRegs(variant);
+                emitWithScale(variant, altWeight, false, emitDepth);
+                if (allowFogged && emitFoggedPointLights) {
+                    RegMap fogged = std::move(variant);
+                    SetReg(fogged, 0x0E0U, (reg0E0 & 0xFF00U) | 5U);
+                    SortRegs(fogged);
+                    emitWithScale(fogged, altWeight, false, true);
+                }
+            };
             // 1. Single point light with distance attenuation (L0: PT+ATT).
             {
                 RegMap pt1 = regs;
@@ -798,8 +811,7 @@ void FinalizeBchMaterial(const DeferredBchMaterial& mat,
                 SetReg(pt1, 0x1C2U, 0U);
                 SetReg(pt1, 0x1C4U, reg1C4 & ~(1U << 24U));
                 SetReg(pt1, 0x1D9U, 0x76543210U);
-                SortRegs(pt1);
-                emitWithScale(pt1, altWeight, false, recurringBch);
+                emitPointVariant(std::move(pt1), recurringBch, true);
             }
             // 2. Point light (L0: PT+ATT) + directional light (L1: DIR).
             {
@@ -809,8 +821,7 @@ void FinalizeBchMaterial(const DeferredBchMaterial& mat,
                 SetReg(ptDir, 0x1C2U, 1U);
                 SetReg(ptDir, 0x1C4U, (reg1C4 & ~(1U << 24U)) | (1U << 25U));
                 SetReg(ptDir, 0x1D9U, 0x76543210U);
-                SortRegs(ptDir);
-                emitWithScale(ptDir, altWeight, false, true);
+                emitPointVariant(std::move(ptDir), true, true);
             }
             // 3. Two point lights with distance attenuation (L0, L1: PT+ATT).
             if (hasMultiLight) {
@@ -821,8 +832,7 @@ void FinalizeBchMaterial(const DeferredBchMaterial& mat,
                     SetReg(pt2, 0x1C2U, 1U);
                     SetReg(pt2, 0x1C4U, reg1C4 & ~((1U << 24U) | (1U << 25U)));
                     SetReg(pt2, 0x1D9U, 0x76543210U);
-                    SortRegs(pt2);
-                    emitWithScale(pt2, altWeight, false, recurringBch);
+                    emitPointVariant(std::move(pt2), recurringBch, true);
                 }
                 // 4. Two point lights (L0, L1: PT+ATT) + directional light (L2: DIR).
                 {
@@ -834,8 +844,7 @@ void FinalizeBchMaterial(const DeferredBchMaterial& mat,
                     SetReg(pt2Dir, 0x1C4U,
                            (reg1C4 & ~((1U << 24U) | (1U << 25U))) | (1U << 26U));
                     SetReg(pt2Dir, 0x1D9U, 0x76543210U);
-                    SortRegs(pt2Dir);
-                    emitWithScale(pt2Dir, altWeight, false, recurringBch);
+                    emitPointVariant(std::move(pt2Dir), recurringBch, false);
                 }
                 // 5. Three point lights with distance attenuation (L0, L1, L2: PT+ATT).
                 {
@@ -846,8 +855,7 @@ void FinalizeBchMaterial(const DeferredBchMaterial& mat,
                     SetReg(pt3, 0x1C2U, 2U);
                     SetReg(pt3, 0x1C4U, reg1C4 & ~((1U << 24U) | (1U << 25U) | (1U << 26U)));
                     SetReg(pt3, 0x1D9U, 0x76543210U);
-                    SortRegs(pt3);
-                    emitWithScale(pt3, altWeight, false, false);
+                    emitPointVariant(std::move(pt3), false, false);
                 }
             }
         }
@@ -1107,20 +1115,232 @@ bool ExtractBchMaterialRegs(std::span<const uint8_t> blob,
     return extractedAny;
 }
 
+RegMap MakeNw4fFlytTail(uint32_t texMask, uint32_t bufMask) {
+    // Standard NW4F (CTR BFLYT) layout TEV tail:
+    // stage 3 loads const3 -> stage 4 interpolates mix(const4, prev, buffer) ->
+    // stage 5 modulates by vertex primary_color.
+    RegMap r = MakeBlankTev(texMask);
+    SetReg(r, 0x0E0U, bufMask);
+    SetReg(r, 0x0D8U, 0x0EFE0EFEU); // stage 3: const3
+    SetReg(r, 0x0F0U, 0x0DEF0DEFU); // stage 4: mix(const4, prev, buffer)
+    SetReg(r, 0x0F2U, 0x00040004U); // INTERPOLATE (op=4)
+    SetReg(r, 0x0F8U, 0x0FF00FF0U); // stage 5: primary * prev
+    SetReg(r, 0x0FAU, 0x00010001U); // MODULATE (op=1)
+    return r;
+}
+
+void ExtractFlytMaterialRegs(std::span<const uint8_t> blob, UniqueRegCollector& collector) {
+    // NW4F CTR BFLYT ("FLYT") material section ("mat1") extractor.
+    // Parses bounded material flags, TEV stage modes, and alpha-compare ops to
+    // cover multi-texture and alpha-tested UI materials omitted by static lists.
+    if (blob.size() < 0x14U || std::memcmp(blob.data(), "FLYT", 4U) != 0) return;
+    if (ReadLe16(blob, 4U) != 0xFEFFU) return; // little-endian CTR BFLYT only
+    const size_t headerSize = ReadLe16(blob, 6U);
+    if (headerSize < 0x14U || headerSize > blob.size()) return;
+    const size_t sectionCount = std::min<size_t>(ReadLe16(blob, 0x10U), 1024U);
+
+    // NW4F AlphaCompare::Condition (0..7) -> PICA 0x104 compare func (0..7).
+    static constexpr std::array<uint32_t, 8> kNw4fToPicaAlphaFunc = {
+        0U, // Never
+        4U, // Less
+        5U, // LEqual
+        2U, // Equal
+        3U, // NotEqual
+        7U, // GEqual
+        6U, // Greater
+        1U, // Always
+    };
+
+    auto addWithAlpha = [&](RegMap r, uint32_t alphaTest) {
+        if (alphaTest != 0U) {
+            SetReg(r, 0x104U, alphaTest);
+        }
+        SortRegs(r);
+        collector.Add(std::move(r), 8U, /*emitExplicitDepth=*/true);
+    };
+
+    size_t off = headerSize;
+    for (size_t si = 0U; si < sectionCount; ++si) {
+        if (!CheckRange(blob.size(), off, 8U)) break;
+        const uint32_t secSize = ReadLe32(blob, off + 4U);
+        if (secSize < 8U || !CheckRange(blob.size(), off, secSize)) break;
+        if (std::memcmp(blob.data() + off, "mat1", 4U) == 0 && secSize >= 12U) {
+            const size_t matCount = ReadLe16(blob, off + 8U);
+            if (matCount <= 2048U && CheckRange(secSize, 12U, matCount * 4U)) {
+                for (size_t mi = 0U; mi < matCount; ++mi) {
+                    const uint32_t matRel = ReadLe32(blob, off + 12U + mi * 4U);
+                    if (matRel < 12U || !CheckRange(secSize, matRel, 0x28U)) continue;
+                    const uint32_t flags = ReadLe32(blob, off + matRel + 0x24U);
+                    const uint32_t texCount = flags & 3U;
+                    const uint32_t srtCount = (flags >> 2U) & 3U;
+                    const uint32_t tgenCount = (flags >> 4U) & 3U;
+                    const uint32_t tevCount = (flags >> 6U) & 7U;
+                    const bool hasAlphaCompare = ((flags >> 9U) & 1U) != 0U;
+                    const size_t bodyRel =
+                        static_cast<size_t>(matRel) + 0x28U +
+                        static_cast<size_t>(texCount) * 4U +
+                        static_cast<size_t>(srtCount) * 20U +
+                        static_cast<size_t>(tgenCount) * 8U;
+                    const size_t tevBytes = static_cast<size_t>(tevCount) * 4U;
+                    const size_t acBytes = hasAlphaCompare ? 8U : 0U;
+                    if (!CheckRange(secSize, bodyRel, tevBytes + acBytes)) continue;
+
+                    uint32_t alphaTest = 0U;
+                    if (hasAlphaCompare) {
+                        const uint32_t acCond = ReadLe32(blob, off + bodyRel + tevBytes);
+                        if (acCond < kNw4fToPicaAlphaFunc.size()) {
+                            const uint32_t picaFn = kNw4fToPicaAlphaFunc[acCond];
+                            if (picaFn != 1U) { // skip Always
+                                alphaTest = (picaFn << 4U) | 1U;
+                            }
+                        }
+                    }
+
+                    if (texCount == 0U) {
+                        RegMap r = MakeNw4fFlytTail(0x0U, 0x1100U);
+                        SetReg(r, 0x0C0U, 0x0FFE0FFEU);
+                        addWithAlpha(std::move(r), alphaTest);
+                        continue;
+                    }
+                    if (texCount == 1U) {
+                        for (uint32_t c0 : {0x0FF30FF3U, 0x0FF30FFEU}) {
+                            RegMap r = MakeNw4fFlytTail(0x1U, 0x1100U);
+                            SetReg(r, 0x0C0U, c0);
+                            addWithAlpha(std::move(r), alphaTest);
+                        }
+                        continue;
+                    }
+
+                    const uint8_t colorMode0 =
+                        tevCount >= 1U ? blob[off + bodyRel + 0U] : 1U;
+                    const uint8_t alphaMode0 =
+                        tevCount >= 1U ? blob[off + bodyRel + 1U] : 1U;
+                    const uint32_t alphaComb0 = alphaMode0 <= 5U ? static_cast<uint32_t>(alphaMode0) : 1U;
+
+                    auto emitStage1AlphaVariants = [&](const RegMap& base, uint32_t rgbSrc,
+                                                       uint32_t c9Val, uint32_t rgbComb) {
+                        const std::array<uint32_t, 2> alphaSrcs =
+                            (alphaComb0 == 0U)
+                                ? std::array<uint32_t, 2>{0x0FF4U, 0x0FFFU}
+                                : (alphaComb0 == 4U)
+                                      ? std::array<uint32_t, 2>{0x04F4U, 0x04F4U}
+                                      : std::array<uint32_t, 2>{0x0FF4U, 0x0FF4U};
+                        const size_t nAlpha = (alphaSrcs[0] == alphaSrcs[1]) ? 1U : 2U;
+                        for (size_t ai = 0U; ai < nAlpha; ++ai) {
+                            RegMap r = base;
+                            SetReg(r, 0x0C8U, (alphaSrcs[ai] << 16U) | rgbSrc);
+                            if (c9Val != 0U) SetReg(r, 0x0C9U, c9Val);
+                            SetReg(r, 0x0CAU, (alphaComb0 << 16U) | rgbComb);
+                            addWithAlpha(std::move(r), alphaTest);
+                        }
+                    };
+
+                    if (texCount == 2U) {
+                        if (colorMode0 == 0U) {
+                            // Replace (alpha-blend tex1 over prev using tex1.aaa).
+                            for (uint32_t c0 : {0x0FF30FF3U, 0x0FF30FFEU}) {
+                                for (uint32_t rgb1 : {0x04F4U, 0x04FEU}) {
+                                    RegMap r = MakeNw4fFlytTail(0x3U, 0x2200U);
+                                    SetReg(r, 0x0C0U, c0);
+                                    emitStage1AlphaVariants(r, rgb1, 0x00000200U, 4U);
+                                }
+                            }
+                        } else if (colorMode0 == 1U) {
+                            // Modulate (tex1/const1 * prev).
+                            for (uint32_t c0 : {0x0FF30FF3U, 0x0FF30FFEU}) {
+                                for (uint32_t rgb1 : {0x0FF4U, 0x0FFEU}) {
+                                    RegMap r = MakeNw4fFlytTail(0x3U, 0x2200U);
+                                    SetReg(r, 0x0C0U, c0);
+                                    emitStage1AlphaVariants(r, rgb1, 0U, 1U);
+                                }
+                            }
+                        } else if (colorMode0 == 2U) {
+                            // Premultiplied Add (tex0*tex0.a + tex1*tex1.a, plus unpremultiplied stage 0).
+                            for (bool premult0 : {true, false}) {
+                                RegMap r = MakeNw4fFlytTail(0x3U, 0x2200U);
+                                if (premult0) {
+                                    SetReg(r, 0x0C0U, 0x0FF30F33U);
+                                    SetReg(r, 0x0C1U, 0x00000020U);
+                                    SetReg(r, 0x0C2U, 0x00000001U);
+                                } else {
+                                    SetReg(r, 0x0C0U, 0x0FF30FF3U);
+                                }
+                                emitStage1AlphaVariants(r, 0x0F44U, 0x00000020U, 8U);
+                            }
+                        } else if (colorMode0 == 5U) {
+                            // Premultiplied Subtract (stage0->buf, stage1=tex1*tex1.a, stage2=buf-prev).
+                            for (uint32_t bufMask : {0x4500U, 0x5500U}) {
+                                RegMap r = MakeNw4fFlytTail(0x3U, bufMask);
+                                SetReg(r, 0x0C0U, 0x0FF30F33U);
+                                SetReg(r, 0x0C1U, 0x00000020U);
+                                SetReg(r, 0x0C2U, 0x00000001U);
+                                SetReg(r, 0x0D0U, 0x0FFF0FFDU);
+                                SetReg(r, 0x0D2U, 0x00000005U);
+                                emitStage1AlphaVariants(r, 0x0F44U, 0x00000020U, 1U);
+                            }
+                        } else if (colorMode0 == 3U || colorMode0 == 4U) {
+                            // Signed-add / interpolate blend via combiner buffer at stage 2.
+                            RegMap r = MakeNw4fFlytTail(0x3U, 0x4500U);
+                            SetReg(r, 0x0C0U, 0x0FF30F33U);
+                            SetReg(r, 0x0C1U, 0x00000020U);
+                            SetReg(r, 0x0C2U, 0x00000001U);
+                            SetReg(r, 0x0D0U, 0x0FFF0FDDU);
+                            SetReg(r, 0x0D1U, 0x00000001U);
+                            SetReg(r, 0x0D2U, 0x00000004U);
+                            emitStage1AlphaVariants(r, 0x0F44U, 0x00000020U, 1U);
+                        }
+                    } else if (texCount == 3U) {
+                        const uint8_t colorMode1 =
+                            tevCount >= 2U ? blob[off + bodyRel + 4U] : 1U;
+                        const uint8_t alphaMode1 =
+                            tevCount >= 2U ? blob[off + bodyRel + 5U] : 1U;
+                        const uint32_t alphaComb1 = alphaMode1 <= 5U ? static_cast<uint32_t>(alphaMode1) : 1U;
+                        RegMap r = MakeNw4fFlytTail(0x7U, 0x4400U);
+                        if (colorMode0 == 2U) {
+                            SetReg(r, 0x0C0U, 0x0FF30F33U);
+                            SetReg(r, 0x0C1U, 0x00000020U);
+                            SetReg(r, 0x0C2U, 0x00000001U);
+                            SetReg(r, 0x0C8U, 0x0FF40F44U);
+                            SetReg(r, 0x0C9U, 0x00000020U);
+                            SetReg(r, 0x0CAU, (alphaComb0 << 16U) | 8U);
+                        } else if (colorMode0 == 0U) {
+                            SetReg(r, 0x0C0U, 0x0FF30FF3U);
+                            SetReg(r, 0x0C8U, 0x0FF404F4U);
+                            SetReg(r, 0x0C9U, 0x00000200U);
+                            SetReg(r, 0x0CAU, (alphaComb0 << 16U) | 4U);
+                        } else {
+                            SetReg(r, 0x0C0U, 0x0FF30FF3U);
+                            SetReg(r, 0x0C8U, 0x0FF40FF4U);
+                            SetReg(r, 0x0CAU, (alphaComb0 << 16U) | 1U);
+                        }
+                        if (colorMode1 == 2U) {
+                            SetReg(r, 0x0D0U, 0x0FF50F55U);
+                            SetReg(r, 0x0D1U, 0x00000020U);
+                            SetReg(r, 0x0D2U, (alphaComb1 << 16U) | 8U);
+                        } else if (colorMode1 == 0U) {
+                            SetReg(r, 0x0D0U, 0x0FF505F5U);
+                            SetReg(r, 0x0D1U, 0x00000200U);
+                            SetReg(r, 0x0D2U, (alphaComb1 << 16U) | 4U);
+                        } else {
+                            SetReg(r, 0x0D0U, 0x0FF50FF5U);
+                            SetReg(r, 0x0D2U, (alphaComb1 << 16U) | 1U);
+                        }
+                        addWithAlpha(std::move(r), alphaTest);
+                    }
+                }
+            }
+        }
+        off += secSize;
+    }
+}
+
 void CollectNw4fFlytFragmentRegs(UniqueRegCollector& collector) {
     // Standard NW4F (CTR BFLYT) layout TEV combiners used across 3DS UI layouts:
     // stages 0..1 combine tex0/tex1/const0/const1 -> saved to combiner_buffer ->
     // stage 3 loads const3 -> stage 4 interpolates mix(const4, prev, buffer) ->
     // stage 5 modulates by vertex primary_color.
     auto makeFlytTail = [](uint32_t texMask, uint32_t bufMask) {
-        RegMap r = MakeBlankTev(texMask);
-        SetReg(r, 0x0E0U, bufMask);
-        SetReg(r, 0x0D8U, 0x0EFE0EFEU); // stage 3: const3
-        SetReg(r, 0x0F0U, 0x0DEF0DEFU); // stage 4: mix(const4, prev, buffer)
-        SetReg(r, 0x0F2U, 0x00040004U); // INTERPOLATE (op=4)
-        SetReg(r, 0x0F8U, 0x0FF00FF0U); // stage 5: primary * prev
-        SetReg(r, 0x0FAU, 0x00010001U); // MODULATE (op=1)
-        return r;
+        return MakeNw4fFlytTail(texMask, bufMask);
     };
     std::vector<RegMap> templates;
     // 1-texture & 2-texture color/alpha combinations seen in NW4F BFLYT panes & fonts.
@@ -1198,12 +1418,27 @@ void CollectNw4fFlytFragmentRegs(UniqueRegCollector& collector) {
         templates.push_back(std::move(r));
     }
     {
+        // Font/shadow alpha-replicated const0.aaa + tex0.a at stage 0
+        RegMap r = makeFlytTail(0x1U, 0x1100U);
+        SetReg(r, 0x0C0U, 0x0FF30FFEU);
+        SetReg(r, 0x0C1U, 0x00000002U); // src0 rgb = const0.aaa
+        templates.push_back(std::move(r));
+    }
+    {
         // Signed-add font/shadow contrast at stage 1: (tex0.aaa + const1 - 0.5) * 2
         RegMap r = makeFlytTail(0x1U, 0x2200U);
         SetReg(r, 0x0C8U, 0x0FE30FE3U);
         SetReg(r, 0x0C9U, 0x00000002U); // src0 rgb = tex0.aaa
         SetReg(r, 0x0CAU, 0x00030003U); // rgb+alpha ADD_SIGNED (3)
         SetReg(r, 0x0CCU, 0x00010001U); // scale 2x
+        templates.push_back(std::move(r));
+    }
+    {
+        // Signed-add font/shadow alpha contrast at stage 1: rgb=tex0, a=(tex0.a + const1.a - 0.5) * 2
+        RegMap r = makeFlytTail(0x1U, 0x2200U);
+        SetReg(r, 0x0C8U, 0x0FE30FE3U);
+        SetReg(r, 0x0CAU, 0x00030000U); // rgb REPLACE, alpha ADD_SIGNED (3)
+        SetReg(r, 0x0CCU, 0x00010000U); // alpha scale 2x
         templates.push_back(std::move(r));
     }
     {
@@ -1244,7 +1479,7 @@ void CollectNw4fFlytFragmentRegs(UniqueRegCollector& collector) {
         for (uint32_t atVal : {0U, 0x51U, 0x61U, 0x71U}) {
             RegMap r = tmpl;
             if (atVal != 0U) SetReg(r, 0x104U, atVal);
-            collector.Add(std::move(r), 8U);
+            collector.Add(std::move(r), 8U, /*emitExplicitDepth=*/true);
         }
     }
 }
@@ -1819,7 +2054,7 @@ void ExtractSpbdShaders(std::span<const uint8_t> blob,
             SetReg(regs, 0x0104U, alphaTest);
         }
         SortRegs(regs);
-        fragRegs.Add(std::move(regs), 4U, false);
+        fragRegs.Add(std::move(regs), 4U, true);
     }
 }
 
@@ -2398,7 +2633,8 @@ void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& a
     if (!ParseNarcBlobs(dec, blobs) && !ParseSarcBlobs(dec, blobs)) {
         if ((dec.size() >= 0x14U && std::memcmp(dec.data(), "CGFX", 4U) == 0) ||
             (dec.size() >= 0x38U && std::memcmp(dec.data(), "BCH\0", 4U) == 0) ||
-            (dec.size() >= 0x40U && std::memcmp(dec.data(), "SPBD", 4U) == 0)) {
+            (dec.size() >= 0x40U && std::memcmp(dec.data(), "SPBD", 4U) == 0) ||
+            (dec.size() >= 0x18U && std::memcmp(dec.data(), "FLYT", 4U) == 0)) {
             blobs.push_back(dec);
         } else {
             return;
@@ -2410,6 +2646,7 @@ void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& a
     for (const auto& blob : blobs) {
         if (blob.size() >= 0x18U && std::memcmp(blob.data(), "FLYT", 4U) == 0) {
             acc.SawFlyt = true;
+            ExtractFlytMaterialRegs(blob, acc.FragRegs);
             continue;
         }
         if (blob.size() >= 0x40U && std::memcmp(blob.data(), "SPBD", 4U) == 0) {

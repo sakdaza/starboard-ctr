@@ -2750,6 +2750,8 @@ void NativeA32WindowSession::Setup() {
         !HasSwitchBootConfig("no_texture_predecode");
 #endif
     picaPlanBuilder.SetPredecodeTextures(predecodeTextures);
+    picaPlanBuilder.SetComputeStrictIdentities(
+        guestInterpolationEnabled && !titleHooks.Native60Hz);
     picaPlanBuilder.Configure(deferredPicaPlans && parallelPresentation,
                               picaPlanWorker);
   }

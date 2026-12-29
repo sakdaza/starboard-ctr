@@ -5,6 +5,7 @@
 #include "starboard_title_identity.h"
 #include "sm3dl_native_vertex_binaries.h"
 
+#include "fast/backends/gfx_deko3d_pica_plan.h"
 #include "fast/backends/gfx_deko3d_shader_pack.h"
 #include "fast/backends/pica_ab_cycle.h"
 #include "fast/sm3dl/pica_uniform_layout.h"
@@ -31,9 +32,6 @@ namespace {
 
 std::atomic<uint32_t> gDistanceFogStrengthPercent{100U};
 
-constexpr uint64_t kIdentityFogLutIdentity =
-    std::numeric_limits<uint64_t>::max();
-
 const Sm3dlPicaFragmentUniformState::FogLutArray& IdentityFogLut() noexcept {
     static const Sm3dlPicaFragmentUniformState::FogLutArray kIdentity = [] {
         Sm3dlPicaFragmentUniformState::FogLutArray lut{};
@@ -43,6 +41,14 @@ const Sm3dlPicaFragmentUniformState::FogLutArray& IdentityFogLut() noexcept {
         return lut;
     }();
     return kIdentity;
+}
+
+uint64_t IdentityFogLutContentHash() noexcept {
+    static const uint64_t kHash = Fast::Deko3d::ComputePicaFogLutContentHash(
+        std::span<const float>(
+            reinterpret_cast<const float*>(IdentityFogLut().data()),
+            Fast::Renderer3ds::kPicaFogLutFloatCount));
+    return kHash;
 }
 
 template <typename Destination, typename Source>
@@ -227,13 +233,88 @@ static_assert(kPackedShadowBytes == 16U);
 static_assert(sizeof(Sm3dlPicaFragmentUniformState::TextureLodBias) == 16U);
 static_assert(sizeof(Sm3dlPicaFragmentUniformState::FragmentControl) == 16U);
 static_assert(sizeof(Sm3dlPicaProcTexUniformState::Registers) == 32U);
+static_assert(Fast::Sm3dl::kPicaPackedFragmentTevConstantsOffset == 0U);
+static_assert(Fast::Sm3dl::kPicaPackedFragmentDepthScaleOffset ==
+              kPackedTevHeaderBytes);
+static_assert(Fast::Sm3dl::kPicaPackedFragmentDepthScaleOffset +
+                  sizeof(PackedViewportFogBlock) ==
+              Fast::Sm3dl::kPicaPackedFragmentCompactTextureLodBiasOffset);
+static_assert(Fast::Sm3dl::kPicaPackedFragmentCompactTextureLodBiasOffset +
+                  sizeof(Sm3dlPicaFragmentUniformState::TextureLodBias) ==
+              Fast::Sm3dl::kPicaPackedFragmentCompactLightingSpecular0Offset);
+static_assert(Fast::Sm3dl::kPicaPackedFragmentCompactLightingSpecular0Offset +
+                  sizeof(Sm3dlPicaFragmentLightingUniformState) ==
+              Fast::Sm3dl::kPicaPackedFragmentCompactShadowTextureBiasOffset);
+static_assert(Fast::Sm3dl::kPicaPackedFragmentCompactShadowTextureBiasOffset +
+                  kPackedShadowBytes ==
+              Fast::Sm3dl::kPicaPackedFragmentCompactUniformSize);
+
+// Direct v10 compact fragment UBO packing (1,088 B): omits the 1,024 B
+// fog_lut[64] array at offset 144 (bound via row 24 of the RG16F FloatLut) and
+// trailing parametric program blocks. Matches PackCompactPicaFragmentUniforms
+// byte-for-byte.
+bool PackCompactFragmentUniformsInto(
+    const Sm3dlPicaFragmentUniformState& uniforms,
+    const PackedViewportFogBlock& vf,
+    uint8_t* bytes,
+    bool slotInitialized,
+    uint64_t& lastLightingRevision) noexcept {
+    bool changed = !slotInitialized;
+    if (changed) {
+        std::memcpy(bytes + Fast::Sm3dl::kPicaPackedFragmentTevConstantsOffset,
+                    &uniforms.TevConstants, kPackedTevHeaderBytes);
+    } else {
+        changed |= CopyBytesIfDifferentFixed<kPackedTevHeaderBytes>(
+            bytes + Fast::Sm3dl::kPicaPackedFragmentTevConstantsOffset,
+            &uniforms.TevConstants);
+    }
+    if (changed) {
+        std::memcpy(bytes + Fast::Sm3dl::kPicaPackedFragmentDepthScaleOffset,
+                    &vf, sizeof(vf));
+    } else {
+        changed |= CopyBytesIfDifferentFixed<sizeof(vf)>(
+            bytes + Fast::Sm3dl::kPicaPackedFragmentDepthScaleOffset, &vf);
+    }
+    if (changed) {
+        std::memcpy(
+            bytes + Fast::Sm3dl::kPicaPackedFragmentCompactTextureLodBiasOffset,
+            uniforms.TextureLodBias.data(),
+            sizeof(uniforms.TextureLodBias));
+    } else {
+        changed |= CopyBytesIfDifferentFixed<sizeof(uniforms.TextureLodBias)>(
+            bytes + Fast::Sm3dl::kPicaPackedFragmentCompactTextureLodBiasOffset,
+            uniforms.TextureLodBias.data());
+    }
+    const uint64_t lightingRevision = uniforms.LightingRevision;
+    if (lightingRevision != kSm3dlPicaLightingDisabledRevision &&
+        (lightingRevision == 0U || lightingRevision != lastLightingRevision)) {
+        std::memcpy(
+            bytes +
+                Fast::Sm3dl::kPicaPackedFragmentCompactLightingSpecular0Offset,
+            &uniforms.Lighting, sizeof(uniforms.Lighting));
+        lastLightingRevision = lightingRevision;
+        changed = true;
+    }
+    if (changed) {
+        std::memcpy(
+            bytes +
+                Fast::Sm3dl::kPicaPackedFragmentCompactShadowTextureBiasOffset,
+            &uniforms.ShadowTextureBias, kPackedShadowBytes);
+    } else {
+        changed |= CopyBytesIfDifferentFixed<kPackedShadowBytes>(
+            bytes +
+                Fast::Sm3dl::kPicaPackedFragmentCompactShadowTextureBiasOffset,
+            &uniforms.ShadowTextureBias);
+    }
+    return changed;
+}
 
 bool PackFragmentUniformsInto(
     const Sm3dlPicaFragmentUniformState& uniforms,
     const std::array<uint32_t, 4>& effectiveFragmentControl,
     const PackedViewportFogBlock& vf,
+    const float* effectiveFogEntries,
     uint64_t fogIdentity,
-    uint32_t fogStrengthPercent,
     uint64_t procTexIdentity,
     uint8_t* bytes,
     bool slotInitialized,
@@ -259,28 +340,15 @@ bool PackFragmentUniformsInto(
     }
     constexpr size_t kFogLutBytes =
         sizeof(Sm3dlPicaFragmentUniformState::FogLutArray);
-    // Sm3dlPicaZeroDefaultArray::MutationIdentity() returns 0 iff all-zero,
-    // and PackedFragmentSlot::Bytes/LastFogLutIdentity start all-zero.
+    // Content-hash identity is 0 iff all-zero, and PackedFragmentSlot::Bytes /
+    // LastFogLutIdentity start all-zero.
     if (fogIdentity != lastFogLutIdentity) {
-        if (fogIdentity == 0U) {
+        if (fogIdentity == 0U || effectiveFogEntries == nullptr) {
             std::memset(bytes + Fast::Sm3dl::kPicaPackedFragmentFogLutOffset, 0,
                         kFogLutBytes);
-        } else if (fogIdentity == kIdentityFogLutIdentity) {
-            std::memcpy(bytes + Fast::Sm3dl::kPicaPackedFragmentFogLutOffset,
-                        IdentityFogLut().data(), kFogLutBytes);
-        } else if (fogStrengthPercent < 100U) {
-            const float s = static_cast<float>(fogStrengthPercent) * 0.01F;
-            const float invS = 1.0F - s;
-            Sm3dlPicaFragmentUniformState::FogLutArray scaledLut{};
-            for (size_t i = 0U; i < scaledLut.size(); ++i) {
-                scaledLut[i][0] = invS + uniforms.FogLut[i][0] * s;
-                scaledLut[i][1] = uniforms.FogLut[i][1] * s;
-            }
-            std::memcpy(bytes + Fast::Sm3dl::kPicaPackedFragmentFogLutOffset,
-                        scaledLut.data(), kFogLutBytes);
         } else {
             std::memcpy(bytes + Fast::Sm3dl::kPicaPackedFragmentFogLutOffset,
-                        uniforms.FogLut.data(), kFogLutBytes);
+                        effectiveFogEntries, kFogLutBytes);
         }
         lastFogLutIdentity = fogIdentity;
         changed = true;
@@ -376,6 +444,14 @@ uint64_t NextFragmentScratchTag() noexcept {
     return nextTag.fetch_add(1U, std::memory_order_relaxed) << 48U;
 }
 
+struct PackedCompactFragmentSlot {
+    alignas(16) std::array<uint8_t, Fast::Sm3dl::kPicaPackedFragmentCompactUniformSize>
+        Bytes{};
+    uint64_t LastSlotKey = 0U;
+    uint64_t LastLightingRevision = 0U;
+    uint64_t Generation = 0U;
+};
+
 struct PackedFragmentSlot {
     alignas(16) std::array<uint8_t, Fast::Sm3dl::kPicaPackedFragmentUniformSize>
         Bytes{};
@@ -459,10 +535,29 @@ struct VertexSpecializationCache {
 };
 
 struct PackedUniformScratch {
+    static constexpr size_t kCompactFragmentSlotCount = 32U;
+    static constexpr size_t kLegacyFragmentSlotCount = 32U;
+
+    struct FogHashMemoEntry {
+        uint64_t RawMutationId = 0U;
+        uint64_t ContentHash = 0U;
+    };
+
     alignas(16) std::array<uint8_t, Fast::Sm3dl::kPicaPackedVertexUniformSize>
         Vertex{};
-    std::array<PackedFragmentSlot, 128U> FragmentSlots{};
-    size_t LastFragmentSlotIdx = 0U;
+    std::array<PackedCompactFragmentSlot, kCompactFragmentSlotCount>
+        CompactFragmentSlots{};
+    size_t LastCompactFragmentSlotIdx = 0U;
+    std::unique_ptr<std::array<PackedFragmentSlot, kLegacyFragmentSlotCount>>
+        LegacyFragmentSlots;
+    size_t LastLegacyFragmentSlotIdx = 0U;
+    std::array<FogHashMemoEntry, 4U> FogHashMemo{};
+    size_t FogHashMemoNext = 0U;
+    Sm3dlPicaFragmentUniformState::FogLutArray ScaledFogLut{};
+    uint64_t ScaledFogSourceHash = 0U;
+    uint32_t ScaledFogPercent = 100U;
+    uint64_t ScaledFogContentHash = 0U;
+    bool ScaledFogValid = false;
     uint64_t FragmentScratchTag = NextFragmentScratchTag();
     uint64_t NextFragmentGeneration = 1U;
     std::array<Sm3dl::Renderer::PicaVertexBindingView, 16> Bindings{};
@@ -478,6 +573,25 @@ struct PackedUniformScratch {
     bool HasFogLut = false;
     bool HasFullViewFields = false;
     bool InUse = false;
+
+    std::array<PackedFragmentSlot, kLegacyFragmentSlotCount>&
+    EnsureLegacyFragmentSlots() {
+        if (LegacyFragmentSlots == nullptr) [[unlikely]] {
+            LegacyFragmentSlots = std::make_unique<
+                std::array<PackedFragmentSlot, kLegacyFragmentSlotCount>>();
+        }
+        return *LegacyFragmentSlots;
+    }
+
+    uint64_t NextGeneration() noexcept {
+        const uint64_t localGen = NextFragmentGeneration++;
+        if ((localGen & ((uint64_t{1} << 48U) - 1U)) == 0U) [[unlikely]] {
+            FragmentScratchTag = NextFragmentScratchTag();
+            NextFragmentGeneration = 2U;
+            return FragmentScratchTag | 1U;
+        }
+        return FragmentScratchTag | localGen;
+    }
 
     VertexSpecializationCache& EnsureVertexSpecCache() {
         if (VertexSpecCache == nullptr) [[unlikely]] {
@@ -591,88 +705,91 @@ bool WithSm3dlPicaVulkanDrawView(
     const bool needFragmentUniforms = fragmentState && !plainDepthOnly;
     std::span<const uint8_t> fragmentUniforms;
     uint64_t fragmentUniformGeneration = 0U;
+    const uint64_t* fragmentUniformGenerationPtr = nullptr;
+    bool fragmentUniformsCompact = false;
+    bool fragmentUniformsFrameStable = false;
+    const float* fogLutEntriesPtr = nullptr;
     uint64_t fogLutIdentity = 0U;
     bool hasFogLut = false;
     if (needFragmentUniforms) {
         const PackedViewportFogBlock vf{
             viewport.DepthRange, viewport.NearPlane,
             viewport.ZBuffering ? 0 : 1, fragmentUniformState.FogColor};
-        std::array<uint32_t, 4> effectiveFragmentControl =
-            fragmentUniformState.FragmentControl;
-        if (fogDisabled) {
-            const uint32_t ctrl0 = effectiveFragmentControl[0];
-            effectiveFragmentControl[0] =
-                ((ctrl0 & 7U) == 5U) ? (ctrl0 & ~7U) : ctrl0;
-        }
-        const uint64_t progRev = fragmentUniformState.ProgramRevision;
-        const uint64_t lightRev = fragmentUniformState.LightingRevision;
-        const bool progUnused = (progRev == kSm3dlPicaProgramUnusedRevision);
-        const bool lightDisabled =
-            (lightRev == kSm3dlPicaLightingDisabledRevision);
         const uint64_t rawFogId = fragmentUniformState.FogLut.MutationIdentity();
-        uint64_t fogId = kIdentityFogLutIdentity;
-        if (!fogDisabled) {
-            if (fogStrengthPercent >= 100U || rawFogId == 0U) {
-                fogId = rawFogId;
-            } else {
-                fogId = (rawFogId ^ (static_cast<uint64_t>(fogStrengthPercent) *
-                                     0x9E3779B97F4A7C15ULL)) | 1ULL;
-                if (fogId == kIdentityFogLutIdentity) {
-                    fogId ^= 2ULL;
+        uint64_t fogId = 0U;
+        if (fogDisabled) {
+            fogLutEntriesPtr =
+                reinterpret_cast<const float*>(IdentityFogLut().data());
+            fogId = IdentityFogLutContentHash();
+        } else if (rawFogId == 0U) {
+            fogLutEntriesPtr = reinterpret_cast<const float*>(
+                Sm3dlPicaFragmentUniformState::FogLutType::ZeroArray().data());
+            fogId = 0U;
+        } else {
+            uint64_t baseFogHash = 0U;
+            bool hashHit = false;
+            for (const auto& entry : scratch.FogHashMemo) {
+                if (entry.RawMutationId == rawFogId) {
+                    baseFogHash = entry.ContentHash;
+                    hashHit = true;
+                    break;
                 }
             }
+            if (!hashHit) {
+                baseFogHash = Fast::Deko3d::ComputePicaFogLutContentHash(
+                    std::span<const float>(
+                        reinterpret_cast<const float*>(
+                            fragmentUniformState.FogLut.data()),
+                        Fast::Renderer3ds::kPicaFogLutFloatCount));
+                scratch.FogHashMemo[scratch.FogHashMemoNext] = {rawFogId,
+                                                                baseFogHash};
+                scratch.FogHashMemoNext =
+                    (scratch.FogHashMemoNext + 1U) &
+                    (scratch.FogHashMemo.size() - 1U);
+            }
+            if (fogStrengthPercent >= 100U) {
+                fogLutEntriesPtr = reinterpret_cast<const float*>(
+                    fragmentUniformState.FogLut.data());
+                fogId = baseFogHash;
+            } else {
+                if (!scratch.ScaledFogValid ||
+                    scratch.ScaledFogSourceHash != baseFogHash ||
+                    scratch.ScaledFogPercent != fogStrengthPercent) {
+                    const float s = static_cast<float>(fogStrengthPercent) * 0.01F;
+                    const float invS = 1.0F - s;
+                    for (size_t i = 0U; i < scratch.ScaledFogLut.size(); ++i) {
+                        scratch.ScaledFogLut[i][0] =
+                            invS + fragmentUniformState.FogLut[i][0] * s;
+                        scratch.ScaledFogLut[i][1] =
+                            fragmentUniformState.FogLut[i][1] * s;
+                    }
+                    scratch.ScaledFogSourceHash = baseFogHash;
+                    scratch.ScaledFogPercent = fogStrengthPercent;
+                    scratch.ScaledFogContentHash =
+                        Fast::Deko3d::ComputePicaFogLutContentHash(
+                            std::span<const float>(
+                                reinterpret_cast<const float*>(
+                                    scratch.ScaledFogLut.data()),
+                                Fast::Renderer3ds::kPicaFogLutFloatCount));
+                    scratch.ScaledFogValid = true;
+                }
+                fogLutEntriesPtr =
+                    reinterpret_cast<const float*>(scratch.ScaledFogLut.data());
+                fogId = scratch.ScaledFogContentHash;
+            }
         }
-        const uint64_t procTexId =
-            progUnused
-                ? 0U
-                : fragmentUniformState.ProcTexProgram.Lut.MutationIdentity();
-        const auto& lastSlot = scratch.FragmentSlots[scratch.LastFragmentSlotIdx];
-        const uint8_t* lastPtr = lastSlot.Bytes.data();
-        const bool sameAsLast =
-            lastSlot.Generation != 0U && progRev != 0U && lightRev != 0U &&
-            (progUnused || lastSlot.LastProgramRevision == progRev) &&
-            (lightDisabled || lastSlot.LastLightingRevision == lightRev) &&
-            lastSlot.LastFogLutIdentity == fogId &&
-            (progUnused || lastSlot.LastProcTexLutIdentity == procTexId) &&
-            (progUnused ||
-             BytesEqualFixed<sizeof(effectiveFragmentControl)>(
-                 lastPtr + Fast::Sm3dl::kPicaPackedFragmentControlOffset,
-                 effectiveFragmentControl.data())) &&
-            BytesEqualFixed<sizeof(vf)>(
-                lastPtr + Fast::Sm3dl::kPicaPackedFragmentDepthScaleOffset,
-                &vf) &&
-            BytesEqualFixed<kPackedTevHeaderBytes>(
-                lastPtr + Fast::Sm3dl::kPicaPackedFragmentTevConstantsOffset,
-                &fragmentUniformState.TevConstants) &&
-            BytesEqualFixed<sizeof(fragmentUniformState.TextureLodBias)>(
-                lastPtr + Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset,
-                fragmentUniformState.TextureLodBias.data()) &&
-            BytesEqualFixed<kPackedShadowBytes>(
-                lastPtr +
-                    Fast::Sm3dl::kPicaPackedFragmentShadowTextureBiasOffset,
-                &fragmentUniformState.ShadowTextureBias) &&
-            (progUnused ||
-             BytesEqualFixed<sizeof(fragmentUniformState.ProcTexProgram.Registers)>(
-                 lastPtr + Fast::Sm3dl::kPicaPackedFragmentProcTexOffset,
-                 fragmentUniformState.ProcTexProgram.Registers.data()));
-        if (sameAsLast) {
-            fragmentUniformGeneration = lastSlot.Generation;
-            fragmentUniforms = std::span<const uint8_t>(
-                lastPtr, Fast::Sm3dl::kPicaPackedFragmentUniformSize);
-        } else {
-            // Mix the fast-varying material header (TEV constants, combiner color,
-            // alpha ref, fragment control, fog color, depth/LUT ids) into the slot
-            // index so alternating materials sharing the same ProgramRevision and
-            // LightingRevision land in distinct slots and preserve their Generation
-            // for O(1) backend fast-path reuse.
-            auto mix64 = [](uint64_t h, uint64_t v) noexcept {
-                h ^= v * 0x9E3779B97F4A7C15ULL;
-                return (h << 27U) | (h >> 37U);
-            };
-            uint64_t slotKey = progRev;
-            slotKey = mix64(slotKey, lightRev);
-            slotKey = mix64(slotKey, fogId);
-            slotKey = mix64(slotKey, procTexId);
+        const uint64_t lightRev = fragmentUniformState.LightingRevision;
+        const bool lightDisabled =
+            (lightRev == kSm3dlPicaLightingDisabledRevision);
+        const bool directCompact =
+            minimalView && plan.SharedUberFragmentShaderSource == nullptr &&
+            (plan.FragmentShader.PrewarmedStageFlags &
+             Fast::Deko3d::kShaderStageFlagCompactFragmentUbo) != 0U;
+        auto mix64 = [](uint64_t h, uint64_t v) noexcept {
+            h ^= v * 0x9E3779B97F4A7C15ULL;
+            return (h << 27U) | (h >> 37U);
+        };
+        const auto computeCommonMaterialHash = [&]() noexcept {
             const auto* tevBytes = reinterpret_cast<const uint8_t*>(
                 &fragmentUniformState.TevConstants);
             uint64_t tevFold0 = 0U;
@@ -699,51 +816,177 @@ bool WithSm3dlPicaVulkanDrawView(
                 (static_cast<uint64_t>(depthRangeBits) |
                  (static_cast<uint64_t>(nearPlaneBits) << 32U)) ^
                 (viewport.ZBuffering ? 0ULL : 1ULL);
-            slotKey ^= tevFold0 ^ (tevFold1 * 0xBF58476D1CE4E5B9ULL);
-            if (!progUnused) {
-                uint64_t ctrl0 = 0U;
-                uint64_t ctrl1 = 0U;
-                std::memcpy(&ctrl0, effectiveFragmentControl.data(), 8U);
-                std::memcpy(&ctrl1, effectiveFragmentControl.data() + 2U, 8U);
-                slotKey = mix64(slotKey, ctrl0 ^ (ctrl1 * 0x94D049BB133111EBULL));
-            }
-            slotKey = mix64(slotKey,
-                            fog0 ^ fog1 ^ (static_cast<uint64_t>(alphaBits) << 17U));
-            slotKey = mix64(slotKey, vpWord);
-            slotKey ^= slotKey >> 33U;
-            slotKey *= 0xFF51AFD7ED558CCDULL;
-            slotKey ^= slotKey >> 33U;
-            constexpr size_t fragmentSlotMask = 127U;
-            const size_t slotIdx = static_cast<size_t>(slotKey) & fragmentSlotMask;
-            auto& fragmentSlot = scratch.FragmentSlots[slotIdx];
-            uint8_t* fragmentPtr = fragmentSlot.Bytes.data();
-            // Skip redundant pre-copy byte comparisons when the 64-bit slot key
-            // mismatches (eviction / distinct material); exact byte comparison
-            // still runs whenever LastSlotKey == slotKey so reuse is collision-proof.
-            const bool slotMayMatch =
-                fragmentSlot.Generation != 0U && fragmentSlot.LastSlotKey == slotKey;
-            const bool slotChanged = PackFragmentUniformsInto(
-                fragmentUniformState, effectiveFragmentControl, vf, fogId,
-                fogStrengthPercent, procTexId, fragmentPtr, slotMayMatch,
-                fragmentSlot.LastProcTexLutIdentity,
-                fragmentSlot.LastFogLutIdentity,
-                fragmentSlot.LastLightingRevision,
-                fragmentSlot.LastProgramRevision);
-            fragmentSlot.LastSlotKey = slotKey;
-            if (slotChanged) {
-                const uint64_t localGen = scratch.NextFragmentGeneration++;
-                if ((localGen & ((uint64_t{1} << 48U) - 1U)) == 0U) [[unlikely]] {
-                    scratch.FragmentScratchTag = NextFragmentScratchTag();
-                    scratch.NextFragmentGeneration = 2U;
-                    fragmentSlot.Generation = scratch.FragmentScratchTag | 1U;
-                } else {
-                    fragmentSlot.Generation = scratch.FragmentScratchTag | localGen;
+            uint64_t h = tevFold0 ^ (tevFold1 * 0xBF58476D1CE4E5B9ULL);
+            h = mix64(h, fog0 ^ fog1 ^ (static_cast<uint64_t>(alphaBits) << 17U));
+            h = mix64(h, vpWord);
+            return h;
+        };
+        if (directCompact) {
+            auto& lastSlot =
+                scratch.CompactFragmentSlots[scratch.LastCompactFragmentSlotIdx];
+            const uint8_t* lastPtr = lastSlot.Bytes.data();
+            const bool sameAsLast =
+                lastSlot.Generation != 0U && lightRev != 0U &&
+                (lightDisabled || lastSlot.LastLightingRevision == lightRev) &&
+                BytesEqualFixed<sizeof(vf)>(
+                    lastPtr + Fast::Sm3dl::kPicaPackedFragmentDepthScaleOffset,
+                    &vf) &&
+                BytesEqualFixed<kPackedTevHeaderBytes>(
+                    lastPtr +
+                        Fast::Sm3dl::kPicaPackedFragmentTevConstantsOffset,
+                    &fragmentUniformState.TevConstants) &&
+                BytesEqualFixed<sizeof(fragmentUniformState.TextureLodBias)>(
+                    lastPtr +
+                        Fast::Sm3dl::
+                            kPicaPackedFragmentCompactTextureLodBiasOffset,
+                    fragmentUniformState.TextureLodBias.data()) &&
+                BytesEqualFixed<kPackedShadowBytes>(
+                    lastPtr +
+                        Fast::Sm3dl::
+                            kPicaPackedFragmentCompactShadowTextureBiasOffset,
+                    &fragmentUniformState.ShadowTextureBias);
+            if (sameAsLast) {
+                fragmentUniformGeneration = lastSlot.Generation;
+                fragmentUniformGenerationPtr =
+                    useTls ? &lastSlot.Generation : nullptr;
+                fragmentUniforms = std::span<const uint8_t>(
+                    lastPtr, Fast::Sm3dl::kPicaPackedFragmentCompactUniformSize);
+            } else {
+                uint64_t slotKey = mix64(lightRev, computeCommonMaterialHash());
+                uint64_t lod0 = 0U;
+                uint64_t lod1 = 0U;
+                std::memcpy(&lod0, fragmentUniformState.TextureLodBias.data(),
+                            8U);
+                std::memcpy(&lod1,
+                            fragmentUniformState.TextureLodBias.data() + 2U, 8U);
+                slotKey = mix64(slotKey, lod0 ^ (lod1 * 0x94D049BB133111EBULL));
+                slotKey ^= slotKey >> 33U;
+                slotKey *= 0xFF51AFD7ED558CCDULL;
+                slotKey ^= slotKey >> 33U;
+                constexpr size_t compactSlotMask =
+                    PackedUniformScratch::kCompactFragmentSlotCount - 1U;
+                const size_t slotIdx =
+                    static_cast<size_t>(slotKey) & compactSlotMask;
+                auto& fragmentSlot = scratch.CompactFragmentSlots[slotIdx];
+                uint8_t* fragmentPtr = fragmentSlot.Bytes.data();
+                const bool slotMayMatch = fragmentSlot.Generation != 0U &&
+                                          fragmentSlot.LastSlotKey == slotKey;
+                const bool slotChanged = PackCompactFragmentUniformsInto(
+                    fragmentUniformState, vf, fragmentPtr, slotMayMatch,
+                    fragmentSlot.LastLightingRevision);
+                fragmentSlot.LastSlotKey = slotKey;
+                if (slotChanged) {
+                    fragmentSlot.Generation = scratch.NextGeneration();
                 }
+                scratch.LastCompactFragmentSlotIdx = slotIdx;
+                fragmentUniformGeneration = fragmentSlot.Generation;
+                fragmentUniformGenerationPtr =
+                    useTls ? &fragmentSlot.Generation : nullptr;
+                fragmentUniforms = std::span<const uint8_t>(
+                    fragmentPtr,
+                    Fast::Sm3dl::kPicaPackedFragmentCompactUniformSize);
             }
-            scratch.LastFragmentSlotIdx = slotIdx;
-            fragmentUniformGeneration = fragmentSlot.Generation;
-            fragmentUniforms = std::span<const uint8_t>(
-                fragmentPtr, Fast::Sm3dl::kPicaPackedFragmentUniformSize);
+            fragmentUniformsCompact = true;
+            fragmentUniformsFrameStable = useTls;
+        } else {
+            std::array<uint32_t, 4> effectiveFragmentControl =
+                fragmentUniformState.FragmentControl;
+            if (fogDisabled) {
+                const uint32_t ctrl0 = effectiveFragmentControl[0];
+                effectiveFragmentControl[0] =
+                    ((ctrl0 & 7U) == 5U) ? (ctrl0 & ~7U) : ctrl0;
+            }
+            const uint64_t progRev = fragmentUniformState.ProgramRevision;
+            const bool progUnused = (progRev == kSm3dlPicaProgramUnusedRevision);
+            const uint64_t procTexId =
+                progUnused
+                    ? 0U
+                    : fragmentUniformState.ProcTexProgram.Lut.MutationIdentity();
+            auto& legacySlots = scratch.EnsureLegacyFragmentSlots();
+            auto& lastSlot = legacySlots[scratch.LastLegacyFragmentSlotIdx];
+            const uint8_t* lastPtr = lastSlot.Bytes.data();
+            const bool sameAsLast =
+                lastSlot.Generation != 0U && progRev != 0U && lightRev != 0U &&
+                (progUnused || lastSlot.LastProgramRevision == progRev) &&
+                (lightDisabled || lastSlot.LastLightingRevision == lightRev) &&
+                lastSlot.LastFogLutIdentity == fogId &&
+                (progUnused || lastSlot.LastProcTexLutIdentity == procTexId) &&
+                (progUnused ||
+                 BytesEqualFixed<sizeof(effectiveFragmentControl)>(
+                     lastPtr + Fast::Sm3dl::kPicaPackedFragmentControlOffset,
+                     effectiveFragmentControl.data())) &&
+                BytesEqualFixed<sizeof(vf)>(
+                    lastPtr + Fast::Sm3dl::kPicaPackedFragmentDepthScaleOffset,
+                    &vf) &&
+                BytesEqualFixed<kPackedTevHeaderBytes>(
+                    lastPtr +
+                        Fast::Sm3dl::kPicaPackedFragmentTevConstantsOffset,
+                    &fragmentUniformState.TevConstants) &&
+                BytesEqualFixed<sizeof(fragmentUniformState.TextureLodBias)>(
+                    lastPtr +
+                        Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset,
+                    fragmentUniformState.TextureLodBias.data()) &&
+                BytesEqualFixed<kPackedShadowBytes>(
+                    lastPtr +
+                        Fast::Sm3dl::kPicaPackedFragmentShadowTextureBiasOffset,
+                    &fragmentUniformState.ShadowTextureBias) &&
+                (progUnused ||
+                 BytesEqualFixed<
+                     sizeof(fragmentUniformState.ProcTexProgram.Registers)>(
+                     lastPtr + Fast::Sm3dl::kPicaPackedFragmentProcTexOffset,
+                     fragmentUniformState.ProcTexProgram.Registers.data()));
+            if (sameAsLast) {
+                fragmentUniformGeneration = lastSlot.Generation;
+                fragmentUniformGenerationPtr =
+                    useTls ? &lastSlot.Generation : nullptr;
+                fragmentUniforms = std::span<const uint8_t>(
+                    lastPtr, Fast::Sm3dl::kPicaPackedFragmentUniformSize);
+            } else {
+                uint64_t slotKey = progRev;
+                slotKey = mix64(slotKey, lightRev);
+                slotKey = mix64(slotKey, fogId);
+                slotKey = mix64(slotKey, procTexId);
+                slotKey ^= computeCommonMaterialHash();
+                if (!progUnused) {
+                    uint64_t ctrl0 = 0U;
+                    uint64_t ctrl1 = 0U;
+                    std::memcpy(&ctrl0, effectiveFragmentControl.data(), 8U);
+                    std::memcpy(&ctrl1, effectiveFragmentControl.data() + 2U,
+                                8U);
+                    slotKey =
+                        mix64(slotKey, ctrl0 ^ (ctrl1 * 0x94D049BB133111EBULL));
+                }
+                slotKey ^= slotKey >> 33U;
+                slotKey *= 0xFF51AFD7ED558CCDULL;
+                slotKey ^= slotKey >> 33U;
+                constexpr size_t legacySlotMask =
+                    PackedUniformScratch::kLegacyFragmentSlotCount - 1U;
+                const size_t slotIdx =
+                    static_cast<size_t>(slotKey) & legacySlotMask;
+                auto& fragmentSlot = legacySlots[slotIdx];
+                uint8_t* fragmentPtr = fragmentSlot.Bytes.data();
+                const bool slotMayMatch = fragmentSlot.Generation != 0U &&
+                                          fragmentSlot.LastSlotKey == slotKey;
+                const bool slotChanged = PackFragmentUniformsInto(
+                    fragmentUniformState, effectiveFragmentControl, vf,
+                    fogLutEntriesPtr, fogId, procTexId, fragmentPtr,
+                    slotMayMatch, fragmentSlot.LastProcTexLutIdentity,
+                    fragmentSlot.LastFogLutIdentity,
+                    fragmentSlot.LastLightingRevision,
+                    fragmentSlot.LastProgramRevision);
+                fragmentSlot.LastSlotKey = slotKey;
+                if (slotChanged) {
+                    fragmentSlot.Generation = scratch.NextGeneration();
+                }
+                scratch.LastLegacyFragmentSlotIdx = slotIdx;
+                fragmentUniformGeneration = fragmentSlot.Generation;
+                fragmentUniformGenerationPtr =
+                    useTls ? &fragmentSlot.Generation : nullptr;
+                fragmentUniforms = std::span<const uint8_t>(
+                    fragmentPtr, Fast::Sm3dl::kPicaPackedFragmentUniformSize);
+            }
+            fragmentUniformsCompact = false;
+            fragmentUniformsFrameStable = useTls;
         }
         fogLutIdentity = fogId;
         hasFogLut = true;
@@ -1276,6 +1519,9 @@ bool WithSm3dlPicaVulkanDrawView(
         (overrides != nullptr && overrides->FrameStableVertexUniforms) &&
         (vertexUniforms.data() != scratch.Vertex.data());
     draw.FragmentUniformBytes = fragmentUniforms;
+    draw.FragmentUniformBytesCompact = fragmentUniformsCompact;
+    draw.FragmentUniformBytesFrameStable = fragmentUniformsFrameStable;
+    draw.FragmentUniformGenerationPtr = fragmentUniformGenerationPtr;
     const bool baseTevProgramValid =
         plan.FragmentShader.TevProgramValid ||
         plan.FragmentShader.Uniforms.ProgramRevision !=
@@ -1319,15 +1565,9 @@ bool WithSm3dlPicaVulkanDrawView(
         draw.LightingLut = {};
         scratch.HasLightingLut = false;
     }
-    if (hasFogLut &&
-        fragmentUniforms.size() >=
-            Fast::Sm3dl::kPicaPackedFragmentFogLutOffset +
-                Fast::Renderer3ds::kPicaFogLutFloatCount * sizeof(float)) {
+    if (hasFogLut && fogLutEntriesPtr != nullptr) {
         draw.FogLut.Entries = std::span<const float>(
-            reinterpret_cast<const float*>(
-                fragmentUniforms.data() +
-                Fast::Sm3dl::kPicaPackedFragmentFogLutOffset),
-            Fast::Renderer3ds::kPicaFogLutFloatCount);
+            fogLutEntriesPtr, Fast::Renderer3ds::kPicaFogLutFloatCount);
         draw.FogLut.Identity = fogLutIdentity;
         draw.FogLut.IdentityAvailable = true;
         scratch.HasFogLut = true;

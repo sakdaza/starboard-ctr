@@ -163,6 +163,15 @@ struct PicaDrawView {
     // ReleaseFrameStableUniformPointers() or frame end so backends can dedup
     // against it without copying the full vertex uniform block into scratch RAM.
     bool VertexUniformBytesFrameStable = false;
+    // True when FragmentUniformBytes is already packed in the v10 compact
+    // layout (omitting fog_lut[64] at offset 144, length 1,088 B).
+    bool FragmentUniformBytesCompact = false;
+    // Caller guarantees FragmentUniformBytes stays alive until
+    // ReleaseFrameStableUniformPointers() or frame end. When
+    // FragmentUniformGenerationPtr is non-null, *FragmentUniformGenerationPtr
+    // remains equal to FragmentUniformGeneration while the bytes stay immutable.
+    bool FragmentUniformBytesFrameStable = false;
+    const uint64_t* FragmentUniformGenerationPtr = nullptr;
 };
 
 // The fragment text of a depth-only draw (PicaDrawView::DepthOnly): no

@@ -1510,9 +1510,10 @@ void TestPagedStateAndSubmissionEquivalence() {
                 refRegs[0x08FU] = 1U;
             }
             // Float32 vertex uniform upload (2 rows = 8 words), including -0.0f.
+            // 0x2C0/0x2C1..0x2C8 live in the frontend's write-only FIFO side-table
+            // so paged draw register snapshots do not dirty Page 22 on every upload.
             const uint32_t row = (d * 3U) % 92U;
             appendReg(w, 0x2C0U, 0x80000000U | row);
-            refRegs[0x2C0U] = 0x80000000U | row;
             const std::array<float, 4> fA{
                 (d & 7U) == 0U ? -0.0F : static_cast<float>(d) * 0.25F,
                 static_cast<float>(round) - 1.5F,
@@ -1533,8 +1534,6 @@ void TestPagedStateAndSubmissionEquivalence() {
             w.push_back(std::bit_cast<uint32_t>(fB[1]));
             w.push_back(std::bit_cast<uint32_t>(fB[0]));
             w.push_back(0U); // PICA commands start on even word boundaries.
-            refRegs[0x2C1U] = std::bit_cast<uint32_t>(fB[0]);
-            refRegs[0x2C0U] = 0x80000000U | ((row + 2U) & 0x7FU);
             refVtx[row] = fA;
             refVtx[row + 1U] = fB;
             if (refMirrored) {
@@ -1656,7 +1655,9 @@ void TestPagedStateAndSubmissionEquivalence() {
         collector.Packets.back().GeometryShaderView().FloatUniforms.CopyTo(restoredGeom);
         Require(SameBits(restoredRegs, expected.back().Regs) &&
                     SameBits(restoredVtx, expected.back().VtxFloats) &&
-                    SameBits(restoredGeom, expected.back().GeomFloats),
+                    SameBits(restoredGeom, expected.back().GeomFloats) &&
+                    restored.ReadPicaRegister(0x2C0U) == fe.ReadPicaRegister(0x2C0U) &&
+                    restored.ReadPicaRegister(0x2C1U) == fe.ReadPicaRegister(0x2C1U),
                 "CaptureState/RestoreState round-trip lost paged state");
     }
 

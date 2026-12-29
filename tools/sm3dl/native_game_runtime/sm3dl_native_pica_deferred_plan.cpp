@@ -368,6 +368,8 @@ Sm3dlPicaDeferredPlanBuilder::BeginBatch(
     batch->Published.store(false, std::memory_order_relaxed);
     batch->WorkerCompleted.store(false, std::memory_order_relaxed);
     batch->PlaceholderCount = 0U;
+    batch->ComputeStrictIdentities =
+        mComputeStrictIdentities.load(std::memory_order_relaxed);
     // The recycled vector is empty and keeps its capacity: the submission
     // queue fills it next, without regrowing.
     batch->Submissions.clear();
@@ -520,7 +522,8 @@ void Sm3dlPicaDeferredPlanBuilder::EnsureBatchPlanStorageLocked(
     if (batch.Errors.size() < needed) {
         batch.Errors.resize(needed);
     }
-    if (batch.StrictIdentities.size() < needed) {
+    if (batch.ComputeStrictIdentities &&
+        batch.StrictIdentities.size() < needed) {
         batch.StrictIdentities.resize(needed, 0U);
     }
 }
@@ -543,7 +546,7 @@ bool Sm3dlPicaDeferredPlanBuilder::BuildSlotLockedUntimed(
     } catch (...) {
         batch.Errors[index] = "native PICA deferred plan build threw";
     }
-    if (built) {
+    if (built && batch.ComputeStrictIdentities) {
         batch.StrictIdentities[index] =
             ComputeSm3dlPicaVisualDrawIdentity(batch.Plans[index]);
     }
@@ -894,7 +897,11 @@ class DeferredPlanResolver {
                 // recopying header fields or State already set by FillDeferredPlan.
                 plan.MoveResolvedPayloadFrom(std::move(batch.Plans[index]));
                 if (strictIdentityOut != nullptr) {
-                    *strictIdentityOut = batch.StrictIdentities[index];
+                    *strictIdentityOut =
+                        (batch.ComputeStrictIdentities &&
+                         index < batch.StrictIdentities.size())
+                            ? batch.StrictIdentities[index]
+                            : ComputeSm3dlPicaVisualDrawIdentity(plan);
                 }
                 batch.Status[index] = Status::Taken;
                 return true;
@@ -972,7 +979,9 @@ class DeferredPlanResolver {
             batch->Published.load(std::memory_order_acquire) &&
             batch->PlaceholderCount == prefixCount &&
             batch->Status.size() >= prefixCount && batch->Plans.size() >= prefixCount &&
-            (!needIdentities || batch->StrictIdentities.size() >= prefixCount);
+            (!needIdentities ||
+             (batch->ComputeStrictIdentities &&
+              batch->StrictIdentities.size() >= prefixCount));
         if (canSwap) {
             for (size_t i = 0U; i < prefixCount; ++i) {
                 if (batch->Status[i] != Status::Built) {
@@ -1048,7 +1057,11 @@ class DeferredPlanResolver {
         case Status::Built:
             plan.MoveResolvedPayloadFrom(std::move(batch.Plans[index]));
             if (strictIdentityOut != nullptr) {
-                *strictIdentityOut = batch.StrictIdentities[index];
+                *strictIdentityOut =
+                    (batch.ComputeStrictIdentities &&
+                     index < batch.StrictIdentities.size())
+                        ? batch.StrictIdentities[index]
+                        : ComputeSm3dlPicaVisualDrawIdentity(plan);
             }
             batch.Status[index] = Status::Taken;
             okOut = true;
@@ -1097,8 +1110,20 @@ constexpr uint32_t kLateResolveRunLength = 8U;
 
 bool ResolveSm3dlPicaDeferredVisualFrame(Sm3dlPicaVisualFrame& frame,
                                          std::string* error) {
+    bool anyDeferredDraw = false;
+    bool anyBatchComputesIdentities = false;
+    for (const auto& draw : frame.Draws) {
+        if (draw.Deferred != nullptr) {
+            anyDeferredDraw = true;
+            if (draw.Deferred->Batch->ComputeStrictIdentities) {
+                anyBatchComputesIdentities = true;
+                break;
+            }
+        }
+    }
     const bool needIdentities =
-        frame.StrictDrawIdentities.size() != frame.Draws.size();
+        frame.StrictDrawIdentities.size() != frame.Draws.size() &&
+        (!anyDeferredDraw || anyBatchComputesIdentities);
     size_t startIndex = 0U;
     bool resolved = false;
     if (DeferredPlanResolver::TryResolveLeadingBatch(frame, needIdentities,

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstddef>
 #include <optional>
 #include <sstream>
 #include <vector>
@@ -1650,7 +1651,8 @@ void PopulateSm3dlPicaVertexUniformState(
     Sm3dlPicaVertexUniformState& uniforms,
     int32_t flipViewport,
     uint32_t* nonZeroFloatPageMask,
-    bool prevFloatPageMaskValid) noexcept {
+    bool prevFloatPageMaskValid,
+    uint32_t usedUniformBytes) noexcept {
     static_assert(sizeof(packet.VertexShader.BooleanUniforms) == 16U);
     static_assert(sizeof(packet.VertexShader.IntegerUniforms) == 16U);
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -1739,11 +1741,33 @@ void PopulateSm3dlPicaVertexUniformState(
         }
     }
 #endif
+    constexpr size_t kFloatOffsetBytes =
+        offsetof(Sm3dlPicaVertexUniformState, Floats);
+    constexpr size_t kFloatPageCount = Sm3dlPicaFloatUniformTable::PageCount;
+    constexpr size_t kFloatPageBytes =
+        Sm3dlPicaFloatUniformTable::PageElements * sizeof(std::array<float, 4>);
+    static_assert(kFloatOffsetBytes == 80U);
+    static_assert(kFloatPageCount == 24U && kFloatPageBytes == 64U);
+    size_t activeFloatPages = kFloatPageCount;
+    if (usedUniformBytes != 0U &&
+        usedUniformBytes != ~uint32_t{0U}) {
+        if (usedUniformBytes <= kFloatOffsetBytes) {
+            activeFloatPages = 0U;
+        } else {
+            const size_t usedFloatBytes =
+                static_cast<size_t>(usedUniformBytes) - kFloatOffsetBytes;
+            activeFloatPages = std::min<size_t>(
+                kFloatPageCount,
+                (usedFloatBytes + kFloatPageBytes - 1U) / kFloatPageBytes);
+        }
+    }
     if (nonZeroFloatPageMask != nullptr) {
         packet.VertexShader.FloatUniforms.CopyToTrackingZeroPages(
-            uniforms.Floats, *nonZeroFloatPageMask, prevFloatPageMaskValid);
+            uniforms.Floats, *nonZeroFloatPageMask, prevFloatPageMaskValid,
+            activeFloatPages);
     } else {
-        packet.VertexShader.FloatUniforms.CopyTo(uniforms.Floats);
+        packet.VertexShader.FloatUniforms.CopyTo(uniforms.Floats,
+                                                 activeFloatPages);
     }
 }
 

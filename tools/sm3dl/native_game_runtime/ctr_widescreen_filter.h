@@ -1954,6 +1954,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     bool mUpperDimScrimSeenThisPass = false;
     bool mUpperDimScrimIsStageFadeCurtainThisPass = false;
     bool mUpperPostDialogDimScrimSeenThisPass = false;
+    bool mUpperDialogTransformedThisPass = false;
     bool mUpperFullscreenFadeCoverSeenThisPass = false;
     bool mUpperOpaqueFullscreenFadeSeenThisPass = false;
     bool mUpperSolidBlackoutSeenThisPass = false;

@@ -49,6 +49,10 @@ struct Sm3dlPicaDeferredPlanBatch {
     // Placeholders made by MakeDeferredPlan (guest thread only): counted
     // into the builder's stats once, at Publish, not with an atomic per draw.
     uint32_t PlaceholderCount = 0U;
+    // Snapshotted from Sm3dlPicaDeferredPlanBuilder::ComputeStrictIdentities()
+    // in BeginBatch; false skips StrictIdentities hashing/allocation when
+    // visual interpolation is disabled (e.g. native 60 Hz titles).
+    bool ComputeStrictIdentities = true;
 };
 
 struct Sm3dlPicaDeferredPlanStats {
@@ -103,6 +107,16 @@ class Sm3dlPicaDeferredPlanBuilder final {
     // from instead of decoding on the render thread (pica_texture_predecode.h).
     void SetPredecodeTextures(bool enabled) noexcept {
         mPredecodeTextures.store(enabled, std::memory_order_relaxed);
+    }
+    // Controls whether worker/consumer plan builds compute per-draw strict
+    // correspondence identities (only needed while visual interpolation is
+    // enabled). Disabling skips ComputeSm3dlPicaVisualDrawIdentity and
+    // StrictIdentities allocation/swap on native 60 Hz or non-interpolated runs.
+    void SetComputeStrictIdentities(bool enabled) noexcept {
+        mComputeStrictIdentities.store(enabled, std::memory_order_relaxed);
+    }
+    [[nodiscard]] bool ComputeStrictIdentities() const noexcept {
+        return mComputeStrictIdentities.load(std::memory_order_relaxed);
     }
     // Joins the worker (it finishes at most the plan it is building). Plans
     // still pending are built when resolved.
@@ -196,6 +210,7 @@ class Sm3dlPicaDeferredPlanBuilder final {
     bool mDeferred = false;
     bool mWorker = false;
     std::atomic<bool> mPredecodeTextures{false};
+    std::atomic<bool> mComputeStrictIdentities{true};
     std::mutex mBuildMutex;
     // Non-zero while a render/consumer thread is waiting for mBuildMutex so
     // the chunked WorkerLoop yields after its current draw.

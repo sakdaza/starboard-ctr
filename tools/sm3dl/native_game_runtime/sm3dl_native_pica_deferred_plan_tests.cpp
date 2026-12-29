@@ -1553,6 +1553,141 @@ void TestMultiBatchLeadingSwapAndHudLinearPreservation() {
     builder.StopWorker();
 }
 
+void TestSkipStrictIdentitiesAndBoundedVertexFloatCopy() {
+    // 1. SetComputeStrictIdentities(false) skips StrictIdentities allocation
+    //    and hashing across both worker-built leading-batch swap and
+    //    consumer-built resolution, and cleanly restores when re-enabled.
+    for (const bool useWorker : {true, false}) {
+        Sm3dlPicaVulkanShaderSourceCache shaderCache;
+        Sm3dlPicaDeferredPlanBuilder builder(shaderCache);
+        builder.SetComputeStrictIdentities(false);
+        Require(!builder.ComputeStrictIdentities(),
+                "SetComputeStrictIdentities(false) did not stick");
+        builder.Configure(true, useWorker);
+
+        constexpr size_t kDraws = 10U;
+        std::vector<Sm3dlPicaDrawSubmission> subs;
+        subs.reserve(kDraws);
+        for (size_t i = 0U; i < kDraws; ++i) {
+            subs.push_back(MakeSubmission(7000U + i, static_cast<uint32_t>(i + 1U),
+                                          0x1F000000U, false));
+        }
+        auto batch = builder.BeginBatch(subs);
+        Require(!batch->ComputeStrictIdentities,
+                "batch should snapshot ComputeStrictIdentities == false");
+        Sm3dlPicaVisualFrameAccumulator acc;
+        for (size_t i = 0U; i < kDraws; ++i) {
+            acc.Append(builder.MakeDeferredPlan(batch, i));
+        }
+        builder.Publish(std::move(batch));
+        if (useWorker) {
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (builder.Stats().WorkerBuilds < kDraws &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        Sm3dlPicaDisplayTransferSubmission top{};
+        top.CompletionId = 7100U;
+        top.AfterDrawSubmissionId = 7000U + kDraws;
+        top.InputPhysicalAddress = 0x1F000000U;
+        top.OutputPhysicalAddress = 0x1E000000U;
+        auto frames = acc.FinishFrames(top, {});
+        Require(frames.size() == 1U, "skip-identities test expected one frame");
+        std::string error;
+        Require(ResolveSm3dlPicaDeferredVisualFrame(frames[0], &error), error);
+        Require(frames[0].Draws.size() == kDraws &&
+                    frames[0].StrictDrawIdentities.empty(),
+                "SetComputeStrictIdentities(false) must leave StrictDrawIdentities empty");
+        for (size_t i = 0U; i < kDraws; ++i) {
+            Require(frames[0].Draws[i].Deferred == nullptr,
+                    "resolved draw still deferred when StrictIdentities skipped");
+        }
+
+        // Mixed frame right after toggling SetComputeStrictIdentities(true)
+        // must safely compute identities for both old and new batches without OOB.
+        std::vector<Sm3dlPicaDrawSubmission> oldSubs;
+        oldSubs.push_back(MakeSubmission(7200U, 1U, 0x1F000000U, false));
+        auto oldBatch = builder.BeginBatch(oldSubs);
+        builder.SetComputeStrictIdentities(true);
+        std::vector<Sm3dlPicaDrawSubmission> newSubs;
+        newSubs.push_back(MakeSubmission(7201U, 2U, 0x1F000000U, false));
+        auto newBatch = builder.BeginBatch(newSubs);
+        Sm3dlPicaVisualFrame mixedFrame;
+        mixedFrame.Draws.push_back(builder.MakeDeferredPlan(oldBatch, 0U));
+        mixedFrame.Draws.push_back(builder.MakeDeferredPlan(newBatch, 0U));
+        builder.Publish(std::move(oldBatch));
+        builder.Publish(std::move(newBatch));
+        if (useWorker) {
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (builder.Stats().WorkerBuilds < kDraws + 2U &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        Require(ResolveSm3dlPicaDeferredVisualFrame(mixedFrame, &error), error);
+        Require(mixedFrame.StrictDrawIdentities.size() == 2U &&
+                    mixedFrame.StrictDrawIdentities[0] ==
+                        ComputeSm3dlPicaVisualDrawIdentity(mixedFrame.Draws[0]) &&
+                    mixedFrame.StrictDrawIdentities[1] ==
+                        ComputeSm3dlPicaVisualDrawIdentity(mixedFrame.Draws[1]),
+                "mixed toggle frame must populate exact StrictDrawIdentities");
+        builder.StopWorker();
+    }
+
+    // 2. PopulateSm3dlPicaVertexUniformState active float-uniform page bound:
+    //    only copies pages overlapping [80 .. usedUniformBytes), while
+    //    preserving untouched high bits in nonZeroFloatPageMask so a later
+    //    full-range draw clears stale high pages on recycled plans.
+    {
+        Sm3dlPicaDrawPacket pktFull;
+        pktFull.VertexShader.FloatUniforms[0] = {1.0F, 2.0F, 3.0F, 4.0F};   // page 0
+        pktFull.VertexShader.FloatUniforms[4] = {5.0F, 6.0F, 7.0F, 8.0F};   // page 1
+        pktFull.VertexShader.FloatUniforms[80] = {9.0F, 10.0F, 11.0F, 12.0F}; // page 20
+
+        Sm3dlPicaVertexUniformState ubo{};
+        uint32_t mask = 0U;
+        // Draw 1: full 24 pages (usedUniformBytes = 0).
+        PopulateSm3dlPicaVertexUniformState(pktFull, ubo, 1, &mask, false, 0U);
+        const std::array<float, 4> zeroRow{0.0F, 0.0F, 0.0F, 0.0F};
+        Require(ubo.Floats[0][0] == 1.0F && ubo.Floats[4][0] == 5.0F &&
+                    ubo.Floats[80][0] == 9.0F &&
+                    mask == ((1U << 0U) | (1U << 1U) | (1U << 20U)),
+                "full vertex uniform copy did not populate all non-zero pages");
+
+        // Draw 2: bounded to 144 B (80 B header + 64 B = 1 float page, f[0..3]).
+        Sm3dlPicaDrawPacket pktShort;
+        pktShort.VertexShader.FloatUniforms[0] = {2.0F, 3.0F, 4.0F, 5.0F}; // page 0
+        pktShort.VertexShader.FloatUniforms[4] = {99.0F, 0.0F, 0.0F, 0.0F}; // page 1 (beyond 144 B)
+        PopulateSm3dlPicaVertexUniformState(pktShort, ubo, 1, &mask, true, 144U);
+        Require(ubo.Floats[0][0] == 2.0F &&
+                    ubo.Floats[4][0] == 5.0F &&
+                    ubo.Floats[80][0] == 9.0F &&
+                    (mask & (1U << 20U)) != 0U &&
+                    (mask & (1U << 1U)) != 0U,
+                "144 B bound must update page 0 only and preserve high dirty mask bits");
+
+        // Draw 2b: bounded to 80 B (header only -> 0 float pages copied).
+        Sm3dlPicaDrawPacket pktZeroFloats;
+        PopulateSm3dlPicaVertexUniformState(pktZeroFloats, ubo, 0, &mask, true, 80U);
+        Require(ubo.FlipViewport == 0 && ubo.Floats[0][0] == 2.0F &&
+                    (mask & (1U << 0U)) != 0U,
+                "80 B bound must copy 0 float pages and preserve all dirty mask bits");
+
+        // Draw 3: back to full 24 pages with page 20 now zero -> MUST clear stale {9,10,11,12}!
+        Sm3dlPicaDrawPacket pktClearedHigh;
+        pktClearedHigh.VertexShader.FloatUniforms[0] = {7.0F, 0.0F, 0.0F, 0.0F};
+        PopulateSm3dlPicaVertexUniformState(pktClearedHigh, ubo, 1, &mask, true, 1616U);
+        Require(ubo.Floats[0][0] == 7.0F &&
+                    ubo.Floats[4] == zeroRow &&
+                    ubo.Floats[80] == zeroRow &&
+                    mask == (1U << 0U),
+                "subsequent full copy must zero previously preserved high pages cleanly");
+    }
+}
+
 int main() {
     TestPlanBuildAllocations();
     TestResolvedFrameOutlivesItsBatch(true);
@@ -1565,6 +1700,7 @@ int main() {
     TestPrecomputedAndMixedStrictIdentities();
     TestWholeBatchSwapAndFallback();
     TestMultiBatchLeadingSwapAndHudLinearPreservation();
+    TestSkipStrictIdentitiesAndBoundedVertexFloatCopy();
     TestDeferredMetaTrackingAndCopyInvalidation();
     TestSmallVectorSpillAndFreshPlanAllocations();
     TestPredecodeBurstAndIncrementalPromptness();

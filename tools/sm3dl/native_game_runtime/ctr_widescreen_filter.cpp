@@ -97,6 +97,7 @@ void CtrWidescreenFilter::Reset() noexcept {
     mUpperDimScrimSeenThisPass = false;
     mUpperDimScrimIsStageFadeCurtainThisPass = false;
     mUpperPostDialogDimScrimSeenThisPass = false;
+    mUpperDialogTransformedThisPass = false;
     mUpperFullscreenFadeCoverSeenThisPass = false;
     mUpperOpaqueFullscreenFadeSeenThisPass = false;
     mUpperSolidBlackoutSeenThisPass = false;
@@ -713,13 +714,15 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
                 static_cast<uint8_t>(mCurrentUpperUiOverlapMask & mPrevUpperUiOverlapMask);
             mPrevUpperUiOverlapMask = mCurrentUpperUiOverlapMask;
             mCurrentUpperUiOverlapMask = 0U;
+            const bool holdDialogGraceForPostDialogModal =
+                mUpperPostDialogDimScrimSeenThisPass && mUpperDialogTransformedThisPass;
             mUpperBottomDialogActive.store(mUpperBottomDialogSeenThisPass,
                                            std::memory_order_relaxed);
             if (mUpperBottomDialogSeenThisPass && !mUpperDialogTransformHeldThisPass) {
                 mUpperBottomDialogGracePasses = 6U;
             } else if (mUpperDialogTransformHeldThisPass) {
                 mUpperBottomDialogGracePasses = 0U;
-            } else if (mUpperBottomDialogGracePasses > 0U) {
+            } else if (mUpperBottomDialogGracePasses > 0U && !holdDialogGraceForPostDialogModal) {
                 --mUpperBottomDialogGracePasses;
             }
             mUpperBottomDialogSeenThisPass = false;
@@ -729,7 +732,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
                 mUpperTopDialogGracePasses = 6U;
             } else if (mUpperDialogTransformHeldThisPass) {
                 mUpperTopDialogGracePasses = 0U;
-            } else if (mUpperTopDialogGracePasses > 0U) {
+            } else if (mUpperTopDialogGracePasses > 0U && !holdDialogGraceForPostDialogModal) {
                 --mUpperTopDialogGracePasses;
             }
             mUpperTopDialogSeenThisPass = false;
@@ -739,7 +742,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
                 mUpperCenterDialogGracePasses = 6U;
             } else if (mUpperDialogTransformHeldThisPass) {
                 mUpperCenterDialogGracePasses = 0U;
-            } else if (mUpperCenterDialogGracePasses > 0U) {
+            } else if (mUpperCenterDialogGracePasses > 0U && !holdDialogGraceForPostDialogModal) {
                 --mUpperCenterDialogGracePasses;
             }
             mUpperCenterDialogSeenThisPass = false;
@@ -836,6 +839,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             mUpperDimScrimSeenThisPass = false;
             mUpperDimScrimIsStageFadeCurtainThisPass = false;
             mUpperPostDialogDimScrimSeenThisPass = false;
+            mUpperDialogTransformedThisPass = false;
             mUpperPauseMenuSeenThisPass = false;
             mUpperCenterModalSeenThisPass = false;
             if (mUiDrawDumper.Enabled()) {
@@ -940,6 +944,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         mUpperModalPanelSeenThisPass = false;
         mUpperDimScrimSeenThisPass = false;
         mUpperPostDialogDimScrimSeenThisPass = false;
+        mUpperDialogTransformedThisPass = false;
         mUpperFullscreenFadeCoverSeenThisPass = false;
         mUpperOpaqueFullscreenFadeSeenThisPass = false;
         mUpperSolidBlackoutSeenThisPass = false;
@@ -2664,7 +2669,8 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                         if (dimScrimOpacity > kUpperDimScrimMinAlpha) {
                             const bool postDialog =
                                 mUpperBandDialogSeenThisPass || mUpperBottomDialogSeenThisPass ||
-                                mUpperCenterDialogSeenThisPass;
+                                mUpperTopDialogSeenThisPass || mUpperCenterDialogSeenThisPass ||
+                                mUpperDialogTransformedThisPass;
                             const bool descendingStageFade =
                                 !postDialog && hasMeasuredFadeOpacity &&
                                 IsDescendingStageFadeCurtain(measuredFadeOpacity);
@@ -3032,7 +3038,8 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 if (dimScrimOpacity > kUpperDimScrimMinAlpha) {
                     const bool postDialog =
                         mUpperBandDialogSeenThisPass || mUpperBottomDialogSeenThisPass ||
-                        mUpperCenterDialogSeenThisPass;
+                        mUpperTopDialogSeenThisPass || mUpperCenterDialogSeenThisPass ||
+                        mUpperDialogTransformedThisPass;
                     const bool descendingStageFade =
                         !postDialog && hasMeasuredFadeOpacity &&
                         IsDescendingStageFadeCurtain(measuredFadeOpacity);
@@ -3989,6 +3996,9 @@ bool CtrWidescreenFilter::TryApplyUpperDialogTransform(const std::array<uint32_t
     const float tTop = targetY + (top - anchorY) * cfg.Scale;
     const float tBottom = targetY + (bottom - anchorY) * cfg.Scale;
     NoteUpperUiBounds(tLeft, tRight, tTop, tBottom, 0.0F);
+    if (mUpperTransfersThisFrame == 0U) {
+        mUpperDialogTransformedThisPass = true;
+    }
     ++mStats.TransformedUpperDialogDraws;
     return true;
 }

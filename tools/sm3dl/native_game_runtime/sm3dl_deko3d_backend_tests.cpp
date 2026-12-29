@@ -9821,6 +9821,123 @@ int main() {
                         sNoSrcMip2.Source == ScaleForceMipSource::DownsamplePrevMip,
                     "Wave 25B: PlanScaleForceStaticMipStep seeds 4x Mip 2..N from native Mip (lv-2) and falls back cleanly");
           }
+
+          // Wave 25D: Generation-guarded borrowed fragment UBO dedup, FogLut
+          // content hashing, and zero-hazard FloatLut in-place ring recycling.
+          {
+            using Fast::Deko3d::ClampPicaReplacementFragmentLodBias;
+            using Fast::Deko3d::ComputePicaFogLutContentHash;
+            using Fast::Deko3d::IsPicaFloatLutSlotSafeToRecycle;
+            using Fast::Deko3d::kPicaFloatLutSafeRecycleFrames;
+            using Fast::Deko3d::kPicaFloatLutSoftCap;
+            using Fast::Deko3d::PicaFloatLutSlotMeta;
+            using Fast::Deko3d::PicaUniformDedupCache;
+            using Fast::Deko3d::SelectPicaFloatLutRecycleVictim;
+
+            // 1) Generation-guarded borrowExternalPtr in PicaUniformDedupCache:
+            //    zero owned payload allocation on borrow, valid reuse while
+            //    generation matches, and immediate invalidation when the
+            //    borrowed scratch slot is overwritten in-place.
+            PicaUniformDedupCache<64U, 2560U, 6144U> fragDedup;
+            std::array<uint8_t, Fast::Sm3dl::kPicaPackedFragmentCompactUniformSize> slotBuf{};
+            slotBuf.fill(0x11U);
+            uint64_t slotGen = 101U;
+            constexpr size_t kCompactSz = Fast::Sm3dl::kPicaPackedFragmentCompactUniformSize;
+            fragDedup.Remember(1U, 0x30000ULL, 1088U, kCompactSz, slotBuf, kCompactSz, true, nullptr,
+                               /*borrowExternalPtr=*/true, &slotGen, slotGen);
+            Require(!fragDedup.HasOwnedPayloadStorage(),
+                    "Wave 25D: borrowed compact fragment UBO must not allocate owned payload storage");
+            const auto hitSame = fragDedup.Find(1U, UINT64_MAX, kCompactSz, slotBuf, kCompactSz, 1088U, true, false);
+            Require(hitSame.Found && hitSame.Address == 0x30000ULL,
+                    "Wave 25D: borrowed compact fragment UBO must hit while generation matches");
+
+            // Overwrite borrowed scratch slot in-place and bump its generation:
+            // neither pointer-identity lookup nor byte-equal lookup from a
+            // separate buffer may return the stale GPU address 0x30000ULL.
+            slotBuf.fill(0x22U);
+            slotGen = 102U;
+            const auto missAfterOverwrite =
+                fragDedup.Find(1U, UINT64_MAX, kCompactSz, slotBuf, kCompactSz, 1088U, true, false);
+            std::array<uint8_t, Fast::Sm3dl::kPicaPackedFragmentCompactUniformSize> otherBuf{};
+            otherBuf.fill(0x22U);
+            const auto missOtherMatchingOverwritten =
+                fragDedup.Find(1U, UINT64_MAX, kCompactSz, otherBuf, kCompactSz, 1088U, true, false);
+            Require(!missAfterOverwrite.Found && !missOtherMatchingOverwritten.Found,
+                    "Wave 25D: bumped generation must invalidate stale borrowed slot immediately");
+
+            // Direct-compact LOD bias clamping at offset 144.
+            std::array<uint8_t, kCompactSz> compactLodBuf{};
+            const std::array<float, 4> biasIn{1.25F, -1.0F, 0.5F, 0.0F};
+            std::memcpy(compactLodBuf.data() + Fast::Sm3dl::kPicaPackedFragmentCompactTextureLodBiasOffset,
+                        biasIn.data(), sizeof(biasIn));
+            std::array<float, 4> clampedOut{};
+            const bool didClamp = ClampPicaReplacementFragmentLodBias(
+                compactLodBuf, 0x3U, clampedOut, {0, -2, 0},
+                Fast::Sm3dl::kPicaPackedFragmentCompactTextureLodBiasOffset);
+            Require(didClamp && clampedOut[0] == 0.0F && clampedOut[1] == 0.0F && clampedOut[2] == 0.5F,
+                    "Wave 25D: ClampPicaReplacementFragmentLodBias must clamp compact offset 144 accurately");
+
+            // 2) ComputePicaFogLutContentHash: zero -> 0, identical arrays -> identical hash,
+            //    single-float mutation -> distinct hash.
+            std::array<float, 256U> fogZero{};
+            std::array<float, 256U> fogA{};
+            std::array<float, 256U> fogB{};
+            for (size_t i = 0U; i < 256U; ++i) {
+              fogA[i] = static_cast<float>(i) * 0.00390625F;
+              fogB[i] = fogA[i];
+            }
+            const uint64_t hZero = ComputePicaFogLutContentHash(fogZero);
+            const uint64_t hA = ComputePicaFogLutContentHash(fogA);
+            const uint64_t hB = ComputePicaFogLutContentHash(fogB);
+            fogB[127U] += 0.015625F;
+            const uint64_t hC = ComputePicaFogLutContentHash(fogB);
+            Require(hZero == 0ULL && hA != 0ULL && hA != UINT64_MAX && hA == hB && hC != hA,
+                    "Wave 25D: ComputePicaFogLutContentHash must be deterministic and collision-sensitive");
+
+            // 3) SelectPicaFloatLutRecycleVictim: strict >= 4-frame GPU hazard safety,
+            //    static LUT protection, and bounded image count over 1,800 animated frames.
+            static_assert(kPicaFloatLutSafeRecycleFrames >= 4U);
+            Require(!IsPicaFloatLutSlotSafeToRecycle(10U, 10U) &&
+                        !IsPicaFloatLutSlotSafeToRecycle(10U, 13U) &&
+                        IsPicaFloatLutSlotSafeToRecycle(10U, 14U),
+                    "Wave 25D: FloatLut recycle safety window must enforce >= 4 frames old");
+            std::vector<PicaFloatLutSlotMeta> ring;
+            constexpr size_t kStaticCount = 16U;
+            size_t createdImages = 0U;
+            size_t recycledImages = 0U;
+            size_t staticEvictions = 0U;
+            for (size_t s = 0U; s < kStaticCount; ++s) {
+              ring.push_back({1U, 1U});
+              ++createdImages;
+            }
+            for (uint64_t frame = 1U; frame <= 1800U; ++frame) {
+              // Touch all 16 static LUTs every frame.
+              for (size_t s = 0U; s < kStaticCount; ++s) {
+                if (ring[s].LastUsedFrame != frame) {
+                  ring[s].LastUsedFrame = frame;
+                  ++ring[s].DistinctFramesUsed;
+                }
+              }
+              // New animated fog LUT every 2 frames (~30/sec).
+              if ((frame & 1U) == 0U) {
+                if (const auto victim = SelectPicaFloatLutRecycleVictim(ring, frame); victim.has_value()) {
+                  Require(IsPicaFloatLutSlotSafeToRecycle(ring[*victim].LastUsedFrame, frame),
+                          "Wave 25D: recycled FloatLut violated in-flight GPU safety window");
+                  if (*victim < kStaticCount) {
+                    ++staticEvictions;
+                  }
+                  ring[*victim] = {frame, 1U};
+                  ++recycledImages;
+                } else {
+                  ring.push_back({frame, 1U});
+                  ++createdImages;
+                }
+              }
+            }
+            Require(ring.size() == kPicaFloatLutSoftCap && createdImages == kPicaFloatLutSoftCap &&
+                        recycledImages > 800U && staticEvictions == 0U,
+                    "Wave 25D: 1,800-frame animated FloatLut simulation must cap creations at softCap with 0 static evictions");
+          }
         }
       }
     }

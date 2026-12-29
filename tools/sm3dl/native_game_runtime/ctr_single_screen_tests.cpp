@@ -6630,6 +6630,159 @@ void TestCtrWidescreenFilter() {
                 }
             }
 
+            // (9b) Pause over a compact top area-name banner (narrower than the
+            //      240/320px full-band dialogue threshold, matching custom
+            //      TopDialogMinWidth/TopDialogMinHeight): the banner's backdrop,
+            //      plate (>= 180px wide), and narrower text (< 180px wide, bottom <= 58)
+            //      drawn BEFORE the Pause dim scrim must all remain uniformly on
+            //      TopDialogTransform across frame 1 and steady-state Pause frames
+            //      (never splitting plate onto UpperDimModalScale into the Pause plaque
+            //      while leaving text unscaled), and shrinking grace frames frozen under
+            //      Pause must stay unified too.
+            {
+                CtrTitleProfile::UpperDialogTransform topBannerTx = tx;
+                topBannerTx.TopDialogMinWidth = 128.0F;
+                topBannerTx.TopDialogMinHeight = 36.0F;
+                rc4Filter.SetUpperDialogTransform(topBannerTx);
+
+                CtrUpperScreenPlacement expTopPlace{};
+                expTopPlace.Moves = true;
+                expTopPlace.Scale = topBannerTx.Scale;
+                expTopPlace.AnchorX = topBannerTx.AnchorX;
+                expTopPlace.AnchorY = topBannerTx.TopAnchorY;
+                expTopPlace.TargetX = topBannerTx.TargetX;
+                expTopPlace.TargetY = topBannerTx.TopTargetY;
+                expTopPlace.WideSide = 0.0F;
+                const auto expectedTopDialogVp = CtrUpperScreenViewportFor(expTopPlace, kWide);
+                Require(!sameViewport(expectedTopDialogVp, expectedModalVp),
+                        "test precondition: TopDialogTransform and UpperDimModalScale viewports must differ");
+
+                // Clear prior dialog/pause state cleanly.
+                for (int clearF = 0; clearF < 8; ++clearF) {
+                    Require(rc4Filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                            "top banner clear 3d");
+                    Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "top banner clear u");
+                    Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "top banner clear l");
+                    (void)queue.TakePendingBatch();
+                }
+
+                // Frame 0 (unpaused): compact top banner shadow (227x51.2), plate (227x25.6),
+                // and text (130x14.6) all share expectedTopDialogVp.
+                {
+                    const uint64_t txBefore = rc4Filter.Stats().TransformedUpperDialogDraws;
+                    Require(rc4Filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                            "top banner unpaused 3d");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(86.5F, 5.2F, 313.5F, 56.4F)),
+                            "top banner unpaused shadow");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(86.5F, 17.2F, 313.5F, 42.8F)),
+                            "top banner unpaused plate");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(135.0F, 22.7F, 265.0F, 37.3F)),
+                            "top banner unpaused text");
+                    Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "top banner unpaused u");
+                    Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "top banner unpaused l");
+                    const auto unpausedBatch = queue.TakePendingBatch();
+                    Require(unpausedBatch.Draws.size() == 4U &&
+                                rc4Filter.UpperTopDialogActive() &&
+                                !rc4Filter.UpperPauseDimActive() &&
+                                rc4Filter.Stats().TransformedUpperDialogDraws == txBefore + 3U &&
+                                sameViewport(unpausedBatch.Draws[1].State.Viewport, expectedTopDialogVp) &&
+                                sameViewport(unpausedBatch.Draws[2].State.Viewport, expectedTopDialogVp) &&
+                                sameViewport(unpausedBatch.Draws[3].State.Viewport, expectedTopDialogVp),
+                            "unpaused compact top banner shadow, plate, and text must share TopDialogTransform");
+                }
+
+                // Pause frames 1..3 over compact top banner: banner draws BEFORE dim scrim stay
+                // locked together on TopDialogTransform while Pause draws AFTER dim scrim scale
+                // uniformly via UpperDimModalScale with zero plate/text split or plaque overlap.
+                for (int pf = 0; pf < 3; ++pf) {
+                    const uint64_t txBefore = rc4Filter.Stats().TransformedUpperDialogDraws;
+                    Require(rc4Filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                            "top banner pause 3d");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(86.5F, 5.2F, 313.5F, 56.4F)),
+                            "top banner pause shadow");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(86.5F, 17.2F, 313.5F, 42.8F)),
+                            "top banner pause plate");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(135.0F, 22.7F, 265.0F, 37.3F)),
+                            "top banner pause text");
+                    Require(rc4Filter.SubmitDrawPacket(makeDimScrim()), "top banner pause dim");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(130.0F, 38.0F, 270.0F, 72.0F)),
+                            "top banner pause plaque");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(130.0F, 42.0F, 270.0F, 66.0F)),
+                            "top banner pause plaque text");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(107.6F, 97.8F, 292.4F, 158.2F)),
+                            "top banner pause continue");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(107.6F, 149.8F, 292.4F, 210.2F)),
+                            "top banner pause quit");
+                    Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "top banner pause u");
+                    Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "top banner pause l");
+                    const auto tpBatch = queue.TakePendingBatch();
+                    Require(tpBatch.Draws.size() == 9U &&
+                                rc4Filter.Stats().TransformedUpperDialogDraws == txBefore + 3U &&
+                                sameViewport(tpBatch.Draws[1].State.Viewport, expectedTopDialogVp) &&
+                                sameViewport(tpBatch.Draws[2].State.Viewport, expectedTopDialogVp) &&
+                                sameViewport(tpBatch.Draws[3].State.Viewport, expectedTopDialogVp) &&
+                                sameViewport(tpBatch.Draws[5].State.Viewport, expectedModalVp) &&
+                                sameViewport(tpBatch.Draws[6].State.Viewport, expectedModalVp) &&
+                                sameViewport(tpBatch.Draws[7].State.Viewport, expectedModalVp) &&
+                                sameViewport(tpBatch.Draws[8].State.Viewport, expectedModalVp) &&
+                                rc4Filter.UpperPauseDimActive() &&
+                                rc4Filter.UpperCenterModalActive(),
+                            "Pause over compact top banner must keep shadow, plate, and text unified on TopDialogTransform while scaling Pause plaque/buttons on UpperDimModalScale");
+                }
+
+                // Shrinking top-banner close frame frozen under Pause for >6 grace frames must
+                // hold its TopDialogTransform without expiring grace or splitting plate from text.
+                for (int gf = 0; gf < 8; ++gf) {
+                    const uint64_t txBefore = rc4Filter.Stats().TransformedUpperDialogDraws;
+                    Require(rc4Filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                            "top banner shrink pause 3d");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(105.0F, 18.0F, 295.0F, 42.0F)),
+                            "top banner shrink plate");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(140.0F, 23.0F, 260.0F, 37.0F)),
+                            "top banner shrink text");
+                    Require(rc4Filter.SubmitDrawPacket(makeDimScrim()), "top banner shrink pause dim");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(130.0F, 38.0F, 270.0F, 72.0F)),
+                            "top banner shrink pause plaque");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(107.6F, 97.8F, 292.4F, 158.2F)),
+                            "top banner shrink pause continue");
+                    Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "top banner shrink pause u");
+                    Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "top banner shrink pause l");
+                    const auto gBatch = queue.TakePendingBatch();
+                    Require(gBatch.Draws.size() == 6U &&
+                                rc4Filter.Stats().TransformedUpperDialogDraws == txBefore + 2U &&
+                                sameViewport(gBatch.Draws[1].State.Viewport, expectedTopDialogVp) &&
+                                sameViewport(gBatch.Draws[2].State.Viewport, expectedTopDialogVp) &&
+                                sameViewport(gBatch.Draws[4].State.Viewport, expectedModalVp) &&
+                                sameViewport(gBatch.Draws[5].State.Viewport, expectedModalVp),
+                            "shrinking top banner paused under dim scrim must hold TopDialogTransform grace without splitting");
+                }
+
+                // Closing Pause resumes unpaused TopDialogTransform with zero pop and clears modal flags.
+                {
+                    const uint64_t txBefore = rc4Filter.Stats().TransformedUpperDialogDraws;
+                    Require(rc4Filter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                            "top banner resume 3d");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(86.5F, 5.2F, 313.5F, 56.4F)),
+                            "top banner resume shadow");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(86.5F, 17.2F, 313.5F, 42.8F)),
+                            "top banner resume plate");
+                    Require(rc4Filter.SubmitDrawPacket(makeUpperPerspDepthless(135.0F, 22.7F, 265.0F, 37.3F)),
+                            "top banner resume text");
+                    Require(rc4Filter.SubmitDisplayTransfer(upperXfer, &deferred), "top banner resume u");
+                    Require(rc4Filter.SubmitDisplayTransfer(lowerXfer, &deferred), "top banner resume l");
+                    const auto resBatch = queue.TakePendingBatch();
+                    Require(resBatch.Draws.size() == 4U &&
+                                rc4Filter.Stats().TransformedUpperDialogDraws == txBefore + 3U &&
+                                sameViewport(resBatch.Draws[1].State.Viewport, expectedTopDialogVp) &&
+                                sameViewport(resBatch.Draws[2].State.Viewport, expectedTopDialogVp) &&
+                                sameViewport(resBatch.Draws[3].State.Viewport, expectedTopDialogVp) &&
+                                !rc4Filter.UpperPauseDimActive() &&
+                                !rc4Filter.UpperCenterModalActive(),
+                            "closing Pause over compact top banner must resume TopDialogTransform and clear modal flags");
+                }
+                rc4Filter.SetUpperDialogTransform(tx);
+            }
+
             // (10) Fix #2: DRS & Auto Depth Prepass unfreeze guards:
             //      - Textured fullscreen bloom/composite quad when LowerHudSuppressOnFullscreenFade=false
             //        must NOT set UpperDimScrimActive() or UpperPauseDimActive().

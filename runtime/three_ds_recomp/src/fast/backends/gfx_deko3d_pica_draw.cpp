@@ -1618,10 +1618,18 @@ void GfxRenderingAPIDeko3d::MaybeTraceLightingDraw(const GfxNativePicaDrawView& 
     size_t pos = (written > 0 && static_cast<size_t>(written) < sizeof(line))
                      ? static_cast<size_t>(written)
                      : (sizeof(line) - 1U);
-    constexpr size_t kMinLightUniformBytes =
-        Sm3dl::kPicaPackedFragmentLightingAttenuationOffset +
-        Sm3dl::kPicaPackedFragmentLightingArrayBytes;
-    const bool hasLightUniforms = draw.FragmentUniformBytes.size() >= kMinLightUniformBytes;
+    const size_t lightingPosOffset =
+        draw.FragmentUniformBytesCompact ? Sm3dl::kPicaPackedFragmentCompactLightingPositionOffset
+                                         : Sm3dl::kPicaPackedFragmentLightingPositionOffset;
+    const size_t lightingDiffuseOffset =
+        draw.FragmentUniformBytesCompact ? Sm3dl::kPicaPackedFragmentCompactLightingDiffuseOffset
+                                         : Sm3dl::kPicaPackedFragmentLightingDiffuseOffset;
+    const size_t lightingAttenOffset =
+        draw.FragmentUniformBytesCompact ? Sm3dl::kPicaPackedFragmentCompactLightingAttenuationOffset
+                                         : Sm3dl::kPicaPackedFragmentLightingAttenuationOffset;
+    const size_t minLightUniformBytes =
+        lightingAttenOffset + Sm3dl::kPicaPackedFragmentLightingArrayBytes;
+    const bool hasLightUniforms = draw.FragmentUniformBytes.size() >= minLightUniformBytes;
     for (uint8_t slot = 0U; slot < lightCount && pos + 8U < sizeof(line); ++slot) {
         const uint8_t idx = fl.LightPermutation[slot];
         if (idx >= 8U) {
@@ -1633,12 +1641,9 @@ void GfxRenderingAPIDeko3d::MaybeTraceLightingDraw(const GfxNativePicaDrawView& 
         if (hasLightUniforms) {
             const uint8_t* base = draw.FragmentUniformBytes.data();
             const size_t off = static_cast<size_t>(idx) * Sm3dl::kPicaPackedVec4Bytes;
-            std::memcpy(posVec.data(), base + Sm3dl::kPicaPackedFragmentLightingPositionOffset + off,
-                        sizeof(posVec));
-            std::memcpy(diffVec.data(), base + Sm3dl::kPicaPackedFragmentLightingDiffuseOffset + off,
-                        sizeof(diffVec));
-            std::memcpy(attenVec.data(), base + Sm3dl::kPicaPackedFragmentLightingAttenuationOffset + off,
-                        sizeof(attenVec));
+            std::memcpy(posVec.data(), base + lightingPosOffset + off, sizeof(posVec));
+            std::memcpy(diffVec.data(), base + lightingDiffuseOffset + off, sizeof(diffVec));
+            std::memcpy(attenVec.data(), base + lightingAttenOffset + off, sizeof(attenVec));
         }
         // lighting_attenuation[i]: .x = AttenBias, .y = AttenScale.
         const int n = std::snprintf(

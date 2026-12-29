@@ -888,6 +888,8 @@ void PicaResources::Shutdown() noexcept {
     mFloatLutBytes = 0U;
     mLastFloatLutValid = false;
     mLastFloatLutEntry = nullptr;
+    mLastFloatLutFogHashValid = false;
+    mLastFloatLutFogPtr = nullptr;
     for (const RetiredImage& retired : mRetiredImages) {
         FreeImageBlock(retired.Allocation);
         FreeImageSlot(retired.ImageSlot);
@@ -1908,6 +1910,8 @@ void PicaResources::BeginFrame(uint64_t frame) {
     mToppedUpWarmSlabThisFrame = TopUpOneWarmSlab();
     mLastVertexUniforms.ClearExternalPointers();
     mLastFragmentUniforms.ClearExternalPointers();
+    mLastFloatLutFogHashValid = false;
+    mLastFloatLutFogPtr = nullptr;
     if (mOptionalUploadDeferredThisFrame) {
         ++mConsecutiveOptionalDeferFrames;
     } else {
@@ -6562,21 +6566,52 @@ DkResHandle PicaResources::LightingLutHandle(const Renderer3ds::PicaLightingLutV
 
 DkResHandle PicaResources::FloatLutHandle(const Renderer3ds::PicaLightingLutView& lighting,
                                           const Renderer3ds::PicaFogLutView& fog) {
+    static_assert(kPicaFloatLutSafeRecycleFrames >= kFramesInFlight + 2U,
+                  "FloatLut recycle window must exceed GPU frames in flight");
     const DkResHandle fallback = dkMakeTextureHandle(kFallbackFloatLutImage, kNearestSampler);
     const bool lightingValid = lighting.Valid();
-    const bool fogValid = fog.Valid();
+    const bool fogHasEntries = fog.Entries.size() == Renderer3ds::kPicaFogLutFloatCount;
+    const bool fogValid = fogHasEntries && (fog.IdentityAvailable || !fog.Entries.empty());
     if (!lightingValid && !fogValid) {
         return fallback;
     }
+    // Always key by content hash of the 256 fog floats so identical tables
+    // (even from distinct monotonic snapshots) share a single GPU DkImage.
+    uint64_t fogContentHash = 0ULL;
+    if (fogValid) {
+        if (fog.IdentityAvailable && mLastFloatLutFogHashValid &&
+            mLastFloatLutFogRawIdentity == fog.Identity &&
+            mLastFloatLutFogPtr == fog.Entries.data()) [[likely]] {
+            fogContentHash = mLastFloatLutFogContentHash;
+        } else {
+            fogContentHash = ComputePicaFogLutContentHash(fog.Entries);
+            if (fog.IdentityAvailable) {
+                mLastFloatLutFogRawIdentity = fog.Identity;
+                mLastFloatLutFogPtr = fog.Entries.data();
+                mLastFloatLutFogContentHash = fogContentHash;
+                mLastFloatLutFogHashValid = true;
+            }
+        }
+    }
     const uint64_t key = ComputePicaFloatLutCacheKey(
         lightingValid ? lighting.ContentHash : 0ULL, lightingValid,
-        fogValid ? fog.Identity : 0ULL, fogValid);
+        fogContentHash, fogValid);
     if (mLastFloatLutValid && mLastFloatLutKey == key) [[likely]] {
-        mLastFloatLutEntry->LastUsedFrame = mFrame;
+        if (mLastFloatLutEntry->LastUsedFrame != mFrame) {
+            mLastFloatLutEntry->LastUsedFrame = mFrame;
+            if (mLastFloatLutEntry->DistinctFramesUsed < std::numeric_limits<uint32_t>::max()) {
+                ++mLastFloatLutEntry->DistinctFramesUsed;
+            }
+        }
         return mLastFloatLutHandle;
     }
     if (const auto found = mFloatLuts.find(key); found != mFloatLuts.end()) {
-        found->second.LastUsedFrame = mFrame;
+        if (found->second.LastUsedFrame != mFrame) {
+            found->second.LastUsedFrame = mFrame;
+            if (found->second.DistinctFramesUsed < std::numeric_limits<uint32_t>::max()) {
+                ++found->second.DistinctFramesUsed;
+            }
+        }
         const DkResHandle handle = dkMakeTextureHandle(found->second.ImageSlot, kNearestSampler);
         mLastFloatLutValid = true;
         mLastFloatLutKey = key;
@@ -6588,6 +6623,46 @@ DkResHandle PicaResources::FloatLutHandle(const Renderer3ds::PicaLightingLutView
     if (staging.Cpu == nullptr) {
         ++mStats.StreamFailures;
         return fallback;
+    }
+    // For animated fog / transient dynamic LUTs, recycle an inactive DkImage
+    // in-place via UploadLevel once it is >= kPicaFloatLutSafeRecycleFrames old
+    // (guaranteed idle on the GPU) while keeping static LUTs resident.
+    if (mFloatLuts.size() >= kPicaFloatLutSoftCap) {
+        mFloatLutRecycleMetaScratch.clear();
+        mFloatLutRecycleKeyScratch.clear();
+        mFloatLutRecycleMetaScratch.reserve(mFloatLuts.size());
+        mFloatLutRecycleKeyScratch.reserve(mFloatLuts.size());
+        for (const auto& [entryKey, entryTex] : mFloatLuts) {
+            mFloatLutRecycleMetaScratch.push_back(
+                {entryTex.LastUsedFrame, entryTex.DistinctFramesUsed});
+            mFloatLutRecycleKeyScratch.push_back(entryKey);
+        }
+        if (const auto victimIdx =
+                SelectPicaFloatLutRecycleVictim(mFloatLutRecycleMetaScratch, mFrame);
+            victimIdx.has_value()) {
+            const uint64_t victimKey = mFloatLutRecycleKeyScratch[*victimIdx];
+            if (const auto victimIt = mFloatLuts.find(victimKey); victimIt != mFloatLuts.end()) {
+                mLastFloatLutValid = false;
+                mLastFloatLutEntry = nullptr;
+                auto node = mFloatLuts.extract(victimIt);
+                node.key() = key;
+                Texture& reused = node.mapped();
+                EncodePicaFloatLut256x25(
+                    lightingValid ? lighting.PackedEntries : std::span<const uint32_t>{},
+                    fogValid ? fog.Entries : std::span<const float>{},
+                    static_cast<uint32_t*>(staging.Cpu));
+                UploadLevel(reused, 0U, kPicaFloatLutWidth, kPicaFloatLutHeight, staging.Gpu);
+                reused.LastUsedFrame = mFrame;
+                reused.DistinctFramesUsed = 1U;
+                const auto inserted = mFloatLuts.insert(std::move(node)).position;
+                const DkResHandle handle = dkMakeTextureHandle(inserted->second.ImageSlot, kNearestSampler);
+                mLastFloatLutValid = true;
+                mLastFloatLutKey = key;
+                mLastFloatLutHandle = handle;
+                mLastFloatLutEntry = &inserted->second;
+                return handle;
+            }
+        }
     }
     Texture texture;
     if (!CreateImage(texture, DkImageFormat_RG16_Float, kPicaFloatLutWidth, kPicaFloatLutHeight, 1U)) {
@@ -6602,6 +6677,7 @@ DkResHandle PicaResources::FloatLutHandle(const Renderer3ds::PicaLightingLutView
     WriteImageDescriptor(texture.ImageSlot, texture.Image);
     texture.SamplerSlot = kNearestSampler;
     texture.LastUsedFrame = mFrame;
+    texture.DistinctFramesUsed = 1U;
     mFloatLutBytes += texture.Bytes;
     ++mStats.LutsCreated;
     const auto inserted = mFloatLuts.emplace(key, texture).first;
@@ -7250,8 +7326,12 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
         if (rawBytes.empty()) {
             return true;
         }
+        const bool alreadyCompact =
+            draw.FragmentUniformBytesCompact &&
+            rawBytes.size() >= Sm3dl::kPicaPackedFragmentCompactUniformSize;
         const bool useCompact =
-            compactFragmentUbo && rawBytes.size() >= Sm3dl::kPicaPackedFragmentLegacyUniformSize;
+            alreadyCompact ||
+            (compactFragmentUbo && rawBytes.size() >= Sm3dl::kPicaPackedFragmentLegacyUniformSize);
         const size_t logicalBlockBytes =
             useCompact ? Sm3dl::kPicaPackedFragmentCompactUniformSize : rawBytes.size();
         const size_t send = PicaGlUniformTrim::SendBytes(mUniformTrim, fragmentUsedBytes, logicalBlockBytes);
@@ -7279,12 +7359,35 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
             }
         }
         std::array<float, 4> clampedLodBias{};
+        const size_t sourceLodBiasOffset =
+            alreadyCompact ? Sm3dl::kPicaPackedFragmentCompactTextureLodBiasOffset
+                           : Sm3dl::kPicaPackedFragmentTextureLodBiasOffset;
         const bool clampFragmentLodBias =
             replMask != 0U &&
-            ClampPicaReplacementFragmentLodBias(rawBytes, replMask, clampedLodBias, samplerLodBiasQuarters);
+            ClampPicaReplacementFragmentLodBias(rawBytes, replMask, clampedLodBias, samplerLodBiasQuarters,
+                                                sourceLodBiasOffset);
         std::span<const uint8_t> bytes = rawBytes;
         bool borrowExternalPtr = DrawFragmentUniformBytesFrameStable(draw);
-        if (useCompact) {
+        if (alreadyCompact) {
+            const size_t compactBytes =
+                std::min<size_t>(rawBytes.size(), Sm3dl::kPicaPackedFragmentCompactUniformSize);
+            if (clampFragmentLodBias && send > Sm3dl::kPicaPackedFragmentCompactTextureLodBiasOffset) {
+                const size_t copyLen = std::min<size_t>(send, compactBytes);
+                std::memcpy(mCompactFragmentUniformScratch.data(), rawBytes.data(), copyLen);
+                const size_t lodEnd = std::min<size_t>(
+                    copyLen, Sm3dl::kPicaPackedFragmentCompactTextureLodBiasOffset + sizeof(clampedLodBias));
+                if (lodEnd > Sm3dl::kPicaPackedFragmentCompactTextureLodBiasOffset) {
+                    std::memcpy(mCompactFragmentUniformScratch.data() +
+                                    Sm3dl::kPicaPackedFragmentCompactTextureLodBiasOffset,
+                                clampedLodBias.data(),
+                                lodEnd - Sm3dl::kPicaPackedFragmentCompactTextureLodBiasOffset);
+                }
+                bytes = std::span<const uint8_t>(mCompactFragmentUniformScratch.data(), copyLen);
+                borrowExternalPtr = false;
+            } else {
+                bytes = rawBytes.subspan(0U, compactBytes);
+            }
+        } else if (useCompact) {
             static_assert(Sm3dl::kPicaPackedFragmentCompactTextureLodBiasOffset >=
                           Sm3dl::kPicaPackedFragmentCompactPrefixBytes);
             if (send > Sm3dl::kPicaPackedFragmentCompactPrefixBytes) {
@@ -7340,7 +7443,9 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
         out.FragmentUniforms = stream.Gpu;
         out.FragmentUniformBytes = size;
         mLastFragmentUniforms.Remember(mFrame, stream.Gpu, size, logicalBlockBytes, bytes, copy, /*multiSlot=*/true,
-                                       copy == send ? &probes : nullptr, borrowExternalPtr);
+                                       copy == send ? &probes : nullptr, borrowExternalPtr,
+                                       borrowExternalPtr ? draw.FragmentUniformGenerationPtr : nullptr,
+                                       borrowExternalPtr ? contentGen : 0U);
         if (fastEntry != nullptr) {
             *fastEntry = {mFrame, contentGen, stream.Gpu, logicalBlockBytes,
                           static_cast<uint32_t>(copy), size, replLodKey, useCompact};
