@@ -2429,6 +2429,8 @@ bool NativeA32WindowSession::RunFrame() {
       }
       overlayInput.LowerMarkCount = static_cast<uint8_t>(probeQuadCount);
       overlayInput.UpperProbeMask = widescreenFilterStorage->LastUpperProbeMask();
+      overlayInput.LowerHudMatchedMask = widescreenFilterStorage->LastMatchedLowerHudMask();
+      overlayInput.LowerHudComposedActive = widescreenFilterStorage->LastLowerHudComposedActive();
       const auto popup = widescreenFilterStorage->LastLowerPopupBounds();
       overlayInput.LowerPopupActive = popup.Active;
       overlayInput.LowerPopupSrcLeft = popup.SrcLeft;
@@ -2529,6 +2531,18 @@ bool NativeA32WindowSession::RunFrame() {
     const bool rawPlusHeld =
         ((hostPadBits & StarboardCtr::TitleOverlayHostPad::Plus) != 0U) ||
         ((cutscenePad.Buttons & cutsceneStartMask) != 0U);
+    const uint32_t cutsceneRevealMask =
+        Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::A) |
+        Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::B);
+    const bool rawRevealFaceDown =
+        ((hostPadBits & (StarboardCtr::TitleOverlayHostPad::A |
+                         StarboardCtr::TitleOverlayHostPad::B)) != 0U) ||
+        ((cutscenePad.Buttons & cutsceneRevealMask) != 0U);
+    static thread_local bool cutsceneSkipPrevRevealFaceDown = false;
+    const bool revealHintRisingEdge =
+        !cutsceneSkipSuppressed && !lrShortcutHeld && rawRevealFaceDown &&
+        !cutsceneSkipPrevRevealFaceDown;
+    cutsceneSkipPrevRevealFaceDown = rawRevealFaceDown;
     const bool pointerDown =
         !inputTimeline.Enabled() && nativeControlPollingState.HostPointerDown;
     const bool pointerPressed = pointerDown && !cutsceneSkipPrevPointerDown;
@@ -2550,6 +2564,7 @@ bool NativeA32WindowSession::RunFrame() {
     skipInput.Suppressed = cutsceneSkipSuppressed;
     skipInput.PlusHeld = rawPlusHeld && !lrShortcutHeld;
     skipInput.PointerTapped = tappedSkipPill;
+    skipInput.RevealHintPressed = revealHintRisingEdge;
     cutsceneSkipState = cutsceneSkipController.Step(cutsceneSkipProvider, skipInput);
     if (cutsceneSkipState.TriggerAcceptedThisFrame) {
       StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Confirm);

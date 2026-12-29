@@ -7524,6 +7524,145 @@ void TestCtrWidescreenFilter() {
                     narrowFilter.SawUpper3dSceneDraw(),
                 "wideFactor=1.0 must skip widescreen overrides while tracking upper world draws");
     }
+
+    // 16. LowerHudRegion::IgnoreLowerDimOverlay, LastMatchedLowerHudMask,
+    //     LastLowerHudComposedActive, and TitleHooks::EnableRuntimeVertexBoolSpec default.
+    {
+        Require(StarboardCtr::TitleHooks{}.EnableRuntimeVertexBoolSpec,
+                "TitleHooks::EnableRuntimeVertexBoolSpec must default to true");
+
+        auto makeLowerDimQuad = [&]() {
+            auto pkt = makeLowerRect(0.0F, 0.0F, 320.0F, 240.0F);
+            pkt.Registers[0x080U] = 0U; // untextured fullscreen dim scrim
+            pkt.Registers[0x100U] = 0x0100U;
+            pkt.Registers[0x101U] = (13U << 20U) | (12U << 16U); // dstRgb=OneMinusConstantAlpha
+            pkt.Registers[0x103U] = 0x80000000U;                 // constA ~0.502
+            return pkt;
+        };
+
+        // (a) Mixed regions: Region 0 (IgnoreLowerDimOverlay=false) + Region 1 (IgnoreLowerDimOverlay=true).
+        CtrWidescreenFilter dimFilter(queue, mem, kWide);
+        CtrTitleProfile::LowerHudRegion dimRegs[2]{};
+        dimRegs[0].SrcLeft = 10.0F; dimRegs[0].SrcTop = 10.0F;
+        dimRegs[0].SrcRight = 100.0F; dimRegs[0].SrcBottom = 50.0F;
+        dimRegs[0].MaxDrawWidth = 100.0F; dimRegs[0].MaxDrawHeight = 50.0F;
+        dimRegs[0].AnchorX = 10.0F; dimRegs[0].AnchorY = 10.0F;
+        dimRegs[0].TargetX = 12.0F; dimRegs[0].TargetY = 12.0F;
+        dimRegs[0].Scale = 0.5F; dimRegs[0].WideSide = -1.0F;
+        dimRegs[0].IgnoreLowerDimOverlay = false;
+
+        dimRegs[1].SrcLeft = 40.0F; dimRegs[1].SrcTop = 180.0F;
+        dimRegs[1].SrcRight = 280.0F; dimRegs[1].SrcBottom = 236.0F;
+        dimRegs[1].MaxDrawWidth = 250.0F; dimRegs[1].MaxDrawHeight = 64.0F;
+        dimRegs[1].AnchorX = 160.0F; dimRegs[1].AnchorY = 236.0F;
+        dimRegs[1].TargetX = 200.0F; dimRegs[1].TargetY = 236.0F;
+        dimRegs[1].Scale = 0.5F; dimRegs[1].WideSide = 0.0F;
+        dimRegs[1].IgnoreLowerDimOverlay = true;
+
+        dimFilter.SetLowerHudRegions(dimRegs, 2U, 0U);
+        dimFilter.SetLowerHudSuppressOnLowerDimOverlay(true);
+        dimFilter.SetLowerHudComposeEnabled(true);
+
+        const auto runDimFrame = [&](bool drawReg0, bool drawReg1, bool drawDim, const char* label) {
+            Require(dimFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), label);
+            Require(dimFilter.SubmitDisplayTransfer(upperXfer, &deferred), label);
+            Require(dimFilter.SubmitMemoryFill(colorClear, &deferred), label);
+            if (drawReg0) {
+                Require(dimFilter.SubmitDrawPacket(makeLowerRect(16.0F, 14.0F, 92.0F, 44.0F)), label);
+            }
+            if (drawReg1) {
+                Require(dimFilter.SubmitDrawPacket(makeLowerRect(60.0F, 190.0F, 260.0F, 230.0F)), label);
+            }
+            if (drawDim) {
+                Require(dimFilter.SubmitDrawPacket(makeLowerDimQuad()), label);
+            }
+            Require(dimFilter.SubmitDisplayTransfer(lowerXfer, &deferred), label);
+            (void)queue.TakePendingBatch();
+        };
+
+        // Calibrate + first composed normal frame: both regions lift.
+        runDimFrame(true, true, false, "dim cal");
+        const uint64_t beforeNormal = dimFilter.Stats().LiftedLowerHudDraws;
+        runDimFrame(true, true, false, "dim normal");
+        Require(dimFilter.LastLowerHudComposedActive() &&
+                    dimFilter.LastMatchedLowerHudMask() == 0x03U &&
+                    dimFilter.Stats().LiftedLowerHudDraws == beforeNormal + 2U,
+                "normal frame must compose and lift both Region 0 and Region 1");
+
+        // Dim overlay appears: latches mLastLowerDimOverlaySeen.
+        runDimFrame(true, true, true, "dim latch");
+        // Subsequent consecutive frames with dim overlay must keep composing ONLY Region 1
+        // (IgnoreLowerDimOverlay=true) and suppress Region 0 (IgnoreLowerDimOverlay=false).
+        for (int f = 0; f < 3; ++f) {
+            const uint64_t before = dimFilter.Stats().LiftedLowerHudDraws;
+            runDimFrame(true, true, true, "dim filtered");
+            Require(dimFilter.LastLowerHudComposedActive() &&
+                        dimFilter.LastMatchedLowerHudMask() == 0x02U &&
+                        dimFilter.Stats().LiftedLowerHudDraws == before + 1U,
+                    "IgnoreLowerDimOverlay=true region must stay lifted during lower dim overlay while non-ignored region is skipped");
+        }
+
+        // Consecutive frames with ONLY Region 0 + dim overlay must keep Region 0 suppressed
+        // without alternating every other frame.
+        for (int f = 0; f < 3; ++f) {
+            const uint64_t before = dimFilter.Stats().LiftedLowerHudDraws;
+            runDimFrame(true, false, true, "dim reg0 only");
+            Require(dimFilter.LastLowerHudComposedActive() &&
+                        dimFilter.LastMatchedLowerHudMask() == 0x00U &&
+                        dimFilter.Stats().LiftedLowerHudDraws == before,
+                    "dim overlay persistence must suppress non-ignored Region 0 across consecutive frames without flicker");
+        }
+
+        // Once dim overlay clears, next frame restores both Region 0 and Region 1.
+        runDimFrame(true, true, false, "dim clear 1");
+        const uint64_t beforeRestore = dimFilter.Stats().LiftedLowerHudDraws;
+        runDimFrame(true, true, false, "dim clear 2");
+        Require(dimFilter.LastLowerHudComposedActive() &&
+                    dimFilter.LastMatchedLowerHudMask() == 0x03U &&
+                    dimFilter.Stats().LiftedLowerHudDraws == beforeRestore + 2U,
+                "clearing dim overlay must restore lifting for both Region 0 and Region 1");
+
+        // SetLowerHudSuppressed(true) immediately clears LastLowerHudComposedActive.
+        dimFilter.SetLowerHudSuppressed(true);
+        Require(!dimFilter.LastLowerHudComposedActive(),
+                "SetLowerHudSuppressed(true) must clear LastLowerHudComposedActive");
+        dimFilter.SetLowerHudSuppressed(false);
+
+        // SetLowerHudComposeEnabled(false) keeps LastLowerHudComposedActive false on subsequent pass.
+        dimFilter.SetLowerHudComposeEnabled(false);
+        runDimFrame(true, true, false, "dim compose off");
+        Require(!dimFilter.LastLowerHudComposedActive(),
+                "LastLowerHudComposedActive must be false when LowerHudComposeEnabled is false");
+
+        // (b) Legacy behavior when NO region sets IgnoreLowerDimOverlay=true:
+        //     lower dim overlay blocks compose completely (LastLowerHudComposedActive == false).
+        CtrWidescreenFilter legacyDimFilter(queue, mem, kWide);
+        legacyDimFilter.SetLowerHudRegions(&dimRegs[0], 1U, 0U);
+        legacyDimFilter.SetLowerHudSuppressOnLowerDimOverlay(true);
+        legacyDimFilter.SetLowerHudComposeEnabled(true);
+        const auto runLegacyDim = [&](bool drawDim, const char* label) {
+            Require(legacyDimFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), label);
+            Require(legacyDimFilter.SubmitDisplayTransfer(upperXfer, &deferred), label);
+            Require(legacyDimFilter.SubmitMemoryFill(colorClear, &deferred), label);
+            Require(legacyDimFilter.SubmitDrawPacket(makeLowerRect(16.0F, 14.0F, 92.0F, 44.0F)), label);
+            if (drawDim) {
+                Require(legacyDimFilter.SubmitDrawPacket(makeLowerDimQuad()), label);
+            }
+            Require(legacyDimFilter.SubmitDisplayTransfer(lowerXfer, &deferred), label);
+            (void)queue.TakePendingBatch();
+        };
+        runLegacyDim(false, "legacy dim cal");
+        runLegacyDim(false, "legacy dim normal");
+        Require(legacyDimFilter.LastLowerHudComposedActive() &&
+                    legacyDimFilter.LastMatchedLowerHudMask() == 0x01U,
+                "legacy filter must compose normally before lower dim overlay");
+        runLegacyDim(true, "legacy dim latch");
+        const uint64_t legacyBefore = legacyDimFilter.Stats().LiftedLowerHudDraws;
+        runLegacyDim(true, "legacy dim active");
+        Require(!legacyDimFilter.LastLowerHudComposedActive() &&
+                    legacyDimFilter.Stats().LiftedLowerHudDraws == legacyBefore,
+                "without IgnoreLowerDimOverlay, lower dim overlay must block compose completely");
+    }
 }
 
 void TestMapRevealWipeAndFileSelectFade() {

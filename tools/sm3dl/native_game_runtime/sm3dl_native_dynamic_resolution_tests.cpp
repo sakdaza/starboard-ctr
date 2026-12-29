@@ -698,6 +698,77 @@ void TestInitialScaleBootStartAndClimb() {
   }
 }
 
+// Clock-before-DRS priority: freezeDown=true (handheld Auto GPU still below
+// 460 MHz or within post-step-up grace) blocks all downward steps (including
+// emergency/severe/tail-late/shedding) and clears down/tail-late counters,
+// while still updating AveragePairMs and allowing upward resolution recovery.
+void TestFreezeDownClockBeforeDrsPriority() {
+  const double budget60 = 1000.0 / 60.0;
+  DynamicResolutionConfig cfg;
+  cfg.MaxScale = 3.0F;
+  cfg.MinScale = 2.0F;
+  cfg.HiddenGpuMs = 0.5;
+  cfg.GpuBoundFraction = 0.65;
+  cfg.DownFraction = 0.85;
+  cfg.UpFraction = 0.80;
+  cfg.DownAfter = 2U;
+  cfg.UpAfter = 10U;
+  cfg.SettleSteps = 2U;
+  cfg.DownSettleSteps = 2U;
+  cfg.EmergencyDownFraction = 0.94;
+  cfg.SevereDownFraction = 1.05;
+  cfg.TailLateImmediateAboveDown = true;
+  cfg.TailLateGpuFloorFraction = 0.78;
+
+  // 1) Heavy load at 307/384 MHz (freezeDown=true) NEVER drops DRS, even on
+  //    severe spikes, shedding, or repeated late tails, yet still tracks EMA.
+  {
+    DynamicResolutionController c;
+    c.Configure(cfg, budget60);
+    for (int i = 0; i < 15; ++i) {
+      CHECK(!c.ObservePair(18.0, true, true, false, true));
+    }
+    CHECK(Near(c.Scale(), 3.0));
+    CHECK(c.Stats().Downs == 0U);
+    CHECK(c.Stats().Changes == 0U);
+    CHECK(c.AveragePairMs() > 16.0);
+
+    // Once GPU hits 460 MHz and grace finishes (freezeDown=false), settle to
+    // comfortable 10.5 ms -> stays crisp at 3.00x; a single 12.6 ms tail-late
+    // does NOT drop immediately because freezeDown cleared mTailLateWindowCount.
+    for (int i = 0; i < 20; ++i) {
+      CHECK(!c.ObservePair(10.5, false, false, false, false));
+    }
+    CHECK(!c.ObservePair(12.6, false, true, false, false));
+    CHECK(Near(c.Scale(), 3.0));
+    // Genuine second late tail at 460 MHz steps down cleanly.
+    CHECK(c.ObservePair(12.6, false, true, false, false));
+    CHECK(Near(c.Scale(), 2.75));
+  }
+
+  // 2) Already dropped (e.g. 2.50x): freezeDown=true STILL allows upward
+  //    recovery cleanly when GPU load is light, while freezeUp+freezeDown
+  //    holds steady in both directions.
+  {
+    DynamicResolutionController c;
+    c.Configure(cfg, budget60);
+    CHECK(c.ObservePair(17.5, false, false, false, false)); // severe -> 2.50x
+    CHECK(Near(c.Scale(), 2.5));
+    // Both frozen: never climbs or drops, still updates AveragePairMs.
+    for (int i = 0; i < 40; ++i) {
+      CHECK(!c.ObservePair(8.0, false, false, true, true));
+    }
+    CHECK(Near(c.Scale(), 2.5));
+    CHECK(c.AveragePairMs() > 0.0 && c.AveragePairMs() < 10.0);
+    // Only freezeDown=true: light frames climb cleanly all the way back to 3.00x.
+    for (int i = 0; i < 100; ++i) {
+      (void)c.ObservePair(8.0, false, false, false, true);
+    }
+    CHECK(Near(c.Scale(), 3.0));
+    CHECK(c.Stats().Ups == 2U);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -710,6 +781,7 @@ int main() {
   TestSampleSuppressionGuards();
   TestDeko3dNative60HzHealthyClimbBackAndOverload();
   TestInitialScaleBootStartAndClimb();
+  TestFreezeDownClockBeforeDrsPriority();
   TestBackendAppliesAtFirstDraw();
   TestParser();
   TestLevels();

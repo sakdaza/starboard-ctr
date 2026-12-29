@@ -1,4 +1,5 @@
 #include "sm3dl_native_step_preprepare.h"
+#include "sm3dl_native_gpu_frame_timer.h"
 
 #include <cmath>
 #include <cstdio>
@@ -142,6 +143,22 @@ void TestDroppedBypassAndSequenceTracking() {
             "post-reset fallback, leadMode<=1 guard, and monotonic seq guard enforced");
 }
 
+void TestPrePrepareWaitExclusionAccounting() {
+    using Sm3dlNativeGame::NativeRenderThreadBusyMs;
+    // Render blocking on StepPrePrepare must be excluded from rt_ms_step / render busy
+    // time so DRS and interpolation pacing observe true Render CPU work only.
+    Require(std::abs(NativeRenderThreadBusyMs(16.5, 5.2) - 11.3) < 1e-9,
+            "StepPrePrepare wait subtracted from wall render cost");
+    Require(std::abs(NativeRenderThreadBusyMs(11.3, 0.0) - 11.3) < 1e-9,
+            "zero StepPrePrepare wait leaves render cost unchanged");
+    Require(NativeRenderThreadBusyMs(4.0, 6.0) == 0.0,
+            "clamped to 0 when wait exceeds elapsed wall");
+    Require(std::abs(NativeRenderThreadBusyMs(11.3, -2.0) - 11.3) < 1e-9,
+            "negative wait ignored");
+    Require(std::abs(NativeRenderThreadBusyMs(11.3, std::numeric_limits<double>::quiet_NaN()) - 11.3) < 1e-9,
+            "NaN wait ignored");
+}
+
 } // namespace
 
 int main() {
@@ -149,6 +166,7 @@ int main() {
     TestAdaptiveEmaTracking();
     TestStagedSplitDecision();
     TestDroppedBypassAndSequenceTracking();
+    TestPrePrepareWaitExclusionAccounting();
     std::printf("sm3dl_native_step_preprepare_tests: PASS\n");
     return 0;
 }

@@ -8572,6 +8572,663 @@ int main() {
         SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
     }
 
+    // Wave 24B: Zero-visual-compromise CPU optimization tests:
+    //  1) Full, partial, negative (provenCount==0), and nonlinear tex-scroll memoization.
+    //  2) Non-top-target (offscreen / shadow map) exact vertex float delta masks & cached indexed reads.
+    //  3) Particle world-slot carry cache reuse & ViewInv invalidation & MatchParticleSceneProjection HUD rejection.
+    //  4) 6-bit fragment uniform diff mask + NEON FogLut/Lighting exactness + -0.0f endpoint preservation.
+    //  5) PairGroupByPlace compensated rigid diagonal fast-path vs swapped pair & shifted sequence.
+    //  6) TemporalHistoryEpoch monotonic advance & SyncTemporalHistoryFrom dedup idempotency.
+    {
+        SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+        SetSm3dlPicaVisualWeakPairPolicy(1);
+        SetSm3dlPicaVisualRigidMatrixBlendOverride(1);
+        SetSm3dlPicaVisualCarryCameraRowsOverride(1);
+        SetSm3dlPicaVisualCarryParticlesOverride(1);
+
+        const auto f1 = [](uint32_t op, uint32_t dst, uint32_t src1, uint32_t src2, uint32_t swiz) -> uint32_t {
+            return (op << 26U) | (dst << 21U) | (src1 << 12U) | (src2 << 7U) | swiz;
+        };
+        const auto swizDesc = [](uint32_t mask) -> uint32_t {
+            return (mask & 0xFU) | (0x1BU << 5U) | (0x1BU << 14U) | (0x1BU << 23U);
+        };
+        constexpr uint32_t kOpAdd = 0x00U;
+        constexpr uint32_t kOpDp4 = 0x02U;
+        constexpr uint32_t kOpMax = 0x06U;
+        constexpr uint32_t kOpMul = 0x08U;
+        constexpr uint32_t kOpEnd = 0x22U;
+        constexpr uint32_t kTopAddr = 0x14100000U;
+        constexpr uint32_t kOffscreenAddr = 0x14280000U;
+
+        const auto makeTexProgram = [&](std::vector<uint32_t> words, uint64_t instanceId) {
+            auto prog = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+            prog->InstanceId = instanceId;
+            prog->UsesWorldProjectionRows = true;
+            prog->ProgramWords = std::make_shared<std::vector<uint32_t>>(std::move(words));
+            prog->SwizzleWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+                swizDesc(0xFU), swizDesc(0x8U), swizDesc(0x4U), swizDesc(0x2U), swizDesc(0x1U),
+            });
+            prog->OutputSemantics.fill({0xFFU, 0xFFU});
+            prog->OutputSemantics[0] = {0U, 0U};
+            prog->OutputSemantics[1] = {0U, 1U};
+            prog->OutputSemantics[2] = {0U, 2U};
+            prog->OutputSemantics[3] = {0U, 3U};
+            prog->OutputSemantics[12] = {2U, 0U}; // TexCoord0.s
+            prog->OutputSemantics[13] = {2U, 1U}; // TexCoord0.t
+            return prog;
+        };
+
+        const auto makeTexDraw = [&](const std::shared_ptr<Sm3dlPicaTemporalVertexProgram>& prog,
+                                     uint64_t vkey, uint32_t fbAddr,
+                                     std::array<float, 4> c12, std::array<float, 4> c13) {
+            Sm3dlPicaVulkanDrawPlan plan;
+            plan.SubmissionId = 24001U;
+            plan.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+            plan.Composition.Layer = Sm3dlPicaCompositionLayer::OpaqueWorld;
+            plan.Composition.TemporalIdentity = {241U, 242U, 243U, 1U, 1U};
+            plan.VertexShader.StateKey = vkey;
+            plan.FragmentShader.StateKey = 0x24B00001ULL;
+            plan.VertexShader.TemporalProgram = prog;
+            plan.State.Framebuffer.ColorPhysicalAddress = fbAddr;
+            plan.State.Framebuffer.DepthPhysicalAddress = fbAddr + 0x100000U;
+            plan.State.Framebuffer.Width = 240U;
+            plan.State.Framebuffer.Height = 400U;
+            plan.State.Viewport.HalfWidth = 120.0F;
+            plan.State.Viewport.HalfHeight = 200.0F;
+            plan.State.Viewport.DepthRange = 1.0F;
+            plan.VertexCount = 6U;
+            plan.State.Textures[0].Enabled = true;
+            plan.State.Textures[0].Type = 0U;
+            plan.State.Textures[0].WrapS = 2U; // Repeat
+            plan.State.Textures[0].WrapT = 2U; // Repeat
+            plan.State.Textures[0].PhysicalAddress = 0x18100000U;
+            plan.State.Textures[0].Width = 64U;
+            plan.State.Textures[0].Height = 64U;
+            auto& f = plan.VertexShader.Uniforms.Floats;
+            f[0x56U] = {1.0F, 0.0F, 0.0F, 0.0F};
+            f[0x57U] = {0.0F, 1.0F, 0.0F, 0.0F};
+            f[0x58U] = {0.0F, 0.0F, -1.0F, 0.0F};
+            f[0x59U] = {0.0F, 0.0F, -1.0F, 0.0F};
+            f[0x5AU] = {1.0F, 0.0F, 0.0F, 0.0F};
+            f[0x5BU] = {0.0F, 1.0F, 0.0F, 0.0F};
+            f[0x5CU] = {0.0F, 0.0F, 1.0F, -10.0F};
+            f[12U] = c12;
+            f[13U] = c13;
+            return plan;
+        };
+
+        // 24B-1a: Full PureAffineFastHit across consecutive wrapping steps.
+        {
+            auto prog = makeTexProgram({
+                f1(kOpDp4, 0U, 32U + 86U, 0U, 1U),
+                f1(kOpDp4, 0U, 32U + 87U, 0U, 2U),
+                f1(kOpDp4, 0U, 32U + 88U, 0U, 3U),
+                f1(kOpDp4, 0U, 32U + 89U, 0U, 4U),
+                f1(kOpAdd, 16U, 32U + 12U, 2U, 0U), // r0 = c12 + v2
+                f1(kOpMul, 2U, 32U + 13U, 16U, 0U), // o2 = c13 * r0
+                kOpEnd << 26U,
+            }, 0x24B01001ULL);
+            Sm3dlPicaVisualFrame f0, f1Frame, f2Frame;
+            f0.Sequence = 24500U; f1Frame.Sequence = 24501U; f2Frame.Sequence = 24502U;
+            f0.TopTransfer.InputPhysicalAddress = kTopAddr;
+            f1Frame.TopTransfer.InputPhysicalAddress = kTopAddr;
+            f2Frame.TopTransfer.InputPhysicalAddress = kTopAddr;
+            f0.Draws.push_back(makeTexDraw(prog, 0x24B10001ULL, kTopAddr, {0.90F, 0.0F, 0.0F, 0.0F}, {1.0F, 1.0F, 1.0F, 1.0F}));
+            f1Frame.Draws.push_back(makeTexDraw(prog, 0x24B10001ULL, kTopAddr, {0.10F, 0.0F, 0.0F, 0.0F}, {1.0F, 1.0F, 1.0F, 1.0F}));
+            f2Frame.Draws.push_back(makeTexDraw(prog, 0x24B10001ULL, kTopAddr, {0.95F, 0.0F, 0.0F, 0.0F}, {1.0F, 1.0F, 1.0F, 1.0F}));
+            // Step 3 wraps 0.95 -> 0.05 on a guaranteed cache HIT.
+            Sm3dlPicaVisualFrame f3Frame = f2Frame;
+            f3Frame.Sequence = 24503U;
+            f3Frame.Draws[0].VertexShader.Uniforms.Floats[12U] = {0.05F, 0.0F, 0.0F, 0.0F};
+
+            Sm3dlPicaPreparedVisualTransition tr;
+            Sm3dlPicaVisualFrameViewSample s1, s2;
+            Check(tr.Prepare(f0, f1Frame) && tr.Sample(f0, f1Frame, 0.5F, s1),
+                  "Wave 24B-1a: miss transition prepares and samples");
+            Check(s1.Draws[0].VertexUniforms.has_value() &&
+                      Near(s1.Draws[0].VertexUniforms->Floats[12U][0], 1.00F, 1.0e-3F),
+                  "Wave 24B-1a: miss step unwraps 0.90->0.10 to 1.00");
+            Check(tr.Prepare(f2Frame, f3Frame) && tr.Sample(f2Frame, f3Frame, 0.5F, s2),
+                  "Wave 24B-1a: PureAffineFastHit step prepares and samples");
+            Check(s2.Draws[0].VertexUniforms.has_value() &&
+                      Near(s2.Draws[0].VertexUniforms->Floats[12U][0], 1.00F, 1.0e-3F),
+                  "Wave 24B-1a: PureAffineFastHit step unwraps 0.95->0.05 to 1.00 without CPU shader eval");
+        }
+
+        // 24B-1b: Negative (provenCount==0) and Partial (provenCount < changedCount) memoization.
+        {
+            // o2.x = c12.x * v2.x (vertex-dependent -> NOT proven);
+            // o2.y = v2.y + c12.y (additive scroll -> proven!).
+            auto partialProg = makeTexProgram({
+                f1(kOpDp4, 0U, 32U + 86U, 0U, 1U),
+                f1(kOpDp4, 0U, 32U + 87U, 0U, 2U),
+                f1(kOpDp4, 0U, 32U + 88U, 0U, 3U),
+                f1(kOpDp4, 0U, 32U + 89U, 0U, 4U),
+                f1(kOpMul, 2U, 32U + 12U, 2U, 1U), // o2.x = c12.x * v2.x
+                f1(kOpAdd, 2U, 32U + 12U, 2U, 2U), // o2.y = c12.y + v2.y
+                kOpEnd << 26U,
+            }, 0x24B01002ULL);
+
+            // Negative case: ONLY c12.x changes (provenCount == 0).
+            Sm3dlPicaVisualFrame n0, n1, n2;
+            n0.Sequence = 24510U; n1.Sequence = 24511U; n2.Sequence = 24512U;
+            n0.TopTransfer.InputPhysicalAddress = kTopAddr;
+            n1.TopTransfer.InputPhysicalAddress = kTopAddr;
+            n2.TopTransfer.InputPhysicalAddress = kTopAddr;
+            n0.Draws.push_back(makeTexDraw(partialProg, 0x24B10002ULL, kTopAddr, {0.90F, 0.25F, 0.0F, 0.0F}, {}));
+            n1.Draws.push_back(makeTexDraw(partialProg, 0x24B10002ULL, kTopAddr, {0.10F, 0.25F, 0.0F, 0.0F}, {}));
+            n2.Draws.push_back(makeTexDraw(partialProg, 0x24B10002ULL, kTopAddr, {0.95F, 0.25F, 0.0F, 0.0F}, {}));
+            Sm3dlPicaVisualFrame n3 = n2;
+            n3.Sequence = 24513U;
+            n3.Draws[0].VertexShader.Uniforms.Floats[12U][0] = 0.05F;
+            Sm3dlPicaPreparedVisualTransition tr;
+            Sm3dlPicaVisualFrameViewSample sNeg1, sNeg2;
+            Check(tr.Prepare(n0, n1) && tr.Sample(n0, n1, 0.5F, sNeg1) &&
+                      tr.Prepare(n2, n3) && tr.Sample(n2, n3, 0.5F, sNeg2),
+                  "Wave 24B-1b: negative tex-scroll memo miss & hit sample cleanly");
+            Check(sNeg1.Draws[0].VertexUniforms.has_value() &&
+                      Near(sNeg1.Draws[0].VertexUniforms->Floats[12U][0], 0.50F, 1.0e-3F) &&
+                      sNeg2.Draws[0].VertexUniforms.has_value() &&
+                      Near(sNeg2.Draws[0].VertexUniforms->Floats[12U][0], 0.50F, 1.0e-3F),
+                  "Wave 24B-1b: negative provenCount==0 memo keeps linear midpoint (no wrap) on both miss and hit");
+
+            // Partial case: BOTH c12.x (vertex-dependent) and c12.y (additive scroll) change.
+            Sm3dlPicaVisualFrame p0, p1, p2, p3;
+            p0.Sequence = 24520U; p1.Sequence = 24521U; p2.Sequence = 24522U; p3.Sequence = 24523U;
+            p0.TopTransfer.InputPhysicalAddress = kTopAddr;
+            p1.TopTransfer.InputPhysicalAddress = kTopAddr;
+            p2.TopTransfer.InputPhysicalAddress = kTopAddr;
+            p3.TopTransfer.InputPhysicalAddress = kTopAddr;
+            p0.Draws.push_back(makeTexDraw(partialProg, 0x24B10002ULL, kTopAddr, {0.90F, 0.90F, 0.0F, 0.0F}, {}));
+            p1.Draws.push_back(makeTexDraw(partialProg, 0x24B10002ULL, kTopAddr, {0.10F, 0.10F, 0.0F, 0.0F}, {}));
+            p2.Draws.push_back(makeTexDraw(partialProg, 0x24B10002ULL, kTopAddr, {0.95F, 0.95F, 0.0F, 0.0F}, {}));
+            p3.Draws.push_back(makeTexDraw(partialProg, 0x24B10002ULL, kTopAddr, {0.05F, 0.05F, 0.0F, 0.0F}, {}));
+            Sm3dlPicaVisualFrameViewSample sPart1, sPart2;
+            Check(tr.Prepare(p0, p1) && tr.Sample(p0, p1, 0.5F, sPart1) &&
+                      tr.Prepare(p2, p3) && tr.Sample(p2, p3, 0.5F, sPart2),
+                  "Wave 24B-1b: partial tex-scroll memo miss & hit sample cleanly");
+            Check(sPart1.Draws[0].VertexUniforms.has_value() &&
+                      Near(sPart1.Draws[0].VertexUniforms->Floats[12U][0], 0.50F, 1.0e-3F) &&
+                      Near(sPart1.Draws[0].VertexUniforms->Floats[12U][1], 1.00F, 1.0e-3F) &&
+                      sPart2.Draws[0].VertexUniforms.has_value() &&
+                      Near(sPart2.Draws[0].VertexUniforms->Floats[12U][0], 0.50F, 1.0e-3F) &&
+                      Near(sPart2.Draws[0].VertexUniforms->Floats[12U][1], 1.00F, 1.0e-3F),
+                  "Wave 24B-1b: partial memo keeps c12.x linear (0.50) while unwrapping c12.y (1.00) on miss & hit");
+        }
+
+        // 24B-1c: Nonlinear op (MAX) refuses PureAffineFastHit so slope changes across clamp are caught.
+        {
+            // o2.x = max(c12.x, c13.x) where c13.x = 0.5: linear slope=1 for x>0.5, non-constant across 0.5!
+            auto nlProg = makeTexProgram({
+                f1(kOpDp4, 0U, 32U + 86U, 0U, 1U),
+                f1(kOpDp4, 0U, 32U + 87U, 0U, 2U),
+                f1(kOpDp4, 0U, 32U + 88U, 0U, 3U),
+                f1(kOpDp4, 0U, 32U + 89U, 0U, 4U),
+                f1(kOpMax, 2U, 32U + 12U, 32U + 13U, 0U), // o2 = max(c12, c13)
+                kOpEnd << 26U,
+            }, 0x24B01003ULL);
+            Sm3dlPicaVisualFrame m0, m1, m2, m3;
+            m0.Sequence = 24530U; m1.Sequence = 24531U; m2.Sequence = 24532U; m3.Sequence = 24533U;
+            m0.TopTransfer.InputPhysicalAddress = kTopAddr;
+            m1.TopTransfer.InputPhysicalAddress = kTopAddr;
+            m2.TopTransfer.InputPhysicalAddress = kTopAddr;
+            m3.TopTransfer.InputPhysicalAddress = kTopAddr;
+            // Step 1: 0.8 -> 1.6 (both > 0.5, +/-0.25 stays > 0.5 so slope=1 is observed on step 1!).
+            m0.Draws.push_back(makeTexDraw(nlProg, 0x24B10003ULL, kTopAddr, {0.80F, 0.0F, 0.0F, 0.0F}, {0.50F, 0.0F, 0.0F, 0.0F}));
+            m1.Draws.push_back(makeTexDraw(nlProg, 0x24B10003ULL, kTopAddr, {1.60F, 0.0F, 0.0F, 0.0F}, {0.50F, 0.0F, 0.0F, 0.0F}));
+            // Step 2: 0.90 -> 0.10 crosses the 0.5 clamp (actual output delta = 0.50 - 0.90 = -0.40 != -0.80!).
+            m2.Draws.push_back(makeTexDraw(nlProg, 0x24B10003ULL, kTopAddr, {0.90F, 0.0F, 0.0F, 0.0F}, {0.50F, 0.0F, 0.0F, 0.0F}));
+            m3.Draws.push_back(makeTexDraw(nlProg, 0x24B10003ULL, kTopAddr, {0.10F, 0.0F, 0.0F, 0.0F}, {0.50F, 0.0F, 0.0F, 0.0F}));
+            Sm3dlPicaPreparedVisualTransition tr;
+            Sm3dlPicaVisualFrameViewSample sNl1, sNl2;
+            Check(tr.Prepare(m0, m1) && tr.Sample(m0, m1, 0.5F, sNl1) &&
+                      tr.Prepare(m2, m3) && tr.Sample(m2, m3, 0.5F, sNl2),
+                  "Wave 24B-1c: nonlinear MAX shader prepares and samples");
+            Check(sNl2.Draws[0].VertexUniforms.has_value() &&
+                      Near(sNl2.Draws[0].VertexUniforms->Floats[12U][0], 0.50F, 1.0e-3F),
+                  "Wave 24B-1c: nonlinear MAX shader refuses PureAffineFastHit and does not false-unwrap across clamp");
+        }
+
+        // 24B-2: Non-top-target (offscreen shadow map) exact delta mask & interpolation equivalence.
+        {
+            auto offProg = makeTexProgram({
+                f1(kOpDp4, 0U, 32U + 86U, 0U, 1U),
+                f1(kOpDp4, 0U, 32U + 87U, 0U, 2U),
+                f1(kOpDp4, 0U, 32U + 88U, 0U, 3U),
+                f1(kOpDp4, 0U, 32U + 89U, 0U, 4U),
+                kOpEnd << 26U,
+            }, 0x24B01004ULL);
+            Sm3dlPicaVisualFrame o0, o1;
+            o0.Sequence = 24540U; o1.Sequence = 24541U;
+            o0.TopTransfer.InputPhysicalAddress = kTopAddr;
+            o1.TopTransfer.InputPhysicalAddress = kTopAddr;
+            auto d0 = makeTexDraw(offProg, 0x24B10004ULL, kOffscreenAddr, {0.0F, 0.0F, 0.0F, 0.0F}, {});
+            auto d1 = d0;
+            d0.VertexShader.Uniforms.Floats[0x5AU][3] = 10.0F;
+            d1.VertexShader.Uniforms.Floats[0x5AU][3] = 30.0F;
+            d0.VertexShader.Uniforms.Floats[20U] = {1.0F, 2.0F, 3.0F, 4.0F};
+            d1.VertexShader.Uniforms.Floats[20U] = {1.0F, 2.0F, 3.0F, 4.0F};
+            o0.Draws.push_back(d0);
+            o1.Draws.push_back(d1);
+            Sm3dlPicaPreparedVisualTransition tr;
+            Sm3dlPicaVisualFrameViewSample sOff;
+            Check(tr.Prepare(o0, o1) && tr.Sample(o0, o1, 0.5F, sOff),
+                  "Wave 24B-2: offscreen target transition prepares and samples");
+            Check(sOff.Draws[0].VertexUniforms.has_value() &&
+                      Near(sOff.Draws[0].VertexUniforms->Floats[0x5AU][3], 20.0F, 1.0e-3F) &&
+                      Near(sOff.Draws[0].VertexUniforms->Floats[20U][2], 3.0F, 1.0e-3F),
+                  "Wave 24B-2: non-top-target draw computes exact delta mask and interpolates cleanly");
+        }
+
+        // 24B-3: Particle carry canonical {0,1,2,3} projection fast-path, HUD 3D icon row-3 rejection,
+        // and PrevWorldSlotCache ViewInv invalidation.
+        {
+            using Rows3 = std::array<std::array<float, 4>, 3>;
+            const auto f1Addr = [](uint32_t op, uint32_t dst, uint32_t idx, uint32_t src1, uint32_t src2,
+                                   uint32_t desc) -> uint32_t {
+                return (op << 26U) | ((dst & 0x1FU) << 21U) | ((idx & 0x3U) << 19U) |
+                       ((src1 & 0x7FU) << 12U) | ((src2 & 0x1FU) << 7U) | (desc & 0x7FU);
+            };
+            const auto mulAffine = [](const Rows3& a, const Rows3& b) -> Rows3 {
+                Rows3 out{};
+                for (size_t r = 0U; r < 3U; ++r) {
+                    for (size_t c = 0U; c < 4U; ++c) {
+                        float v = (c == 3U) ? a[r][3] : 0.0F;
+                        for (size_t k = 0U; k < 3U; ++k) v += a[r][k] * b[k][c];
+                        out[r][c] = v;
+                    }
+                }
+                return out;
+            };
+            const auto writeRows3 = [](std::array<std::array<float, 4>, 96>& f, size_t base, const Rows3& rows) {
+                for (size_t r = 0U; r < 3U; ++r) f[base + r] = rows[r];
+            };
+            const std::array<std::array<float, 4>, 4> sceneProj{{{0.0F, 2.4142136F, 0.0F, 0.0F},
+                                                                 {-1.4485281F, 0.0F, 0.0F, 0.0F},
+                                                                 {0.0F, 0.0F, -1.001001F, -10.01001F},
+                                                                 {0.0F, 0.0F, -1.0F, 0.0F}}};
+            auto donorProg = makeTexProgram({
+                f1Addr(0x01U, 16U, 0U, 32U + 0x5AU, 0U, 1U),
+                f1Addr(0x01U, 16U, 0U, 32U + 0x5BU, 0U, 2U),
+                f1Addr(0x01U, 16U, 0U, 32U + 0x5CU, 0U, 3U),
+                f1Addr(0x01U, 0U, 0U, 32U + 0x56U, 16U, 1U),
+                f1Addr(0x01U, 0U, 0U, 32U + 0x57U, 16U, 2U),
+                f1Addr(0x01U, 0U, 0U, 32U + 0x58U, 16U, 3U),
+                f1Addr(0x01U, 0U, 0U, 32U + 0x59U, 16U, 4U),
+                kOpEnd << 26U,
+            }, 0x24B01008ULL);
+            auto canonSpbdProg = makeTexProgram({
+                f1Addr(0x12U, 0U, 0U, 0U, 0U, 1U),          // mova a0.x, v0.x
+                f1Addr(0x02U, 16U, 1U, 32U + 32U, 1U, 1U),  // dp4 r0.x, c32[a0.x], v1
+                f1Addr(0x02U, 16U, 1U, 32U + 33U, 1U, 2U),  // dp4 r0.y, c33[a0.x], v1
+                f1Addr(0x02U, 16U, 1U, 32U + 34U, 1U, 3U),  // dp4 r0.z, c34[a0.x], v1
+                f1Addr(0x13U, 16U, 0U, 32U + 4U, 0U, 4U),   // r0.w = c4.w
+                f1Addr(0x02U, 0U, 0U, 32U + 0U, 16U, 1U),   // o0.x = dot(c0, r0.xyzw)
+                f1Addr(0x02U, 0U, 0U, 32U + 1U, 16U, 2U),   // o0.y = dot(c1, r0.xyzw)
+                f1Addr(0x02U, 0U, 0U, 32U + 2U, 16U, 3U),   // o0.z = dot(c2, r0.xyzw)
+                f1Addr(0x02U, 0U, 0U, 32U + 3U, 16U, 4U),   // o0.w = dot(c3, r0.xyzw)
+                kOpEnd << 26U,
+            }, 0x24B01009ULL);
+            canonSpbdProg->UsesWorldProjectionRows = false;
+            canonSpbdProg->UsesAddressRegister = true;
+
+            const auto makeDonor = [&](uint64_t subId, uint32_t idx, const Rows3& viewRows) {
+                auto plan = makeTexDraw(donorProg, 0x24B30001ULL, kTopAddr, {}, {});
+                plan.SubmissionId = subId;
+                plan.Composition.Layer = Sm3dlPicaCompositionLayer::Unknown;
+                plan.Composition.TemporalIdentity = {246U + idx, 0x2460U + idx, 0x2470U, 1U, 1U};
+                plan.VertexCount = 24U + idx;
+                auto& f = plan.VertexShader.Uniforms.Floats;
+                for (size_t r = 0U; r < 4U; ++r) f[0x56U + r] = sceneProj[r];
+                writeRows3(f, 0x5AU, viewRows);
+                return plan;
+            };
+            const auto makeCanonParticle = [&](uint64_t subId, const std::vector<Rows3>& vms, bool hudIconProj) {
+                auto plan = makeTexDraw(canonSpbdProg, 0x24B30002ULL, kTopAddr, {}, {});
+                plan.SubmissionId = subId;
+                plan.Composition.Layer = Sm3dlPicaCompositionLayer::Unknown;
+                plan.Composition.TemporalIdentity = {};
+                struct PVert {
+                    float a0Idx;
+                    float pos[3];
+                };
+                const size_t count = vms.size();
+                Sm3dlPicaVulkanVertexBinding vb;
+                vb.Binding = 0U;
+                vb.ByteStride = sizeof(PVert);
+                vb.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+                vb.Bytes.resize(count * 6U * sizeof(PVert));
+                for (size_t p = 0U; p < count; ++p) {
+                    for (size_t q = 0U; q < 6U; ++q) {
+                        PVert v{static_cast<float>(p * 5U),
+                                {(q % 2U == 0U) ? -0.5F : 0.5F, (q < 2U) ? -0.5F : 0.5F, 0.0F}};
+                        std::memcpy(vb.Bytes.data() + (p * 6U + q) * sizeof(PVert), &v, sizeof(PVert));
+                    }
+                }
+                plan.VertexBindings.push_back(std::move(vb));
+                plan.VertexAttributes.push_back({0U, 0U, Sm3dlPicaVertexFormat::Float, 1U, 0U});
+                plan.VertexAttributes.push_back({1U, 0U, Sm3dlPicaVertexFormat::Float, 3U, 4U});
+                plan.VertexCount = static_cast<uint32_t>(count * 6U);
+                auto& f = plan.VertexShader.Uniforms.Floats;
+                for (size_t r = 0U; r < 4U; ++r) f[r] = sceneProj[r];
+                if (hudIconProj) {
+                    // HUD 3D icon projection: row 3 has two nonzero entries -> rejected immediately.
+                    f[3] = {289.706F, -1.0F, 0.0F, 0.0F};
+                }
+                f[4] = {0.0F, 0.0F, 0.0F, 1.0F};
+                for (size_t p = 0U; p < count; ++p) writeRows3(f, 32U + p * 5U, vms[p]);
+                return plan;
+            };
+
+            const Rows3 v0{{{1.0F, 0.0F, 0.0F, 0.0F}, {0.0F, 1.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 1.0F, -600.0F}}};
+            const Rows3 v1{{{1.0F, 0.0F, 0.0F, 20.0F}, {0.0F, 1.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 1.0F, -600.0F}}};
+            const Rows3 v1Alt{{{1.0F, 0.0F, 0.0F, 80.0F}, {0.0F, 1.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 1.0F, -600.0F}}};
+            const Rows3 v2{{{1.0F, 0.0F, 0.0F, 40.0F}, {0.0F, 1.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 1.0F, -600.0F}}};
+            const Rows3 w0{{{10.0F, 0.0F, 0.0F, 10.0F}, {0.0F, 10.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 10.0F, 0.0F}}};
+            const Rows3 w0b{{{10.0F, 0.0F, 0.0F, 200.0F}, {0.0F, 10.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 10.0F, 0.0F}}};
+            const Rows3 w1{{{10.0F, 0.0F, 0.0F, 30.0F}, {0.0F, 10.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 10.0F, 0.0F}}};
+            const Rows3 w2{{{10.0F, 0.0F, 0.0F, 50.0F}, {0.0F, 10.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 10.0F, 0.0F}}};
+            const Rows3 w2b{{{10.0F, 0.0F, 0.0F, 220.0F}, {0.0F, 10.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 10.0F, 0.0F}}};
+
+            const auto buildPFrame = [&](uint64_t seq, const Rows3& v, const std::vector<Rows3>& ws, bool hudProj) {
+                Sm3dlPicaVisualFrame f;
+                f.Sequence = seq;
+                f.TopTransfer.InputPhysicalAddress = kTopAddr;
+                for (uint32_t i = 0U; i < 3U; ++i) f.Draws.push_back(makeDonor(seq * 10U + i, i, v));
+                if (!ws.empty()) {
+                    std::vector<Rows3> vms;
+                    vms.reserve(ws.size());
+                    for (const auto& w : ws) vms.push_back(mulAffine(v, w));
+                    f.Draws.push_back(makeCanonParticle(seq * 10U + 9U, vms, hudProj));
+                }
+                return f;
+            };
+            const Sm3dlPicaVisualTransitionOptions opts{.ExactStep = true, .CarryUnmatched = true};
+
+            // (a) Unmatched HUD 3D icon projection rejected cleanly (CarriedCurrent == 0).
+            {
+                const auto h0 = buildPFrame(24600U, v0, {}, true);
+                const auto h1 = buildPFrame(24601U, v1, {w1}, true);
+                Sm3dlPicaPreparedVisualTransition tr;
+                tr.SetOptions(opts);
+                Check(tr.Prepare(h0, h1) && tr.UnmatchedStats().CarriedCurrent == 0U,
+                      "Wave 24B-3a: unmatched HUD 3D icon projection with 2 nonzero row-3 entries is rejected");
+            }
+
+            // (b) Canonical {0,1,2,3} projection accepted + ViewInv invalidation matches cold bit-for-bit.
+            {
+                // Different particle counts (2 -> 1 -> 2) force unmatched carry & world-slot matching!
+                const auto p0 = buildPFrame(24610U, v0, {w0, w0b}, false);
+                const auto p1 = buildPFrame(24611U, v1, {w1}, false);
+                // Same sequence 24611U as p1, but different camera view v1Alt -> MUST invalidate cached PrevWorldSlot!
+                const auto p1AltView = buildPFrame(24611U, v1Alt, {w1}, false);
+                const auto p2 = buildPFrame(24612U, v2, {w2, w2b}, false);
+
+                Sm3dlPicaPreparedVisualTransition warmTr, coldTr;
+                warmTr.SetOptions(opts);
+                coldTr.SetOptions(opts);
+                Sm3dlPicaVisualFrameViewSample sStep1, sWarmAlt, sColdAlt;
+                Check(warmTr.Prepare(p0, p1) && warmTr.UnmatchedStats().CarriedCurrent == 1U &&
+                          warmTr.Sample(p0, p1, 0.5F, sStep1),
+                      "Wave 24B-3b: canonical {0,1,2,3} projection particle is carried and sampled");
+                // Midpoint of v0(tx=0)->v1(tx=20) and w0(tx=10)->w1(tx=30) => vmMid.tx = 10 + 20 = 30.
+                Check(sStep1.Draws.size() > 3U && sStep1.Draws[3U].VertexUniforms.has_value() &&
+                          Near(sStep1.Draws[3U].VertexUniforms->Floats[32U][3], 30.0F, 5.0e-2F),
+                      "Wave 24B-3b: canonical {0,1,2,3} particle carry interpolates exact V(0.5)*W(0.5)");
+
+                Check(warmTr.Prepare(p1AltView, p2) && warmTr.UnmatchedStats().CarriedCurrent == 1U &&
+                          warmTr.Sample(p1AltView, p2, 0.5F, sWarmAlt) &&
+                          coldTr.Prepare(p1AltView, p2) && coldTr.Sample(p1AltView, p2, 0.5F, sColdAlt),
+                      "Wave 24B-3b: ViewInv-changed step prepares and samples on both warm and cold transitions");
+                const bool exactMatch =
+                    sWarmAlt.Draws.size() > 3U &&
+                    sWarmAlt.Draws.size() == sColdAlt.Draws.size() &&
+                    sWarmAlt.Draws[3U].VertexUniforms.has_value() == sColdAlt.Draws[3U].VertexUniforms.has_value() &&
+                    (!sWarmAlt.Draws[3U].VertexUniforms.has_value() ||
+                     std::memcmp(sWarmAlt.Draws[3U].VertexUniforms->Floats.data(),
+                                 sColdAlt.Draws[3U].VertexUniforms->Floats.data(),
+                                 sizeof(sWarmAlt.Draws[3U].VertexUniforms->Floats)) == 0);
+                Check(exactMatch,
+                      "Wave 24B-3b: changing ViewInv on same Sequence invalidates PrevWorldSlotCache cleanly");
+            }
+        }
+
+        // 24B-4: 6-bit fragment uniform diff mask + NEON FogLut/Lighting + -0.0f endpoint preservation.
+        {
+            auto fragProg = makeTexProgram({
+                f1(kOpDp4, 0U, 32U + 86U, 0U, 1U),
+                f1(kOpDp4, 0U, 32U + 87U, 0U, 2U),
+                f1(kOpDp4, 0U, 32U + 88U, 0U, 3U),
+                f1(kOpDp4, 0U, 32U + 89U, 0U, 4U),
+                kOpEnd << 26U,
+            }, 0x24B01005ULL);
+            Sm3dlPicaVisualFrame fg0, fg1;
+            fg0.Sequence = 24550U; fg1.Sequence = 24551U;
+            fg0.TopTransfer.InputPhysicalAddress = kTopAddr;
+            fg1.TopTransfer.InputPhysicalAddress = kTopAddr;
+
+            // Draw 0: FogLut-only change.
+            auto fog0 = makeTexDraw(fragProg, 0x24B10005ULL, kTopAddr, {}, {});
+            fog0.Composition.TemporalIdentity = {245U, 1U, 1U, 1U, 1U};
+            auto fog1 = fog0;
+            Sm3dlPicaFragmentUniformState::FogLutArray lutA{}, lutB{};
+            for (size_t i = 0U; i < lutA.size(); ++i) {
+                lutA[i] = {static_cast<float>(i) * 0.01F, 0.25F};
+                lutB[i] = {static_cast<float>(i) * 0.01F + 0.20F, 0.75F};
+            }
+            fog0.FragmentShader.Uniforms.FogLut = lutA;
+            fog1.FragmentShader.Uniforms.FogLut = lutB;
+
+            // Draw 1: Lighting-only change (plus a NaN lane on light 7 to verify non-finite fallback).
+            auto lit0 = makeTexDraw(fragProg, 0x24B10005ULL, kTopAddr, {}, {});
+            lit0.Composition.TemporalIdentity = {245U, 2U, 1U, 1U, 1U};
+            lit0.FragmentShader.Uniforms.LightingRevision = 10U;
+            auto lit1 = lit0;
+            lit1.FragmentShader.Uniforms.LightingRevision = 11U;
+            for (size_t i = 0U; i < 8U; ++i) {
+                lit0.FragmentShader.Uniforms.Lighting.Diffuse[i] = {0.2F, 0.4F, 0.6F, 1.0F};
+                lit1.FragmentShader.Uniforms.Lighting.Diffuse[i] = {0.6F, 0.8F, 1.0F, 1.0F};
+            }
+            lit0.FragmentShader.Uniforms.Lighting.Specular0[7][0] = std::numeric_limits<float>::quiet_NaN();
+            lit1.FragmentShader.Uniforms.Lighting.Specular0[7][0] = 0.75F;
+
+            // Draw 2: TevConstants changes while FogColor has -0.0f on both endpoints.
+            auto tev0 = makeTexDraw(fragProg, 0x24B10005ULL, kTopAddr, {}, {});
+            tev0.Composition.TemporalIdentity = {245U, 3U, 1U, 1U, 1U};
+            tev0.FragmentShader.Uniforms.TevConstants[0] = {0.0F, 0.0F, 0.0F, 1.0F};
+            tev0.FragmentShader.Uniforms.FogColor = {-0.0F, 0.5F, 0.5F, 1.0F};
+            auto tev1 = tev0;
+            tev1.FragmentShader.Uniforms.TevConstants[0] = {1.0F, 0.0F, 0.0F, 1.0F};
+
+            fg0.Draws = {fog0, lit0, tev0};
+            fg1.Draws = {fog1, lit1, tev1};
+
+            Sm3dlPicaPreparedVisualTransition tr;
+            Sm3dlPicaVisualTransitionOptions opts;
+            opts.ExactStep = false;
+            tr.SetOptions(opts);
+            Sm3dlPicaVisualFrameViewSample sMid, sEnd0, sEnd1;
+            Check(tr.Prepare(fg0, fg1) &&
+                      tr.Sample(fg0, fg1, 0.5F, sMid) &&
+                      tr.Sample(fg0, fg1, 0.0F, sEnd0) &&
+                      tr.Sample(fg0, fg1, 1.0F, sEnd1),
+                  "Wave 24B-4: fragment diff mask transitions prepare and sample");
+            bool fogOk = sMid.Draws[0].FragmentUniforms.has_value();
+            if (fogOk) {
+                const auto& lutMid = sMid.Draws[0].FragmentUniforms->FogLut.Values();
+                for (size_t i = 0U; i < lutMid.size(); ++i) {
+                    if (!Near(lutMid[i][0], static_cast<float>(i) * 0.01F + 0.10F, 1.0e-5F) ||
+                        !Near(lutMid[i][1], 0.50F, 1.0e-5F)) {
+                        fogOk = false;
+                        break;
+                    }
+                }
+            }
+            Check(fogOk, "Wave 24B-4: NEON FogLut interpolation matches exact midpoint across all 128 entries");
+            const bool litOk =
+                sMid.Draws[1].FragmentUniforms.has_value() &&
+                Near(sMid.Draws[1].FragmentUniforms->Lighting.Diffuse[3][0], 0.40F, 1.0e-5F) &&
+                Near(sMid.Draws[1].FragmentUniforms->Lighting.Diffuse[3][1], 0.60F, 1.0e-5F) &&
+                Near(sMid.Draws[1].FragmentUniforms->Lighting.Diffuse[3][2], 0.80F, 1.0e-5F) &&
+                Near(sMid.Draws[1].FragmentUniforms->Lighting.Specular0[7][0], 0.75F, 1.0e-5F);
+            Check(litOk, "Wave 24B-4: NEON Lighting interpolation hits exact midpoint and preserves NaN fallback");
+            const uint32_t fogEnd0Bits = sEnd0.Draws[2].FragmentUniforms.has_value()
+                                             ? std::bit_cast<uint32_t>(sEnd0.Draws[2].FragmentUniforms->FogColor[0])
+                                             : 0U;
+            const uint32_t fogEnd1Bits = sEnd1.Draws[2].FragmentUniforms.has_value()
+                                             ? std::bit_cast<uint32_t>(sEnd1.Draws[2].FragmentUniforms->FogColor[0])
+                                             : 0U;
+            const uint32_t fogMidBits = sMid.Draws[2].FragmentUniforms.has_value()
+                                            ? std::bit_cast<uint32_t>(sMid.Draws[2].FragmentUniforms->FogColor[0])
+                                            : 1U;
+            Check(fogEnd0Bits == 0x80000000U && fogEnd1Bits == 0x80000000U && fogMidBits == 0U,
+                  "Wave 24B-4: 6-bit fragment diff mask preserves -0.0f at endpoints and +0.0f at alpha=0.5");
+        }
+
+        // 24B-5: PairGroupByPlace compensated rigid diagonal fast-path vs swap cycle & shifted sequence.
+        {
+            auto rigidProg = makeTexProgram({
+                f1(kOpDp4, 0U, 32U + 25U, 0U, 1U),
+                f1(kOpDp4, 0U, 32U + 26U, 0U, 2U),
+                f1(kOpDp4, 0U, 32U + 27U, 0U, 3U),
+                f1(kOpDp4, 0U, 32U + 86U, 0U, 1U),
+                f1(kOpDp4, 0U, 32U + 87U, 0U, 2U),
+                f1(kOpDp4, 0U, 32U + 88U, 0U, 3U),
+                f1(kOpDp4, 0U, 32U + 89U, 0U, 4U),
+                kOpEnd << 26U,
+            }, 0x24B01006ULL);
+            const auto makeRigidInstance = [&](uint64_t subId, float tx, float ty, float tz) {
+                Sm3dlPicaVulkanDrawPlan plan;
+                plan.SubmissionId = subId;
+                plan.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+                plan.Composition.Layer = Sm3dlPicaCompositionLayer::OpaqueWorld;
+                plan.VertexShader.StateKey = 0x24B20001ULL;
+                plan.FragmentShader.StateKey = 0x24B20002ULL;
+                plan.VertexShader.TemporalProgram = rigidProg;
+                plan.State.Framebuffer.ColorPhysicalAddress = kTopAddr;
+                plan.State.Framebuffer.DepthPhysicalAddress = kTopAddr + 0x100000U;
+                plan.State.Framebuffer.Width = 240U;
+                plan.State.Framebuffer.Height = 400U;
+                plan.State.Viewport.HalfWidth = 120.0F;
+                plan.State.Viewport.HalfHeight = 200.0F;
+                plan.State.Viewport.DepthRange = 1.0F;
+                plan.VertexCount = 36U;
+                auto& f = plan.VertexShader.Uniforms.Floats;
+                f[25U] = {1.0F, 0.0F, 0.0F, tx};
+                f[26U] = {0.0F, 1.0F, 0.0F, ty};
+                f[27U] = {0.0F, 0.0F, 1.0F, tz};
+                f[0x56U] = {0.0F, 2.4F, 0.0F, 0.0F};
+                f[0x57U] = {-1.4F, 0.0F, 0.0F, 0.0F};
+                f[0x58U] = {0.0F, 0.0F, -1.001F, -10.0F};
+                f[0x59U] = {0.0F, 0.0F, -1.0F, 0.0F};
+                f[0x5AU] = {1.0F, 0.0F, 0.0F, 0.0F};
+                f[0x5BU] = {0.0F, 1.0F, 0.0F, 0.0F};
+                f[0x5CU] = {0.0F, 0.0F, 1.0F, -500.0F};
+                return plan;
+            };
+
+            // (a) 12-part rigid moving group (+18, 0, 0) per step (4 < diagCost <= 24, zero deviation).
+            {
+                Sm3dlPicaVisualFrame r0, r1;
+                r0.Sequence = 24560U; r1.Sequence = 24561U;
+                r0.TopTransfer.InputPhysicalAddress = kTopAddr;
+                r1.TopTransfer.InputPhysicalAddress = kTopAddr;
+                for (size_t i = 0U; i < 12U; ++i) {
+                    const float baseX = static_cast<float>(i) * 40.0F;
+                    r0.Draws.push_back(makeRigidInstance(10U + i, baseX, 0.0F, 0.0F));
+                    r1.Draws.push_back(makeRigidInstance(30U + i, baseX + 18.0F, 0.0F, 0.0F));
+                }
+                Sm3dlPicaPreparedVisualTransition tr;
+                Check(tr.Prepare(r0, r1), "Wave 24B-5a: 12-draw rigid moving group prepares");
+                bool orderPreserved = true;
+                for (size_t i = 0U; i < 12U; ++i) {
+                    if (tr.PreviousIndexOf(i) != static_cast<int64_t>(i)) {
+                        orderPreserved = false;
+                        break;
+                    }
+                }
+                Check(orderPreserved, "Wave 24B-5a: compensated rigid diagonal preserves exact ordinal order");
+            }
+
+            // (b) Swapped pair [0, 10] -> [10, 0] (diagCost=10 <= 24, deviation=40 > 1.99 -> MUST re-pair!).
+            {
+                Sm3dlPicaVisualFrame sw0, sw1;
+                sw0.Sequence = 24570U; sw1.Sequence = 24571U;
+                sw0.TopTransfer.InputPhysicalAddress = kTopAddr;
+                sw1.TopTransfer.InputPhysicalAddress = kTopAddr;
+                sw0.Draws.push_back(makeRigidInstance(1U, 0.0F, 0.0F, 0.0F));
+                sw0.Draws.push_back(makeRigidInstance(2U, 10.0F, 0.0F, 0.0F));
+                sw1.Draws.push_back(makeRigidInstance(3U, 10.0F, 0.0F, 0.0F));
+                sw1.Draws.push_back(makeRigidInstance(4U, 0.0F, 0.0F, 0.0F));
+                Sm3dlPicaPreparedVisualTransition tr;
+                Check(tr.Prepare(sw0, sw1), "Wave 24B-5b: swapped pair prepares");
+                Check(tr.PreviousIndexOf(0U) == 1 && tr.PreviousIndexOf(1U) == 0,
+                      "Wave 24B-5b: swapped pair [0,10]->[10,0] rejects rigid fast-path and re-pairs");
+            }
+
+            // (c) Shifted sequence [0, 30, 60, 90] -> [30, 60, 90, 120] (diagCost=30 > 24 -> MUST re-pair!).
+            {
+                Sm3dlPicaVisualFrame sh0, sh1;
+                sh0.Sequence = 24580U; sh1.Sequence = 24581U;
+                sh0.TopTransfer.InputPhysicalAddress = kTopAddr;
+                sh1.TopTransfer.InputPhysicalAddress = kTopAddr;
+                for (size_t i = 0U; i < 4U; ++i) {
+                    sh0.Draws.push_back(makeRigidInstance(10U + i, static_cast<float>(i) * 30.0F, 0.0F, 0.0F));
+                    sh1.Draws.push_back(makeRigidInstance(20U + i, static_cast<float>(i + 1U) * 30.0F, 0.0F, 0.0F));
+                }
+                Sm3dlPicaPreparedVisualTransition tr;
+                Check(tr.Prepare(sh0, sh1), "Wave 24B-5c: shifted sequence prepares");
+                Check(tr.PreviousIndexOf(0U) == 1 && tr.PreviousIndexOf(1U) == 2 &&
+                          tr.PreviousIndexOf(2U) == 3 && tr.PreviousIndexOf(3U) < 0,
+                      "Wave 24B-5c: shifted sequence [0,30,60,90]->[30,60,90,120] re-pairs surviving draws");
+            }
+        }
+
+        // 24B-6: TemporalHistoryEpoch monotonic advance & SyncTemporalHistoryFrom idempotent dedup.
+        {
+            auto epochProg = makeTexProgram({
+                f1(kOpDp4, 0U, 32U + 86U, 0U, 1U),
+                f1(kOpDp4, 0U, 32U + 87U, 0U, 2U),
+                f1(kOpDp4, 0U, 32U + 88U, 0U, 3U),
+                f1(kOpDp4, 0U, 32U + 89U, 0U, 4U),
+                kOpEnd << 26U,
+            }, 0x24B01007ULL);
+            Sm3dlPicaVisualFrame e0, e1, e2;
+            e0.Sequence = 24590U; e1.Sequence = 24591U; e2.Sequence = 24592U;
+            e0.TopTransfer.InputPhysicalAddress = kTopAddr;
+            e1.TopTransfer.InputPhysicalAddress = kTopAddr;
+            e2.TopTransfer.InputPhysicalAddress = kTopAddr;
+            e0.Draws.push_back(makeTexDraw(epochProg, 0x24B10007ULL, kTopAddr, {}, {}));
+            e1.Draws.push_back(makeTexDraw(epochProg, 0x24B10007ULL, kTopAddr, {}, {}));
+            e2.Draws.push_back(makeTexDraw(epochProg, 0x24B10007ULL, kTopAddr, {}, {}));
+            e1.Draws[0].VertexShader.Uniforms.Floats[0x5AU][3] = 5.0F;
+            e2.Draws[0].VertexShader.Uniforms.Floats[0x5AU][3] = 10.0F;
+
+            Sm3dlPicaPreparedVisualTransition asyncTr, renderTr;
+            Check(asyncTr.TemporalHistoryEpoch() == 0U && renderTr.TemporalHistoryEpoch() == 0U,
+                  "Wave 24B-6: fresh transitions start at TemporalHistoryEpoch == 0");
+            Check(asyncTr.Prepare(e0, e1), "Wave 24B-6: first Prepare succeeds");
+            const uint64_t ep1 = asyncTr.TemporalHistoryEpoch();
+            Check(ep1 > 0U, "Wave 24B-6: Prepare advances TemporalHistoryEpoch");
+            renderTr.SyncTemporalHistoryFrom(asyncTr);
+            Check(renderTr.TemporalHistoryEpoch() == ep1,
+                  "Wave 24B-6: SyncTemporalHistoryFrom adopts source TemporalHistoryEpoch");
+            // Second SyncTemporalHistoryFrom with matching epoch must be a fast idempotent no-op.
+            renderTr.SyncTemporalHistoryFrom(asyncTr);
+            Check(renderTr.TemporalHistoryEpoch() == ep1,
+                  "Wave 24B-6: repeated SyncTemporalHistoryFrom preserves TemporalHistoryEpoch");
+            Check(renderTr.Prepare(e1, e2), "Wave 24B-6: subsequent Prepare succeeds");
+            Check(renderTr.TemporalHistoryEpoch() > ep1,
+                  "Wave 24B-6: subsequent Prepare strictly advances TemporalHistoryEpoch");
+        }
+
+        SetSm3dlPicaVisualCarryCameraRowsOverride(-1);
+        SetSm3dlPicaVisualCarryParticlesOverride(-1);
+        SetSm3dlPicaVisualRigidMatrixBlendOverride(-1);
+        SetSm3dlPicaVisualWeakPairPolicy(-1);
+        SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");
     return gFailures == 0 ? 0 : 1;
 }

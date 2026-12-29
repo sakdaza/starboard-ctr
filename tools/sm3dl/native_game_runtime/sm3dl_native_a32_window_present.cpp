@@ -937,9 +937,14 @@ void NativeA32WindowSession::PresentVisualFrame(
         ScopedTopPresentRect topRectScope(topPresentRect);
         struct RenderCost {
           double &Total;
+          const double &PrePrepareWaitMs;
           FastClockStamp Start = FastClockNow();
-          ~RenderCost() { Total += FastSecondsSince(Start) * 1000.0; }
-        } renderCost{renderFrameCpuMs};
+          ~RenderCost() {
+            const double elapsedMs = FastSecondsSince(Start) * 1000.0;
+            Total += Sm3dlNativeGame::NativeRenderThreadBusyMs(
+                elapsedMs, PrePrepareWaitMs);
+          }
+        } renderCost{renderFrameCpuMs, lastStepPrePrepareWaitMs};
         GpuFrameTimer().BeginFrame();
         EnsureInterpolationPacing();
         const bool dropInBetweenThisStep =

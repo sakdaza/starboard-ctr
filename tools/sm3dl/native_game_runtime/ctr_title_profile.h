@@ -586,6 +586,10 @@ struct CtrTitleProfile {
         // upper pass, EffectiveLowerTargetX returns AbsentTargetX (e.g. flush
         // top-right score when a top-screen timer/counter is absent).
         uint8_t AlignXWhenUpperProbeMask = 0U;
+        // When true, this region remains eligible for matching and lifting even
+        // while LowerHudSuppressOnLowerDimOverlay observes a full-screen
+        // alpha-blended dim overlay on the lower screen.
+        bool IgnoreLowerDimOverlay = false;
         [[nodiscard]] constexpr bool HasClipRect() const noexcept {
             return ClipRight > ClipLeft && ClipBottom > ClipTop;
         }

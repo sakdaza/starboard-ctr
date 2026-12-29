@@ -3830,61 +3830,8 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
         mResources.DiscardPendingScaleForceJobs();
         return;
     }
-    // Close any open stencil draw run before xBRZ passes so upscaling is
-    // never misattributed to stencil GPU time.
-    if (mDrawRunStencil) {
-        MarkDrawRun();
-    }
-    DkCmdBuf cmd = mDevice.Cmd();
-    BindMultisampleMode(1U);
-    // Drain prior 3D ROP/TEX/copy-engine work and invalidate image, L2,
-    // descriptor, and shader caches before sampling freshly uploaded source
-    // textures (or sub-uploaded dirty atlas tiles / sub-tile HD pack images)
-    // and rendering into reusable xBRZ targets.
-    (void)mResources.TakeBeginFrameInvalidate();
-    (void)mResources.TakeImageUploaded();
-    (void)mResources.TakeDescriptorWritten();
-    const bool codeWritten = mShaders.TakeCodeWritten();
-    const uint32_t preFlags =
-        DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors |
-        (codeWritten ? static_cast<uint32_t>(DkInvalidateFlags_Shader) : 0U);
-    if (Deko3d::ShouldEmitPreL2InvalidateWfi(preFlags, mDevice.RenderTargetDirty() || mDevice.CompressedTargetDirty())) {
-        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
-    }
-    dkCmdBufBarrier(cmd, DkBarrier_Full, preFlags);
-    mDevice.ClearRenderTargetDirty();
-    mDevice.ClearCompressedTargetDirty();
 
     const uint32_t jobCount = static_cast<uint32_t>(jobs.size());
-    const StreamSpan params = mDevice.Stream(jobCount * DK_UNIFORM_BUF_ALIGNMENT, DK_UNIFORM_BUF_ALIGNMENT);
-    if (params.Cpu == nullptr) {
-        mResources.DiscardPendingScaleForceJobs();
-        return;
-    }
-
-    DkRasterizerState rasterizer;
-    dkRasterizerStateDefaults(&rasterizer);
-    rasterizer.cullMode = DkFace_None;
-    dkCmdBufBindRasterizerState(cmd, &rasterizer);
-    DkDepthStencilState depthStencil;
-    dkDepthStencilStateDefaults(&depthStencil);
-    depthStencil.depthTestEnable = 0;
-    depthStencil.depthWriteEnable = 0;
-    depthStencil.stencilTestEnable = 0;
-    dkCmdBufBindDepthStencilState(cmd, &depthStencil);
-    DkColorState colorState;
-    dkColorStateDefaults(&colorState);
-    dkCmdBufBindColorState(cmd, &colorState);
-    DkColorWriteState writeState;
-    dkColorWriteStateDefaults(&writeState);
-    dkCmdBufBindColorWriteState(cmd, &writeState);
-    dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
-    dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
-
-    const DkShader* artUpscaleFrag = mShaders.Embedded(
-        kScanoutArtUpscaleFragmentKey, std::span<const uint8_t>(kScanoutArtUpscaleFragmentDksh));
-    const bool flip = Deko3d::ClipYSwizzleNegates(mFlipY);
-
     struct PreparedScaleForceJob {
         uint32_t JobIndex = 0U;
         DkImageView Mip0View{};
@@ -3901,6 +3848,7 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
     bool anySeedBlit = false;
     bool anyUpscale = false;
     bool anySubTileBlits = false;
+    bool anyPhase2MipWork = false;
     uint32_t maxMipLevels = 1U;
     for (uint32_t i = 0U; i < jobCount; ++i) {
         const auto& job = jobs[i];
@@ -3926,10 +3874,15 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
         if (job.MipLevels > 1U) {
             if (!job.IsDynamicSlot) {
                 p.HasStaticMipWork = true;
+                anyPhase2MipWork = true;
                 maxMipLevels = std::max<uint32_t>(maxMipLevels, job.MipLevels);
+            } else if (job.SeedBlitFromDynamicSource && job.SkipUpscale && job.SubTileBlits.empty()) {
+                // Phase 1a seeds Mip 0, Mip 1, and Mip 2 directly from the
+                // L2-hot DynamicSource (4 MiB read instead of 80 MiB Mip0/Mip1
+                // readback, with zero inter-mip barriers): no Phase 2 work!
             } else {
                 const Deko3d::DirtyAtlasRect fullDst{0U, 0U, job.DstWidth, job.DstHeight};
-                if (job.SeedBlitFromDynamicSource || (!job.SkipUpscale && job.ScissorRects.empty())) {
+                if (!job.SeedBlitFromDynamicSource && !job.SkipUpscale && job.ScissorRects.empty()) {
                     const auto full =
                         Deko3d::ComputeScaleForceMipDownsampleRects(fullDst, job.DstWidth, job.DstHeight);
                     if (!full.Empty()) {
@@ -3966,15 +3919,76 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
                 }
                 if (!p.DynamicMipRects.empty()) {
                     p.HasDynamicMipWork = true;
+                    anyPhase2MipWork = true;
                     maxMipLevels = std::max<uint32_t>(maxMipLevels, std::min<uint32_t>(job.MipLevels, 3U));
                 }
             }
         }
         prepared.push_back(std::move(p));
     }
+    if (prepared.empty()) {
+        mResources.ClearPendingScaleForceJobs();
+        return;
+    }
 
-    // Phase 1a: Run any dynamic-atlas 2D linear seed blits first, then drain
-    // Subch 3 once before Phase 1b 3D ROP upscale draws.
+    StreamSpan params{};
+    if (anyUpscale) {
+        params = mDevice.Stream(jobCount * DK_UNIFORM_BUF_ALIGNMENT, DK_UNIFORM_BUF_ALIGNMENT);
+        if (params.Cpu == nullptr) {
+            mResources.DiscardPendingScaleForceJobs();
+            return;
+        }
+    }
+
+    // Close any open stencil draw run before xBRZ passes so upscaling is
+    // never misattributed to stencil GPU time.
+    if (mDrawRunStencil) {
+        MarkDrawRun();
+    }
+    DkCmdBuf cmd = mDevice.Cmd();
+
+    // Minimal GM20B-safe pre-pass barrier:
+    // - Only flush L2Cache / Descriptors / Shader (with pre-L2 WFI when a
+    //   render target is dirty) if CPU/CopyEngine actually wrote memory,
+    //   descriptors, or shader code since the last barrier.
+    // - Pure Subch-0 3D upscale reading already-resident GPU memory uses
+    //   DkBarrier_Fragments + Image (no full pipeline drain or L2 flush).
+    // - Pure Subch-3 2D blits on already-resident GPU images (e.g. 100%
+    //   HD-subtile-bypassed dynamic ticks) drain prior Subch-0 TEX reads with
+    //   a single DkBarrier_Full without L2/Descriptor flush or 3D state reset.
+    const bool beginFrame = mResources.TakeBeginFrameInvalidate();
+    const bool imageUploaded = mResources.TakeImageUploaded();
+    const bool descWritten = mResources.TakeDescriptorWritten();
+    const bool codeWritten = mShaders.TakeCodeWritten();
+    if (beginFrame || imageUploaded || descWritten || codeWritten) {
+        const uint32_t preFlags =
+            DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache |
+            ((beginFrame || descWritten) ? static_cast<uint32_t>(DkInvalidateFlags_Descriptors) : 0U) |
+            ((beginFrame || codeWritten) ? static_cast<uint32_t>(DkInvalidateFlags_Shader) : 0U);
+        if (Deko3d::ShouldEmitPreL2InvalidateWfi(
+                preFlags, mDevice.RenderTargetDirty() || mDevice.CompressedTargetDirty())) {
+            dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+        }
+        dkCmdBufBarrier(cmd, DkBarrier_Full, preFlags);
+        mDevice.ClearRenderTargetDirty();
+        mDevice.ClearCompressedTargetDirty();
+        if (descWritten) {
+            mDrawState.TexturesValid = false;
+        }
+        if (codeWritten) {
+            mDrawState.ShadersValid = false;
+        }
+    } else if (anySeedBlit || anySubTileBlits) {
+        dkCmdBufBarrier(cmd, DkBarrier_Full, anyUpscale ? static_cast<uint32_t>(DkInvalidateFlags_Image) : 0U);
+        mDevice.ClearRenderTargetDirty();
+        mDevice.ClearCompressedTargetDirty();
+    } else if (anyUpscale) {
+        dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
+    }
+
+    // Phase 1a: Run any dynamic-atlas 2D linear seed blits first (seeding Mip 0,
+    // Mip 1, and Mip 2 directly from the L2-hot DynamicSource with zero
+    // inter-mip barriers), then drain Subch 3 only if Phase 1b 3D upscale runs.
     if (anySeedBlit) {
         bool emittedSeedBlit = false;
         for (const auto& p : prepared) {
@@ -3988,18 +4002,58 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
                 const DkImageRect dstRect = {0U, 0U, 0U, job.DstWidth, job.DstHeight, 1U};
                 dkCmdBufBlitImage(cmd, &srcView, &srcRect, &p.Mip0View, &dstRect, DkBlitFlag_FilterLinear, 0U);
                 mDevice.NoteRenderTargetWrite();
+                const uint32_t seedMipEnd = std::min<uint32_t>(job.MipLevels, 3U);
+                for (uint32_t lv = 1U; lv < seedMipEnd; ++lv) {
+                    DkImageView mipView{};
+                    if (mResources.BuildPendingScaleForceRenderView(job, mipView, lv)) {
+                        const uint32_t mipW = std::max<uint32_t>(1U, job.DstWidth >> lv);
+                        const uint32_t mipH = std::max<uint32_t>(1U, job.DstHeight >> lv);
+                        const DkImageRect mipDstRect = {0U, 0U, 0U, mipW, mipH, 1U};
+                        const uint32_t mipFlags = (mipW == job.SrcWidth && mipH == job.SrcHeight)
+                                                      ? DkBlitFlag_FilterNearest
+                                                      : DkBlitFlag_FilterLinear;
+                        dkCmdBufBlitImage(cmd, &srcView, &srcRect, &mipView, &mipDstRect, mipFlags, 0U);
+                        mDevice.NoteRenderTargetWrite();
+                    }
+                }
                 emittedSeedBlit = true;
             }
         }
         if (emittedSeedBlit && anyUpscale) {
             dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+            mDevice.ClearRenderTargetDirty();
+            mDevice.ClearCompressedTargetDirty();
         }
     }
 
-    // Phase 1b: Run base 2x/4x upscale pass for all pending jobs in the batch,
-    // routing painterly 2D artwork to scanout_art_upscale and 3D world/tileset
-    // textures to scanout_xbrz_freescale.
+    // Phase 1b: Run base 2x/4x upscale pass ONLY when at least one job needs
+    // 3D shader upscaling. Pure 2D blit jobs (100% HD-subtile-bypassed ticks
+    // and Frame-0 seeds) skip all 3D state binds and keep the active 2x MSAA
+    // scene render target bound intact on Subch 0.
     if (anyUpscale) {
+        BindMultisampleMode(1U);
+        DkRasterizerState rasterizer;
+        dkRasterizerStateDefaults(&rasterizer);
+        rasterizer.cullMode = DkFace_None;
+        dkCmdBufBindRasterizerState(cmd, &rasterizer);
+        DkDepthStencilState depthStencil;
+        dkDepthStencilStateDefaults(&depthStencil);
+        depthStencil.depthTestEnable = 0;
+        depthStencil.depthWriteEnable = 0;
+        depthStencil.stencilTestEnable = 0;
+        dkCmdBufBindDepthStencilState(cmd, &depthStencil);
+        DkColorState colorState;
+        dkColorStateDefaults(&colorState);
+        dkCmdBufBindColorState(cmd, &colorState);
+        DkColorWriteState writeState;
+        dkColorWriteStateDefaults(&writeState);
+        dkCmdBufBindColorWriteState(cmd, &writeState);
+        dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
+        dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
+
+        const DkShader* artUpscaleFrag = mShaders.Embedded(
+            kScanoutArtUpscaleFragmentKey, std::span<const uint8_t>(kScanoutArtUpscaleFragmentDksh));
+        const bool flip = Deko3d::ClipYSwizzleNegates(mFlipY);
         const DkShader* boundFragShader = nullptr;
         for (const auto& p : prepared) {
             const auto& job = jobs[p.JobIndex];
@@ -4045,7 +4099,7 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
         }
     }
 
-    // Phase 1c: Composite matched HD pack sub-tiles once after all 3D upscales.
+    // Phase 1c: Composite matched HD pack sub-tiles once after any 3D upscales.
     if (anySubTileBlits) {
         if (anyUpscale) {
             dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
@@ -4130,25 +4184,39 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
         mDevice.Checkpoint(job.Smooth2dArtwork ? "art_upscale" : "xbrz", job.DstWidth, job.DstHeight);
     }
 
-    // Full GM20B ROP/2D -> TEX barrier before the upcoming PICA draw samples
-    // the newly rendered 2x/4x xBRZ target(s).
-    const Deko3d::PicaPostFxBarrierPlan postSf =
-        Deko3d::PlanPicaPostFxBarrier(mResources.TakeDescriptorWritten(), false);
-    if (postSf.EmitPreWfi) {
-        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+    // Minimal GM20B ROP/2D -> TEX barrier before the upcoming PICA draw samples
+    // the updated target(s): pure Subch-0 uncompressed ROP -> TEX uses
+    // DkBarrier_Fragments + Image; any Subch-3 2D blit or new descriptor uses
+    // PlanPicaPostFxBarrier (DkBarrier_Full + Image, plus pre-WFI/Descriptors/L2
+    // only when a descriptor was written).
+    const bool postDescWritten = mResources.TakeDescriptorWritten();
+    const bool used2dEngine = anySeedBlit || anySubTileBlits || anyPhase2MipWork;
+    if (!used2dEngine && !postDescWritten) {
+        dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
+    } else {
+        const Deko3d::PicaPostFxBarrierPlan postSf =
+            Deko3d::PlanPicaPostFxBarrier(postDescWritten, false);
+        if (postSf.EmitPreWfi) {
+            dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+        }
+        dkCmdBufBarrier(cmd, static_cast<DkBarrier>(postSf.Mode), postSf.Flags);
+        mDevice.ClearRenderTargetDirty();
+        mDevice.ClearCompressedTargetDirty();
+        if (postDescWritten) {
+            mDrawState.TexturesValid = false;
+        }
     }
-    dkCmdBufBarrier(cmd, static_cast<DkBarrier>(postSf.Mode), postSf.Flags);
-    mDevice.ClearRenderTargetDirty();
-    mDevice.ClearCompressedTargetDirty();
     mResources.ClearPendingScaleForceJobs();
 
-    const bool swizzleSet = mDrawState.ViewportSwizzleSet;
-    mBoundTarget = nullptr;
-    mBoundDepth = nullptr;
-    mBoundTargetIsMsaa = false;
-    mBoundDepthIsMsaa = false;
-    mDrawState.Reset();
-    mDrawState.ViewportSwizzleSet = swizzleSet;
+    if (anyUpscale) {
+        const bool swizzleSet = mDrawState.ViewportSwizzleSet;
+        mBoundTarget = nullptr;
+        mBoundDepth = nullptr;
+        mBoundTargetIsMsaa = false;
+        mBoundDepthIsMsaa = false;
+        mDrawState.Reset();
+        mDrawState.ViewportSwizzleSet = swizzleSet;
+    }
 }
 
 bool GfxRenderingAPIDeko3d::ResolvePicaDepthMsaaForSampling(PicaDepthTarget& depth, uint32_t contentW,

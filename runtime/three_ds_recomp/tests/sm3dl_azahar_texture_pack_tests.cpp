@@ -3285,16 +3285,28 @@ TEST_F(Sm3dlAzaharTexturePackTest, Switch1080pTextureLimitsAndConfigParsing) {
     EXPECT_EQ(ResolveSwitchTexturePackLimits(false, 0U, 0U, 0U).MaxDimension, 2048U);
     EXPECT_EQ(ResolveSwitchTexturePackLimits(false, 0U, 0U, 1024U).MaxDimension, 1024U);
 
-    // 3D world textures (< 512px native) default to 1024px / 4 MiB on Switch for 1080p bandwidth balance.
+    // 3D world textures (< 512px native) default to 1024px / 4 MiB when
+    // TextureCacheEnabled is false or in constrained applet mode, and allow
+    // 2048px (4 MiB in BC7, 16 MiB transient RGBA8 decode) when BC7 texcache
+    // is active outside constrained applet mode.
     const auto worldDefault = ResolveSwitchTexturePackLimits(false, 256U, 256U, 0U);
     EXPECT_EQ(worldDefault.MaxDimension, 1024U);
     EXPECT_EQ(worldDefault.MaxBytes, 4ULL << 20);
+    const auto worldTexCache = ResolveSwitchTexturePackLimits(false, 256U, 256U, 0U, true, false);
+    EXPECT_EQ(worldTexCache.MaxDimension, 2048U);
+    EXPECT_EQ(worldTexCache.MaxBytes, 16ULL << 20);
+    const auto worldAppletTexCache = ResolveSwitchTexturePackLimits(false, 256U, 256U, 0U, true, true);
+    EXPECT_EQ(worldAppletTexCache.MaxDimension, 1024U);
+    EXPECT_EQ(worldAppletTexCache.MaxBytes, 4ULL << 20);
 
     // Explicit config overrides scale the 3D world cap cleanly (16 MiB for 2048px
     // so square 2048x2048 RGBA8 world sheets are not halved back down to 1024px).
     const auto world4k = ResolveSwitchTexturePackLimits(false, 256U, 256U, 2048U);
     EXPECT_EQ(world4k.MaxDimension, 2048U);
     EXPECT_EQ(world4k.MaxBytes, 16ULL << 20);
+    const auto world1024Override = ResolveSwitchTexturePackLimits(false, 256U, 256U, 1024U, true, false);
+    EXPECT_EQ(world1024Override.MaxDimension, 1024U);
+    EXPECT_EQ(world1024Override.MaxBytes, 4ULL << 20);
     const auto world512 = ResolveSwitchTexturePackLimits(false, 128U, 128U, 512U);
     EXPECT_EQ(world512.MaxDimension, 512U);
     EXPECT_EQ(world512.MaxBytes, 1ULL << 20);
@@ -4365,6 +4377,7 @@ TEST_F(Sm3dlAzaharTexturePackTest, PersistentTextureCacheEncodesWorldTexturesAnd
             EXPECT_EQ(hdr.Magic, kSbtMagic);
             EXPECT_EQ(hdr.Format, kSbtFormatBc7Rgba);
             EXPECT_NE(hdr.EncodeFlags & kSbtFlagAutoCodecBc7, 0U);
+            EXPECT_NE(hdr.EncodeFlags & kSbtFlagCrispWorldMips, 0U);
             ++sbtCount;
         }
         EXPECT_EQ(sbtCount, 2U);
@@ -5677,4 +5690,268 @@ TEST_F(Sm3dlAzaharTexturePackTest, TwoZoneAlphaAtlasFontRefinesAsymmetricPlateau
     EXPECT_GT(getHd(14U, 2U, 9U, 3U), 180U);  // <= 0.25px foreground curve AA preserved
     EXPECT_EQ(getHd(10U, 2U, 9U, 0U), 136U);  // >= 0.50px Zone-1 foreground spur clamped to border plateau 136
     EXPECT_EQ(getHd(10U, 2U, 7U, 2U), 136U);  // Isolated Zone-1 foreground spur clamped to border plateau 136
+}
+
+TEST(Sm3dlAzaharTexturePack, DownscaleRgba8HalfCrispFilterAndPremulAlpha) {
+    using namespace Sm3dl::Renderer;
+
+    // 1. Constant opaque image is preserved bit-exactly.
+    {
+        constexpr uint32_t kW = 16U;
+        constexpr uint32_t kH = 16U;
+        std::vector<uint8_t> src(kW * kH * 4U);
+        for (size_t i = 0U; i < src.size(); i += 4U) {
+            src[i + 0U] = 42U;
+            src[i + 1U] = 137U;
+            src[i + 2U] = 211U;
+            src[i + 3U] = 255U;
+        }
+        std::vector<uint8_t> dst((kW >> 1U) * (kH >> 1U) * 4U, 0U);
+        DownscaleRgba8HalfCrisp(src.data(), kW, kH, dst.data());
+        for (size_t i = 0U; i < dst.size(); i += 4U) {
+            EXPECT_EQ(dst[i + 0U], 42U);
+            EXPECT_EQ(dst[i + 1U], 137U);
+            EXPECT_EQ(dst[i + 2U], 211U);
+            EXPECT_EQ(dst[i + 3U], 255U);
+        }
+    }
+
+    // 2. Separable [-1, 9, 9, -1] / 16 retains sharper mid-frequency stripe
+    //    contrast than plain 2x2 box filtering and clamps safely to [0, 255].
+    {
+        constexpr uint32_t kW = 16U;
+        constexpr uint32_t kH = 16U;
+        std::vector<uint8_t> src(kW * kH * 4U, 255U);
+        for (uint32_t y = 0U; y < kH; ++y) {
+            for (uint32_t x = 0U; x < kW; ++x) {
+                // 4px-period smooth wave in [40..200] plus saturated [0..255] step in B.
+                const uint8_t stripe = ((x % 4U) < 2U) ? 200U : 40U;
+                const uint8_t hardStep = (x < 8U) ? 255U : 0U;
+                const size_t idx = (static_cast<size_t>(y) * kW + x) * 4U;
+                src[idx + 0U] = stripe;
+                src[idx + 1U] = stripe;
+                src[idx + 2U] = hardStep;
+                src[idx + 3U] = 255U;
+            }
+        }
+        std::vector<uint8_t> crisp((kW >> 1U) * (kH >> 1U) * 4U, 0U);
+        std::vector<uint8_t> box((kW >> 1U) * (kH >> 1U) * 4U, 0U);
+        DownscaleRgba8HalfCrisp(src.data(), kW, kH, crisp.data());
+        DownscaleRgba8Half(src.data(), kW, kH, box.data());
+        // Interior bright bar x=2 (src x=4,5 = 200, neighbors x=3,6 = 40):
+        // box = 200, crisp = (-40 + 9*200 + 9*200 - 40)/16 = 3520/16 = 220 (> box!).
+        // Interior dark bar x=3 (src x=6,7 = 40, neighbors x=5,8 = 200):
+        // box = 40, crisp = (-200 + 9*40 + 9*40 - 200)/16 = 320/16 = 20 (< box!).
+        const size_t brightIdx = (static_cast<size_t>(4U) * (kW >> 1U) + 2U) * 4U;
+        const size_t darkIdx = (static_cast<size_t>(4U) * (kW >> 1U) + 3U) * 4U;
+        EXPECT_EQ(box[brightIdx], 200U);
+        EXPECT_EQ(crisp[brightIdx], 220U);
+        EXPECT_EQ(box[darkIdx], 40U);
+        EXPECT_EQ(crisp[darkIdx], 20U);
+        // Saturated step in B stays safely clamped in [0, 255].
+        const size_t stepLeft = (static_cast<size_t>(4U) * (kW >> 1U) + 3U) * 4U;
+        const size_t stepRight = (static_cast<size_t>(4U) * (kW >> 1U) + 4U) * 4U;
+        EXPECT_EQ(crisp[stepLeft + 2U], 255U);
+        EXPECT_EQ(crisp[stepRight + 2U], 0U);
+    }
+
+    // 3. Premultiplied alpha prevents dark/magenta fringes along cutout borders.
+    {
+        constexpr uint32_t kW = 16U;
+        constexpr uint32_t kH = 16U;
+        std::vector<uint8_t> src(kW * kH * 4U, 0U);
+        for (uint32_t y = 0U; y < kH; ++y) {
+            for (uint32_t x = 0U; x < kW; ++x) {
+                const size_t idx = (static_cast<size_t>(y) * kW + x) * 4U;
+                if (x < 8U) {
+                    // Opaque green leaf.
+                    src[idx + 0U] = 0U;
+                    src[idx + 1U] = 200U;
+                    src[idx + 2U] = 0U;
+                    src[idx + 3U] = 255U;
+                } else {
+                    // Transparent border with stray magenta RGB.
+                    src[idx + 0U] = 255U;
+                    src[idx + 1U] = 0U;
+                    src[idx + 2U] = 255U;
+                    src[idx + 3U] = 0U;
+                }
+            }
+        }
+        std::vector<uint8_t> dst((kW >> 1U) * (kH >> 1U) * 4U, 0U);
+        DownscaleRgba8HalfCrisp(src.data(), kW, kH, dst.data());
+        // Edge pixel inside leaf (x = 3) must remain pure green (0, 200, 0, 255)
+        // with zero magenta bleed from adjacent transparent pixels.
+        const size_t leafEdge = (static_cast<size_t>(4U) * (kW >> 1U) + 3U) * 4U;
+        EXPECT_EQ(dst[leafEdge + 0U], 0U);
+        EXPECT_EQ(dst[leafEdge + 1U], 200U);
+        EXPECT_EQ(dst[leafEdge + 2U], 0U);
+        EXPECT_EQ(dst[leafEdge + 3U], 255U);
+    }
+
+    // 4. Thin edge cases (1x4, 8x1, 1x1, null/zero) never crash or read out of bounds.
+    {
+        const std::vector<uint8_t> strip1x4{
+            10U, 20U, 30U, 255U,
+            10U, 20U, 30U, 255U,
+            90U, 100U, 110U, 255U,
+            90U, 100U, 110U, 255U,
+        };
+        std::vector<uint8_t> out1x2(2U * 4U, 0U);
+        DownscaleRgba8HalfCrisp(strip1x4.data(), 1U, 4U, out1x2.data());
+        EXPECT_LE(out1x2[0U], 10U);
+        EXPECT_GE(out1x2[4U], 90U);
+
+        const std::vector<uint8_t> pixel{77U, 88U, 99U, 128U};
+        std::vector<uint8_t> out1x1(4U, 0U);
+        DownscaleRgba8HalfCrisp(pixel.data(), 1U, 1U, out1x1.data());
+        EXPECT_EQ(out1x1, pixel);
+        DownscaleRgba8HalfCrisp(nullptr, 4U, 4U, out1x1.data());
+        DownscaleRgba8HalfCrisp(pixel.data(), 0U, 4U, out1x1.data());
+    }
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, Wave24bCrispWorldMipsSbtFlagAndTexCache2048Limit) {
+    using namespace Sm3dl::Renderer;
+
+    // 1. SBT flag invalidation: legacy box-filtered flags (crispWorldMips=false)
+    //    must differ from default Wave 24B flags (kSbtFlagCrispWorldMips set).
+    const uint32_t legacySbtFlags = MakeSbtEncodeFlags(true, 0U, 1024U, false, true, false);
+    const uint32_t crispSbtFlags = MakeSbtEncodeFlags(true, 0U, 1024U);
+    EXPECT_EQ(legacySbtFlags & kSbtFlagCrispWorldMips, 0U);
+    EXPECT_NE(crispSbtFlags & kSbtFlagCrispWorldMips, 0U);
+    EXPECT_NE(legacySbtFlags, crispSbtFlags);
+
+    // 2. End-to-end mip chain check: world Mip 1 & Mip 2 use DownscaleRgba8HalfCrisp,
+    //    Mip 3+ uses plain 2x2 box DownscaleRgba8Half, and UI keeps alpha-weighted.
+    const auto packDir = Root / "wave24b_crisp_mips_pack";
+    const auto cacheDir = Root / "wave24b_texcache";
+    std::filesystem::create_directories(packDir);
+    std::filesystem::create_directories(cacheDir);
+    WriteTextFile(packDir / "pack.json",
+                  R"({"name":"Wave24bTest","options":{"use_new_hash":true,"flip_png_files":true}})");
+
+    const std::vector<uint8_t> worldNative(16U, 0x51U);
+    const std::vector<uint8_t> world2kNative(16U, 0x62U);
+    const uint64_t worldHash = AzaharCityHash64(worldNative);
+    const uint64_t world2kHash = AzaharCityHash64(world2kNative);
+
+    // 32x32 striped world PNG (16px native -> 2x replacement -> Mips: 32, 16, 8, 4, 2, 1).
+    constexpr uint32_t kW = 32U;
+    constexpr uint32_t kH = 32U;
+    std::vector<uint8_t> striped(kW * kH * 4U, 255U);
+    for (uint32_t y = 0U; y < kH; ++y) {
+        for (uint32_t x = 0U; x < kW; ++x) {
+            const uint8_t v = ((x % 4U) < 2U) ? 200U : 40U;
+            const size_t idx = (static_cast<size_t>(y) * kW + x) * 4U;
+            striped[idx + 0U] = v;
+            striped[idx + 1U] = 120U;
+            striped[idx + 2U] = ((y % 8U) < 4U) ? 210U : 30U;
+            striped[idx + 3U] = 255U;
+        }
+    }
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, worldHash, 0U, 0U), kW, kH, striped);
+
+    // 2048x2048 world PNG for Switch BC7 texcache 2048px vs uncompressed 1024px budget check.
+    {
+        std::vector<uint8_t> bigWorld(2048ULL * 2048ULL * 4U, 255U);
+        for (size_t i = 0U; i < bigWorld.size(); i += 4U) {
+            bigWorld[i + 0U] = 90U;
+            bigWorld[i + 1U] = 160U;
+            bigWorld[i + 2U] = 210U;
+            bigWorld[i + 3U] = 255U;
+        }
+        WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(256U, 256U, world2kHash, 0U, 0U),
+                              2048U, 2048U, bigWorld);
+    }
+
+    {
+        AzaharTexturePackRuntime rt;
+        rt.SetProactivePrewarmBudgetBytesForTest(0U);
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = false,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+        });
+        rt.WaitForPendingLoads();
+
+        const auto repl = rt.ResolveAndMaybeDump({
+            .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U,
+            .NativeBytes = worldNative, .UiTexture = false,
+        });
+        ASSERT_NE(repl, nullptr);
+        ASSERT_NE(repl->ExtraMipsRgba8, nullptr);
+        ASSERT_GE(repl->ExtraMipsRgba8->size(), 3U);
+
+        std::vector<uint8_t> expectedMip1(16U * 16U * 4U);
+        std::vector<uint8_t> boxMip1(16U * 16U * 4U);
+        std::vector<uint8_t> expectedMip2(8U * 8U * 4U);
+        std::vector<uint8_t> expectedMip3(4U * 4U * 4U);
+        DownscaleRgba8HalfCrisp(striped.data(), 32U, 32U, expectedMip1.data());
+        DownscaleRgba8Half(striped.data(), 32U, 32U, boxMip1.data());
+        DownscaleRgba8HalfCrisp(expectedMip1.data(), 16U, 16U, expectedMip2.data());
+        DownscaleRgba8Half(expectedMip2.data(), 8U, 8U, expectedMip3.data());
+
+        EXPECT_EQ((*repl->ExtraMipsRgba8)[0U], expectedMip1);
+        EXPECT_NE((*repl->ExtraMipsRgba8)[0U], boxMip1);
+        EXPECT_EQ((*repl->ExtraMipsRgba8)[1U], expectedMip2);
+        EXPECT_EQ((*repl->ExtraMipsRgba8)[2U], expectedMip3);
+    }
+
+    // 3. Switch limits with MaxWorldDimension=0 (auto):
+    //    - TextureCacheEnabled=false -> caps 256x256 world 2048px PNG to 1024x1024.
+    //    - TextureCacheEnabled=true  -> keeps full 2048x2048 (4 MiB in BC7).
+    {
+        AzaharTexturePackRuntime rtNoCache;
+        rtNoCache.SetProactivePrewarmBudgetBytesForTest(0U);
+        rtNoCache.SetEnforceSwitchTextureLimitsForTest(true);
+        rtNoCache.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = false,
+            .CompactFormats = true,
+            .MaxWorldDimension = 0U,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .TextureCacheEnabled = false,
+        });
+        rtNoCache.WaitForPendingLoads();
+
+        const auto repl1k = rtNoCache.ResolveAndMaybeDump({
+            .Width = 256U, .Height = 256U, .NativeFormat = 0U, .MipLevel = 0U,
+            .NativeBytes = world2kNative, .UiTexture = false,
+        });
+        ASSERT_NE(repl1k, nullptr);
+        EXPECT_EQ(repl1k->Width, 1024U);
+        EXPECT_EQ(repl1k->Height, 1024U);
+    }
+
+    {
+        AzaharTexturePackRuntime rtCache;
+        rtCache.SetProactivePrewarmBudgetBytesForTest(0U);
+        rtCache.SetEnforceSwitchTextureLimitsForTest(true);
+        rtCache.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = false,
+            .CompactFormats = true,
+            .MaxWorldDimension = 0U,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .TextureCacheEnabled = true,
+            .TextureCacheDirectory = cacheDir,
+            .TextureCacheMaxBytes = 64ULL << 20,
+        });
+        rtCache.WaitForPendingLoads();
+
+        const auto repl2k = rtCache.ResolveAndMaybeDump({
+            .Width = 256U, .Height = 256U, .NativeFormat = 0U, .MipLevel = 0U,
+            .NativeBytes = world2kNative, .UiTexture = false,
+        });
+        ASSERT_NE(repl2k, nullptr);
+        EXPECT_EQ(repl2k->Width, 2048U);
+        EXPECT_EQ(repl2k->Height, 2048U);
+        rtCache.WaitForPendingTexCacheEncodes();
+        EXPECT_EQ(rtCache.Snapshot().TexCacheEncoded, 1U);
+    }
 }

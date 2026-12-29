@@ -37,6 +37,10 @@
 #include <unordered_set>
 #if defined(__SWITCH__)
 #include <switch.h>
+extern "C" {
+extern char* fake_heap_start;
+extern char* fake_heap_end;
+}
 #endif
 #if !defined(_WIN32)
 #include <dirent.h>
@@ -2949,6 +2953,34 @@ constexpr bool kDefaultEnforceSwitchTextureLimits = true;
 constexpr bool kDefaultEnforceSwitchTextureLimits = false;
 #endif
 
+[[nodiscard]] bool IsSwitchConstrainedAppletMode() noexcept {
+#if defined(__SWITCH__)
+    static const bool constrained = []() noexcept {
+        uint64_t heapBytes = 0U;
+        if (fake_heap_start != nullptr && fake_heap_end > fake_heap_start) {
+            heapBytes = static_cast<uint64_t>(fake_heap_end - fake_heap_start);
+        }
+        uint64_t processBytes = 0U;
+        if (R_FAILED(svcGetInfo(&processBytes, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0))) {
+            processBytes = 0U;
+        }
+        uint64_t effective = 0U;
+        if (heapBytes == 0U) {
+            effective = processBytes;
+        } else if (processBytes == 0U) {
+            effective = heapBytes;
+        } else {
+            effective = std::min(processBytes, heapBytes);
+        }
+        constexpr uint64_t kConstrainedAppletRamBytes = 768ULL << 20;
+        return effective != 0U && effective < kConstrainedAppletRamBytes;
+    }();
+    return constrained;
+#else
+    return false;
+#endif
+}
+
 struct TexCacheDecodeOptions {
     bool Enabled = false;
     bool AllowTexCache = true;
@@ -3040,6 +3072,7 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
         }
     }
 
+    const bool constrainedApplet = IsSwitchConstrainedAppletMode();
     const bool texCacheEligiblePre =
         texCache != nullptr && texCache->Enabled && texCache->AllowTexCache &&
         !texCache->CacheDirectory.empty() && !uiTexture && !wantColorTransform &&
@@ -3052,7 +3085,11 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     if (texCacheEligiblePre) {
         texCachePathHash = ComputeTexCachePathHash(indexed.Path, texCache->PackRootDirectory);
         texCacheStatOk = QueryFileSizeAndMtime(indexed.Path, texCacheSrcSize, texCacheSrcMtime);
-        texCacheEncodeFlags = MakeSbtEncodeFlags(indexed.FlipPngFiles, downscaleShift, maxWorldDimension);
+        const uint32_t effectiveSbtWorldDim =
+            (enforceSwitchLimits && maxWorldDimension == 0U)
+                ? (constrainedApplet ? kAzaharSwitchDefaultWorldMaxDim : kAzaharSwitchTexCacheWorldMaxDim)
+                : maxWorldDimension;
+        texCacheEncodeFlags = MakeSbtEncodeFlags(indexed.FlipPngFiles, downscaleShift, effectiveSbtWorldDim);
         if (texCacheStatOk) {
             SbtLoadedTexture cached{};
             if (TryLoadSbtFile(texCache->CacheDirectory, texCachePathHash, texCacheSrcSize, texCacheSrcMtime,
@@ -3130,7 +3167,8 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     uint32_t streamMaxDim = 0U;
     const bool uiBudget = uiTexture || IsAlphaAtlasNativeFormat(nativeFormat);
     if (enforceSwitchLimits) {
-        switchLimits = ResolveSwitchTexturePackLimits(uiBudget, nativeWidth, nativeHeight, maxWorldDimension);
+        switchLimits = ResolveSwitchTexturePackLimits(
+            uiBudget, nativeWidth, nativeHeight, maxWorldDimension, texCacheEligiblePre, constrainedApplet);
         streamMaxDim = ComputeAzaharStreamMaxDim(switchLimits, uiBudget, nativeWidth, nativeHeight, nativeFormat);
     }
     std::shared_ptr<std::vector<uint8_t>> pixels;
@@ -3313,11 +3351,16 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
         uint32_t prevW = curW;
         uint32_t prevH = curH;
         while ((prevW > 1U || prevH > 1U) && (1U + mipsOut->size()) < maxReplacementMipLevels) {
+            const uint32_t mipLevel = static_cast<uint32_t>(1U + mipsOut->size());
             const uint32_t nextW = std::max<uint32_t>(1U, prevW >> 1U);
             const uint32_t nextH = std::max<uint32_t>(1U, prevH >> 1U);
             std::vector<uint8_t> mip(static_cast<size_t>(nextW) * nextH * bpp);
             if (bpp == 4U) {
-                downscaleRgba8(prevData, prevW, prevH, mip.data());
+                if (!alphaAware && mipLevel <= 2U) {
+                    DownscaleRgba8HalfCrisp(prevData, prevW, prevH, mip.data());
+                } else {
+                    downscaleRgba8(prevData, prevW, prevH, mip.data());
+                }
             } else if (bpp == 2U) {
                 downscaleRg8(prevData, prevW, prevH, mip.data());
             } else {
@@ -3772,6 +3815,161 @@ void DownscaleRgba8HalfAlphaWeighted(const uint8_t* src, uint32_t srcW, uint32_t
 
 void DownscaleRg8HalfAlphaWeighted(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept {
     DownscaleHalfAlphaWeighted(src, srcW, srcH, 2U, dst);
+}
+
+void DownscaleRgba8HalfCrisp(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept {
+    if (src == nullptr || dst == nullptr || srcW == 0U || srcH == 0U) {
+        return;
+    }
+    const uint32_t dstW = std::max<uint32_t>(1U, srcW >> 1U);
+    const uint32_t dstH = std::max<uint32_t>(1U, srcH >> 1U);
+    const size_t srcRowBytes = static_cast<size_t>(srcW) * 4U;
+    const size_t dstRowBytes = static_cast<size_t>(dstW) * 4U;
+    const size_t ringStride = static_cast<size_t>(dstW) * 4U;
+
+    const size_t pixelCount = static_cast<size_t>(srcW) * srcH;
+    const uint8_t firstAlpha = src[3U];
+    bool uniformAlpha = true;
+    for (size_t i = 1U; i < pixelCount; ++i) {
+        if (src[i * 4U + 3U] != firstAlpha) {
+            uniformAlpha = false;
+            break;
+        }
+    }
+
+    try {
+        if (uniformAlpha) {
+            std::vector<int16_t> ring(4U * ringStride);
+            const auto filterHorizRow = [&](uint32_t sy) noexcept {
+                const uint8_t* sRow = src + static_cast<size_t>(sy) * srcRowBytes;
+                int16_t* hRow = ring.data() + static_cast<size_t>(sy & 3U) * ringStride;
+                for (uint32_t x = 0U; x < dstW; ++x) {
+                    const uint32_t x1 = std::min(x * 2U, srcW - 1U);
+                    const uint32_t x0 = (x1 > 0U) ? (x1 - 1U) : 0U;
+                    const uint32_t x2 = std::min(x1 + 1U, srcW - 1U);
+                    const uint32_t x3 = std::min(x1 + 2U, srcW - 1U);
+                    const uint8_t* p0 = sRow + static_cast<size_t>(x0) * 4U;
+                    const uint8_t* p1 = sRow + static_cast<size_t>(x1) * 4U;
+                    const uint8_t* p2 = sRow + static_cast<size_t>(x2) * 4U;
+                    const uint8_t* p3 = sRow + static_cast<size_t>(x3) * 4U;
+                    int16_t* hOut = hRow + static_cast<size_t>(x) * 4U;
+                    for (uint32_t c = 0U; c < 3U; ++c) {
+                        hOut[c] = static_cast<int16_t>(
+                            -static_cast<int32_t>(p0[c]) + 9 * static_cast<int32_t>(p1[c]) +
+                            9 * static_cast<int32_t>(p2[c]) - static_cast<int32_t>(p3[c]));
+                    }
+                    hOut[3U] = 0;
+                }
+            };
+            int32_t computedRow = -1;
+            for (uint32_t y = 0U; y < dstH; ++y) {
+                const uint32_t y1 = std::min(y * 2U, srcH - 1U);
+                const uint32_t y0 = (y1 > 0U) ? (y1 - 1U) : 0U;
+                const uint32_t y2 = std::min(y1 + 1U, srcH - 1U);
+                const uint32_t y3 = std::min(y1 + 2U, srcH - 1U);
+                while (computedRow < static_cast<int32_t>(y3)) {
+                    ++computedRow;
+                    filterHorizRow(static_cast<uint32_t>(computedRow));
+                }
+                const int16_t* r0 = ring.data() + static_cast<size_t>(y0 & 3U) * ringStride;
+                const int16_t* r1 = ring.data() + static_cast<size_t>(y1 & 3U) * ringStride;
+                const int16_t* r2 = ring.data() + static_cast<size_t>(y2 & 3U) * ringStride;
+                const int16_t* r3 = ring.data() + static_cast<size_t>(y3 & 3U) * ringStride;
+                uint8_t* dRow = dst + static_cast<size_t>(y) * dstRowBytes;
+                for (uint32_t x = 0U; x < dstW; ++x) {
+                    const size_t o = static_cast<size_t>(x) * 4U;
+                    for (uint32_t c = 0U; c < 3U; ++c) {
+                        const int32_t v =
+                            -static_cast<int32_t>(r0[o + c]) + 9 * static_cast<int32_t>(r1[o + c]) +
+                            9 * static_cast<int32_t>(r2[o + c]) - static_cast<int32_t>(r3[o + c]);
+                        dRow[o + c] = static_cast<uint8_t>(std::clamp((v + 128) >> 8, 0, 255));
+                    }
+                    dRow[o + 3U] = firstAlpha;
+                }
+            }
+            return;
+        }
+
+        // Varying alpha: filter premultiplied (R*A, G*A, B*A, A) with separable
+        // [-1, 9, 9, -1] / 16 and unpremultiply safely so semi-transparent and
+        // cutout edges have zero dark/magenta halos.
+        std::vector<int32_t> ring(4U * ringStride);
+        const auto filterHorizRowPm = [&](uint32_t sy) noexcept {
+            const uint8_t* sRow = src + static_cast<size_t>(sy) * srcRowBytes;
+            int32_t* hRow = ring.data() + static_cast<size_t>(sy & 3U) * ringStride;
+            for (uint32_t x = 0U; x < dstW; ++x) {
+                const uint32_t x1 = std::min(x * 2U, srcW - 1U);
+                const uint32_t x0 = (x1 > 0U) ? (x1 - 1U) : 0U;
+                const uint32_t x2 = std::min(x1 + 1U, srcW - 1U);
+                const uint32_t x3 = std::min(x1 + 2U, srcW - 1U);
+                const uint8_t* p0 = sRow + static_cast<size_t>(x0) * 4U;
+                const uint8_t* p1 = sRow + static_cast<size_t>(x1) * 4U;
+                const uint8_t* p2 = sRow + static_cast<size_t>(x2) * 4U;
+                const uint8_t* p3 = sRow + static_cast<size_t>(x3) * 4U;
+                const int32_t a0 = p0[3U];
+                const int32_t a1 = p1[3U];
+                const int32_t a2 = p2[3U];
+                const int32_t a3 = p3[3U];
+                int32_t* hOut = hRow + static_cast<size_t>(x) * 4U;
+                for (uint32_t c = 0U; c < 3U; ++c) {
+                    hOut[c] = -static_cast<int32_t>(p0[c]) * a0 + 9 * static_cast<int32_t>(p1[c]) * a1 +
+                              9 * static_cast<int32_t>(p2[c]) * a2 - static_cast<int32_t>(p3[c]) * a3;
+                }
+                hOut[3U] = -a0 + 9 * a1 + 9 * a2 - a3;
+            }
+        };
+        int32_t computedRow = -1;
+        for (uint32_t y = 0U; y < dstH; ++y) {
+            const uint32_t y1 = std::min(y * 2U, srcH - 1U);
+            const uint32_t y0 = (y1 > 0U) ? (y1 - 1U) : 0U;
+            const uint32_t y2 = std::min(y1 + 1U, srcH - 1U);
+            const uint32_t y3 = std::min(y1 + 2U, srcH - 1U);
+            while (computedRow < static_cast<int32_t>(y3)) {
+                ++computedRow;
+                filterHorizRowPm(static_cast<uint32_t>(computedRow));
+            }
+            const int32_t* r0 = ring.data() + static_cast<size_t>(y0 & 3U) * ringStride;
+            const int32_t* r1 = ring.data() + static_cast<size_t>(y1 & 3U) * ringStride;
+            const int32_t* r2 = ring.data() + static_cast<size_t>(y2 & 3U) * ringStride;
+            const int32_t* r3 = ring.data() + static_cast<size_t>(y3 & 3U) * ringStride;
+            const uint8_t* srcRow1 = src + static_cast<size_t>(y1) * srcRowBytes;
+            const uint8_t* srcRow2 = src + static_cast<size_t>(y2) * srcRowBytes;
+            uint8_t* dRow = dst + static_cast<size_t>(y) * dstRowBytes;
+            for (uint32_t x = 0U; x < dstW; ++x) {
+                const size_t o = static_cast<size_t>(x) * 4U;
+                const int32_t vA = -r0[o + 3U] + 9 * r1[o + 3U] + 9 * r2[o + 3U] - r3[o + 3U];
+                const uint8_t outA = static_cast<uint8_t>(std::clamp((vA + 128) >> 8, 0, 255));
+                const uint32_t sx0 = std::min(x * 2U, srcW - 1U);
+                const uint32_t sx1 = std::min(sx0 + 1U, srcW - 1U);
+                const uint8_t* q00 = srcRow1 + static_cast<size_t>(sx0) * 4U;
+                const uint8_t* q10 = srcRow1 + static_cast<size_t>(sx1) * 4U;
+                const uint8_t* q01 = srcRow2 + static_cast<size_t>(sx0) * 4U;
+                const uint8_t* q11 = srcRow2 + static_cast<size_t>(sx1) * 4U;
+                const int32_t innerSumA =
+                    static_cast<int32_t>(q00[3U]) + q10[3U] + q01[3U] + q11[3U];
+                if (outA != 0U && vA >= 256 && vA >= innerSumA * 16) {
+                    for (uint32_t c = 0U; c < 3U; ++c) {
+                        const int32_t vPm = -r0[o + c] + 9 * r1[o + c] + 9 * r2[o + c] - r3[o + c];
+                        int32_t unpremul = 0;
+                        if (vPm > 0) {
+                            unpremul = static_cast<int32_t>((static_cast<int64_t>(vPm) + (vA >> 1)) / vA);
+                        }
+                        dRow[o + c] = static_cast<uint8_t>(std::clamp(unpremul, 0, 255));
+                    }
+                    dRow[o + 3U] = outA;
+                } else {
+                    uint8_t fallbackPx[4U]{};
+                    AlphaWeightedAverage4(q00, q10, q01, q11, 4U, fallbackPx);
+                    dRow[o + 0U] = fallbackPx[0U];
+                    dRow[o + 1U] = fallbackPx[1U];
+                    dRow[o + 2U] = fallbackPx[2U];
+                    dRow[o + 3U] = outA;
+                }
+            }
+        }
+    } catch (...) {
+        DownscaleRgba8HalfAlphaWeighted(src, srcW, srcH, dst);
+    }
 }
 
 bool BleedTransparentRgba8(uint8_t* rgba8, uint32_t width, uint32_t height, uint32_t passes) {

@@ -476,8 +476,9 @@ void TestSamplerAndTextureKeys() {
   blurred.LodBiasRaw = 256;
   const auto hdPackMips = MakePicaReplacementSamplerKey(blurred, 512, 256, 6);
   Require(hdPackMips.MinLinear && hdPackMips.MagLinear && hdPackMips.Mip == PicaMipFilter::Linear &&
-              hdPackMips.MinLevel == 0 && hdPackMips.MaxLevel == 5 && hdPackMips.LodBiasRaw == 0,
-          "HD replacement with mip chain enables linear mip filtering and clamps positive LOD bias");
+              hdPackMips.MinLevel == 0 && hdPackMips.MaxLevel == 5 && hdPackMips.LodBiasRaw == 0 &&
+              hdPackMips.DrsLodBiasQuarters == Fast::Deko3d::kPicaReplacementWorldMipLodBiasQuarters,
+          "HD replacement with mip chain enables linear mip filtering, clamps guest bias, and applies -0.50 world bias");
   // Fix #4: negative guest PICA LOD bias (authored for tiny 64x64 3DS textures)
   // is clamped to 0 on multi-level HD pack replacements to stop 4K ground/moss
   // shimmer, while native 3DS textures keep their exact guest LOD bias.
@@ -4034,10 +4035,13 @@ void TestDrsMipLodBiasAndFxaaPolicy() {
   view.MipLinear = true;
   const auto nativeRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 6U, 0);
   const auto drsRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 6U, -3);
+  const auto sameSizeMipsRepl = MakePicaReplacementSamplerKey(view, 128U, 128U, 6U, -3);
   const auto singleLevelRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 1U, -3);
-  Require(nativeRepl.DrsLodBiasQuarters == 0 && drsRepl.DrsLodBiasQuarters == 0 &&
+  Require(nativeRepl.DrsLodBiasQuarters == kPicaReplacementWorldMipLodBiasQuarters &&
+              drsRepl.DrsLodBiasQuarters == kPicaReplacementWorldMipLodBiasQuarters &&
+              sameSizeMipsRepl.DrsLodBiasQuarters == 0 &&
               singleLevelRepl.DrsLodBiasQuarters == 0,
-          "multi-level HD replacements clamp DRS LOD bias to 0 so 4K textures never shimmer below Nyquist");
+          "multi-level upscaled HD world replacements apply -0.50 (-2 quarters) bias while ignoring DRS and keeping 1x/single-mip at 0");
   PicaSamplerKey negativeBiasKey = nativeRepl;
   negativeBiasKey.DrsLodBiasQuarters = -3;
   PicaSamplerKeyHash samplerHash;
@@ -4788,18 +4792,20 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
           "ResolveScaleForceStaticMipLevels generates full 3D world mip pyramid down to 32 px and 1 mip for 2D UI");
   Require(ShouldGpuScaleForceTexture(false, true, false, 128U, 128U, false, 0U, 0U, true, 0U, false) &&
               ShouldGpuScaleForceTexture(false, true, false, 512U, 256U, false, 0U, 0U, true, 12U, false) &&
-              ShouldGpuScaleForceTexture(false, true, false, 512U, 512U, false, 0U, 0U, true, 13U, false),
-          "opt-in large unreplaced 2D color art (128..512) accepted even when world ScaleForce is off");
+              ShouldGpuScaleForceTexture(false, true, false, 512U, 512U, false, 0U, 0U, true, 13U, false) &&
+              ShouldGpuScaleForceTexture(false, true, false, 256U, 256U, true, 256U, 256U, true, 0U, false) &&
+              ShouldGpuScaleForceTexture(true, true, false, 512U, 256U, true, 512U, 256U, true, 12U, false),
+          "opt-in large 2D color art (128..512) accepts unreplaced and 1.0x same-resolution pack backdrops");
   Require(!ShouldGpuScaleForceTexture(false, true, false, 64U, 64U, false, 0U, 0U, true, 0U, false) &&
               !ShouldGpuScaleForceTexture(false, true, false, 128U, 64U, false, 0U, 0U, true, 0U, false) &&
               !ShouldGpuScaleForceTexture(false, true, false, 1024U, 512U, false, 0U, 0U, true, 0U, false) &&
               !ShouldGpuScaleForceTexture(false, true, false, 256U, 256U, false, 0U, 0U, true, 11U, false) &&
               !ShouldGpuScaleForceTexture(false, true, false, 256U, 256U, false, 0U, 0U, true, 9U, false) &&
-              !ShouldGpuScaleForceTexture(false, true, false, 256U, 256U, true, 256U, 256U, true, 0U, false) &&
+              !ShouldGpuScaleForceTexture(false, true, false, 256U, 256U, true, 512U, 512U, true, 0U, false) &&
               !ShouldGpuScaleForceTexture(false, true, false, 256U, 256U, true, 1024U, 1024U, true, 0U, false) &&
               !ShouldGpuScaleForceTexture(false, true, false, 256U, 256U, false, 0U, 0U, true, 0U, true) &&
               !ShouldGpuScaleForceTexture(false, true, true, 256U, 256U, false, 0U, 0U, true, 0U, false),
-          "large 2D ScaleForce rejects tiny icons, >512 sheets, fonts/masks, pack replacements, dynamic textures, and RTTs");
+          "large 2D ScaleForce rejects tiny icons, >512 sheets, fonts/masks, >=2x HD pack replacements, dynamic textures, and RTTs");
 
   // 2b. Scale factor policy (4x docked / 2x handheld on >512 atlases, 4x on <=512, config override).
   Require(ParseGpuScaleForceScaleOverride("") == 0U && ParseGpuScaleForceScaleOverride("0") == 0U &&
@@ -7917,8 +7923,13 @@ int main() {
           worldView.Height = 256U;
           worldView.NativeFormat = worldFmt;
           const auto worldKey = MakePicaReplacementSamplerKey(worldView, 2048U, 2048U, 5U, -3);
-          Require(worldKey.DrsLodBiasQuarters == 0,
-                  "MakePicaReplacementSamplerKey keeps DrsLodBiasQuarters=0 on non-alpha world textures");
+          const auto world1xKey = MakePicaReplacementSamplerKey(worldView, 256U, 256U, 5U, -3);
+          const auto worldSingleKey = MakePicaReplacementSamplerKey(worldView, 2048U, 2048U, 1U, -3);
+          Require(worldKey.DrsLodBiasQuarters == kPicaReplacementWorldMipLodBiasQuarters &&
+                      worldKey.DrsLodBiasQuarters == -2 &&
+                      world1xKey.DrsLodBiasQuarters == 0 &&
+                      worldSingleKey.DrsLodBiasQuarters == 0,
+                  "MakePicaReplacementSamplerKey applies -0.50 (-2 quarters) on multi-mip upscaled world packs and 0 on 1x/single-mip");
         }
         using namespace Sm3dl::Renderer;
         const auto uiLimits = ResolveSwitchTexturePackLimits(true, 256U, 256U, 0U);
@@ -8755,25 +8766,33 @@ int main() {
           using Fast::Deko3d::kScaleForceDynamicAtlasLodBiasQuarters;
           using Fast::Deko3d::kScaleForceStaticWorldLodBiasQuarters;
 
-          // (a) Soft translucent VFX (<=128x128 with min axis <=64) skipped when unreplaced.
-          Require(!ShouldGpuScaleForceTexture(true, false, false, 64U, 32U, false, 0U, 0U, false, 12U, false, 1U,
+          // (a) Soft translucent VFX exclusion narrowed in Wave 24B to tiny <=32x32
+          //     sprites/particles when unreplaced; 64x32 / 64x64 / 128x64 blended
+          //     decals now upscale smoothly via continuous 12-tap EASU.
+          Require(!ShouldGpuScaleForceTexture(true, false, false, 32U, 16U, false, 0U, 0U, false, 7U, false, 1U,
                                               false, /*isSoftTranslucentVfx=*/true, /*isAlphaTestDissolve=*/false) &&
-                      !ShouldGpuScaleForceTexture(true, false, false, 32U, 16U, false, 0U, 0U, false, 7U, false, 1U,
+                      !ShouldGpuScaleForceTexture(true, false, false, 16U, 32U, false, 0U, 0U, false, 12U, false, 1U,
                                                   false, /*isSoftTranslucentVfx=*/true, false) &&
                       !ShouldGpuScaleForceTexture(true, false, false, 32U, 32U, false, 0U, 0U, false, 12U, false, 1U,
                                                   false, /*isSoftTranslucentVfx=*/true, false) &&
-                      !ShouldGpuScaleForceTexture(true, false, false, 64U, 64U, false, 0U, 0U, false, 13U, false, 1U,
-                                                  false, /*isSoftTranslucentVfx=*/true, false) &&
-                      !ShouldGpuScaleForceTexture(true, false, false, 128U, 64U, false, 0U, 0U, false, 12U, false, 1U,
-                                                  false, /*isSoftTranslucentVfx=*/true, false) &&
-                      !ShouldGpuScaleForceTexture(true, false, false, 64U, 128U, false, 0U, 0U, false, 12U, false, 1U,
+                      !ShouldGpuScaleForceTexture(true, false, false, 16U, 16U, false, 0U, 0U, false, 13U, false, 1U,
                                                   false, /*isSoftTranslucentVfx=*/true, false),
-                  "soft translucent VFX (64x32, 32x16, 32x32, 64x64, 128x64, 64x128) skip GPU ScaleForce");
+                  "tiny soft translucent VFX (<=32x32) skip GPU ScaleForce when unreplaced");
 
-          // Opaque world textures, larger translucent sheets, 1.0x pack replacements,
-          // and 2D UI artwork stay eligible / untouched.
+          // Opaque world textures, >=64px blended decals, 1.0x pack replacements,
+          // and 2D UI artwork stay eligible.
           Require(ShouldGpuScaleForceTexture(true, false, false, 64U, 32U, false, 0U, 0U, false, 12U, false, 1U,
-                                             false, /*isSoftTranslucentVfx=*/false, false) &&
+                                             false, /*isSoftTranslucentVfx=*/true, false) &&
+                      ShouldGpuScaleForceTexture(true, false, false, 32U, 64U, false, 0U, 0U, false, 12U, false, 1U,
+                                                 false, /*isSoftTranslucentVfx=*/true, false) &&
+                      ShouldGpuScaleForceTexture(true, false, false, 64U, 64U, false, 0U, 0U, false, 13U, false, 1U,
+                                                 false, /*isSoftTranslucentVfx=*/true, false) &&
+                      ShouldGpuScaleForceTexture(true, false, false, 128U, 64U, false, 0U, 0U, false, 12U, false, 1U,
+                                                 false, /*isSoftTranslucentVfx=*/true, false) &&
+                      ShouldGpuScaleForceTexture(true, false, false, 64U, 128U, false, 0U, 0U, false, 12U, false, 1U,
+                                                 false, /*isSoftTranslucentVfx=*/true, false) &&
+                      ShouldGpuScaleForceTexture(true, false, false, 64U, 32U, false, 0U, 0U, false, 12U, false, 1U,
+                                                 false, /*isSoftTranslucentVfx=*/false, false) &&
                       ShouldGpuScaleForceTexture(true, false, false, 32U, 16U, false, 0U, 0U, false, 7U, false, 1U,
                                                  false, /*isSoftTranslucentVfx=*/false, false) &&
                       ShouldGpuScaleForceTexture(true, false, false, 128U, 128U, false, 0U, 0U, false, 13U, false, 1U,
@@ -8782,11 +8801,11 @@ int main() {
                                                  false, /*isSoftTranslucentVfx=*/true, false) &&
                       ShouldGpuScaleForceTexture(true, false, false, 256U, 256U, false, 0U, 0U, false, 13U, false, 1U,
                                                  false, /*isSoftTranslucentVfx=*/true, false) &&
-                      ShouldGpuScaleForceTexture(true, false, false, 64U, 32U, /*hasReplacement=*/true, 64U, 32U,
+                      ShouldGpuScaleForceTexture(true, false, false, 32U, 32U, /*hasReplacement=*/true, 32U, 32U,
                                                  false, 12U, false, 1U, false, /*isSoftTranslucentVfx=*/true, false) &&
                       ShouldGpuScaleForceTexture(false, true, false, 128U, 128U, false, 0U, 0U,
                                                  /*allowLargeUnreplaced2d=*/true, 12U, false, 1U, false, true, true),
-                  "opaque 64x32, large translucent (>=128x128 / 256x256), 1.0x pack replacements, and 2D UI stay eligible");
+                  "opaque 32x16, >=64px blended decals, 1.0x pack replacements, and 2D UI stay eligible");
 
           // (b) Tiny AlphaTest dissolve heightmaps (min axis <= 32) skipped when unreplaced;
           // >= 64x64 alpha-cutout foliage/fences and opaque 32x64 stay eligible.
@@ -9143,6 +9162,83 @@ int main() {
                         after.FarPlaneOrTinySkippedDraws == before.FarPlaneOrTinySkippedDraws + 4U &&
                         after.FarPlaneOrTinySkippedVertices == before.FarPlaneOrTinySkippedVertices + 24U,
                     "AddDepthPrepassCensus/ReadDepthPrepassCensus must accumulate all fields atomically");
+          }
+        }
+        // Wave 24B: HD pack world mip sharpness (-0.50 sampler LOD bias, 2048px
+        // BC7 texcache budget) and EASU ScaleForce bypass closures (1.0x 2D/ortho
+        // backdrops + >=64px blended decals).
+        {
+          using Fast::Deko3d::MakePicaReplacementSamplerKey;
+          using Fast::Deko3d::ShouldGpuScaleForceTexture;
+          using Fast::Deko3d::kPicaAlphaAtlasMipLodBiasQuarters;
+          using Fast::Deko3d::kPicaReplacementWorldMipLodBiasQuarters;
+          using Sm3dl::Renderer::ResolveSwitchTexturePackLimits;
+
+          Fast::Renderer3ds::PicaTextureView worldTex{};
+          worldTex.Width = 128U;
+          worldTex.Height = 128U;
+          worldTex.NativeFormat = 12U;
+          const auto hdWorldKey = MakePicaReplacementSamplerKey(worldTex, 1024U, 1024U, 6U, 0);
+          const auto same1xWorldKey = MakePicaReplacementSamplerKey(worldTex, 128U, 128U, 6U, 0);
+          const auto singleMipHdKey = MakePicaReplacementSamplerKey(worldTex, 1024U, 1024U, 1U, 0);
+          Fast::Renderer3ds::PicaTextureView fontTex = worldTex;
+          fontTex.NativeFormat = 11U;
+          const auto hdFontKey = MakePicaReplacementSamplerKey(fontTex, 1024U, 1024U, 3U, 0);
+          Require(kPicaReplacementWorldMipLodBiasQuarters == -2 &&
+                      hdWorldKey.DrsLodBiasQuarters == -2 &&
+                      same1xWorldKey.DrsLodBiasQuarters == 0 &&
+                      singleMipHdKey.DrsLodBiasQuarters == 0 &&
+                      hdFontKey.DrsLodBiasQuarters == kPicaAlphaAtlasMipLodBiasQuarters,
+                  "Wave 24B: multi-mip upscaled HD world replacements apply -0.50 (-2 quarters) LOD bias");
+
+          // BC7 texcache-backed world limit allows 2048px (4 MiB in BC7) except in
+          // constrained applet mode or when TextureCacheEnabled is false.
+          const auto bc7WorldLim = ResolveSwitchTexturePackLimits(false, 256U, 256U, 0U, true, false);
+          const auto appletBc7Lim = ResolveSwitchTexturePackLimits(false, 256U, 256U, 0U, true, true);
+          const auto noCacheWorldLim = ResolveSwitchTexturePackLimits(false, 256U, 256U, 0U, false, false);
+          Require(bc7WorldLim.MaxDimension == 2048U && bc7WorldLim.MaxBytes == (16ULL << 20) &&
+                      appletBc7Lim.MaxDimension == 1024U && appletBc7Lim.MaxBytes == (4ULL << 20) &&
+                      noCacheWorldLim.MaxDimension == 1024U && noCacheWorldLim.MaxBytes == (4ULL << 20),
+                  "Wave 24B: ResolveSwitchTexturePackLimits allows 2048px for BC7 texcache world textures outside applet mode");
+
+          // 1.0x pack replacements on 2D/ortho backdrops pass allowLargeUnreplaced2d
+          // while >=2x HD pack replacements and font formats remain excluded.
+          Require(ShouldGpuScaleForceTexture(true, true, false, 256U, 256U, true, 256U, 256U, true, 12U, false, 1U) &&
+                      !ShouldGpuScaleForceTexture(true, true, false, 256U, 256U, true, 512U, 512U, true, 12U, false, 1U) &&
+                      !ShouldGpuScaleForceTexture(true, true, false, 256U, 256U, true, 256U, 256U, false, 12U, false, 1U) &&
+                      !ShouldGpuScaleForceTexture(true, true, false, 256U, 256U, true, 256U, 256U, true, 11U, false, 1U),
+                  "Wave 24B: 1.0x 2D/ortho pack backdrops upscale when allowLargeUnreplaced2d is active");
+
+          // Soft translucent VFX narrowed to <=32x32 so 64x64 / 128x64 lava & floor decals upscale.
+          Require(!ShouldGpuScaleForceTexture(true, false, false, 32U, 32U, false, 0U, 0U, false, 12U, false, 1U, false, true, false) &&
+                      ShouldGpuScaleForceTexture(true, false, false, 64U, 64U, false, 0U, 0U, false, 12U, false, 1U, false, true, false) &&
+                      ShouldGpuScaleForceTexture(true, false, false, 128U, 64U, false, 0U, 0U, false, 12U, false, 1U, false, true, false),
+                  "Wave 24B: 64x64 and 128x64 blended decals upscale via EASU while <=32x32 soft VFX stay native");
+
+          // Frame-0 dynamic atlas seed saturates ScaleForce budget and defers Band 0 to Frame 1+.
+          {
+            using Fast::Deko3d::CanAdvanceProgressiveScaleForceBand;
+            using Fast::Deko3d::ComputeProgressiveAtlasBandCount;
+            using Fast::Deko3d::PicaScaleForceFrameBudget;
+            using Fast::Deko3d::ProgressiveAtlasBand;
+            using Fast::Deko3d::ProgressiveAtlasRefreshState;
+
+            const uint32_t bands = ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/true, false);
+            Require(bands > 1U, "Wave 24B: 1024x1024 -> 4096x4096 dynamic atlas must plan multiple progressive bands");
+            ProgressiveAtlasRefreshState prog{};
+            prog.BeginDeferredAfterSeed(1024U, 1024U, 4U, bands, /*frame=*/100U);
+            Require(prog.Active() && !prog.CanAdvanceOnFrame(100U) && prog.CanAdvanceOnFrame(101U),
+                    "Wave 24B: Frame-0 seed must defer Band 0 to Frame 1");
+            PicaScaleForceFrameBudget budget{};
+            budget.BeginFrame(/*docked=*/true, /*opaqueBlackout=*/false);
+            const uint64_t seedCharge = std::max<uint64_t>(budget.MaxPixels(), 4096ULL * 4096ULL);
+            budget.RecordPixels(seedCharge);
+            Require(!budget.CanConsume(1U) && !budget.CanConsumeStaticWorld(1U) &&
+                        !CanAdvanceProgressiveScaleForceBand(budget, 0U, prog.NextBandDstPixels()),
+                    "Wave 24B: charging Frame-0 seed must saturate ScaleForce budget so static world passes defer to Frame 1+");
+            ProgressiveAtlasBand band0{};
+            Require(prog.AdvanceBand(101U, band0) && band0.BandIndex == 0U && band0.SrcRect.Y == 0U,
+                    "Wave 24B: Band 0 must begin cleanly on Frame 1 after deferred seed");
           }
         }
       }

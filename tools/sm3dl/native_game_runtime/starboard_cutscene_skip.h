@@ -81,8 +81,8 @@ struct CutsceneSkipProvider {
     // latched until physically released so finishing a skip never opens Pause).
     bool ConsumePlusWhileActive = true;
     // When true, the Hold-(+)-to-skip pill stays completely hidden during
-    // cutscenes until the player presses/holds +, then reveals immediately
-    // while holding or showing "Skipping..." and fades out cleanly on release.
+    // cutscenes until the player presses/holds + or taps a reveal hint button,
+    // then dwells cleanly for a readable window before fading out on release.
     bool HiddenUntilPressed = false;
     // Optional per-game packed RGBA8888 accent color (PackCutsceneSkipRgba32 /
     // PackRgba32, e.g. kCutsceneSkipAccentGold). 0 falls back cleanly to
@@ -104,6 +104,9 @@ struct CutsceneSkipFrameInput {
     bool PlusHeld = false;
     // Optional rising-edge handheld touch tap inside the skip pill (PressPlus).
     bool PointerTapped = false;
+    // Optional rising-edge reveal hint press (e.g. A/B tap during a cutscene)
+    // that reveals a HiddenUntilPressed pill for kHiddenTapRevealDwellSec.
+    bool RevealHintPressed = false;
 };
 
 struct CutsceneSkipFrameState {
@@ -227,6 +230,8 @@ class CutsceneSkipController {
     static constexpr float kFadeInDelaySec = 0.035F;
     static constexpr float kFadeInDurationSec = 0.22F;
     static constexpr float kHiddenRevealFadeInDurationSec = 0.12F;
+    static constexpr float kHiddenTapRevealDwellSec = 2.5F;
+    static constexpr float kHiddenTapRevealHoldFloorSec = 1.5F;
     static constexpr float kFadeOutDurationSec = 0.18F;
     static constexpr float kSkippingFeedbackDurationSec = 0.85F;
     static constexpr float kVisibleAlphaEpsilon = 0.005F;
@@ -240,6 +245,7 @@ class CutsceneSkipController {
         mSwallowPlusUntilRelease = false;
         mSkippingActive = false;
         mSkippingFeedbackSec = 0.0F;
+        mRevealHintRemainingSec = 0.0F;
         mVisibleHoldSec = 0.0F;
         mHoldElapsedSec = 0.0F;
         mAlpha = 0.0F;
@@ -279,6 +285,7 @@ class CutsceneSkipController {
             mSwallowPlusUntilRelease = false;
             mSkippingActive = false;
             mSkippingFeedbackSec = 0.0F;
+            mRevealHintRemainingSec = 0.0F;
             mVisibleHoldSec = 0.0F;
             mHoldElapsedSec = 0.0F;
             mAlpha = 0.0F;
@@ -402,17 +409,38 @@ class CutsceneSkipController {
             }
         }
 
+        // Tap-reveal dwell timer for HiddenUntilPressed mode: tapping + briefly
+        // or pressing a reveal hint button (e.g. A/B) keeps the pill visible
+        // for 1.5-2.5s so players can actually read "Hold (+) to skip".
+        if (!readyNow || !provider.HiddenUntilPressed) {
+            mRevealHintRemainingSec = 0.0F;
+        } else if (out.TriggerAcceptedThisFrame) {
+            mRevealHintRemainingSec = 0.0F;
+        } else {
+            const bool plusHoldingNow = input.PlusHeld && !mRequirePlusRelease;
+            const bool freshPlusPressNow = plusHoldingNow && !mPrevPlusHeld;
+            if (freshPlusPressNow || (input.RevealHintPressed && !mSkippingActive)) {
+                mRevealHintRemainingSec = kHiddenTapRevealDwellSec;
+            } else if (plusHoldingNow) {
+                mRevealHintRemainingSec =
+                    std::max(mRevealHintRemainingSec, kHiddenTapRevealHoldFloorSec);
+            } else {
+                mRevealHintRemainingSec = std::max(0.0F, mRevealHintRemainingSec - dt);
+            }
+        }
+
         const uint32_t frameAccentRgba32 =
             status.AccentRgba32 != 0U ? status.AccentRgba32 : provider.AccentRgba32;
         out.AccentRgba32 = frameAccentRgba32;
 
         // Smooth debounced fade-in / fade-out so 1-frame scene cuts never pop.
         // When HiddenUntilPressed is enabled, stay invisible while idle and
-        // reveal immediately as soon as the player presses/holds + (or while
-        // showing post-trigger "Skipping..." feedback).
+        // reveal immediately as soon as the player presses/holds +, taps a
+        // reveal hint button, or while showing post-trigger "Skipping..." feedback.
         const bool userEngaged =
             readyNow && ((input.PlusHeld && !mRequirePlusRelease) ||
-                         out.HoldProgress > 0.0F || out.TriggeredThisFrame);
+                         out.HoldProgress > 0.0F || out.TriggeredThisFrame ||
+                         mRevealHintRemainingSec > 0.0F);
         const bool wantVisible =
             (provider.HiddenUntilPressed ? userEngaged : readyNow) ||
             (status.Active && mSkippingActive);
@@ -456,6 +484,7 @@ class CutsceneSkipController {
     bool mSwallowPlusUntilRelease = false;
     bool mSkippingActive = false;
     float mSkippingFeedbackSec = 0.0F;
+    float mRevealHintRemainingSec = 0.0F;
     float mVisibleHoldSec = 0.0F;
     float mHoldElapsedSec = 0.0F;
     float mAlpha = 0.0F;

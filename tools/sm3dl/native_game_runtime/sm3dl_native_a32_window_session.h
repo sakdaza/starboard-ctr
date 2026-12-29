@@ -661,6 +661,7 @@ private:
   std::atomic<bool> interpolationBypassForPrePrepare{false};
   std::atomic<uint32_t> asyncPrePrepareThreadHandle{0U};
   double lastStepPrePrepareWaitMs = 0.0;
+  uint64_t historySyncEpoch = 0U;
   uint64_t lastSubmittedPrePrepareSeq = 0U;
   uint64_t pendingPrePrepareExpectedPrevSeq = 0U;
   std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame> pendingPrePrepareFrame;

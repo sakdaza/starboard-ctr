@@ -182,6 +182,7 @@ void CtrWidescreenFilter::Reset() noexcept {
     mLastLowerNonBackdropDraws.store(0U, std::memory_order_relaxed);
     mLastMatchedLowerHudMask.store(0U, std::memory_order_relaxed);
     mLastLowerHudPresenceMask.store(0U, std::memory_order_relaxed);
+    mLastLowerHudComposedActive.store(false, std::memory_order_relaxed);
     mAutoModeEnterStreaks = {};
     mAutoModeExitStreaks = {};
     mQuickTapEnterStreaks = {};
@@ -222,6 +223,7 @@ void CtrWidescreenFilter::ResetForStateLoad() noexcept {
     const uint32_t prevLowerDraws = mLastLowerTexturedDraws.load(std::memory_order_relaxed);
     const uint8_t prevMatchedHud = mLastMatchedLowerHudMask.load(std::memory_order_relaxed);
     const uint8_t prevPresenceHud = mLastLowerHudPresenceMask.load(std::memory_order_relaxed);
+    const bool prevLowerHudComposed = mLastLowerHudComposedActive.load(std::memory_order_relaxed);
     const uint8_t prevAbsentFrames = mLowerHudAbsentFrames.load(std::memory_order_relaxed);
     const uint8_t prevUpperProbeMask = mLastUpperProbeMask;
     const auto prevLowerRegionLeft = mLastLowerRegionLeft;
@@ -234,6 +236,7 @@ void CtrWidescreenFilter::ResetForStateLoad() noexcept {
     mLastLowerTexturedDraws.store(prevLowerDraws, std::memory_order_relaxed);
     mLastMatchedLowerHudMask.store(prevMatchedHud, std::memory_order_relaxed);
     mLastLowerHudPresenceMask.store(prevPresenceHud, std::memory_order_relaxed);
+    mLastLowerHudComposedActive.store(prevLowerHudComposed, std::memory_order_relaxed);
     mLowerHudAbsentFrames.store(prevAbsentFrames, std::memory_order_relaxed);
     mLastUpperProbeMask = prevUpperProbeMask;
     mPublishedUpperProbeMask.store(prevUpperProbeMask, std::memory_order_relaxed);
@@ -869,12 +872,15 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         const bool skipGraceExhausted =
             mLowerHudMissingGraceFrames > 0U &&
             mConsecutiveSkippedLowerPasses > mLowerHudMissingGraceFrames;
+        const bool dimOverlayBlocksCompose =
+            mLowerHudSuppressOnLowerDimOverlay && mLastLowerDimOverlaySeen &&
+            !mHasIgnoreLowerDimOverlayRegion;
         const bool hudComposeReady =
             mLowerHudComposeEnabled.load(std::memory_order_relaxed) &&
             !mLowerHudSuppressed.load(std::memory_order_relaxed) &&
             !skipGraceExhausted &&
             (!mLowerHudSuppressOnFullscreenFade || !upperFullscreenFadeCover) &&
-            (!mLowerHudSuppressOnLowerDimOverlay || !mLastLowerDimOverlaySeen) &&
+            !dimOverlayBlocksCompose &&
             mUpperPauseDimStreak < 2U &&
             mLowerHudRegionCount > 0U &&
             (!mLowerHudRequiresUpper3dScene || mCurrentUpper3dSceneSeen) &&
@@ -1110,6 +1116,10 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             }
             mHeldFillActive = false;
         }
+        const bool composedHudThisPass =
+            mWithheldUpperTransfer.has_value() &&
+            !(SubtitleComposeAllowed() && ActiveSubtitleStripRule() != nullptr);
+        mLastLowerHudComposedActive.store(composedHudThisPass, std::memory_order_relaxed);
         if (mWithheldUpperTransfer.has_value()) {
             if (mComposedLowerScratchDrawn) {
                 mComposedLowerScratchDrawn = false;
@@ -1378,6 +1388,7 @@ void CtrWidescreenFilter::HandleSkippedLowerPassWithheldUpper(std::string* error
 void CtrWidescreenFilter::ReleaseWithheldUpperTransfer(std::string* error) {
     mPendingAlignedSubtitleDraws.clear();
     mStagedAlignedSubtitleDraw.reset();
+    mLastLowerHudComposedActive.store(false, std::memory_order_relaxed);
     if (!mWithheldUpperTransfer.has_value()) return;
     const Sm3dlPicaDisplayTransfer transfer = *mWithheldUpperTransfer;
     mWithheldUpperTransfer.reset();
@@ -1885,7 +1896,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
 
             if (mLowerHudSuppressOnLowerDimOverlay && measured &&
                 drawW >= 316.0F && drawH >= 236.0F &&
-                mCurrentLowerMatchedHudMask != 0U &&
+                (mCurrentLowerMatchedHudMask != 0U || mLastLowerDimOverlaySeen) &&
                 IsAlphaBlendedDimQuad(registers) &&
                 EstimateDimOverlayOpacity(registers, shader, floatUniforms, defaultAttrs,
                                           indexed, pagedRegisters) >= kLowerDimOverlayMinAlpha) {
@@ -1901,9 +1912,16 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 const uint32_t lowerTex0Dim = registers[0x082U];
                 const uint16_t lowerTex0W = static_cast<uint16_t>((lowerTex0Dim >> 16U) & 0x7FFU);
                 const uint16_t lowerTex0H = static_cast<uint16_t>(lowerTex0Dim & 0x7FFU);
+                const bool lowerDimOverlayFilterActive =
+                    mLowerHudSuppressOnLowerDimOverlay &&
+                    mHasIgnoreLowerDimOverlayRegion &&
+                    (mLastLowerDimOverlaySeen || mCurrentLowerDimOverlaySeen);
                 constexpr float kTol = 2.5F;
                 for (uint8_t ri = 0U; ri < mLowerHudRegionCount; ++ri) {
                     const auto& r = mLowerHudRegions[ri];
+                    if (lowerDimOverlayFilterActive && !r.IgnoreLowerDimOverlay) {
+                        continue;
+                    }
                     if (r.RequireHudPresence && mCurrentLowerHudPresenceMask == 0U &&
                         mLastLowerHudPresenceMask.load(std::memory_order_relaxed) == 0U) {
                         continue;

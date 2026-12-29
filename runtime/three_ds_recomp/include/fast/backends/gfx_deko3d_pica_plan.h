@@ -197,6 +197,10 @@ inline constexpr float kPicaDefaultMaxAnisotropy = 8.0F;
 // [-1.0, 4.0] clamp) for multi-mip alpha-atlas font sheets so 720p dialogue and
 // intro text samples crisp Mip0 instead of 2x2 box-blurred Mip1/Mip2.
 inline constexpr int8_t kPicaAlphaAtlasMipLodBiasQuarters = -3;
+// Moderate negative LOD bias (-0.50 = -2 quarters) for multi-mip upscaled HD
+// pack world textures so 720p handheld and oblique surfaces retain sharp Mip0/
+// Mip1 detail instead of dropping early into over-blurred lower mips.
+inline constexpr int8_t kPicaReplacementWorldMipLodBiasQuarters = -2;
 
 // Custom texture-pack replacements upload either a single level or a full
 // pre-generated mip chain. Upscaled HD sheets promote Nearest to Linear so
@@ -209,7 +213,9 @@ inline constexpr int8_t kPicaAlphaAtlasMipLodBiasQuarters = -3;
                                                                      int8_t drsLodBiasQuarters = 0) noexcept {
     const uint32_t mipLevels = std::clamp<uint32_t>(replacementMipLevels, 1U, kMaxPicaMipLevels);
     PicaSamplerKey key = MakePicaSamplerKey(texture, mipLevels);
-    if (replacementWidth > texture.Width || replacementHeight > texture.Height) {
+    const bool isUpscaledReplacement =
+        replacementWidth > texture.Width || replacementHeight > texture.Height;
+    if (isUpscaledReplacement) {
         key.MinLinear = true;
         key.MagLinear = true;
     }
@@ -219,13 +225,18 @@ inline constexpr int8_t kPicaAlphaAtlasMipLodBiasQuarters = -3;
         key.MaxLevel = static_cast<uint8_t>(mipLevels - 1U);
         // Clamp guest PICA LOD bias (both positive blur and negative sharpen
         // authored for tiny native 3DS textures) to 0 on multi-level HD pack
-        // replacements. World color textures keep DrsLodBiasQuarters = 0 so 4K
-        // surfaces never shimmer, while multi-mip alpha-atlas font sheets apply
-        // a crisp -0.75 LOD bias (-3 quarters) so 720p text samples sharp Mip0.
+        // replacements. Multi-mip alpha-atlas font sheets apply -0.75 LOD bias
+        // (-3 quarters), while upscaled multi-mip world HD pack replacements
+        // apply -0.50 LOD bias (-2 quarters) for crisp 720p/oblique sampling.
         key.LodBiasRaw = 0;
         (void)drsLodBiasQuarters;
-        key.DrsLodBiasQuarters =
-            IsPicaAlphaAtlasFormat(texture.NativeFormat) ? kPicaAlphaAtlasMipLodBiasQuarters : 0;
+        if (IsPicaAlphaAtlasFormat(texture.NativeFormat)) {
+            key.DrsLodBiasQuarters = kPicaAlphaAtlasMipLodBiasQuarters;
+        } else if (isUpscaledReplacement) {
+            key.DrsLodBiasQuarters = kPicaReplacementWorldMipLodBiasQuarters;
+        } else {
+            key.DrsLodBiasQuarters = 0;
+        }
     }
     return key;
 }
@@ -4012,14 +4023,15 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
     return 0U;
 }
 
-// Pure eligibility gate for real-time GPU single-pass xBRZ ScaleForce texture
-// upscaling:
+// Pure eligibility gate for real-time GPU single-pass 12-tap EASU ScaleForce
+// texture upscaling:
 // - Excludes render-target/framebuffer textures, bump/normal maps, and HILO8
 //   non-color data textures unconditionally (including 1.0x pack replacements).
 // - For 2D UI/artwork draws: disabled by default unless allowLargeUnreplaced2d
-//   is opted in, and even then strictly accepts static, unreplaced, non-font
-//   color artwork in [128..512] on both axes (0.00 ms per-frame after one-shot
-//   static upscale).
+//   is opted in, and even then strictly accepts static, unreplaced (or 1.0x
+//   same-resolution pack), non-font color artwork in [128..512] on both axes
+//   (0.00 ms per-frame after one-shot static upscale), allowing 1.0x 2D/ortho
+//   world backdrops to upscale cleanly while >=2x HD pack art stays untouched.
 // - For 3D world/prop/atlas draws: requires enabled (default false), accepts
 //   native textures in [8..1024] on both axes and 1.0x same-resolution pack
 //   replacements, while >= 2x HD pack replacements bypass ScaleForce untouched.
@@ -4027,12 +4039,11 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
 //   non-dynamic) non-font color textures that fall into fallback 2D-UI
 //   classification (e.g. depthless background layers that the CPU UI upscaler
 //   skips) remain eligible for ScaleForce rather than falling back to blurry 1x.
-// - Excludes unreplaced small soft translucent VFX billboards/clouds/fog
-//   (depth-write disabled + blended, <=128x128 with min axis <=64) and tiny
-//   AlphaTest dissolve heightmaps (min axis <=32) so xBRZ + CAS never turns
-//   smooth gradient VFX masks into blocky staircases while keeping >=64x64
-//   alpha-cutout foliage/fences, opaque world textures, 2D UI, and HD packs
-//   untouched.
+// - Excludes tiny unreplaced soft translucent VFX sprites/particles (depth-write
+//   disabled + blended, <=32x32) and tiny AlphaTest dissolve heightmaps (min
+//   axis <=32) while allowing >=64px blended lava/floor decals, >=64x64
+//   alpha-cutout foliage/fences, opaque world textures, 2D UI, and HD packs to
+//   upscale smoothly via continuous 12-tap EASU without staircases.
 [[nodiscard]] constexpr bool ShouldGpuScaleForceTexture(bool enabled, bool is2dUi, bool isRenderTarget,
                                                         uint32_t nativeWidth, uint32_t nativeHeight,
                                                         bool hasReplacement = false, uint32_t replacementWidth = 0U,
@@ -4047,13 +4058,15 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
     if (isRenderTarget || isBumpMap || IsPicaScaleForceNonColorDataFormat(nativeFormat)) {
         return false;
     }
-    // Unreplaced pure alpha/glyph mask atlases (A8/LA4/A4) never run xBRZ
+    // Unreplaced pure alpha/glyph mask atlases (A8/LA4/A4) never run GPU
     // ScaleForce even outside 2D-UI classification; 2D UI also keeps L8/L4/LA8
     // on the alpha-aware UI upscaler, while 3D world L8/L4/LA8 textures remain
     // eligible so grayscale rocks/statues/metal props do not stay raw 1x.
     if (!hasReplacement && IsPicaScaleForcePureGlyphMaskFormat(nativeFormat)) {
         return false;
     }
+    const bool is1xReplacement =
+        hasReplacement && replacementWidth == nativeWidth && replacementHeight == nativeHeight;
     const bool worldBackdropOnFallback2d =
         enabled && is2dUi && !IsPicaScaleForceFontOrMaskFormat(nativeFormat) &&
         (nativeMipLevels > 1U ||
@@ -4061,7 +4074,7 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
                          nativeHeight > kPicaScaleForceDynamicDimThreshold)));
     const bool effectiveIs2dUi = is2dUi && !worldBackdropOnFallback2d;
     if (effectiveIs2dUi) {
-        if (!allowLargeUnreplaced2d || hasReplacement || isDynamic ||
+        if (!allowLargeUnreplaced2d || (hasReplacement && !is1xReplacement) || isDynamic ||
             IsPicaScaleForceFontOrMaskFormat(nativeFormat)) {
             return false;
         }
@@ -4078,10 +4091,9 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
         return false;
     }
     if (hasReplacement) {
-        return replacementWidth == nativeWidth && replacementHeight == nativeHeight;
+        return is1xReplacement;
     }
-    if (isSoftTranslucentVfx && nativeWidth <= 128U && nativeHeight <= 128U &&
-        std::min(nativeWidth, nativeHeight) <= 64U) {
+    if (isSoftTranslucentVfx && nativeWidth <= 32U && nativeHeight <= 32U) {
         return false;
     }
     if (isAlphaTestDissolve && std::min(nativeWidth, nativeHeight) <= 32U) {

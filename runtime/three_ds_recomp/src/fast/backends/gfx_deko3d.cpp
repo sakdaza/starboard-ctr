@@ -14,12 +14,15 @@
 #include <switch.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <optional>
 #include <stdexcept>
+#include <string>
 
 namespace Fast {
 // gfx_opengl.cpp: the hook around the blocking window acquire (render-wait
@@ -31,22 +34,119 @@ namespace {
 std::atomic<uint32_t> gDeko3dWindowWidth{0U};
 std::atomic<uint32_t> gDeko3dWindowHeight{0U};
 std::atomic<uint64_t> gDeko3dShaderCompileEvents{0U};
+std::atomic<uint32_t> gPackMissVertLogs{0U};
 thread_local uint64_t gActiveFallbackVertexDkshKey = 0U;
 thread_local uint32_t gActiveFallbackVertexUsedBytes = 0U;
+thread_local const GfxNativePicaDrawView* gActiveResolveDraw = nullptr;
 
 struct ScopedVertexFallbackDksh {
     uint64_t PrevKey = 0U;
     uint32_t PrevUsed = 0U;
-    ScopedVertexFallbackDksh(uint64_t key, uint32_t used) noexcept
-        : PrevKey(gActiveFallbackVertexDkshKey), PrevUsed(gActiveFallbackVertexUsedBytes) {
+    const GfxNativePicaDrawView* PrevDraw = nullptr;
+    ScopedVertexFallbackDksh(uint64_t key, uint32_t used, const GfxNativePicaDrawView* draw = nullptr) noexcept
+        : PrevKey(gActiveFallbackVertexDkshKey),
+          PrevUsed(gActiveFallbackVertexUsedBytes),
+          PrevDraw(gActiveResolveDraw) {
         gActiveFallbackVertexDkshKey = key;
         gActiveFallbackVertexUsedBytes = used;
+        if (draw != nullptr) {
+            gActiveResolveDraw = draw;
+        }
     }
     ~ScopedVertexFallbackDksh() noexcept {
         gActiveFallbackVertexDkshKey = PrevKey;
         gActiveFallbackVertexUsedBytes = PrevUsed;
+        gActiveResolveDraw = PrevDraw;
     }
 };
+
+// Formats a compact ParseExtraFragmentStateLine-compatible PICA register string
+// directly from GfxNativePicaDrawView on fragment shader pack misses (no
+// upward dependency on native_game_runtime).
+std::string FormatFragmentPackMissRegs(const GfxNativePicaDrawView* draw, std::string_view canonical) {
+    if (draw == nullptr) {
+        return {};
+    }
+    std::string out;
+    out.reserve(256U);
+    char buf[48];
+    const auto emitReg = [&](uint32_t reg, uint32_t val) {
+        std::snprintf(buf, sizeof(buf), "%03x=%x", reg, val);
+        if (!out.empty()) {
+            out.push_back(' ');
+        }
+        out.append(buf);
+    };
+    uint32_t reg080 = 0U;
+    uint8_t tex0Type = 0U;
+    for (const auto& tex : draw->Textures) {
+        if (tex.Slot < 3U && tex.Width != 0U && tex.Height != 0U) {
+            reg080 |= (1U << tex.Slot);
+            if (tex.Slot == 0U) {
+                tex0Type = tex.NativeType;
+            }
+        }
+    }
+    if (canonical.find("pica_tex2_coord1") != std::string_view::npos ||
+        canonical.find("texture(pica_tex2, pica_texcoord1") != std::string_view::npos ||
+        canonical.find("pica_sample_tex2(pica_texcoord1") != std::string_view::npos) {
+        reg080 |= (1U << 13U);
+    }
+    emitReg(0x080U, reg080);
+    const bool lit = draw->FragmentFeatures.FragmentLightingEnabled ||
+                     !draw->LightingLut.PackedEntries.empty() ||
+                     canonical.find("pica_primary_fragment") != std::string_view::npos ||
+                     canonical.find("pica_lighting") != std::string_view::npos;
+    if (lit) {
+        emitReg(0x08FU, 1U);
+    }
+    uint32_t reg0E0 = (draw->TevProgram != nullptr) ? (draw->TevProgram->Control[0] & 0xFF00U) : 0U;
+    if (draw->FragmentFeatures.FogEnabled || canonical.find("pica_fog") != std::string_view::npos) {
+        reg0E0 |= 5U;
+        if (draw->FragmentFeatures.FogFlip) {
+            reg0E0 |= (1U << 16U);
+        }
+    }
+    if (reg0E0 != 0U) {
+        emitReg(0x0E0U, reg0E0);
+    }
+    const uint32_t reg100 = static_cast<uint32_t>(draw->FragmentOperationMode) & 3U;
+    if (reg100 != 0U) {
+        emitReg(0x100U, reg100);
+    }
+    if (draw->AlphaTestEnabled) {
+        const uint32_t reg104 = 1U | ((static_cast<uint32_t>(draw->AlphaCompare) & 7U) << 4U) |
+                                (static_cast<uint32_t>(draw->AlphaReference) << 8U);
+        emitReg(0x104U, reg104);
+    }
+    if (draw->TevProgram != nullptr) {
+        constexpr std::array<uint32_t, 6> kStageBases = {0x0C0U, 0x0C8U, 0x0D0U, 0x0D8U, 0x0F0U, 0x0F8U};
+        for (size_t i = 0U; i < kStageBases.size(); ++i) {
+            const uint32_t base = kStageBases[i];
+            const auto& words = draw->TevProgram->Stages[i];
+            emitReg(base + 0U, words[0]);
+            if (words[1] != 0U) emitReg(base + 1U, words[1]);
+            if (words[2] != 0U) emitReg(base + 2U, words[2]);
+            if (words[3] != 0U) emitReg(base + 4U, words[3]);
+        }
+    }
+    if (tex0Type != 0U) {
+        std::snprintf(buf, sizeof(buf), " tex0_type=%u", static_cast<unsigned>(tex0Type));
+        out.append(buf);
+    }
+    if ((draw->ColorWriteMask & 0x0FU) != 0x0FU) {
+        std::snprintf(buf, sizeof(buf), " color_mask=0x%x", static_cast<unsigned>(draw->ColorWriteMask & 0x0FU));
+        out.append(buf);
+    }
+    if (draw->FramebufferColorFormat != 0U) {
+        std::snprintf(buf, sizeof(buf), " color_format=%u", static_cast<unsigned>(draw->FramebufferColorFormat));
+        out.append(buf);
+    }
+    if (!draw->DepthWriteEnabled) {
+        out.append(" depth_write=0");
+    }
+    return out;
+}
 } // namespace
 
 uint64_t Deko3dShaderCompileEvents() noexcept {
@@ -420,6 +520,12 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         mBoundDepthIsMsaa = false;
         mDrawState.Reset();
         mZcullTracker.ResetFrame();
+        // Run hoisted progressive dynamic-atlas ScaleForce passes (or pending
+        // HD sub-tile retries) BEFORE the first 3D draw binds/opens the 2x MSAA
+        // scene render target so progressive ticks never drain CBC mid-scene.
+        if (mResources.HasPendingScaleForceJobs()) [[unlikely]] {
+            ExecutePendingScaleForcePasses();
+        }
     }
 }
 
@@ -902,7 +1008,20 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                 gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
                 if (stage == Deko3d::ShaderStage::Fragment && mPackMissFragLogs < 32U) {
                     ++mPackMissFragLogs;
-                    Deko3d::Log("shaders: pack miss fragment dksh=%016llx state=%016llx dialect=0x%x flags=0x%x",
+                    const std::string regs = FormatFragmentPackMissRegs(gActiveResolveDraw, canonical);
+                    if (!regs.empty()) {
+                        Deko3d::Log("shaders: pack miss fragment dksh=%016llx state=%016llx dialect=0x%02x flags=0x%x regs=[%s]",
+                                    static_cast<unsigned long long>(key), static_cast<unsigned long long>(stateKey),
+                                    static_cast<unsigned>(dialectFlags), static_cast<unsigned>(canonicalStageFlags),
+                                    regs.c_str());
+                    } else {
+                        Deko3d::Log("shaders: pack miss fragment dksh=%016llx state=%016llx dialect=0x%02x flags=0x%x",
+                                    static_cast<unsigned long long>(key), static_cast<unsigned long long>(stateKey),
+                                    static_cast<unsigned>(dialectFlags), static_cast<unsigned>(canonicalStageFlags));
+                    }
+                } else if (stage == Deko3d::ShaderStage::Vertex &&
+                           gPackMissVertLogs.fetch_add(1U, std::memory_order_relaxed) < 32U) {
+                    Deko3d::Log("shaders: pack miss vertex dksh=%016llx state=%016llx dialect=0x%02x flags=0x%x",
                                 static_cast<unsigned long long>(key), static_cast<unsigned long long>(stateKey),
                                 static_cast<unsigned>(dialectFlags), static_cast<unsigned>(canonicalStageFlags));
                 }
@@ -941,7 +1060,7 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
 
 Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaVertexStage(const GfxNativePicaDrawView& draw) {
     const ScopedVertexFallbackDksh fallbackDkshScope(draw.FallbackVertexDkshKey,
-                                                     draw.FallbackVertexUsedUniformBytes);
+                                                     draw.FallbackVertexUsedUniformBytes, &draw);
     const uint64_t allowanceNs = Deko3d::VertexWaitAllowanceNs(mVertexCompile, mVertexWaitSpentNs);
     if (mVertexCompile.Mode != Deko3d::VertexCompileMode::Wait) {
         return ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource, draw.VertexShaderSourceIdentity,
@@ -995,7 +1114,7 @@ bool GfxRenderingAPIDeko3d::IsPlainNoSideEffectFragment(const GfxNativePicaDrawV
 GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(const GfxNativePicaDrawView& draw,
                                                                              bool noColorShader) {
     const ScopedVertexFallbackDksh fallbackDkshScope(draw.FallbackVertexDkshKey,
-                                                     draw.FallbackVertexUsedUniformBytes);
+                                                     draw.FallbackVertexUsedUniformBytes, &draw);
     PicaProgram program;
     // Coupled stencil-write / stencil-test passes (e.g. shadow volumes and
     // their darkening pass) must not be half-skipped while a stage compiles:

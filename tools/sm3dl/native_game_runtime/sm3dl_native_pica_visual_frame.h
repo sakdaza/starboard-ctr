@@ -367,6 +367,9 @@ class Sm3dlPicaPreparedVisualTransition final {
     // history, and per-draw world-space motion history) from another prepared
     // transition so async StepPrePrepare <-> Render handoffs never lose history.
     void SyncTemporalHistoryFrom(const Sm3dlPicaPreparedVisualTransition& other);
+    // Monotonic epoch bumped on every Prepare() and propagated by
+    // SyncTemporalHistoryFrom(), so callers can skip redundant syncs.
+    [[nodiscard]] uint64_t TemporalHistoryEpoch() const noexcept;
     // Kept across Reset(); applies from the next Prepare().
     void SetOptions(const Sm3dlPicaVisualTransitionOptions& options) noexcept;
     [[nodiscard]] Sm3dlPicaVisualTransitionOptions Options() const noexcept;

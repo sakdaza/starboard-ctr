@@ -128,6 +128,13 @@ struct TitleOverlayInput {
     // Bitmask of configured UpperDrawProbes hit during the most recent upper-screen
     // pass (bit i corresponds to UpperDrawProbes[i]).
     uint8_t UpperProbeMask = 0U;
+    // Bitmask of configured LowerHudRegions matched during the most recent
+    // lower-screen pass (bit i corresponds to LowerHudRegions[i]).
+    uint8_t LowerHudMatchedMask = 0U;
+    // True when the most recent lower-screen pass actively composed matched
+    // LowerHudRegions onto the upper screen (false on uncomposed/suppressed
+    // passes even when lower-screen regions were observed).
+    bool LowerHudComposedActive = false;
     // Active lower-screen popup transform bounds (in 320x240 lower-screen
     // pixels), when a configured LowerPopupTransform matched on the last
     // lower-screen pass. Overlays can invert Dst -> Src for exact touch mapping.

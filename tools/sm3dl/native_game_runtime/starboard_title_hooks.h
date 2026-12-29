@@ -529,6 +529,13 @@ struct TitleHooks {
     // with depth-sampling post effects (Depth AO / depth-attenuated CAS) via
     // hardware 2DMS -> 2D depth resolve; config/deko3d_msaa overrides at runtime.
     uint8_t DefaultDeko3dMsaa = 0U;
+    // Enable runtime PICA vertex-shader boolean specialization
+    // (kShaderDialectBoolSpecialized, 0x40). True by default so existing 3D
+    // titles keep current behavior; titles whose precompiled shader pack
+    // already covers generic vertex shaders can set this to false to avoid live
+    // runtime UAM compiles and allocator-lock hitches (config/vs_bool_spec
+    // overrides at runtime).
+    bool EnableRuntimeVertexBoolSpec = true;
 };
 
 namespace detail {

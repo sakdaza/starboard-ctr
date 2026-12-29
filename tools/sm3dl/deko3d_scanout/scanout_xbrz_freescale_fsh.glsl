@@ -1,23 +1,34 @@
 #version 460
-// Real-time single-pass Maxwell GPU xBRZ Freescale texture upscaler.
-// Upstream attribution: adapted from Azahar Emulator's xBRZ Freescale GLSL
-// fragment shader (https://github.com/azahar-emu/azahar), based on xBRZ by
-// Zenju and xBR/xBRZ-Freescale by Hyllian, licensed under GPL-2.0-or-later
-// (GPLv2+).
+// Real-time single-pass Maxwell GPU 12-tap Structure-Tensor Anisotropic
+// Elliptical Lanczos-2 (EASU) world texture upscaler with coherent stylized
+// edge and alpha-cutout steepening.
 //
-// Ported to Deko3D GLSL 460 for razor-sharp vector-reconstructed diagonal and
-// curved edges at 4x (docked) and 2x (handheld) without a Pass-1 force scratch
-// target. Supports scissored sub-rectangle draws over a full-target triangle
-// so dirty dynamic-atlas regions align to exact source texels.
+// Designed for 3D world surfaces, tilesets, props, backdrops, and translucent
+// decals at 4x (docked / <=512 static / dirty-tile atlases) and 2x (handheld
+// >512 non-dirty-tile) in a single pass with zero scratch targets. Supports
+// scissored dirty-tile sub-rectangle draws and progressive horizontal band
+// slicing with bit-exact source texel alignment.
+//
+// Algorithm:
+// 1. 12-tap 4x4-minus-corners stencil (b,c, e,f,g,h, i,j,k,l, n,o) around the
+//    inner 2x2 cell (f,g,j,k).
+// 2. Premultiplied alpha handling with opaque-alpha==0 preservation plus
+//    alpha-weighted RGB bleed on transparent borders (zero dark/magenta fringes).
+// 3. Bilinear-weighted 2x2 structure-tensor edge detector across the 4 inner
+//    quadrants (preserving 1-texel thin lines/mortar while keeping isotropic
+//    grain at len -> 0).
+// 4. Anisotropic elliptical Lanczos-2 reconstruction over all 12 taps,
+//    elongated along edge tangent and sharpened across edge normal.
+// 5. Hard anti-ringing clamp strictly to the visible inner 2x2 [rgbMin, rgbMax]
+//    hull (zero halo overshoot, zero coarse-grid CAS).
+// 6. Coherent high-contrast stylized edge and alpha-cutout directional
+//    steepening (zero nearest-neighbor fallback; smooth gradients untouched).
 //
 // uam safety invariants:
 // - Zero early return statements inside main() (structured if/else with a
 //   single pica_color assignment and EXIT at the bottom of main()).
 // - Zero TLD4S / textureGather instructions; uses Nearest mip-0 textureLod
 //   preserving Repeat / MirroredRepeat / ClampToEdge wrap modes.
-// - Premultiplied alpha blending plus transparent-border RGB bleed eliminates
-//   dark/magenta fringes on cutout sprites while keeping opaque alpha==0
-//   textures intact.
 layout(binding = 0) uniform sampler2D pica_source;
 layout(std140, binding = 0) uniform ScaleForceParams {
     vec4 sf_size; // xy: source width/height, zw: 1.0 / source width/height
@@ -26,51 +37,48 @@ layout(std140, binding = 0) uniform ScaleForceParams {
 layout(location = 0) in vec2 pica_uv;
 layout(location = 0) out vec4 pica_color;
 
-const int BLEND_NONE = 0;
-const int BLEND_NORMAL = 1;
-const int BLEND_DOMINANT = 2;
-const float EQUAL_COLOR_TOLERANCE = 30.0 / 255.0;
-const float STEEP_DIRECTION_THRESHOLD = 2.2;
-const float DOMINANT_DIRECTION_THRESHOLD = 3.6;
-const float INV_SQRT2 = 0.7071067811865475;
-
-float ColorDist(vec4 a, vec4 b, float alphaFloor) {
-    // ITU-R BT.2020 YCbCr perceptual color distance.
-    const vec3 K = vec3(0.2627, 0.6780, 0.0593);
-    const mat3 MATRIX = mat3(K, -0.5 * K.r / (1.0 - K.b), -0.5 * K.g / (1.0 - K.b), 0.5, 0.5,
-                             -0.5 * K.g / (1.0 - K.r), -0.5 * K.b / (1.0 - K.r));
-    vec4 diff = a - b;
-    vec3 ycbcr = diff.rgb * MATRIX;
-    float d2 = dot(ycbcr, ycbcr);
-    float aa = max(a.a, alphaFloor);
-    float ba = max(b.a, alphaFloor);
-    return sqrt(aa * ba * d2 + diff.a * diff.a);
-}
-
-bool IsPixEqual(vec4 pixA, vec4 pixB, float alphaFloor) {
-    return ColorDist(pixA, pixB, alphaFloor) < EQUAL_COLOR_TOLERANCE;
-}
-
-float GetLeftRatio(vec2 center, vec2 origin, vec2 direction, float scale) {
-    vec2 P0 = center - origin;
-    vec2 proj = direction * (dot(P0, direction) / dot(direction, direction));
-    vec2 distv = P0 - proj;
-    vec2 orth = vec2(-direction.y, direction.x);
-    float side = sign(dot(P0, orth));
-    float v = side * length(distv * scale);
-    return smoothstep(-INV_SQRT2, INV_SQRT2, v);
-}
-
 vec4 ToPremul(vec4 c, float alphaFloor) {
-    return vec4(c.rgb * max(c.a, alphaFloor), c.a);
+    float a = max(c.a, alphaFloor);
+    float vis = step(0.002, a);
+    return vec4(c.rgb * a, c.a) * vis;
 }
 
-vec4 SampleTap(vec2 baseCoord, vec2 offset, float alphaFloor) {
-    vec4 c = textureLod(pica_source, baseCoord + offset * sf_size.zw, 0.0);
-    return c * step(0.002, max(c.a, alphaFloor));
+float TapLuma(vec4 c, float alphaFloor) {
+    const vec3 K = vec3(0.2627, 0.6780, 0.0593);
+    float a = max(c.a, alphaFloor);
+    float lum = dot(c.rgb, K) * a;
+    return (alphaFloor > 0.5) ? lum : (0.75 * lum + 0.25 * c.a);
 }
 
-#define P(x, y) SampleTap(coord, vec2(float(x), float(y)), alphaFloor)
+void AccumStructureTensor(float w, float center, float up, float lt, float rt, float dn,
+                          inout float jxx, inout float jyy, inout float jxy) {
+    float gxL = center - lt;
+    float gxR = rt - center;
+    float gyU = center - up;
+    float gyD = dn - center;
+    float gx = 0.5 * (gxL + gxR);
+    float gy = 0.5 * (gyU + gyD);
+    // Preserve 1-texel thin streaks/mortar whose central difference cancels on
+    // the centerline (gxL*gxR < 0 or gyU*gyD < 0) without injecting spurious
+    // anisotropy on isotropic checkerboards or 1px dots (rX == rY -> 0).
+    float rX = max(0.0, -gxL * gxR);
+    float rY = max(0.0, -gyU * gyD);
+    float rMin = min(rX, rY);
+    jxx += w * (gx * gx + 0.5 * (rX - rMin));
+    jyy += w * (gy * gy + 0.5 * (rY - rMin));
+    jxy += w * (gx * gy);
+}
+
+float Lanczos2AnisoWeight(vec2 tapOff, vec2 fp, vec2 edgeN, vec2 edgeT,
+                          float scaleN, float scaleT, float lob, float clp) {
+    vec2 d = tapOff - fp;
+    float dn = dot(d, edgeN) * scaleN;
+    float dt = dot(d, edgeT) * scaleT;
+    float d2 = min(dn * dn + dt * dt, clp);
+    float a = 0.4 * d2 - 1.0;
+    float b = lob * d2 + 1.0;
+    return (1.5625 * a * a - 0.5625) * (b * b);
+}
 
 void main() {
     vec2 uv = pica_uv;
@@ -79,290 +87,213 @@ void main() {
     }
 
     // Snap output pixel center before dividing by integer scale (2 or 4) so
-    // sub-texel coordinates are bit-exact across both full-atlas and scissored
-    // dirty-tile draws at up to 4096x4096.
+    // sub-texel coordinates stay bit-exact across full-atlas, scissored
+    // dirty-tile, and progressive horizontal band draws up to 4096x4096.
     float scale = sf_out.z;
     vec2 dstPx = floor(uv * sf_out.xy) + vec2(0.5);
     vec2 texelPos = dstPx / scale;
-    vec2 texelFloor = floor(texelPos);
-    vec2 pos = (texelPos - texelFloor) - vec2(0.5);
-    vec2 coord = (texelFloor + vec2(0.5)) * sf_size.zw;
+    vec2 p = texelPos - vec2(0.5);
+    vec2 p0 = floor(p);
+    vec2 fp = p - p0;
+    vec2 baseCoord = (p0 + vec2(0.5)) * sf_size.zw;
 
-    //---------------------------------------
-    // Input Pixel Mapping:  -|x|x|x|-
-    //                       x|A|B|C|x
-    //                       x|D|E|F|x
-    //                       x|G|H|I|x
-    //                       -|x|x|x|-
-    vec4 A = textureLod(pica_source, coord + vec2(-1.0, -1.0) * sf_size.zw, 0.0);
-    vec4 B = textureLod(pica_source, coord + vec2( 0.0, -1.0) * sf_size.zw, 0.0);
-    vec4 C = textureLod(pica_source, coord + vec2( 1.0, -1.0) * sf_size.zw, 0.0);
-    vec4 D = textureLod(pica_source, coord + vec2(-1.0,  0.0) * sf_size.zw, 0.0);
-    vec4 E = textureLod(pica_source, coord, 0.0);
-    vec4 F = textureLod(pica_source, coord + vec2( 1.0,  0.0) * sf_size.zw, 0.0);
-    vec4 G = textureLod(pica_source, coord + vec2(-1.0,  1.0) * sf_size.zw, 0.0);
-    vec4 H = textureLod(pica_source, coord + vec2( 0.0,  1.0) * sf_size.zw, 0.0);
-    vec4 I = textureLod(pica_source, coord + vec2( 1.0,  1.0) * sf_size.zw, 0.0);
+    // 12-tap 4x4-minus-corners stencil around inner 2x2 (f, g, j, k):
+    //       b(0,-1)  c(1,-1)
+    // e(-1,0) f(0,0) g(1,0) h(2,0)
+    // i(-1,1) j(0,1) k(1,1) l(2,1)
+    //       n(0,2)  o(1,2)
+    vec4 b = textureLod(pica_source, baseCoord + vec2( 0.0, -1.0) * sf_size.zw, 0.0);
+    vec4 c = textureLod(pica_source, baseCoord + vec2( 1.0, -1.0) * sf_size.zw, 0.0);
+    vec4 e = textureLod(pica_source, baseCoord + vec2(-1.0,  0.0) * sf_size.zw, 0.0);
+    vec4 f = textureLod(pica_source, baseCoord, 0.0);
+    vec4 g = textureLod(pica_source, baseCoord + vec2( 1.0,  0.0) * sf_size.zw, 0.0);
+    vec4 h = textureLod(pica_source, baseCoord + vec2( 2.0,  0.0) * sf_size.zw, 0.0);
+    vec4 i = textureLod(pica_source, baseCoord + vec2(-1.0,  1.0) * sf_size.zw, 0.0);
+    vec4 j = textureLod(pica_source, baseCoord + vec2( 0.0,  1.0) * sf_size.zw, 0.0);
+    vec4 k = textureLod(pica_source, baseCoord + vec2( 1.0,  1.0) * sf_size.zw, 0.0);
+    vec4 l = textureLod(pica_source, baseCoord + vec2( 2.0,  1.0) * sf_size.zw, 0.0);
+    vec4 n = textureLod(pica_source, baseCoord + vec2( 0.0,  2.0) * sf_size.zw, 0.0);
+    vec4 o = textureLod(pica_source, baseCoord + vec2( 1.0,  2.0) * sf_size.zw, 0.0);
 
-    float maxA = max(max(max(A.a, B.a), max(C.a, D.a)),
-                     max(max(E.a, F.a), max(G.a, max(H.a, I.a))));
+    float maxA = max(max(max(b.a, c.a), max(e.a, f.a)),
+                     max(max(max(g.a, h.a), max(i.a, j.a)),
+                         max(max(k.a, l.a), max(n.a, o.a))));
     float alphaFloor = (maxA < 0.002) ? 1.0 : 0.0;
 
-    A *= step(0.002, max(A.a, alphaFloor));
-    B *= step(0.002, max(B.a, alphaFloor));
-    C *= step(0.002, max(C.a, alphaFloor));
-    D *= step(0.002, max(D.a, alphaFloor));
-    E *= step(0.002, max(E.a, alphaFloor));
-    F *= step(0.002, max(F.a, alphaFloor));
-    G *= step(0.002, max(G.a, alphaFloor));
-    H *= step(0.002, max(H.a, alphaFloor));
-    I *= step(0.002, max(I.a, alphaFloor));
+    vec4 pmb = ToPremul(b, alphaFloor);
+    vec4 pmc = ToPremul(c, alphaFloor);
+    vec4 pme = ToPremul(e, alphaFloor);
+    vec4 pmf = ToPremul(f, alphaFloor);
+    vec4 pmg = ToPremul(g, alphaFloor);
+    vec4 pmh = ToPremul(h, alphaFloor);
+    vec4 pmi = ToPremul(i, alphaFloor);
+    vec4 pmj = ToPremul(j, alphaFloor);
+    vec4 pmk = ToPremul(k, alphaFloor);
+    vec4 pml = ToPremul(l, alphaFloor);
+    vec4 pmn = ToPremul(n, alphaFloor);
+    vec4 pmo = ToPremul(o, alphaFloor);
 
-    // blendResult Mapping: x|y|
-    //                      w|z|
-    ivec4 blendResult = ivec4(BLEND_NONE, BLEND_NONE, BLEND_NONE, BLEND_NONE);
+    // 2x2 bilinear-weighted structure-tensor edge detector across inner quadrants.
+    float lb = TapLuma(b, alphaFloor);
+    float lc = TapLuma(c, alphaFloor);
+    float le = TapLuma(e, alphaFloor);
+    float lf = TapLuma(f, alphaFloor);
+    float lg = TapLuma(g, alphaFloor);
+    float lh = TapLuma(h, alphaFloor);
+    float li = TapLuma(i, alphaFloor);
+    float lj = TapLuma(j, alphaFloor);
+    float lk = TapLuma(k, alphaFloor);
+    float ll = TapLuma(l, alphaFloor);
+    float ln = TapLuma(n, alphaFloor);
+    float lo = TapLuma(o, alphaFloor);
 
-    // Preprocess bottom-right corner (z)
-    if (!((E == F && H == I) || (E == H && F == I))) {
-        float dist_H_F = ColorDist(G, E, alphaFloor) + ColorDist(E, C, alphaFloor) +
-                         ColorDist(P(0, 2), I, alphaFloor) + ColorDist(I, P(2, 0), alphaFloor) +
-                         (4.0 * ColorDist(H, F, alphaFloor));
-        float dist_E_I = ColorDist(D, H, alphaFloor) + ColorDist(H, P(1, 2), alphaFloor) +
-                         ColorDist(B, F, alphaFloor) + ColorDist(F, P(2, 1), alphaFloor) +
-                         (4.0 * ColorDist(E, I, alphaFloor));
-        bool dominantGradient = (DOMINANT_DIRECTION_THRESHOLD * dist_H_F) < dist_E_I;
-        blendResult.z = ((dist_H_F < dist_E_I) && E != F && E != H)
-                            ? ((dominantGradient) ? BLEND_DOMINANT : BLEND_NORMAL)
-                            : BLEND_NONE;
-    }
+    float jxx = 0.0;
+    float jyy = 0.0;
+    float jxy = 0.0;
+    AccumStructureTensor((1.0 - fp.x) * (1.0 - fp.y), lf, lb, le, lg, lj, jxx, jyy, jxy);
+    AccumStructureTensor(fp.x * (1.0 - fp.y),         lg, lc, lf, lh, lk, jxx, jyy, jxy);
+    AccumStructureTensor((1.0 - fp.x) * fp.y,         lj, lf, li, lk, ln, jxx, jyy, jxy);
+    AccumStructureTensor(fp.x * fp.y,                 lk, lg, lj, ll, lo, jxx, jyy, jxy);
 
-    // Preprocess bottom-left corner (w)
-    if (!((D == E && G == H) || (D == G && E == H))) {
-        float dist_G_E = ColorDist(P(-2, 1), D, alphaFloor) + ColorDist(D, B, alphaFloor) +
-                         ColorDist(P(-1, 2), H, alphaFloor) + ColorDist(H, F, alphaFloor) +
-                         (4.0 * ColorDist(G, E, alphaFloor));
-        float dist_D_H = ColorDist(P(-2, 0), G, alphaFloor) + ColorDist(G, P(0, 2), alphaFloor) +
-                         ColorDist(A, E, alphaFloor) + ColorDist(E, I, alphaFloor) +
-                         (4.0 * ColorDist(D, H, alphaFloor));
-        bool dominantGradient = (DOMINANT_DIRECTION_THRESHOLD * dist_D_H) < dist_G_E;
-        blendResult.w = ((dist_G_E > dist_D_H) && E != D && E != H)
-                            ? ((dominantGradient) ? BLEND_DOMINANT : BLEND_NORMAL)
-                            : BLEND_NONE;
-    }
+    float trace = jxx + jyy;
+    float diff = jxx - jyy;
+    float disc = sqrt(diff * diff + 4.0 * jxy * jxy);
+    float len = disc / max(trace + 1.0e-4, 1.0e-5);
+    float eig = 0.5 * (trace + disc);
+    vec2 gradN = (jxx >= jyy) ? vec2(eig - jyy, jxy) : vec2(jxy, eig - jxx);
+    float gradLen = length(gradN);
+    vec2 edgeN = (gradLen > 1.0e-6) ? (gradN / gradLen) : vec2(1.0, 0.0);
+    vec2 edgeT = vec2(-edgeN.y, edgeN.x);
 
-    // Preprocess top-right corner (y)
-    if (!((B == C && E == F) || (B == E && C == F))) {
-        float dist_E_C = ColorDist(D, B, alphaFloor) + ColorDist(B, P(1, -2), alphaFloor) +
-                         ColorDist(H, F, alphaFloor) + ColorDist(F, P(2, -1), alphaFloor) +
-                         (4.0 * ColorDist(E, C, alphaFloor));
-        float dist_B_F = ColorDist(A, E, alphaFloor) + ColorDist(E, I, alphaFloor) +
-                         ColorDist(P(0, -2), C, alphaFloor) + ColorDist(C, P(2, 0), alphaFloor) +
-                         (4.0 * ColorDist(B, F, alphaFloor));
-        bool dominantGradient = (DOMINANT_DIRECTION_THRESHOLD * dist_B_F) < dist_E_C;
-        blendResult.y = ((dist_E_C > dist_B_F) && E != B && E != F)
-                            ? ((dominantGradient) ? BLEND_DOMINANT : BLEND_NORMAL)
-                            : BLEND_NONE;
-    }
+    // Anisotropic elliptical Lanczos-2 (FSR EASU) reconstruction over all 12 taps:
+    // elongates smoothly along the edge tangent (scaleT -> 0.55) while tightening
+    // the negative sharpening lobe (lob -> -0.44) and keeping scaleN near 1.0 so
+    // smooth linear gradients remain strictly monotonic with zero staircasing.
+    float aniso = smoothstep(0.20, 0.75, len);
+    float scaleT = mix(1.0, 0.55, aniso);
+    float scaleN = mix(1.0, 1.04, aniso);
+    float lob = mix(-0.32, -0.44, aniso);
+    float clp = -1.0 / lob;
 
-    // Preprocess top-left corner (x)
-    if (!((A == B && D == E) || (A == D && B == E))) {
-        float dist_D_B = ColorDist(P(-2, 0), A, alphaFloor) + ColorDist(A, P(0, -2), alphaFloor) +
-                         ColorDist(G, E, alphaFloor) + ColorDist(E, C, alphaFloor) +
-                         (4.0 * ColorDist(D, B, alphaFloor));
-        float dist_A_E = ColorDist(P(-2, -1), D, alphaFloor) + ColorDist(D, H, alphaFloor) +
-                         ColorDist(P(-1, -2), B, alphaFloor) + ColorDist(B, F, alphaFloor) +
-                         (4.0 * ColorDist(A, E, alphaFloor));
-        bool dominantGradient = (DOMINANT_DIRECTION_THRESHOLD * dist_D_B) < dist_A_E;
-        blendResult.x = ((dist_D_B < dist_A_E) && E != D && E != B)
-                            ? ((dominantGradient) ? BLEND_DOMINANT : BLEND_NORMAL)
-                            : BLEND_NONE;
-    }
+    vec4 accumPm = vec4(0.0);
+    float wSum = 0.0;
+    float w;
+    w = Lanczos2AnisoWeight(vec2( 0.0, -1.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pmb * w; wSum += w;
+    w = Lanczos2AnisoWeight(vec2( 1.0, -1.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pmc * w; wSum += w;
+    w = Lanczos2AnisoWeight(vec2(-1.0,  0.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pme * w; wSum += w;
+    w = Lanczos2AnisoWeight(vec2( 0.0,  0.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pmf * w; wSum += w;
+    w = Lanczos2AnisoWeight(vec2( 1.0,  0.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pmg * w; wSum += w;
+    w = Lanczos2AnisoWeight(vec2( 2.0,  0.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pmh * w; wSum += w;
+    w = Lanczos2AnisoWeight(vec2(-1.0,  1.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pmi * w; wSum += w;
+    w = Lanczos2AnisoWeight(vec2( 0.0,  1.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pmj * w; wSum += w;
+    w = Lanczos2AnisoWeight(vec2( 1.0,  1.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pmk * w; wSum += w;
+    w = Lanczos2AnisoWeight(vec2( 2.0,  1.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pml * w; wSum += w;
+    w = Lanczos2AnisoWeight(vec2( 0.0,  2.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pmn * w; wSum += w;
+    w = Lanczos2AnisoWeight(vec2( 1.0,  2.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pmo * w; wSum += w;
+    vec4 resPm = accumPm / max(wSum, 1.0e-5);
 
-    vec4 resPm = ToPremul(E, alphaFloor);
-    float dEB = ColorDist(E, B, alphaFloor);
-    float dED = ColorDist(E, D, alphaFloor);
-    float dEF = ColorDist(E, F, alphaFloor);
-    float dEH = ColorDist(E, H, alphaFloor);
-    float maxBlendRatio = 0.0;
+    float aMin = min(min(f.a, g.a), min(j.a, k.a));
+    float aMax = max(max(f.a, g.a), max(j.a, k.a));
+    float outA = clamp(resPm.a, aMin, aMax);
 
-    // Blend bottom-right corner (z)
-    if (blendResult.z != BLEND_NONE) {
-        float dist_F_G = ColorDist(F, G, alphaFloor);
-        float dist_H_C = ColorDist(H, C, alphaFloor);
-        bool doLineBlend = (blendResult.z == BLEND_DOMINANT ||
-                            !((blendResult.y != BLEND_NONE && !IsPixEqual(E, G, alphaFloor)) ||
-                              (blendResult.w != BLEND_NONE && !IsPixEqual(E, C, alphaFloor)) ||
-                              (IsPixEqual(G, H, alphaFloor) && IsPixEqual(H, I, alphaFloor) &&
-                               IsPixEqual(I, F, alphaFloor) && IsPixEqual(F, C, alphaFloor) &&
-                               !IsPixEqual(E, I, alphaFloor))));
-        vec2 origin = vec2(0.0, INV_SQRT2);
-        vec2 direction = vec2(1.0, -1.0);
-        if (doLineBlend) {
-            bool haveShallowLine =
-                (STEEP_DIRECTION_THRESHOLD * dist_F_G <= dist_H_C) && E != G && D != G;
-            bool haveSteepLine =
-                (STEEP_DIRECTION_THRESHOLD * dist_H_C <= dist_F_G) && E != C && B != C;
-            origin = haveShallowLine ? vec2(0.0, 0.25) : vec2(0.0, 0.5);
-            direction.x += haveShallowLine ? 1.0 : 0.0;
-            direction.y -= haveSteepLine ? 1.0 : 0.0;
+    vec3 rf = f.rgb;
+    vec3 rg = g.rgb;
+    vec3 rj = j.rgb;
+    vec3 rk = k.rgb;
+    vec3 resRgb = resPm.rgb;
+    bool runRgbEdgeSteepen = true;
+
+    if (alphaFloor < 0.5) {
+        vec3 bleed2Sum = pmf.rgb + pmg.rgb + pmj.rgb + pmk.rgb;
+        float bleed2W = pmf.a + pmg.a + pmj.a + pmk.a;
+        vec3 bleed12Sum = pmb.rgb + pmc.rgb + pme.rgb + pmf.rgb + pmg.rgb + pmh.rgb +
+                          pmi.rgb + pmj.rgb + pmk.rgb + pml.rgb + pmn.rgb + pmo.rgb;
+        float bleed12W = pmb.a + pmc.a + pme.a + pmf.a + pmg.a + pmh.a +
+                         pmi.a + pmj.a + pmk.a + pml.a + pmn.a + pmo.a;
+        vec3 bleedRgb = (bleed2W >= 0.002) ? (bleed2Sum / bleed2W) : (bleed12Sum / max(bleed12W, 1.0e-6));
+
+        if (outA >= 0.002) {
+            vec4 bilinPm = mix(mix(pmf, pmg, fp.x), mix(pmj, pmk, fp.x), fp.y);
+            vec3 baseRgb = (bilinPm.a >= 0.002) ? (bilinPm.rgb / bilinPm.a) : bleedRgb;
+            resRgb = (resPm.a >= 0.002) ? (resPm.rgb / resPm.a) : baseRgb;
+            // Exclude transparent inner 2x2 corners from RGB bounds so cutout
+            // borders never pull rgbMin toward black or stray transparent RGB.
+            rf = (f.a >= 0.002) ? f.rgb : baseRgb;
+            rg = (g.a >= 0.002) ? g.rgb : baseRgb;
+            rj = (j.a >= 0.002) ? j.rgb : baseRgb;
+            rk = (k.a >= 0.002) ? k.rgb : baseRgb;
+
+            // Directional alpha cutout steepening (continuous soft gradients
+            // with alphaContrast <= 0.18 remain completely untouched).
+            float alphaContrast = aMax - aMin;
+            if (alphaContrast > 0.18) {
+                vec2 aGrad = vec2((g.a - f.a) + (k.a - j.a),
+                                  (j.a - f.a) + (k.a - g.a));
+                float aGradLen = length(aGrad);
+                if (aGradLen > 1.0e-4) {
+                    vec2 aN = aGrad / aGradLen;
+                    vec2 aT = vec2(-aN.y, aN.x);
+                    float aTighten = smoothstep(0.18, 0.36, alphaContrast);
+                    float aCoherence = smoothstep(0.25, 0.60, aGradLen / max(2.0 * alphaContrast, 1.0e-4));
+                    float aMean = 0.25 * (f.a + g.a + j.a + k.a);
+                    float aMid = 0.5 * (aMin + aMax);
+                    float aDn0 = clamp((aMid - aMean) / max(0.5 * aGradLen, 1.0e-4), -0.35, 0.35);
+                    vec2 ad = fp - vec2(0.5);
+                    float aDn = dot(ad, aN);
+                    float aDt = dot(ad, aT);
+                    float aSteep = mix(1.0, 2.8, aTighten);
+                    float aDnSharp = aDn0 + (aDn - aDn0) * aSteep;
+                    vec2 aFs = clamp(vec2(0.5) + aN * aDnSharp + aT * aDt, vec2(0.0), vec2(1.0));
+                    float sharpA = mix(mix(f.a, g.a, aFs.x), mix(j.a, k.a, aFs.x), aFs.y);
+                    outA = clamp(mix(outA, sharpA, 0.78 * aTighten * aCoherence), aMin, aMax);
+                }
+            }
+        } else {
+            resRgb = bleedRgb;
+            outA = 0.0;
+            runRgbEdgeSteepen = false;
         }
-        vec4 blendPix = mix(H, F, step(dEF, dEH));
-        float ratio = GetLeftRatio(pos, origin, direction, scale);
-        resPm = mix(resPm, ToPremul(blendPix, alphaFloor), ratio);
-        maxBlendRatio = max(maxBlendRatio, ratio);
     }
 
-    // Blend bottom-left corner (w)
-    if (blendResult.w != BLEND_NONE) {
-        float dist_H_A = ColorDist(H, A, alphaFloor);
-        float dist_D_I = ColorDist(D, I, alphaFloor);
-        bool doLineBlend = (blendResult.w == BLEND_DOMINANT ||
-                            !((blendResult.z != BLEND_NONE && !IsPixEqual(E, A, alphaFloor)) ||
-                              (blendResult.x != BLEND_NONE && !IsPixEqual(E, I, alphaFloor)) ||
-                              (IsPixEqual(A, D, alphaFloor) && IsPixEqual(D, G, alphaFloor) &&
-                               IsPixEqual(G, H, alphaFloor) && IsPixEqual(H, I, alphaFloor) &&
-                               !IsPixEqual(E, G, alphaFloor))));
-        vec2 origin = vec2(-INV_SQRT2, 0.0);
-        vec2 direction = vec2(1.0, 1.0);
-        if (doLineBlend) {
-            bool haveShallowLine =
-                (STEEP_DIRECTION_THRESHOLD * dist_H_A <= dist_D_I) && E != A && B != A;
-            bool haveSteepLine =
-                (STEEP_DIRECTION_THRESHOLD * dist_D_I <= dist_H_A) && E != I && F != I;
-            origin = haveShallowLine ? vec2(-0.25, 0.0) : vec2(-0.5, 0.0);
-            direction.y += haveShallowLine ? 1.0 : 0.0;
-            direction.x += haveSteepLine ? 1.0 : 0.0;
+    // Hard anti-ringing clamp strictly to visible inner 2x2 hull (zero halo
+    // overshoot, zero coarse-grid CAS), followed by coherent high-contrast
+    // stylized edge normal steepening.
+    if (runRgbEdgeSteepen) {
+        vec3 rgbMin = min(min(rf, rg), min(rj, rk));
+        vec3 rgbMax = max(max(rf, rg), max(rj, rk));
+        resRgb = clamp(resRgb, rgbMin, rgbMax);
+
+        vec3 span = rgbMax - rgbMin;
+        float contrast = max(span.r, max(span.g, span.b));
+        float tighten = smoothstep(0.14, 0.34, contrast) * smoothstep(0.45, 0.80, len);
+        if (tighten > 0.001) {
+            vec3 dX = (rg - rf) + (rk - rj);
+            vec3 dY = (rj - rf) + (rk - rg);
+            vec3 edgeColorDir = dX * edgeN.x + dY * edgeN.y;
+            float edgeDirLen = length(edgeColorDir);
+            if (edgeDirLen > 1.0e-4) {
+                vec3 u = edgeColorDir / edgeDirLen;
+                float vf = dot(rf, u);
+                float vg = dot(rg, u);
+                float vj = dot(rj, u);
+                float vk = dot(rk, u);
+                float vMin = min(min(vf, vg), min(vj, vk));
+                float vMax = max(max(vf, vg), max(vj, vk));
+                float vMean = 0.25 * (vf + vg + vj + vk);
+                float vMid = 0.5 * (vMin + vMax);
+                float dn0 = clamp((vMid - vMean) / max(0.5 * edgeDirLen, 1.0e-4), -0.35, 0.35);
+
+                vec2 d = fp - vec2(0.5);
+                float dn = dot(d, edgeN);
+                float dt = dot(d, edgeT);
+                float steepen = mix(1.0, 2.2, tighten);
+                float dnSharp = dn0 + (dn - dn0) * steepen;
+                vec2 fs = clamp(vec2(0.5) + edgeN * dnSharp + edgeT * dt, vec2(0.0), vec2(1.0));
+                vec3 sharpRgb = mix(mix(rf, rg, fs.x), mix(rj, rk, fs.x), fs.y);
+                resRgb = clamp(mix(resRgb, sharpRgb, 0.45 * tighten), rgbMin, rgbMax);
+            }
         }
-        vec4 blendPix = mix(H, D, step(dED, dEH));
-        float ratio = GetLeftRatio(pos, origin, direction, scale);
-        resPm = mix(resPm, ToPremul(blendPix, alphaFloor), ratio);
-        maxBlendRatio = max(maxBlendRatio, ratio);
     }
 
-    // Blend top-right corner (y)
-    if (blendResult.y != BLEND_NONE) {
-        float dist_B_I = ColorDist(B, I, alphaFloor);
-        float dist_F_A = ColorDist(F, A, alphaFloor);
-        bool doLineBlend = (blendResult.y == BLEND_DOMINANT ||
-                            !((blendResult.x != BLEND_NONE && !IsPixEqual(E, I, alphaFloor)) ||
-                              (blendResult.z != BLEND_NONE && !IsPixEqual(E, A, alphaFloor)) ||
-                              (IsPixEqual(I, F, alphaFloor) && IsPixEqual(F, C, alphaFloor) &&
-                               IsPixEqual(C, B, alphaFloor) && IsPixEqual(B, A, alphaFloor) &&
-                               !IsPixEqual(E, C, alphaFloor))));
-        vec2 origin = vec2(INV_SQRT2, 0.0);
-        vec2 direction = vec2(-1.0, -1.0);
-        if (doLineBlend) {
-            bool haveShallowLine =
-                (STEEP_DIRECTION_THRESHOLD * dist_B_I <= dist_F_A) && E != I && H != I;
-            bool haveSteepLine =
-                (STEEP_DIRECTION_THRESHOLD * dist_F_A <= dist_B_I) && E != A && D != A;
-            origin = haveShallowLine ? vec2(0.25, 0.0) : vec2(0.5, 0.0);
-            direction.y -= haveShallowLine ? 1.0 : 0.0;
-            direction.x -= haveSteepLine ? 1.0 : 0.0;
-        }
-        vec4 blendPix = mix(F, B, step(dEB, dEF));
-        float ratio = GetLeftRatio(pos, origin, direction, scale);
-        resPm = mix(resPm, ToPremul(blendPix, alphaFloor), ratio);
-        maxBlendRatio = max(maxBlendRatio, ratio);
-    }
-
-    // Blend top-left corner (x)
-    if (blendResult.x != BLEND_NONE) {
-        float dist_D_C = ColorDist(D, C, alphaFloor);
-        float dist_B_G = ColorDist(B, G, alphaFloor);
-        bool doLineBlend = (blendResult.x == BLEND_DOMINANT ||
-                            !((blendResult.w != BLEND_NONE && !IsPixEqual(E, C, alphaFloor)) ||
-                              (blendResult.y != BLEND_NONE && !IsPixEqual(E, G, alphaFloor)) ||
-                              (IsPixEqual(C, B, alphaFloor) && IsPixEqual(B, A, alphaFloor) &&
-                               IsPixEqual(A, D, alphaFloor) && IsPixEqual(D, G, alphaFloor) &&
-                               !IsPixEqual(E, A, alphaFloor))));
-        vec2 origin = vec2(0.0, -INV_SQRT2);
-        vec2 direction = vec2(-1.0, 1.0);
-        if (doLineBlend) {
-            bool haveShallowLine =
-                (STEEP_DIRECTION_THRESHOLD * dist_D_C <= dist_B_G) && E != C && F != C;
-            bool haveSteepLine =
-                (STEEP_DIRECTION_THRESHOLD * dist_B_G <= dist_D_C) && E != G && H != G;
-            origin = haveShallowLine ? vec2(0.0, -0.25) : vec2(0.0, -0.5);
-            direction.x -= haveShallowLine ? 1.0 : 0.0;
-            direction.y += haveSteepLine ? 1.0 : 0.0;
-        }
-        vec4 blendPix = mix(D, B, step(dEB, dED));
-        float ratio = GetLeftRatio(pos, origin, direction, scale);
-        resPm = mix(resPm, ToPremul(blendPix, alphaFloor), ratio);
-        maxBlendRatio = max(maxBlendRatio, ratio);
-    }
-
-    // Hybrid adaptive xBRZ + smooth premultiplied bilinear (0 extra fetches):
-    // reuse the already-fetched A..I taps to compute exact continuous bilinear
-    // interpolation for low-contrast painted gradients while keeping full xBRZ
-    // sharpness on high-contrast outlines, blocks, bricks, pipes, and cutouts.
-    bool negX = pos.x < 0.0;
-    bool negY = pos.y < 0.0;
-    vec2 wBilin = abs(pos);
-    vec4 horizTap = negX ? D : F;
-    vec4 vertTap = negY ? B : H;
-    vec4 diagTap = negX ? (negY ? A : G) : (negY ? C : I);
-    vec4 bilinRow0 = mix(ToPremul(E, alphaFloor), ToPremul(horizTap, alphaFloor), wBilin.x);
-    vec4 bilinRow1 = mix(ToPremul(vertTap, alphaFloor), ToPremul(diagTap, alphaFloor), wBilin.x);
-    vec4 bilinPm = mix(bilinRow0, bilinRow1, wBilin.y);
-
-    float maxD = max(max(dEB, dED), max(dEF, dEH));
-    float maxAlphaD = (alphaFloor < 0.5)
-                          ? max(max(max(abs(E.a - B.a), abs(E.a - D.a)),
-                                    max(abs(E.a - F.a), abs(E.a - H.a))),
-                                max(max(abs(E.a - A.a), abs(E.a - C.a)),
-                                    max(abs(E.a - G.a), abs(E.a - I.a))))
-                          : 0.0;
-    float contrast = max(maxD, maxAlphaD * 2.0);
-    float edgeWeight = max(smoothstep(0.02, 0.08, contrast),
-                           maxBlendRatio * smoothstep(0.025, 0.09, contrast));
-    resPm = mix(bilinPm, resPm, edgeWeight);
-
-    vec4 res;
-    if (alphaFloor > 0.5) {
-        res = resPm;
-    } else if (resPm.a >= 0.002) {
-        float sharpA = clamp((resPm.a - 0.12) * (1.0 / 0.76), 0.0, 1.0);
-        float cutoutMix = smoothstep(0.65, 0.88, maxAlphaD);
-        float finalA = mix(resPm.a, sharpA, cutoutMix);
-        res = vec4(resPm.rgb / resPm.a, finalA);
-    } else {
-        vec3 bleedSum = A.rgb * A.a + B.rgb * B.a + C.rgb * C.a +
-                        D.rgb * D.a + E.rgb * E.a + F.rgb * F.a +
-                        G.rgb * G.a + H.rgb * H.a + I.rgb * I.a;
-        float bleedW = A.a + B.a + C.a + D.a + E.a + F.a + G.a + H.a + I.a;
-        res = vec4(bleedSum / max(bleedW, 1e-6), 0.0);
-    }
-
-    // Adaptive CAS micro-contrast finish baked once into the cached 2x/4x
-    // ScaleForce target (0 extra fetches, 0 extra per-frame GPU cost): lifts
-    // painterly mid-contrast 3DS textures (stone walls, metallic spikes,
-    // reliefs, cliffs, hills) toward 4x HD pack crispness while keeping
-    // smooth gradients band-free and alpha cutouts halo-free.
-    if (alphaFloor > 0.5 || resPm.a >= 0.002) {
-        vec3 baseRgb = res.rgb;
-        vec3 cB = (alphaFloor > 0.5 || B.a > 0.5) ? B.rgb : baseRgb;
-        vec3 cD = (alphaFloor > 0.5 || D.a > 0.5) ? D.rgb : baseRgb;
-        vec3 cF = (alphaFloor > 0.5 || F.a > 0.5) ? F.rgb : baseRgb;
-        vec3 cH = (alphaFloor > 0.5 || H.a > 0.5) ? H.rgb : baseRgb;
-        vec3 nbMin = min(baseRgb, min(min(cB, cD), min(cF, cH)));
-        vec3 nbMax = max(baseRgb, max(max(cB, cD), max(cF, cH)));
-        vec3 range = nbMax - nbMin;
-        float maxRange = max(range.r, max(range.g, range.b));
-        float minL = min(nbMin.r, min(nbMin.g, nbMin.b));
-        float maxL = max(nbMax.r, max(nbMax.g, nbMax.b));
-        float casAmp = sqrt(clamp(min(minL, 1.0 - maxL) / max(maxL, 1e-4), 0.0, 1.0));
-        float sharpGain = mix(0.28, 0.62, casAmp) * smoothstep(0.018, 0.065, maxRange);
-        if (alphaFloor < 0.5) {
-            sharpGain *= (1.0 - smoothstep(0.55, 0.85, maxAlphaD));
-        }
-        vec3 bilinRgb = (alphaFloor > 0.5) ? bilinPm.rgb : (bilinPm.rgb / max(bilinPm.a, 1e-4));
-        vec3 crossAvg = 0.25 * (cB + cD + cF + cH);
-        vec3 localBlur = 0.5 * (bilinRgb + crossAvg);
-        vec3 pad = 0.12 * range;
-        res.rgb = clamp(baseRgb + (baseRgb - localBlur) * sharpGain, nbMin - pad, nbMax + pad);
-    }
-
-    pica_color = clamp(res, vec4(0.0), vec4(1.0));
+    pica_color = clamp(vec4(resRgb, outA), vec4(0.0), vec4(1.0));
 }

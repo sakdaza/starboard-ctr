@@ -52,6 +52,7 @@ struct AzaharSwitchTextureLimits {
 };
 
 inline constexpr uint32_t kAzaharSwitchDefaultWorldMaxDim = 1024U;
+inline constexpr uint32_t kAzaharSwitchTexCacheWorldMaxDim = 2048U;
 inline constexpr uint32_t kAzaharSwitchDefaultLargeNativeThreshold = 512U;
 
 [[nodiscard]] constexpr uint32_t ParseAzaharTextureMaxDimension(std::string_view text) noexcept {
@@ -89,13 +90,18 @@ inline constexpr uint32_t kAzaharSwitchDefaultLargeNativeThreshold = 512U;
 // - 2D UI / fonts / icons and large native panoramas/maps (>= 512px) keep the
 //   full 2048px / 16 MiB budget so 2048x2048 HD artwork never halves to 1024px.
 // - 3D world textures (< 512px native, typically 32..256px) default to 1024px /
-//   4 MiB level-0 so 4K 2048px sheets downscale cleanly by 1 step during decode
-//   for 4x lower VRAM and Tegra X1 LPDDR4 bandwidth without losing 1080p detail.
+//   4 MiB level-0 when uncompressed (TextureCacheEnabled == false) or in
+//   constrained Switch Applet Mode.
+// - When TextureCacheEnabled is true (BC7 1 B/px) outside constrained Applet
+//   Mode, 3D world textures allow 2048px (4 MiB in BC7, identical GPU footprint
+//   to 1024px RGBA8; 16 MiB transient byte cap during first-pass RGBA8 decode).
 // - Explicit configuredWorldMaxDim (config/hd_texture_max_dim) overrides the
 //   3D world cap (e.g. 2048 for uncapped 4K, 512 for bandwidth-constrained runs).
 [[nodiscard]] constexpr AzaharSwitchTextureLimits ResolveSwitchTexturePackLimits(
     bool uiTexture, uint16_t nativeWidth, uint16_t nativeHeight,
-    uint32_t configuredWorldMaxDim = 0U) noexcept {
+    uint32_t configuredWorldMaxDim = 0U,
+    bool textureCacheEnabled = false,
+    bool constrainedAppletMode = false) noexcept {
     AzaharSwitchTextureLimits limits{};
     if (uiTexture) {
         return limits;
@@ -111,18 +117,22 @@ inline constexpr uint32_t kAzaharSwitchDefaultLargeNativeThreshold = 512U;
          nativeHeight >= kAzaharSwitchDefaultLargeNativeThreshold)) {
         return limits;
     }
+    const uint32_t autoWorldDim =
+        (textureCacheEnabled && !constrainedAppletMode)
+            ? kAzaharSwitchTexCacheWorldMaxDim
+            : kAzaharSwitchDefaultWorldMaxDim;
     const uint32_t worldDim = configuredWorldMaxDim != 0U
         ? std::clamp<uint32_t>(configuredWorldMaxDim, 256U, 4096U)
-        : kAzaharSwitchDefaultWorldMaxDim;
+        : autoWorldDim;
     limits.MaxDimension = worldDim;
     if (worldDim <= 512U) {
         limits.MaxBytes = 1ULL << 20;
     } else if (worldDim <= 1024U) {
         limits.MaxBytes = 4ULL << 20;
     } else {
-        // Explicit >=2048px world override needs 16 MiB so a square 2048x2048
-        // RGBA8 sheet (16 MiB) is not halved back down to 1024x1024 by the
-        // post-decode byte cap.
+        // Explicit >=2048px world override or BC7 texcache-backed 2048px sheet
+        // (4 MiB in BC7) needs 16 MiB transiently during RGBA8 decode so it is
+        // not halved back down to 1024x1024 by the post-decode byte cap.
         limits.MaxBytes = 16ULL << 20;
     }
     return limits;
@@ -581,6 +591,11 @@ void WriteAzaharTexturePng(const std::filesystem::path& path, uint32_t width,
 // Halves an RGBA8, R8, or RG8 image using a rounded 2x2 box filter.
 // Output dimensions are max(1, srcW >> 1) by max(1, srcH >> 1).
 void DownscaleRgba8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept;
+// Halves an RGBA8 image using a crisp separable 4-tap [-1, 9, 9, -1] / 16
+// Catmull-Rom/Lanczos-like filter with safe [0, 255] clamping and
+// premultiplied-alpha handling so world Mip 1/2 retain crisp detail without
+// edge halos on semi-transparent borders.
+void DownscaleRgba8HalfCrisp(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept;
 void DownscaleR8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept;
 void DownscaleRg8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept;
 // Alpha-weighted (premultiplied-correct) variants for textures whose alpha is

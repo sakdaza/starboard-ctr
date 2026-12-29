@@ -4315,24 +4315,92 @@ int main() {
                             st.ConsumePlus && st.AccentRgba32 == kCutsceneSkipAccentGold,
                         "cutscene skip hidden-until-pressed: stays invisible while idle");
             }
-            // Fresh + press immediately starts revealing the pill on frame 1 with gold accent.
+            // Fresh + tap immediately starts revealing the pill on frame 1 with gold accent.
             t += kDt;
             auto st = ctrl.Step(hiddenProvider, {t, false, true, false});
             Require(st.Visible && st.Alpha > 0.0F && st.HoldProgress > 0.0F &&
                         st.AccentRgba32 == kCutsceneSkipAccentGold,
                     "cutscene skip hidden-until-pressed: reveals immediately on + press");
-            // Early release fades back out while preserving accent color across fade-out.
+            // Early release keeps the pill readable for kHiddenTapRevealDwellSec (2.5s),
+            // ramping to full alpha so short + taps display "Hold to skip" cleanly,
+            // then fades smoothly back to hidden while preserving accent color.
             for (int i = 0; i < 20; ++i) {
+                t += kDt;
+                st = ctrl.Step(hiddenProvider, {t, false, false, false});
+                Require(st.Visible && st.HoldProgress == 0.0F &&
+                            st.AccentRgba32 == kCutsceneSkipAccentGold,
+                        "cutscene skip hidden-until-pressed: stays visible during tap-reveal dwell");
+            }
+            Require(st.Alpha >= 0.99F && mock.TriggerCalls == 0,
+                    "cutscene skip hidden-until-pressed: reaches full alpha during post-tap dwell");
+            bool sawPartialFadeOut = false;
+            for (int i = 0; i < 160; ++i) {
                 t += kDt;
                 st = ctrl.Step(hiddenProvider, {t, false, false, false});
                 if (st.Visible) {
                     Require(st.AccentRgba32 == kCutsceneSkipAccentGold,
                             "cutscene skip hidden-until-pressed: preserves accent color while fading out");
+                    if (st.Alpha > 0.05F && st.Alpha < 0.95F) {
+                        sawPartialFadeOut = true;
+                    }
                 }
             }
-            Require(!st.Visible && st.Alpha == 0.0F && mock.TriggerCalls == 0,
-                    "cutscene skip hidden-until-pressed: fades cleanly back to hidden on release");
-            // Full hold reaches 100%, triggers once, and stays visible for "Skipping..." feedback.
+            Require(sawPartialFadeOut && !st.Visible && st.Alpha == 0.0F && mock.TriggerCalls == 0,
+                    "cutscene skip hidden-until-pressed: fades cleanly back to hidden after dwell expires");
+
+            // RevealHintPressed (e.g. A/B tap) reveals the hidden pill for 2.5s without
+            // advancing HoldProgress or triggering skip, and fades out smoothly afterward.
+            t += kDt;
+            st = ctrl.Step(hiddenProvider, {t, false, false, false, true});
+            Require(st.Visible && st.Alpha > 0.0F && st.HoldProgress == 0.0F &&
+                        !st.TriggeredThisFrame && st.AccentRgba32 == kCutsceneSkipAccentGold,
+                    "cutscene skip hidden-until-pressed: RevealHintPressed reveals pill immediately");
+            for (int i = 0; i < 20; ++i) {
+                t += kDt;
+                st = ctrl.Step(hiddenProvider, {t, false, false, false, false});
+            }
+            Require(st.Visible && st.Alpha >= 0.99F && st.HoldProgress == 0.0F &&
+                        mock.TriggerCalls == 0,
+                    "cutscene skip hidden-until-pressed: RevealHintPressed dwells at full alpha");
+            // Ending cutscene (!readyNow) clears dwell timer immediately and fades out cleanly.
+            mock.Status.Waiting = false;
+            for (int i = 0; i < 20; ++i) {
+                t += kDt;
+                st = ctrl.Step(hiddenProvider, {t, false, false, false, false});
+            }
+            Require(!st.Visible && st.Alpha == 0.0F,
+                    "cutscene skip hidden-until-pressed: !readyNow clears dwell and fades out promptly");
+            mock.Status.Waiting = true;
+
+            // Suppressed (e.g. Settings open) drops dwell timer immediately and stays hidden on resume.
+            t += kDt;
+            st = ctrl.Step(hiddenProvider, {t, false, false, false, true});
+            Require(st.Visible, "cutscene skip hidden-until-pressed: reveal armed before Settings");
+            t += kDt;
+            st = ctrl.Step(hiddenProvider, {t, true, false, false, false});
+            Require(!st.Visible && st.Alpha == 0.0F,
+                    "cutscene skip hidden-until-pressed: Suppressed drops dwell immediately");
+            t += kDt;
+            st = ctrl.Step(hiddenProvider, {t, false, false, false, false});
+            Require(!st.Visible && st.Alpha == 0.0F,
+                    "cutscene skip hidden-until-pressed: dwell stays cleared after closing Settings");
+
+            // Pre-held + across Waiting false->true must NOT arm dwell or reveal the hidden pill.
+            mock.Status.Waiting = false;
+            t += kDt;
+            st = ctrl.Step(hiddenProvider, {t, false, true, false, false});
+            mock.Status.Waiting = true;
+            t += kDt;
+            st = ctrl.Step(hiddenProvider, {t, false, true, false, false});
+            Require(!st.Visible && st.Alpha == 0.0F && st.HoldProgress == 0.0F,
+                    "cutscene skip hidden-until-pressed: pre-held + on entry never arms dwell or reveals");
+            t += kDt;
+            st = ctrl.Step(hiddenProvider, {t, false, false, false, false});
+            Require(!st.Visible && st.Alpha == 0.0F,
+                    "cutscene skip hidden-until-pressed: releasing pre-held + stays hidden");
+
+            // Full hold reaches 100%, triggers once, and stays visible for "Skipping..." feedback,
+            // then fades out cleanly once Skipping feedback expires (dwell cleared on accept).
             for (int i = 0; i < 35; ++i) {
                 t += kDt;
                 st = ctrl.Step(hiddenProvider, {t, false, true, false});
@@ -4342,6 +4410,12 @@ int main() {
             }
             Require(mock.TriggerCalls == 1 && st.Skipping && st.Visible,
                     "cutscene skip hidden-until-pressed: triggers at 100% and stays visible for Skipping feedback");
+            for (int i = 0; i < 70; ++i) {
+                t += kDt;
+                st = ctrl.Step(hiddenProvider, {t, false, false, false});
+            }
+            Require(!st.Visible && st.Alpha == 0.0F,
+                    "cutscene skip hidden-until-pressed: accepted trigger clears dwell so Skipping fades out cleanly");
         }
 
         // 4. Pill geometry at 720p & 1080p: safe margins and bottom-right FPS clearance.
@@ -5096,11 +5170,11 @@ int main() {
                             kApmHandheldGpu460Ram1331,
                         "Auto GPU stays at 460 MHz when GPU timestamps are missing (0.0 ms)");
             }
-            // Above initial 460->384 down-threshold (69% >= 68%): stays at 460 MHz.
+            // Above initial 460->384 down-threshold (72.6% >= 72%): stays at 460 MHz.
             for (uint32_t i = 0U; i < 150U; ++i) {
-                Require(ctrl.Update(false, 11.5, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                Require(ctrl.Update(false, 12.1, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu460Ram1331,
-                        "Auto GPU stays at 460 MHz when utilization is 69% (>= 68% initial floor)");
+                        "Auto GPU stays at 460 MHz when utilization is 72.6% (>= 72% initial floor)");
             }
             // Reset warmup cleanly and test EMA step-DOWN 460 -> 384 (< 68% for 120 frames)
             // with a 1-frame transient blip (81%) mid-countdown that does NOT wipe the streak!
@@ -5351,8 +5425,8 @@ int main() {
                     (void)adaptCtrl.Update(false, 10.0, kBudget, false, false,
                                            HandheldGpuMode::Auto, HandheldRamMode::Auto);
                 }
-                Require(std::fabs(adaptCtrl.CurrentGpuStepDownThreshold() - 0.68) < 1e-4,
-                        "initial 460->384 down-threshold starts conservatively at 0.68 (11.33 ms)");
+                Require(std::fabs(adaptCtrl.CurrentGpuStepDownThreshold() - 0.72) < 1e-4,
+                        "initial 460->384 down-threshold starts cleanly at 0.72 (12.00 ms)");
                 // Step down 460 -> 384 from 10.0 ms (60%).
                 for (uint32_t i = 0U; i < 120U; ++i) {
                     (void)adaptCtrl.Update(false, 10.0, kBudget, false, false,
@@ -5373,18 +5447,18 @@ int main() {
                                          HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu460Ram1331 &&
                             adaptCtrl.CurrentGpuStepDownHoldFrames() == 120U &&
-                            adaptCtrl.CurrentGpuStepDownThreshold() > 0.715 &&
-                            adaptCtrl.CurrentGpuStepDownThreshold() < 0.725,
-                        "bandwidth-bound 1.11 ratio adapts 460->384 threshold up to ~0.72 (12.0 ms) with 120-frame hold");
-                // Now an 11.8 ms (70.8% < 72%) scene steps down cleanly from 460 -> 384!
+                            adaptCtrl.CurrentGpuStepDownThreshold() > 0.733 &&
+                            adaptCtrl.CurrentGpuStepDownThreshold() < 0.744,
+                        "bandwidth-bound 1.11 ratio adapts 460->384 threshold up to ~0.739 (12.31 ms) with 120-frame hold");
+                // Now a 12.1 ms (72.6%, above initial 72% floor and below adapted ~73.9%) scene steps down cleanly!
                 for (uint32_t i = 0U; i < 120U; ++i) {
-                    (void)adaptCtrl.Update(false, 11.8, kBudget, false, false,
+                    (void)adaptCtrl.Update(false, 12.1, kBudget, false, false,
                                            HandheldGpuMode::Auto, HandheldRamMode::Auto);
                 }
                 Require(adaptCtrl.CurrentConfig() == kApmHandheldGpu384Ram1331,
-                        "11.8 ms bandwidth-bound scene steps down 460 -> 384 under adapted ~72% threshold");
+                        "12.1 ms bandwidth-bound scene steps down 460 -> 384 under adapted ~73.9% threshold");
 
-                // Compute-bound ratio check on fresh controller: 10.0 ms -> 12.5 ms (ratio = 1.25 -> threshold 0.64).
+                // Compute-bound ratio check on fresh controller: 10.0 ms -> 12.5 ms (ratio = 1.25 -> threshold 0.656).
                 HandheldClockController compCtrl;
                 for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames + 120U; ++i) {
                     (void)compCtrl.Update(false, 10.0, kBudget, false, false,
@@ -5397,8 +5471,8 @@ int main() {
                 (void)compCtrl.Update(false, 15.8, kBudget, false, false,
                                       HandheldGpuMode::Auto, HandheldRamMode::Auto);
                 Require(std::fabs(compCtrl.MeasuredRatioFrom460() - 1.25) < 0.01 &&
-                            std::fabs(compCtrl.CurrentGpuStepDownThreshold() - 0.64) < 1e-4,
-                        "compute-bound 1.25 ratio tightens 460->384 threshold back down to 0.64 (10.67 ms)");
+                            std::fabs(compCtrl.CurrentGpuStepDownThreshold() - 0.656) < 1e-4,
+                        "compute-bound 1.25 ratio tightens 460->384 threshold back down to 0.656 (10.93 ms)");
 
                 // Bounce-back hold doubling: 120 -> 240 -> 480 -> 960 (cap), then 30s (1800 frames) decay!
                 HandheldClockController bounceCtrl;
@@ -5594,6 +5668,182 @@ int main() {
                                                 false, false, true) ==
                                 kApmHandheldGpu384Ram1331,
                             "Wave 22: interpDropped=true with gpuMs=0.0 immediately steps 307 -> 384 MHz");
+                }
+
+                // Wave 24B: Clock-before-DRS headroom helper + post-step-up grace,
+                // RAM 1600 <-> DRS deadlock breaker with zero ping-pong, and
+                // gentler 460 -> 384 step-down on 30->60 pairs and 60 Hz workloads.
+                {
+                    // 1. HasGpuClockHeadroom + ShouldFreezeDrsDownForHandheldAutoClock + grace window.
+                    static_assert(ShouldFreezeDrsDownForHandheldAutoClock(
+                        false, HandheldGpuMode::Auto, 0U));
+                    static_assert(ShouldFreezeDrsDownForHandheldAutoClock(
+                        false, HandheldGpuMode::Auto, 1U));
+                    static_assert(!ShouldFreezeDrsDownForHandheldAutoClock(
+                        false, HandheldGpuMode::Auto, 2U, 0U));
+                    static_assert(ShouldFreezeDrsDownForHandheldAutoClock(
+                        false, HandheldGpuMode::Auto, 2U, 4U));
+                    static_assert(!ShouldFreezeDrsDownForHandheldAutoClock(
+                        true, HandheldGpuMode::Auto, 0U, 4U));
+                    static_assert(!ShouldFreezeDrsDownForHandheldAutoClock(
+                        false, HandheldGpuMode::Mhz307, 0U, 4U));
+
+                    HandheldClockController headCtrl;
+                    Require(headCtrl.CurrentGpuTier() == 2U && !headCtrl.IsRam1600() &&
+                                !headCtrl.HasGpuClockHeadroom(false, HandheldGpuMode::Auto),
+                            "Wave 24B: startup at 460 MHz has no unused GPU clock headroom");
+                    for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames +
+                                                  HandheldClockController::kGpuStepDownFrames * 2U + 20U;
+                         ++i) {
+                        (void)headCtrl.Update(false, 6.0, kBudget, false, false,
+                                              HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                    }
+                    Require(headCtrl.CurrentGpuTier() == 0U &&
+                                headCtrl.HasGpuClockHeadroom(false, HandheldGpuMode::Auto) &&
+                                !headCtrl.HasGpuClockHeadroom(true, HandheldGpuMode::Auto) &&
+                                !headCtrl.HasGpuClockHeadroom(false, HandheldGpuMode::Mhz307),
+                            "Wave 24B: 307 MHz Auto reports headroom only when handheld + Auto");
+                    // Ramp 307 -> 384 -> 460: grace window keeps headroom=true briefly while 460 settles.
+                    Require(headCtrl.Update(false, 16.0, kBudget, false, false,
+                                            HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                kApmHandheldGpu384Ram1331 &&
+                                headCtrl.CurrentGpuTier() == 1U &&
+                                headCtrl.HasGpuClockHeadroom(false, HandheldGpuMode::Auto),
+                            "Wave 24B: 307 -> 384 still reports GPU clock headroom");
+                    Require(headCtrl.Update(false, 16.0, kBudget, false, false,
+                                            HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                kApmHandheldGpu460Ram1331 &&
+                                headCtrl.CurrentGpuTier() == 2U &&
+                                headCtrl.GpuStepUpGraceFramesRemaining() ==
+                                    HandheldClockController::kGpuStepUpDrsGraceFrames &&
+                                headCtrl.HasGpuClockHeadroom(false, HandheldGpuMode::Auto),
+                            "Wave 24B: 384 -> 460 arms post-step-up DRS grace window");
+                    for (uint32_t i = 0U; i < HandheldClockController::kGpuStepUpDrsGraceFrames - 1U;
+                         ++i) {
+                        (void)headCtrl.Update(false, 11.0, kBudget, false, false,
+                                              HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        Require(headCtrl.HasGpuClockHeadroom(false, HandheldGpuMode::Auto),
+                                "Wave 24B: headroom stays true through ramp grace");
+                    }
+                    (void)headCtrl.Update(false, 11.0, kBudget, false, false,
+                                          HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                    Require(!headCtrl.HasGpuClockHeadroom(false, HandheldGpuMode::Auto) &&
+                                headCtrl.GpuStepUpGraceFramesRemaining() == 0U,
+                            "Wave 24B: headroom clears cleanly once post-step-up grace completes");
+
+                    // 2. RAM 1600 <-> DRS deadlock breaker with zero ping-pong.
+                    HandheldClockController dlCtrl;
+                    for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                        (void)dlCtrl.Update(false, 12.0, kBudget, false, false,
+                                            HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                    }
+                    for (uint32_t i = 0U; i < HandheldClockController::kRamDrsStepUpFrames; ++i) {
+                        (void)dlCtrl.Update(false, 14.0, kBudget, true, false,
+                                            HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                    }
+                    Require(dlCtrl.CurrentConfig() == kApmHandheldGpu460Ram1600 &&
+                                dlCtrl.IsRam1600(),
+                            "Wave 24B: deadlock test enters 460/1600 via DRS + high GPU pressure");
+                    // Between 72% and 78% (12.5 ms = 75%) while drsDropped=true: stays at 1600 MHz.
+                    for (uint32_t i = 0U; i < HandheldClockController::kRamDrsStepDownFrames + 40U;
+                         ++i) {
+                        Require(dlCtrl.Update(false, 12.5, kBudget, true, false,
+                                              HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                    kApmHandheldGpu460Ram1600,
+                                "Wave 24B: 75% GPU util with drsDropped holds 1600 MHz to help DRS climb");
+                    }
+                    // Drop under 72% (11.2 ms = 67.2%) while drsDropped stays true: after EMA
+                    // settles below 72% and holds for 360 frames (~6s), breaks deadlock -> 1331 MHz!
+                    uint32_t framesToRelease = 0U;
+                    for (uint32_t i = 0U; i < HandheldClockController::kRamDrsStepDownFrames + 40U;
+                         ++i) {
+                        ++framesToRelease;
+                        if (dlCtrl.Update(false, 11.2, kBudget, true, false,
+                                          HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu460Ram1331) {
+                            break;
+                        }
+                    }
+                    Require(!dlCtrl.IsRam1600() &&
+                                dlCtrl.CurrentConfig() == kApmHandheldGpu460Ram1331 &&
+                                framesToRelease >= HandheldClockController::kRamDrsStepDownFrames,
+                            "Wave 24B: sustained <72% GPU for 360 frames breaks RAM 1600 <-> DRS deadlock");
+                    // Zero ping-pong after releasing to 1331 MHz while drsDropped remains true
+                    // and GPU sits comfortably at 12.2 ms (73.2% < 80% DRS RAM re-boost floor).
+                    for (uint32_t i = 0U; i < 240U; ++i) {
+                        Require(dlCtrl.Update(false, 12.2, kBudget, true, false,
+                                              HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                    kApmHandheldGpu460Ram1331,
+                                "Wave 24B: stays at 460/1331 with zero ping-pong while drsDropped at 73%");
+                    }
+                    // Genuine high GPU load (14.0 ms = 84% >= 80%) while drsDropped still re-boosts!
+                    for (uint32_t i = 0U; i < HandheldClockController::kRamDrsStepUpFrames; ++i) {
+                        (void)dlCtrl.Update(false, 14.0, kBudget, true, false,
+                                            HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                    }
+                    Require(dlCtrl.IsRam1600() &&
+                                dlCtrl.CurrentConfig() == kApmHandheldGpu460Ram1600,
+                            "Wave 24B: genuine >=80% GPU load with drsDropped still boosts RAM to 1600");
+
+                    // 30->60 pair RAM 1600 <-> DRS deadlock break (12.0 ms step + 9.5 ms interp:
+                    // pair mean 64.5% < 72% and peak 72% < 78% -> releases after 360 frames,
+                    // then holds 1331 MHz at 12.5 ms step + 9.8 ms interp with zero ping-pong).
+                    HandheldClockController pairDlCtrl;
+                    for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                        (void)pairDlCtrl.Update(false, 12.0, kBudget, false, false,
+                                                HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                (i & 1U) != 0U);
+                    }
+                    for (uint32_t i = 0U; i < HandheldClockController::kRamDrsStepUpFrames; ++i) {
+                        const bool interp = (i & 1U) != 0U;
+                        (void)pairDlCtrl.Update(false, interp ? 9.5 : 14.0, kBudget, true, false,
+                                                HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                interp);
+                    }
+                    Require(pairDlCtrl.IsRam1600(),
+                            "Wave 24B: 30->60 pair deadlock test enters 460/1600");
+                    for (uint32_t i = 0U; i < HandheldClockController::kRamDrsStepDownFrames + 20U;
+                         ++i) {
+                        const bool interp = (i & 1U) != 0U;
+                        (void)pairDlCtrl.Update(false, interp ? 9.5 : 12.0, kBudget, true, false,
+                                                HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                interp);
+                    }
+                    Require(!pairDlCtrl.IsRam1600() &&
+                                pairDlCtrl.CurrentConfig() == kApmHandheldGpu460Ram1331,
+                            "Wave 24B: 30->60 pair (12.0/9.5 ms) breaks RAM 1600 <-> DRS deadlock");
+                    for (uint32_t i = 0U; i < 200U; ++i) {
+                        const bool interp = (i & 1U) != 0U;
+                        Require(pairDlCtrl.Update(false, interp ? 9.8 : 12.5, kBudget, true, false,
+                                                  HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                  interp) == kApmHandheldGpu460Ram1331,
+                                "Wave 24B: 30->60 pair holds 460/1331 with zero ping-pong");
+                    }
+
+                    // 3. Gentler 460 -> 384 step-down on 30->60 pairs (12.0 ms step + 9.5 ms interp)
+                    //    and native 60 Hz (11.8 ms = 70.8% < 72%).
+                    HandheldClockController pair384Ctrl;
+                    for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                        (void)pair384Ctrl.Update(false, 10.0, kBudget, false, false,
+                                                 HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                 (i & 1U) != 0U);
+                    }
+                    for (uint32_t i = 0U; i < 160U; ++i) {
+                        const bool interp = (i & 1U) != 0U;
+                        (void)pair384Ctrl.Update(false, interp ? 9.5 : 12.0, kBudget, false, false,
+                                                 HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                 interp);
+                    }
+                    Require(pair384Ctrl.CurrentConfig() == kApmHandheldGpu384Ram1331,
+                            "Wave 24B: 30->60 pair (12.0 ms step + 9.5 ms interp) steps down 460 -> 384");
+
+                    HandheldClockController native384Ctrl;
+                    for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames + 120U; ++i) {
+                        (void)native384Ctrl.Update(false, 11.8, kBudget, false, false,
+                                                   HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                    }
+                    Require(native384Ctrl.CurrentConfig() == kApmHandheldGpu384Ram1331,
+                            "Wave 24B: native 60 Hz 11.8 ms (70.8% < 72%) steps down 460 -> 384");
                 }
             }
 

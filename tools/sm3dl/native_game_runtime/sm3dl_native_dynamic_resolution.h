@@ -255,6 +255,7 @@ public:
     mTailLateWindowSteps = 0U;
     mTailLateWindowCount = 0U;
     mTailLateHoldUp = 0U;
+    mWasFreezeDown = false;
     mBackoff.fill(1U);
   }
 
@@ -300,8 +301,12 @@ public:
   // - tailLate: Deko3D early-tail fence had not finished before swap.
   // - freezeUp: blocks upward resolution steps (e.g. during low-draw pause/dim
   //   frames) so resuming gameplay keeps the active gameplay DRS scale.
+  // - freezeDown: blocks downward resolution steps while handheld Auto GPU
+  //   still has unused clock headroom (< 460 MHz or ramping up), still updating
+  //   mAverageMs and allowing upward resolution recovery cleanly.
   bool ObservePair(double pairMs, bool governorShedding = false,
-                   bool tailLate = false, bool freezeUp = false) noexcept {
+                   bool tailLate = false, bool freezeUp = false,
+                   bool freezeDown = false) noexcept {
     // The exponent bits, not std::isfinite: the Switch build (GCC, -ffast-math, so
     // -ffinite-math-only) folds isfinite to true and `!(x > 0)` to `x <= 0`, which let a
     // NaN or infinite sample through (sm3dl_native_dynamic_resolution_tests, built the same way).
@@ -349,7 +354,10 @@ public:
       ++mTailLateWindowCount;
       mTailLateHoldUp = mConfig.TailLateHoldUpSteps;
     }
-    if (mAverageMs <= 0.0) {
+    const bool freezeDownJustReleased = mWasFreezeDown && !freezeDown;
+    mWasFreezeDown = freezeDown;
+    if (mAverageMs <= 0.0 ||
+        (freezeDownJustReleased && mAverageMs > mConfig.DownFraction * mBudgetMs)) {
       mAverageMs = pairMs;
     } else {
       const double sample = std::min(pairMs, 2.0 * mAverageMs);
@@ -357,43 +365,49 @@ public:
     }
     if (mLevels == 0U)
       return false;
-    const bool sporadicTailDown =
-        tailLateOver && mConfig.TailLateDownCount > 0U &&
-        mTailLateWindowCount >= mConfig.TailLateDownCount;
-    const bool severeDown =
-        gpuBound && mConfig.SevereDownFraction > 0.0 &&
-        pairMs >= mConfig.SevereDownFraction * mBudgetMs;
-    const bool emergencyDown =
-        gpuBound && mConfig.EmergencyDownFraction > 0.0 &&
-        pairMs >= mConfig.EmergencyDownFraction * mBudgetMs;
-    const bool tailLateImmediate =
-        mConfig.TailLateImmediateAboveDown && tailLateOver &&
-        pairMs >= mConfig.DownFraction * mBudgetMs;
-    if (shedOver || tailLateOver)
-      ++mStats.Shedding;
-    if (mAverageMs > mConfig.DownFraction * mBudgetMs || shedOver ||
-        sporadicTailDown || emergencyDown || severeDown || tailLateImmediate) {
-      mUnder = 0U;
-      const bool immediateDown =
-          sporadicTailDown || emergencyDown || severeDown || tailLateImmediate;
-      if (mLevel < mLevels &&
-          (immediateDown || ++mOver >= std::max<uint32_t>(1U, mConfig.DownAfter))) {
-        if (mLastWasUp && mSinceUp < mConfig.BounceWindow) {
-          // The up step did not hold: wait longer before the next try.
-          ++mStats.Bounces;
-          // (Up from level L + 1 waits on mBackoff[L]; this is level L.)
-          mBackoff[mLevel] = std::min<uint32_t>(
-              mConfig.MaxBackoff, std::max<uint32_t>(1U, mBackoff[mLevel]) * 2U);
+    if (freezeDown) {
+      mOver = 0U;
+      mTailLateWindowSteps = 0U;
+      mTailLateWindowCount = 0U;
+    } else {
+      const bool sporadicTailDown =
+          tailLateOver && mConfig.TailLateDownCount > 0U &&
+          mTailLateWindowCount >= mConfig.TailLateDownCount;
+      const bool severeDown =
+          gpuBound && mConfig.SevereDownFraction > 0.0 &&
+          pairMs >= mConfig.SevereDownFraction * mBudgetMs;
+      const bool emergencyDown =
+          gpuBound && mConfig.EmergencyDownFraction > 0.0 &&
+          pairMs >= mConfig.EmergencyDownFraction * mBudgetMs;
+      const bool tailLateImmediate =
+          mConfig.TailLateImmediateAboveDown && tailLateOver &&
+          pairMs >= mConfig.DownFraction * mBudgetMs;
+      if (shedOver || tailLateOver)
+        ++mStats.Shedding;
+      if (mAverageMs > mConfig.DownFraction * mBudgetMs || shedOver ||
+          sporadicTailDown || emergencyDown || severeDown || tailLateImmediate) {
+        mUnder = 0U;
+        const bool immediateDown =
+            sporadicTailDown || emergencyDown || severeDown || tailLateImmediate;
+        if (mLevel < mLevels &&
+            (immediateDown || ++mOver >= std::max<uint32_t>(1U, mConfig.DownAfter))) {
+          if (mLastWasUp && mSinceUp < mConfig.BounceWindow) {
+            // The up step did not hold: wait longer before the next try.
+            ++mStats.Bounces;
+            // (Up from level L + 1 waits on mBackoff[L]; this is level L.)
+            mBackoff[mLevel] = std::min<uint32_t>(
+                mConfig.MaxBackoff, std::max<uint32_t>(1U, mBackoff[mLevel]) * 2U);
+          }
+          mLastWasUp = false;
+          ++mStats.Downs;
+          const uint32_t dropSteps = severeDown ? 2U : 1U;
+          Change(std::min(mLevels, mLevel + dropSteps), true);
+          return true;
         }
-        mLastWasUp = false;
-        ++mStats.Downs;
-        const uint32_t dropSteps = severeDown ? 2U : 1U;
-        Change(std::min(mLevels, mLevel + dropSteps), true);
-        return true;
+        return false;
       }
-      return false;
+      mOver = 0U;
     }
-    mOver = 0U;
     if (mLevel == 0U || freezeUp) {
       mUnder = 0U;
       return false;
@@ -462,6 +476,7 @@ private:
   uint32_t mTailLateWindowSteps = 0U;
   uint32_t mTailLateWindowCount = 0U;
   uint32_t mTailLateHoldUp = 0U;
+  bool mWasFreezeDown = false;
   std::array<uint32_t, kMaxLevels> mBackoff{};
   DynamicResolutionStats mStats{};
 };

@@ -99,10 +99,14 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     void SetLowerHudRegions(const CtrTitleProfile::LowerHudRegion* regions, size_t count,
                             uint32_t minLowerDraws = 0U) noexcept {
         mLowerHudRegionCount = 0U;
+        mHasIgnoreLowerDimOverlayRegion = false;
         if (regions != nullptr) {
             for (size_t i = 0U; i < count && mLowerHudRegionCount < CtrTitleProfile::kMaxLowerHudRegions; ++i) {
                 if (regions[i].Valid()) {
                     mLowerHudRegions[mLowerHudRegionCount++] = regions[i];
+                    if (regions[i].IgnoreLowerDimOverlay) {
+                        mHasIgnoreLowerDimOverlayRegion = true;
+                    }
                 }
             }
         }
@@ -197,6 +201,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         if (suppressed && !prev) {
             mLastMatchedLowerHudMask.store(0U, std::memory_order_relaxed);
             mLastLowerHudPresenceMask.store(0U, std::memory_order_relaxed);
+            mLastLowerHudComposedActive.store(false, std::memory_order_relaxed);
             mLowerHudAbsentFrames.store(255U, std::memory_order_relaxed);
         }
     }
@@ -437,6 +442,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
 
     [[nodiscard]] uint8_t LastMatchedLowerHudMask() const noexcept {
         return mLastMatchedLowerHudMask.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] bool LastLowerHudComposedActive() const noexcept {
+        return mLastLowerHudComposedActive.load(std::memory_order_relaxed);
     }
 
     [[nodiscard]] uint8_t LastUpperProbeMask() const noexcept {
@@ -2049,6 +2058,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::atomic<uint32_t> mLastLowerNonBackdropDraws{0U};
     std::atomic<uint8_t> mLastMatchedLowerHudMask{0U};
     std::atomic<uint8_t> mLastLowerHudPresenceMask{0U};
+    std::atomic<bool> mLastLowerHudComposedActive{false};
+    bool mHasIgnoreLowerDimOverlayRegion = false;
     std::array<uint8_t, CtrTitleProfile::kMaxLowerAutoModeRules> mAutoModeEnterStreaks{};
     std::array<uint8_t, CtrTitleProfile::kMaxLowerAutoModeRules> mAutoModeExitStreaks{};
     std::array<uint8_t, CtrTitleProfile::kMaxLowerQuickTapRules> mQuickTapEnterStreaks{};

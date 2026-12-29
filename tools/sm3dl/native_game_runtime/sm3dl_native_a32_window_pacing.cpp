@@ -206,7 +206,7 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
       // DRS down to 2.50x (600p).
       drsConfig.GpuBoundFraction = deko3dTiming ? 0.65 : 0.52;
       drsConfig.DownFraction = deko3dTiming ? 0.90 : 0.80;
-      drsConfig.UpFraction = deko3dTiming ? 0.80 : 0.72;
+      drsConfig.UpFraction = deko3dTiming ? 0.82 : 0.72;
       drsConfig.DownAfter = 2U;
       drsConfig.DownSettleSteps = 3U;
       drsConfig.EmergencyDownFraction = 0.94;
@@ -531,11 +531,15 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
           (interpolationPacing.Level() != interpolationPacing.PreferredLevel() ||
            cadenceGovernor.DropsInBetween());
       const double busyPairMs = 2.0 * drsRenderBusyAverageMs;
+      const bool freezeDrsDown =
+          handheldClockController.HasGpuClockHeadroom(
+              handheldClockLastDocked,
+              Sm3dlNativeGame::SettingsMenuRuntime::HandheldGpuModeSetting());
       (void)dynamicResolution.ObservePair(
           pairMs,
           shedding &&
               pairMs + dynamicResolution.Config().HiddenGpuMs >= busyPairMs,
-          tailLate);
+          tailLate, false, freezeDrsDown);
     }
     // Both sides of a frame overlap the neighbouring frames: the pair fits
     // only if each fits.
@@ -1068,6 +1072,7 @@ void NativeA32WindowSession::AsyncPrePrepareWorkerLoop() {
     double prepMs = 0.0;
     double sampleMs = 0.0;
     if (resolvedOk) {
+      Sm3dlNativeGame::NoteSwitchThreadCore();
       transitionPrepared = asyncPreparedTransition.Prepare(
           *prev, *cur, &asyncInterpolationTiming);
       prepMs = FastSecondsSince(prepStart) * 1000.0;
@@ -1080,6 +1085,7 @@ void NativeA32WindowSession::AsyncPrePrepareWorkerLoop() {
         sampled = true;
       }
     }
+    Sm3dlNativeGame::NoteSwitchThreadCore();
     {
       std::lock_guard lock(prePrepareMutex);
       asyncPrePrepareRunning = false;
@@ -1115,7 +1121,11 @@ void NativeA32WindowSession::PublishAsyncLatestFrame(
     std::lock_guard lock(prePrepareMutex);
     asyncPrePrepareLatestFrame = frame;
     if (!asyncPrePrepareRunning) {
-      asyncPreparedTransition.SyncTemporalHistoryFrom(preparedVisualTransition);
+      const uint64_t currentEpoch = preparedVisualTransition.TemporalHistoryEpoch();
+      if (currentEpoch == 0U || historySyncEpoch != currentEpoch) {
+        asyncPreparedTransition.SyncTemporalHistoryFrom(preparedVisualTransition);
+        historySyncEpoch = currentEpoch;
+      }
     }
   }
   if (frame != nullptr && asyncPrePrepareThread.joinable()) {
@@ -1199,6 +1209,7 @@ bool NativeA32WindowSession::ConsumeAsyncPrePreparedStep(
     outStep.Frame.reset();
     std::swap(preparedVisualTransition, asyncPreparedTransition);
     asyncPreparedTransition.SyncTemporalHistoryFrom(preparedVisualTransition);
+    historySyncEpoch = preparedVisualTransition.TemporalHistoryEpoch();
     if (outStep.Sampled) {
       std::swap(visualFrameSampleScratch, asyncSampleScratch);
     }
@@ -1238,6 +1249,7 @@ void NativeA32WindowSession::CancelPendingPrePrepare() noexcept {
   }
   asyncCompletedStep = {};
   asyncPreparedTransition.Reset();
+  historySyncEpoch = 0U;
 }
 
 void NativeA32WindowSession::ClearPrePreparedStep() noexcept {
@@ -1266,6 +1278,7 @@ void NativeA32WindowSession::ClearPrePreparedStep() noexcept {
   }
   asyncCompletedStep = {};
   asyncPreparedTransition.Reset();
+  historySyncEpoch = 0U;
 }
 
 void NativeA32WindowSession::TryPrePrepareNextStepDuringPacerWait(

@@ -26,6 +26,7 @@ inline constexpr uint32_t kSbtFlagMaxWorldDimPos = 4U;
 inline constexpr uint32_t kSbtFlagMaxWorldDimMask = 0xFFFU << 4U;
 inline constexpr uint32_t kSbtFlagPcPrebaked = 1U << 16U;
 inline constexpr uint32_t kSbtFlagAutoCodecBc7 = 1U << 17U;
+inline constexpr uint32_t kSbtFlagCrispWorldMips = 1U << 18U;
 
 inline constexpr uint64_t kDefaultTextureCacheMaxBytes = 1024ULL << 20; // 1024 MiB
 
@@ -49,14 +50,16 @@ static_assert(sizeof(SbtFileHeader) == 64U);
 [[nodiscard]] constexpr uint32_t MakeSbtEncodeFlags(bool flipPngFiles, uint8_t downscaleShift,
                                                     uint32_t maxWorldDimension,
                                                     bool pcPrebaked = false,
-                                                    bool autoCodecBc7 = true) noexcept {
+                                                    bool autoCodecBc7 = true,
+                                                    bool crispWorldMips = true) noexcept {
     const uint32_t clampedShift = std::min<uint32_t>(downscaleShift, 2U);
     const uint32_t clampedDim = std::min<uint32_t>(maxWorldDimension, 4096U);
     return (flipPngFiles ? kSbtFlagFlipPng : 0U) |
            ((clampedShift << kSbtFlagDownscaleShiftPos) & kSbtFlagDownscaleShiftMask) |
            (((clampedDim >> 4U) << kSbtFlagMaxWorldDimPos) & kSbtFlagMaxWorldDimMask) |
            (pcPrebaked ? kSbtFlagPcPrebaked : 0U) |
-           ((!pcPrebaked && autoCodecBc7) ? kSbtFlagAutoCodecBc7 : 0U);
+           ((!pcPrebaked && autoCodecBc7) ? kSbtFlagAutoCodecBc7 : 0U) |
+           (crispWorldMips ? kSbtFlagCrispWorldMips : 0U);
 }
 
 [[nodiscard]] constexpr uint32_t SbtFormatBlockBytes(uint8_t format) noexcept {

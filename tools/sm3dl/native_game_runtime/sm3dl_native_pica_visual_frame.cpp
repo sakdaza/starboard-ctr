@@ -706,6 +706,7 @@ bool FlatLayerDraw(const Sm3dlPicaVulkanDrawPlan& current) {
 }
 
 bool DrawExecutesIndexedReads(const Sm3dlPicaVulkanDrawPlan& draw);
+bool IsNw4cSpbdParticleDraw(const Sm3dlPicaVulkanDrawPlan& draw) noexcept;
 
 // A draw of the 3D scene whose vertices carry almost nothing themselves (at
 // most three inputs) and read their data from uniform rows through an index:
@@ -1012,6 +1013,8 @@ bool CompatibleFlatWidePlacement(const Sm3dlPicaViewportState& previous,
 
 bool EqualIndexBytes(const Sm3dlPicaVulkanDrawPlan& left,
                      const Sm3dlPicaVulkanDrawPlan& right);
+bool EqualBindingBytes(const Sm3dlPicaVulkanVertexBinding& left,
+                       const Sm3dlPicaVulkanVertexBinding& right);
 
 bool EqualNormalizedIndexBytes(const Sm3dlPicaVulkanDrawPlan& left,
                                const Sm3dlPicaVulkanDrawPlan& right) {
@@ -1065,12 +1068,9 @@ bool FlatSameGeometry(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
         !CompatibleFlatWidePlacement(previous.State.Viewport, current.State.Viewport)) {
         return false;
     }
-    const auto sameBytes = [](std::span<const uint8_t> a, std::span<const uint8_t> b) {
-        return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size()) == 0);
-    };
     if (!EqualNormalizedIndexBytes(previous, current)) return false;
     for (size_t index = 0; index < current.VertexBindings.size(); ++index) {
-        if (!sameBytes(previous.VertexBindings[index].ResolvedBytes(), current.VertexBindings[index].ResolvedBytes()))
+        if (!EqualBindingBytes(previous.VertexBindings[index], current.VertexBindings[index]))
             return false;
     }
     return true;
@@ -1092,9 +1092,6 @@ bool FlatColorOnlyVertexDiff(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3d
         !CompatibleFlatWidePlacement(previous.State.Viewport, current.State.Viewport)) {
         return false;
     }
-    const auto sameBytes = [](std::span<const uint8_t> a, std::span<const uint8_t> b) {
-        return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size()) == 0);
-    };
     if (!EqualNormalizedIndexBytes(previous, current)) return false;
     bool perInstanceDiff = false;
     bool perVertexDiff = false;
@@ -1105,10 +1102,8 @@ bool FlatColorOnlyVertexDiff(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3d
             left.ByteStride != right.ByteStride) {
             return false;
         }
-        const auto leftBytes = left.ResolvedBytes();
-        const auto rightBytes = right.ResolvedBytes();
-        if (leftBytes.size() != rightBytes.size()) return false;
-        if (!sameBytes(leftBytes, rightBytes)) {
+        if (!EqualBindingBytes(left, right)) {
+            if (left.ResolvedBytes().size() != right.ResolvedBytes().size()) return false;
             if (right.InputRate == Sm3dlPicaVertexInputRate::PerInstance) {
                 perInstanceDiff = true;
             } else {
@@ -1336,7 +1331,8 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
                       std::array<uint64_t, 2>& rows, bool strictUnique = false,
                       bool allowPositionPerVertex = false,
                       bool* outRejected = nullptr,
-                      bool equalCardinality = false) {
+                      bool equalCardinality = false,
+                      bool geometryAlreadyVerified = false) {
     rows = {};
     if (outRejected != nullptr) *outRejected = false;
     const auto reject = [&]() noexcept {
@@ -1350,7 +1346,8 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
     if (!before.Known || !after.Known || before.Read != after.Read) {
         return false;
     }
-    if (!allowPositionPerVertex && !FlatSameGeometryOrColorOnly(previous, current)) {
+    if (!geometryAlreadyVerified && !allowPositionPerVertex &&
+        !FlatSameGeometryOrColorOnly(previous, current)) {
         return false;
     }
     const auto& from = previous.VertexShader.Uniforms.Floats;
@@ -1964,25 +1961,40 @@ bool InterpolatableVertexValuesDiffer(
     const Sm3dlPicaVulkanDrawPlan& previous,
     const Sm3dlPicaVulkanDrawPlan& current,
     Sm3dlPicaVertexInputRate inputRate,
-    bool allowUnsignedByteColor = false) {
-    bool candidateBytesDiffer = false;
-    for (size_t idx = 0; idx < current.VertexBindings.size(); ++idx) {
-        const auto& right = current.VertexBindings[idx];
-        if (right.InputRate != inputRate) {
-            continue;
+    bool allowUnsignedByteColor = false,
+    uint32_t knownDiffBindingMask = 0xFFFFFFFFU) {
+    uint32_t diffBindingMask = knownDiffBindingMask;
+    if (diffBindingMask == 0xFFFFFFFFU) {
+        diffBindingMask = 0U;
+        bool candidateBytesDiffer = false;
+        for (size_t idx = 0; idx < current.VertexBindings.size(); ++idx) {
+            const auto& right = current.VertexBindings[idx];
+            if (right.InputRate != inputRate) {
+                continue;
+            }
+            const auto* left = FindVertexBindingHint(previous, right.Binding, idx);
+            if (left != nullptr && left->InputRate == inputRate &&
+                left->ByteStride == right.ByteStride &&
+                !EqualBindingBytes(*left, right)) {
+                candidateBytesDiffer = true;
+                if (right.Binding < 16U) {
+                    diffBindingMask |= (uint32_t{1U} << right.Binding);
+                } else {
+                    diffBindingMask |= (uint32_t{1U} << 16U);
+                }
+            }
         }
-        const auto* left = FindVertexBindingHint(previous, right.Binding, idx);
-        if (left != nullptr && left->InputRate == inputRate &&
-            left->ByteStride == right.ByteStride &&
-            !EqualBindingBytes(*left, right)) {
-          candidateBytesDiffer = true;
-          break;
+        if (!candidateBytesDiffer) {
+            return false;
         }
-    }
-    if (!candidateBytesDiffer) {
+    } else if (diffBindingMask == 0U) {
         return false;
     }
     for (const auto& attribute : current.VertexAttributes) {
+        if (attribute.Binding < 16U &&
+            (diffBindingMask & (uint32_t{1U} << attribute.Binding)) == 0U) {
+            continue;
+        }
         const bool allowU8 = allowUnsignedByteColor &&
                              attribute.Location != 0U &&
                              attribute.ComponentCount == 4U;
@@ -2443,6 +2455,90 @@ inline uint32_t DiffFloatRows4Mask(const std::array<float, 4>* a,
 #endif
 }
 
+// Single-pass 4-row diff that fuses equal-page non-finite accumulation into the
+// already-loaded SIMD registers so Analysis never reloads equal pages from RAM.
+#if defined(__aarch64__) && defined(__ARM_NEON)
+inline uint32_t DiffFloatRows4MaskWithNonFinite(
+    const std::array<float, 4>* a,
+    const std::array<float, 4>* b,
+    bool checkEqualNonFinite,
+    uint32x4_t expMask,
+    uint32x4_t expAdd,
+    uint32x4_t& equalVecNonFinite) noexcept {
+    const uint32x4_t a0 = vreinterpretq_u32_f32(vld1q_f32(a[0].data()));
+    const uint32x4_t b0 = vreinterpretq_u32_f32(vld1q_f32(b[0].data()));
+    const uint32x4_t a1 = vreinterpretq_u32_f32(vld1q_f32(a[1].data()));
+    const uint32x4_t b1 = vreinterpretq_u32_f32(vld1q_f32(b[1].data()));
+    const uint32x4_t a2 = vreinterpretq_u32_f32(vld1q_f32(a[2].data()));
+    const uint32x4_t b2 = vreinterpretq_u32_f32(vld1q_f32(b[2].data()));
+    const uint32x4_t a3 = vreinterpretq_u32_f32(vld1q_f32(a[3].data()));
+    const uint32x4_t b3 = vreinterpretq_u32_f32(vld1q_f32(b[3].data()));
+    const uint32x4_t d0 = veorq_u32(a0, b0);
+    const uint32x4_t d1 = veorq_u32(a1, b1);
+    const uint32x4_t d2 = veorq_u32(a2, b2);
+    const uint32x4_t d3 = veorq_u32(a3, b3);
+    if (vmaxvq_u32(vorrq_u32(vorrq_u32(d0, d1), vorrq_u32(d2, d3))) == 0U) {
+        if (checkEqualNonFinite) {
+            const uint32x4_t n0 = vaddq_u32(vandq_u32(b0, expMask), expAdd);
+            const uint32x4_t n1 = vaddq_u32(vandq_u32(b1, expMask), expAdd);
+            const uint32x4_t n2 = vaddq_u32(vandq_u32(b2, expMask), expAdd);
+            const uint32x4_t n3 = vaddq_u32(vandq_u32(b3, expMask), expAdd);
+            equalVecNonFinite = vorrq_u32(equalVecNonFinite,
+                                          vorrq_u32(vorrq_u32(n0, n1), vorrq_u32(n2, n3)));
+        }
+        return 0U;
+    }
+    uint32_t mask = 0U;
+    if (vmaxvq_u32(d0) != 0U) mask |= 1U;
+    if (vmaxvq_u32(d1) != 0U) mask |= 2U;
+    if (vmaxvq_u32(d2) != 0U) mask |= 4U;
+    if (vmaxvq_u32(d3) != 0U) mask |= 8U;
+    return mask;
+}
+#elif defined(__SSE2__)
+inline uint32_t DiffFloatRows4MaskWithNonFinite(
+    const std::array<float, 4>* a,
+    const std::array<float, 4>* b,
+    bool checkEqualNonFinite,
+    __m128i expMask,
+    __m128i expAdd,
+    __m128i& equalVecNonFinite) noexcept {
+    const auto* ap = reinterpret_cast<const __m128i*>(a);
+    const auto* bp = reinterpret_cast<const __m128i*>(b);
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i a0 = _mm_loadu_si128(ap);
+    const __m128i b0 = _mm_loadu_si128(bp);
+    const __m128i a1 = _mm_loadu_si128(ap + 1);
+    const __m128i b1 = _mm_loadu_si128(bp + 1);
+    const __m128i a2 = _mm_loadu_si128(ap + 2);
+    const __m128i b2 = _mm_loadu_si128(bp + 2);
+    const __m128i a3 = _mm_loadu_si128(ap + 3);
+    const __m128i b3 = _mm_loadu_si128(bp + 3);
+    const __m128i d0 = _mm_xor_si128(a0, b0);
+    const __m128i d1 = _mm_xor_si128(a1, b1);
+    const __m128i d2 = _mm_xor_si128(a2, b2);
+    const __m128i d3 = _mm_xor_si128(a3, b3);
+    const __m128i d = _mm_or_si128(_mm_or_si128(d0, d1), _mm_or_si128(d2, d3));
+    if (_mm_movemask_epi8(_mm_cmpeq_epi32(d, zero)) == 0xFFFF) {
+        if (checkEqualNonFinite) {
+            const __m128i n0 = _mm_add_epi32(_mm_and_si128(b0, expMask), expAdd);
+            const __m128i n1 = _mm_add_epi32(_mm_and_si128(b1, expMask), expAdd);
+            const __m128i n2 = _mm_add_epi32(_mm_and_si128(b2, expMask), expAdd);
+            const __m128i n3 = _mm_add_epi32(_mm_and_si128(b3, expMask), expAdd);
+            equalVecNonFinite = _mm_or_si128(equalVecNonFinite,
+                                             _mm_or_si128(_mm_or_si128(n0, n1), _mm_or_si128(n2, n3)));
+        }
+        return 0U;
+    }
+    uint32_t mask = 0U;
+    if (_mm_movemask_epi8(_mm_cmpeq_epi32(d0, zero)) != 0xFFFF) mask |= 1U;
+    if (_mm_movemask_epi8(_mm_cmpeq_epi32(d1, zero)) != 0xFFFF) mask |= 2U;
+    if (_mm_movemask_epi8(_mm_cmpeq_epi32(d2, zero)) != 0xFFFF) mask |= 4U;
+    if (_mm_movemask_epi8(_mm_cmpeq_epi32(d3, zero)) != 0xFFFF) mask |= 8U;
+    return mask;
+}
+#endif
+
 inline bool SameFloatRows3Bits(const std::array<float, 4>* a,
                                const std::array<float, 4>* b) noexcept {
     return SameFloatRowBits(a[0], b[0]) && SameFloatRowBits(a[1], b[1]) &&
@@ -2525,11 +2621,22 @@ inline uint64_t NextSyntheticInterpolatedLightingRevision() noexcept {
            (seq & (kSm3dlPicaSyntheticLightingRevisionBit - 1U));
 }
 
+// Per-section fragment uniform diff bits computed once in Analysis so Sample
+// skips unchanged FogLut (1 KiB) / Lighting (912 B) / Tev / Fog / Bias sections.
+inline constexpr uint8_t kFragDiffTev = 1U << 0U;
+inline constexpr uint8_t kFragDiffFogColor = 1U << 1U;
+inline constexpr uint8_t kFragDiffFogLut = 1U << 2U;
+inline constexpr uint8_t kFragDiffLighting = 1U << 3U;
+inline constexpr uint8_t kFragDiffLodBias = 1U << 4U;
+inline constexpr uint8_t kFragDiffShadowBias = 1U << 5U;
+inline constexpr uint8_t kFragDiffAll = 0x3FU;
+
 struct VisualLightingDiffMemo {
     struct Entry {
         uint64_t PrevRev = 0U;
         uint64_t CurRev = 0U;
         bool Differ = false;
+        bool SampleDiffer = false;
     };
     std::array<Entry, 32U> Entries{};
     uint8_t Count = 0U;
@@ -2549,30 +2656,182 @@ struct VisualLightingSampleMemo {
     uint8_t NextEvict = 0U;
 };
 
-bool ContinuousFragmentUniformValuesDiffer(
+// Compares two contiguous float arrays in a single SIMD pass, reporting both:
+// - ieeeDiffer: exact IEEE-754 element inequality (`a[i] != b[i]`)
+// - sampleDiffer: true when bit patterns differ OR a lane holds -0.0f
+//   (so non-endpoint InterpolateFinite may differ from copying `b`).
+inline void CompareFloatBlock(const float* a, const float* b, size_t count,
+                              bool& ieeeDiffer, bool& sampleDiffer) noexcept {
+    bool ieee = false;
+    bool sample = false;
+    size_t i = 0U;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const uint32x4_t negZero = vdupq_n_u32(0x80000000U);
+    uint32x4_t allEq = vdupq_n_u32(~uint32_t{0});
+    uint32x4_t badSample = vdupq_n_u32(0U);
+    for (; i + 16U <= count; i += 16U) {
+        const float32x4_t af0 = vld1q_f32(a + i);
+        const float32x4_t bf0 = vld1q_f32(b + i);
+        const float32x4_t af1 = vld1q_f32(a + i + 4U);
+        const float32x4_t bf1 = vld1q_f32(b + i + 4U);
+        const float32x4_t af2 = vld1q_f32(a + i + 8U);
+        const float32x4_t bf2 = vld1q_f32(b + i + 8U);
+        const float32x4_t af3 = vld1q_f32(a + i + 12U);
+        const float32x4_t bf3 = vld1q_f32(b + i + 12U);
+        allEq = vandq_u32(allEq, vandq_u32(vandq_u32(vceqq_f32(af0, bf0), vceqq_f32(af1, bf1)),
+                                           vandq_u32(vceqq_f32(af2, bf2), vceqq_f32(af3, bf3))));
+        const uint32x4_t au0 = vreinterpretq_u32_f32(af0);
+        const uint32x4_t bu0 = vreinterpretq_u32_f32(bf0);
+        const uint32x4_t au1 = vreinterpretq_u32_f32(af1);
+        const uint32x4_t bu1 = vreinterpretq_u32_f32(bf1);
+        const uint32x4_t au2 = vreinterpretq_u32_f32(af2);
+        const uint32x4_t bu2 = vreinterpretq_u32_f32(bf2);
+        const uint32x4_t au3 = vreinterpretq_u32_f32(af3);
+        const uint32x4_t bu3 = vreinterpretq_u32_f32(bf3);
+        const uint32x4_t s0 = vorrq_u32(veorq_u32(au0, bu0), vceqq_u32(au0, negZero));
+        const uint32x4_t s1 = vorrq_u32(veorq_u32(au1, bu1), vceqq_u32(au1, negZero));
+        const uint32x4_t s2 = vorrq_u32(veorq_u32(au2, bu2), vceqq_u32(au2, negZero));
+        const uint32x4_t s3 = vorrq_u32(veorq_u32(au3, bu3), vceqq_u32(au3, negZero));
+        badSample = vorrq_u32(badSample, vorrq_u32(vorrq_u32(s0, s1), vorrq_u32(s2, s3)));
+        if (vminvq_u32(allEq) == 0U) {
+            ieeeDiffer = true;
+            sampleDiffer = true;
+            return;
+        }
+    }
+    for (; i + 4U <= count; i += 4U) {
+        const float32x4_t af0 = vld1q_f32(a + i);
+        const float32x4_t bf0 = vld1q_f32(b + i);
+        allEq = vandq_u32(allEq, vceqq_f32(af0, bf0));
+        const uint32x4_t au0 = vreinterpretq_u32_f32(af0);
+        const uint32x4_t bu0 = vreinterpretq_u32_f32(bf0);
+        badSample = vorrq_u32(badSample, vorrq_u32(veorq_u32(au0, bu0), vceqq_u32(au0, negZero)));
+    }
+    ieee = vminvq_u32(allEq) == 0U;
+    sample = ieee || vmaxvq_u32(badSample) != 0U;
+#elif defined(__SSE2__)
+    const __m128i negZero = _mm_set1_epi32(static_cast<int>(0x80000000U));
+    const __m128i zero = _mm_setzero_si128();
+    __m128 allEq = _mm_cmpeq_ps(_mm_setzero_ps(), _mm_setzero_ps());
+    __m128i badSample = zero;
+    for (; i + 16U <= count; i += 16U) {
+        const __m128 af0 = _mm_loadu_ps(a + i);
+        const __m128 bf0 = _mm_loadu_ps(b + i);
+        const __m128 af1 = _mm_loadu_ps(a + i + 4U);
+        const __m128 bf1 = _mm_loadu_ps(b + i + 4U);
+        const __m128 af2 = _mm_loadu_ps(a + i + 8U);
+        const __m128 bf2 = _mm_loadu_ps(b + i + 8U);
+        const __m128 af3 = _mm_loadu_ps(a + i + 12U);
+        const __m128 bf3 = _mm_loadu_ps(b + i + 12U);
+        allEq = _mm_and_ps(allEq, _mm_and_ps(_mm_and_ps(_mm_cmpeq_ps(af0, bf0), _mm_cmpeq_ps(af1, bf1)),
+                                             _mm_and_ps(_mm_cmpeq_ps(af2, bf2), _mm_cmpeq_ps(af3, bf3))));
+        const __m128i au0 = _mm_castps_si128(af0);
+        const __m128i bu0 = _mm_castps_si128(bf0);
+        const __m128i au1 = _mm_castps_si128(af1);
+        const __m128i bu1 = _mm_castps_si128(bf1);
+        const __m128i au2 = _mm_castps_si128(af2);
+        const __m128i bu2 = _mm_castps_si128(bf2);
+        const __m128i au3 = _mm_castps_si128(af3);
+        const __m128i bu3 = _mm_castps_si128(bf3);
+        const __m128i s0 = _mm_or_si128(_mm_xor_si128(au0, bu0), _mm_cmpeq_epi32(au0, negZero));
+        const __m128i s1 = _mm_or_si128(_mm_xor_si128(au1, bu1), _mm_cmpeq_epi32(au1, negZero));
+        const __m128i s2 = _mm_or_si128(_mm_xor_si128(au2, bu2), _mm_cmpeq_epi32(au2, negZero));
+        const __m128i s3 = _mm_or_si128(_mm_xor_si128(au3, bu3), _mm_cmpeq_epi32(au3, negZero));
+        badSample = _mm_or_si128(badSample, _mm_or_si128(_mm_or_si128(s0, s1), _mm_or_si128(s2, s3)));
+        if (_mm_movemask_ps(allEq) != 0xF) {
+            ieeeDiffer = true;
+            sampleDiffer = true;
+            return;
+        }
+    }
+    for (; i + 4U <= count; i += 4U) {
+        const __m128 af0 = _mm_loadu_ps(a + i);
+        const __m128 bf0 = _mm_loadu_ps(b + i);
+        allEq = _mm_and_ps(allEq, _mm_cmpeq_ps(af0, bf0));
+        const __m128i au0 = _mm_castps_si128(af0);
+        const __m128i bu0 = _mm_castps_si128(bf0);
+        badSample = _mm_or_si128(badSample, _mm_or_si128(_mm_xor_si128(au0, bu0), _mm_cmpeq_epi32(au0, negZero)));
+    }
+    ieee = _mm_movemask_ps(allEq) != 0xF;
+    sample = ieee || _mm_movemask_epi8(_mm_cmpeq_epi32(badSample, zero)) != 0xFFFF;
+#endif
+    for (; i < count; ++i) {
+        if (a[i] != b[i]) {
+            ieee = true;
+            sample = true;
+            break;
+        }
+        uint32_t wa = 0U, wb = 0U;
+        std::memcpy(&wa, a + i, 4U);
+        std::memcpy(&wb, b + i, 4U);
+        if (wa != wb || wa == 0x80000000U) {
+            sample = true;
+        }
+    }
+    ieeeDiffer = ieee;
+    sampleDiffer = sample;
+}
+
+bool ComputeFragmentUniformDiffMask(
     const Sm3dlPicaVulkanDrawPlan& previous,
     const Sm3dlPicaVulkanDrawPlan& current,
+    uint8_t& outSampleMask,
     VisualLightingDiffMemo* lightingMemo = nullptr) {
     const auto& prev = previous.FragmentShader.Uniforms;
     const auto& cur = current.FragmentShader.Uniforms;
+    bool anyIeeeDiff = false;
+    uint8_t sampleMask = 0U;
+
     if (prev.ShadowBiasConstant != cur.ShadowBiasConstant ||
-        prev.ShadowBiasLinear != cur.ShadowBiasLinear ||
-        prev.CombinerBufferColor != cur.CombinerBufferColor ||
-        prev.FogColor != cur.FogColor ||
-        prev.TextureLodBias != cur.TextureLodBias) {
-        return true;
+        prev.ShadowBiasLinear != cur.ShadowBiasLinear) {
+        anyIeeeDiff = true;
+        sampleMask |= kFragDiffShadowBias;
+    } else if (!SameInterpolatedFloatBlock(prev.ShadowBiasConstant, cur.ShadowBiasConstant, false) ||
+               !SameInterpolatedFloatBlock(prev.ShadowBiasLinear, cur.ShadowBiasLinear, false)) {
+        sampleMask |= kFragDiffShadowBias;
     }
-    if (FloatArraysDiffer(prev.TevConstants[0].data(), cur.TevConstants[0].data(),
-                          prev.TevConstants.size() * 4U)) {
-        return true;
+
+    {
+        bool combIeee = false, combSample = false;
+        CompareFloatBlock(prev.CombinerBufferColor.data(), cur.CombinerBufferColor.data(),
+                          4U, combIeee, combSample);
+        bool tevIeee = false, tevSample = false;
+        CompareFloatBlock(prev.TevConstants[0].data(), cur.TevConstants[0].data(),
+                          prev.TevConstants.size() * 4U, tevIeee, tevSample);
+        if (combIeee || tevIeee) anyIeeeDiff = true;
+        if (combSample || tevSample) sampleMask |= kFragDiffTev;
     }
+
+    {
+        bool fogIeee = false, fogSample = false;
+        CompareFloatBlock(prev.FogColor.data(), cur.FogColor.data(), 4U, fogIeee, fogSample);
+        if (fogIeee) anyIeeeDiff = true;
+        if (fogSample) sampleMask |= kFragDiffFogColor;
+    }
+
+    {
+        bool lodIeee = false, lodSample = false;
+        CompareFloatBlock(prev.TextureLodBias.data(), cur.TextureLodBias.data(),
+                          prev.TextureLodBias.size(), lodIeee, lodSample);
+        if (lodIeee) anyIeeeDiff = true;
+        if (lodSample) sampleMask |= kFragDiffLodBias;
+    }
+
     static_assert(sizeof(Sm3dlPicaFragmentLightingUniformState) == 228U * sizeof(float));
-    if (cur.LightingRevision != kSm3dlPicaLightingDisabledRevision &&
-        prev.LightingRevision != kSm3dlPicaLightingDisabledRevision &&
-        !((prev.LightingRevision & cur.LightingRevision &
-           kSm3dlPicaLightingRevisionCleanBit) != 0U &&
-          prev.LightingRevision == cur.LightingRevision)) {
+    if (cur.LightingRevision == kSm3dlPicaLightingDisabledRevision) {
+        // Lighting disabled on current: no interpolation needed.
+    } else if ((prev.LightingRevision & cur.LightingRevision &
+                kSm3dlPicaLightingRevisionCleanBit) != 0U &&
+               prev.LightingRevision == cur.LightingRevision) {
+        // Identical clean lighting revision: skip completely.
+    } else if (prev.LightingRevision == kSm3dlPicaLightingDisabledRevision) {
+        // Disabled -> enabled: IEEE continuous diff stays false (matches existing
+        // semantics), but Sample still compares prev.Lighting vs cur.Lighting if
+        // another fragment section triggers FragmentUniforms interpolation.
+        sampleMask |= kFragDiffLighting;
+    } else {
         bool lightingDiffers = false;
+        bool lightingSampleDiffers = false;
         bool memoHit = false;
         const bool canMemo = lightingMemo != nullptr &&
                              IsMemoizableLightingRevision(prev.LightingRevision) &&
@@ -2583,34 +2842,48 @@ bool ContinuousFragmentUniformValuesDiffer(
                 if (e.PrevRev == prev.LightingRevision &&
                     e.CurRev == cur.LightingRevision) {
                     lightingDiffers = e.Differ;
+                    lightingSampleDiffers = e.SampleDiffer;
                     memoHit = true;
                     break;
                 }
             }
         }
         if (!memoHit) {
-            lightingDiffers = FloatArraysDiffer(
-                prev.Lighting.Specular0[0].data(),
-                cur.Lighting.Specular0[0].data(), 228U);
+            CompareFloatBlock(prev.Lighting.Specular0[0].data(),
+                              cur.Lighting.Specular0[0].data(), 228U,
+                              lightingDiffers, lightingSampleDiffers);
             if (canMemo) {
                 const uint8_t slot =
                     lightingMemo->Count < lightingMemo->Entries.size()
                         ? lightingMemo->Count++
                         : static_cast<uint8_t>(lightingMemo->NextEvict++ & 31U);
                 lightingMemo->Entries[slot] = {
-                    prev.LightingRevision, cur.LightingRevision, lightingDiffers};
+                    prev.LightingRevision, cur.LightingRevision,
+                    lightingDiffers, lightingSampleDiffers};
             }
         }
-        if (lightingDiffers) {
-            return true;
-        }
+        if (lightingDiffers) anyIeeeDiff = true;
+        if (lightingSampleDiffers) sampleMask |= kFragDiffLighting;
     }
-    if (!(prev.FogLut.SameStorage(cur.FogLut) && prev.FogLut.IsCleanFinite()) &&
-        FloatArraysDiffer(prev.FogLut.Values()[0].data(), cur.FogLut.Values()[0].data(),
-                          prev.FogLut.Values().size() * 2U)) {
-        return true;
+
+    if (!(prev.FogLut.SameStorage(cur.FogLut) && prev.FogLut.IsCleanFinite())) {
+        bool lutIeee = false, lutSample = false;
+        CompareFloatBlock(prev.FogLut.Values()[0].data(), cur.FogLut.Values()[0].data(),
+                          prev.FogLut.Values().size() * 2U, lutIeee, lutSample);
+        if (lutIeee) anyIeeeDiff = true;
+        if (lutSample) sampleMask |= kFragDiffFogLut;
     }
-    return false;
+
+    outSampleMask = anyIeeeDiff ? sampleMask : uint8_t{0U};
+    return anyIeeeDiff;
+}
+
+bool ContinuousFragmentUniformValuesDiffer(
+    const Sm3dlPicaVulkanDrawPlan& previous,
+    const Sm3dlPicaVulkanDrawPlan& current,
+    VisualLightingDiffMemo* lightingMemo = nullptr) {
+    uint8_t ignoredMask = 0U;
+    return ComputeFragmentUniformDiffMask(previous, current, ignoredMask, lightingMemo);
 }
 
 // The placement of one draw moved a little between two steps: its corner or
@@ -2707,7 +2980,8 @@ inline void UpdateRowNormalizedDelta(const std::array<float, 4>& beforeRow,
 
 double NormalizedVertexUniformDelta(
     const Sm3dlPicaVulkanDrawPlan& previous,
-    const Sm3dlPicaVulkanDrawPlan& current) {
+    const Sm3dlPicaVulkanDrawPlan& current,
+    double earlyExit = std::numeric_limits<double>::infinity()) {
     double maximum = 0.0;
     const auto& before = previous.VertexShader.Uniforms.Floats;
     const auto& after = current.VertexShader.Uniforms.Floats;
@@ -2722,18 +2996,21 @@ double NormalizedVertexUniformDelta(
         while (mask != 0U) {
             const size_t k = static_cast<size_t>(std::countr_zero(mask));
             UpdateRowNormalizedDelta(before[index + k], after[index + k], maximum);
+            if (maximum > earlyExit) return maximum;
             mask &= mask - 1U;
         }
     }
     if ((activePages & (uint32_t{1U} << 22U)) != 0U &&
         !SameFloatRowBits(before[0x58U], after[0x58U])) {
         UpdateRowNormalizedDelta(before[0x58U], after[0x58U], maximum);
+        if (maximum > earlyExit) return maximum;
     }
     const size_t tailStart = nw4cView ? size_t{0x59U} : size_t{0x5AU};
     for (size_t tail = tailStart; tail < limit; ++tail) {
         if ((activePages & (uint32_t{1U} << (tail >> 2U))) != 0U &&
             !SameFloatRowBits(before[tail], after[tail])) {
             UpdateRowNormalizedDelta(before[tail], after[tail], maximum);
+            if (maximum > earlyExit) return maximum;
         }
     }
     return maximum;
@@ -3148,6 +3425,7 @@ struct VisualDrawMatch {
     VisualDrawMatchKind Kind = VisualDrawMatchKind::StrictUnique;
     bool Unique = false;
     bool EqualCardinality = false;
+    bool StructuralLayoutVerified = false;
 };
 
 // A 2D flat wipe/iris draw (e.g. dynamic ring-buffered WipeRing or circular
@@ -3160,7 +3438,7 @@ struct VisualDrawMatch {
 bool IsDynamicFlatWipePair(const Sm3dlPicaVulkanDrawPlan& previous,
                            const Sm3dlPicaVulkanDrawPlan& current,
                            const VisualDrawMatch& match) noexcept {
-    if (!FlatLayerDraw(current)) return false;
+    if (!FlatLayerDraw(current) || IsNw4cSpbdParticleDraw(current)) return false;
     if (match.Kind != VisualDrawMatchKind::StructuralOrdinal || !match.EqualCardinality) {
         return false;
     }
@@ -3188,7 +3466,7 @@ bool IsDynamicFlatWipePair(const Sm3dlPicaVulkanDrawPlan& previous,
 bool IsDynamicFlatUiPair(const Sm3dlPicaVulkanDrawPlan& previous,
                          const Sm3dlPicaVulkanDrawPlan& current,
                          const VisualDrawMatch& match) noexcept {
-    if (!FlatLayerDraw(current)) return false;
+    if (!FlatLayerDraw(current) || IsNw4cSpbdParticleDraw(current)) return false;
     if (match.Kind != VisualDrawMatchKind::StructuralOrdinal || !match.EqualCardinality) {
         return false;
     }
@@ -3367,8 +3645,15 @@ struct VisualDrawDeltaFlags {
     // True when ChangedVertexFloatRows stores the precomputed FlatPositionRows
     // mask from Analysis for a VertexUniformsPositionOnly draw.
     bool FlatPositionRowsValid = false;
+    // Per-section fragment uniform diff mask (kFragDiff* bits) computed once in
+    // Analysis so Sample skips unchanged FogLut/Lighting/Tev/Fog/Bias sections.
+    uint8_t FragmentUniformsMask = kFragDiffAll;
+    // Cached ResolveConstantIndexedUniformReads state from Analysis:
+    // 0 = unknown, 1 = resolved (ExactIndexedReads valid), -1 = failed.
+    int8_t ExactIndexedState = 0;
     uint32_t ChangedVertexFloatPageMask = 0x00FFFFFFU;
     std::array<uint64_t, 2> ChangedVertexFloatRows{{~0ULL, ~0ULL}};
+    std::array<uint64_t, 2> ExactIndexedReads{};
 };
 
 // Draw identities of one frame, computed on first use (the later matching
@@ -4164,11 +4449,29 @@ bool ResolveConstantIndexedUniformReads(
     const DrawUniformReads& currentReads,
     RowMask& exactReadsOut);
 
+bool IsNw4cSpbdParticleDraw(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
+    if (!gNw4cViewMatrixUniforms.load(std::memory_order_relaxed)) return false;
+    if (draw.State.FlatRows.Known) return false;
+    const auto& prog = draw.VertexShader.TemporalProgram;
+    if (!prog || prog->UsesWorldProjectionRows || !prog->UsesAddressRegister) {
+        return false;
+    }
+    if (draw.State.OutputMerger.Depth.TestEnabled) {
+        return true;
+    }
+    const DrawUniformReads reads = UniformReadsByDraw(draw);
+    return (reads.Direct[0] & 0xFULL) == 0xFULL &&
+           ((reads.Indexed[0] >> 32U) & 0x7ULL) == 0x7ULL;
+}
+
 // Conservative non-camera [0, 0x56) uniform read mask for a matched NW4C draw
 // pair. Direct reads stay exact; MOVA-indexed draws narrow to exact constant
 // indexed reads when ResolveConstantIndexedUniformReads succeeds, and
 // otherwise expand to [minIndexed, 0x56). Unknown programs (no ProgramWords)
 // return all non-camera bits set.
+// When outExactIndexedState is non-null and already non-zero (>0 resolved with
+// outExactIndexedReads populated, <0 failed), the cached result is reused
+// without re-running ResolveConstantIndexedUniformReads.
 RowMask EffectiveNonCameraReadMaskForPair(
     const Sm3dlPicaVulkanDrawPlan& previous,
     const Sm3dlPicaVulkanDrawPlan& current,
@@ -4179,10 +4482,12 @@ RowMask EffectiveNonCameraReadMaskForPair(
     constexpr uint64_t kNonCameraHighMask = (uint64_t{1} << (0x56U - 64U)) - 1ULL;
     const DrawUniformReads reads = UniformReadsByDraw(current);
     if (outReads != nullptr) *outReads = reads;
-    if (outExactIndexedState != nullptr) *outExactIndexedState = 0;
     const bool known = (reads.Direct[0] | reads.Direct[1] |
                         reads.Indexed[0] | reads.Indexed[1]) != 0ULL;
     if (!known) {
+        if (outExactIndexedState != nullptr && *outExactIndexedState == 0) {
+            *outExactIndexedState = 0;
+        }
         return {~0ULL, kNonCameraHighMask};
     }
     uint64_t m0 = reads.Direct[0];
@@ -4202,19 +4507,29 @@ RowMask EffectiveNonCameraReadMaskForPair(
             changedNonCamMask == nullptr ||
             (((*changedNonCamMask)[0] & idxRange0) | ((*changedNonCamMask)[1] & idxRange1)) != 0ULL;
         if (anyChangedInIdxRange) {
-            RowMask exactReads{};
-            const bool resolved =
-                ResolveConstantIndexedUniformReads(previous, current, reads, exactReads);
-            if (outExactIndexedState != nullptr) {
-                *outExactIndexedState = resolved ? 1 : -1;
-            }
-            if (resolved) {
-                if (outExactIndexedReads != nullptr) *outExactIndexedReads = exactReads;
-                m0 |= exactReads[0];
-                m1 |= exactReads[1] & kNonCameraHighMask;
+            if (outExactIndexedState != nullptr && *outExactIndexedState != 0) {
+                if (*outExactIndexedState > 0 && outExactIndexedReads != nullptr) {
+                    m0 |= (*outExactIndexedReads)[0];
+                    m1 |= (*outExactIndexedReads)[1] & kNonCameraHighMask;
+                } else {
+                    m0 |= idxRange0;
+                    m1 |= idxRange1;
+                }
             } else {
-                m0 |= idxRange0;
-                m1 |= idxRange1;
+                RowMask exactReads{};
+                const bool resolved =
+                    ResolveConstantIndexedUniformReads(previous, current, reads, exactReads);
+                if (outExactIndexedState != nullptr) {
+                    *outExactIndexedState = resolved ? 1 : -1;
+                }
+                if (resolved) {
+                    if (outExactIndexedReads != nullptr) *outExactIndexedReads = exactReads;
+                    m0 |= exactReads[0];
+                    m1 |= exactReads[1] & kNonCameraHighMask;
+                } else {
+                    m0 |= idxRange0;
+                    m1 |= idxRange1;
+                }
             }
         }
     }
@@ -4778,11 +5093,14 @@ PlaceMove MeasurePairMove(const Sm3dlPicaVulkanDrawPlan& before, const Sm3dlPica
     };
     const auto measureSlot = [&](size_t start,
                                  const std::array<float, 3>* anchorA,
-                                 const std::array<float, 3>* anchorB) noexcept -> SlotMeasure {
+                                 const std::array<float, 3>* anchorB,
+                                 bool transformVerified = false) noexcept -> SlotMeasure {
         SlotMeasure out;
         out.Start = start;
-        if (!reads(start) || !reads(start + 1U) || !reads(start + 2U)) return out;
-        if (!transform(a, start) || !transform(b, start)) return out;
+        if (!transformVerified) {
+            if (!reads(start) || !reads(start + 1U) || !reads(start + 2U)) return out;
+            if (!transform(a, start) || !transform(b, start)) return out;
+        }
         for (size_t reading = 0; reading < 2U; ++reading) {
             DrawPlace from;
             DrawPlace to;
@@ -4835,11 +5153,12 @@ PlaceMove MeasurePairMove(const Sm3dlPicaVulkanDrawPlan& before, const Sm3dlPica
     // 170-274u/step on a 12-degree rotation. Transform the cached model-space
     // vertex anchor through M_skin[25] to cancel -R_world * R_invBind * t_bind
     // while keeping real world motion and teleports intact.
+    const bool root25Unchanged = SameFloatRows3Bits(&a[25U], &b[25U]);
     const bool hasNw4cPaletteRoot =
         gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) &&
         minIndexedRow == 25U &&
         reads(25U) && reads(26U) && reads(27U) &&
-        transform(a, 25U) && transform(b, 25U);
+        transform(a, 25U) && (root25Unchanged || transform(b, 25U));
     const size_t scanLimit = hasNw4cPaletteRoot ? 25U : kRows;
     for (size_t row = 0; row < scanLimit;) {
         if (!changed(row)) {
@@ -4862,47 +5181,55 @@ PlaceMove MeasurePairMove(const Sm3dlPicaVulkanDrawPlan& before, const Sm3dlPica
         row = end;
     }
     if (hasNw4cPaletteRoot) {
-        const DrawUniformReads beforeReads = UniformReadsByDraw(before);
-        const auto anchorA = Nw4cSkinnedVertexAnchor(before, 25U, beforeReads);
-        const auto anchorB = Nw4cSkinnedVertexAnchor(after, 25U, afterReads);
-        if (anchorA.has_value() && anchorB.has_value()) {
-            adoptSlot(measureSlot(25U, &*anchorA, &*anchorB));
+        if (root25Unchanged) {
+            SlotMeasure zeroSlot;
+            zeroSlot.Valid = true;
+            zeroSlot.Start = 25U;
+            zeroSlot.Cost = 0.0F;
+            adoptSlot(zeroSlot);
         } else {
-            SlotMeasure chosen = measureSlot(25U, nullptr, nullptr);
-            // Synthetic draws without vertex bytes: if bone 0 shows a large
-            // translation paired with noticeable rotation (possible distal-bone
-            // inverse-bind lever arm), check contiguous changed active palette
-            // slots for a strictly less-rotating bone of compatible scale.
-            constexpr float kMinDistalRotCost = 0.08F * kPlaceRotationWeight;
-            if (chosen.Valid && chosen.TransDist > 50.0F &&
-                chosen.RotCost >= kMinDistalRotCost && chosen.ScaleCost <= 25.0F) {
-                SlotMeasure bestAlt;
-                for (size_t start = 28U; start + 3U <= kRows; start += 3U) {
-                    if (!reads(start) || !reads(start + 1U) || !reads(start + 2U) ||
-                        !transform(a, start) || !transform(b, start)) {
-                        break;
-                    }
-                    if (!changed(start) && !changed(start + 1U) && !changed(start + 2U)) {
-                        continue;
-                    }
-                    const SlotMeasure alt = measureSlot(start, nullptr, nullptr);
-                    if (!alt.Valid || alt.ScaleCost > 25.0F) continue;
-                    if (alt.LinearNorm < 0.25F * chosen.LinearNorm ||
-                        alt.LinearNorm > 4.0F * chosen.LinearNorm) {
-                        continue;
-                    }
-                    if (alt.RotCost < 0.5F * chosen.RotCost && alt.Cost < chosen.Cost) {
-                        if (!bestAlt.Valid || alt.RotCost < bestAlt.RotCost - 1.0e-3F ||
-                            (std::fabs(alt.RotCost - bestAlt.RotCost) <= 1.0e-3F && alt.Cost < bestAlt.Cost)) {
-                            bestAlt = alt;
+            const DrawUniformReads beforeReads = UniformReadsByDraw(before);
+            const auto anchorA = Nw4cSkinnedVertexAnchor(before, 25U, beforeReads);
+            const auto anchorB = Nw4cSkinnedVertexAnchor(after, 25U, afterReads);
+            if (anchorA.has_value() && anchorB.has_value()) {
+                adoptSlot(measureSlot(25U, &*anchorA, &*anchorB, /*transformVerified=*/true));
+            } else {
+                SlotMeasure chosen = measureSlot(25U, nullptr, nullptr, /*transformVerified=*/true);
+                // Synthetic draws without vertex bytes: if bone 0 shows a large
+                // translation paired with noticeable rotation (possible distal-bone
+                // inverse-bind lever arm), check contiguous changed active palette
+                // slots for a strictly less-rotating bone of compatible scale.
+                constexpr float kMinDistalRotCost = 0.08F * kPlaceRotationWeight;
+                if (chosen.Valid && chosen.TransDist > 50.0F &&
+                    chosen.RotCost >= kMinDistalRotCost && chosen.ScaleCost <= 25.0F) {
+                    SlotMeasure bestAlt;
+                    for (size_t start = 28U; start + 3U <= kRows; start += 3U) {
+                        if (!reads(start) || !reads(start + 1U) || !reads(start + 2U) ||
+                            !transform(a, start) || !transform(b, start)) {
+                            break;
+                        }
+                        if (!changed(start) && !changed(start + 1U) && !changed(start + 2U)) {
+                            continue;
+                        }
+                        const SlotMeasure alt = measureSlot(start, nullptr, nullptr, /*transformVerified=*/true);
+                        if (!alt.Valid || alt.ScaleCost > 25.0F) continue;
+                        if (alt.LinearNorm < 0.25F * chosen.LinearNorm ||
+                            alt.LinearNorm > 4.0F * chosen.LinearNorm) {
+                            continue;
+                        }
+                        if (alt.RotCost < 0.5F * chosen.RotCost && alt.Cost < chosen.Cost) {
+                            if (!bestAlt.Valid || alt.RotCost < bestAlt.RotCost - 1.0e-3F ||
+                                (std::fabs(alt.RotCost - bestAlt.RotCost) <= 1.0e-3F && alt.Cost < bestAlt.Cost)) {
+                                bestAlt = alt;
+                            }
                         }
                     }
+                    if (bestAlt.Valid) {
+                        chosen = bestAlt;
+                    }
                 }
-                if (bestAlt.Valid) {
-                    chosen = bestAlt;
-                }
+                adoptSlot(chosen);
             }
-            adoptSlot(chosen);
         }
     }
     return move;
@@ -5308,7 +5635,7 @@ bool PairNonNw4cGroupByWorldMatrix(const Sm3dlPicaVisualFrame& previous, const S
         usedPrev[cand.Prev] = 1U;
         currentMatched[curIdx] = 1U;
         previousMatched[prevIdx] = 1U;
-        previousByCurrent[curIdx] = VisualDrawMatch{prevIdx, kind, equalCardinality};
+        previousByCurrent[curIdx] = VisualDrawMatch{prevIdx, kind, equalCardinality, false, true};
         ++matches;
     }
     return true;
@@ -5599,20 +5926,88 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
     // Most groups keep their order from step to step. Check reading 0
     // (world-space transform) diagonal first so quiet groups exit without
     // computing reading 1 (MatrixPlace) or either N x N cost matrix.
+    // Also evaluate the translation-compensated rigid-group bound in O(N):
+    // when every diagonal member has cost <= kPlaceMinThreshold (24) and the
+    // sum across the group of (2 * ||delta[n] - medianDelta|| + scale + rot)
+    // is <= 1.99, no shifted-sequence outlier (requires diag > 24) and no
+    // swap cycle (telescope-sum triangle inequality bounds diag - cycle <= 1.99
+    // < 2.0) can trigger, so rigid moving groups (e.g. moving vehicles/platforms)
+    // exit in O(N) without computing either N x N cost matrix.
     constexpr float kOrderKeptQuietCost = 4.0F;
-    if (currentCount == previousCount) {
-        bool orderFits0 = true;
-        for (size_t n = 0; n < currentCount; ++n) {
-            if (PlaceCost(scratch.Current[0][n], scratch.Previous[0][n]) > kOrderKeptQuietCost) {
-                orderFits0 = false;
-                break;
+    struct RigidDiagCheck {
+        bool Quiet = false;
+        bool Rigid = false;
+        float DiagTotal = 0.0F;
+        float MaxTransSq = 0.0F;
+    };
+    const auto evalRigidDiagonal = [&](size_t reading) noexcept -> RigidDiagCheck {
+        RigidDiagCheck out;
+        if (currentCount != previousCount || currentCount == 0U) return out;
+        bool allQuiet = true;
+        bool allWithinMin = true;
+        std::array<float, kPlacePairingMaxGroup> dxs{};
+        std::array<float, kPlacePairingMaxGroup> dys{};
+        std::array<float, kPlacePairingMaxGroup> dzs{};
+        std::array<float, kPlacePairingMaxGroup> scalePlusRot{};
+        for (size_t n = 0U; n < currentCount; ++n) {
+            const auto& curP = scratch.Current[reading][n];
+            const auto& prevP = scratch.Previous[reading][n];
+            float transDist = 0.0F, scaleCost = 0.0F, rotCost = 0.0F;
+            const float diagCost = PlaceCostParts(curP, prevP, &transDist, &scaleCost, &rotCost);
+            out.DiagTotal += std::min(diagCost, 1.0e6F);
+            const float dx = curP.Translation[0] - prevP.Translation[0];
+            const float dy = curP.Translation[1] - prevP.Translation[1];
+            const float dz = curP.Translation[2] - prevP.Translation[2];
+            const float tSq = dx * dx + dy * dy + dz * dz;
+            if (tSq > out.MaxTransSq) out.MaxTransSq = tSq;
+            if (diagCost > kOrderKeptQuietCost) allQuiet = false;
+            if (diagCost > kPlaceMinThreshold) allWithinMin = false;
+            dxs[n] = dx;
+            dys[n] = dy;
+            dzs[n] = dz;
+            scalePlusRot[n] = scaleCost + rotCost;
+        }
+        out.Quiet = allQuiet;
+        if (allQuiet) {
+            out.Rigid = true;
+            return out;
+        }
+        if (!allWithinMin || currentCount < 2U) {
+            return out;
+        }
+        std::array<float, kPlacePairingMaxGroup> sx = dxs;
+        std::array<float, kPlacePairingMaxGroup> sy = dys;
+        std::array<float, kPlacePairingMaxGroup> sz = dzs;
+        const size_t mid = currentCount / 2U;
+        std::nth_element(sx.begin(), sx.begin() + static_cast<std::ptrdiff_t>(mid),
+                         sx.begin() + static_cast<std::ptrdiff_t>(currentCount));
+        std::nth_element(sy.begin(), sy.begin() + static_cast<std::ptrdiff_t>(mid),
+                         sy.begin() + static_cast<std::ptrdiff_t>(currentCount));
+        std::nth_element(sz.begin(), sz.begin() + static_cast<std::ptrdiff_t>(mid),
+                         sz.begin() + static_cast<std::ptrdiff_t>(currentCount));
+        const float mx = sx[mid];
+        const float my = sy[mid];
+        const float mz = sz[mid];
+        float rigidDevSum = 0.0F;
+        for (size_t n = 0U; n < currentCount; ++n) {
+            const float ex = dxs[n] - mx;
+            const float ey = dys[n] - my;
+            const float ez = dzs[n] - mz;
+            const float devSq = ex * ex + ey * ey + ez * ez;
+            rigidDevSum += 2.0F * std::sqrt(devSq) + scalePlusRot[n];
+            if (rigidDevSum > 1.99F) {
+                return out;
             }
         }
-        if (orderFits0) {
-            ++gPlacePairingStats.Groups;
-            ++gPlacePairingStats.OrderKept;
-            return false;
-        }
+        out.Rigid = true;
+        return out;
+    };
+    const RigidDiagCheck diag0 =
+        (currentCount == previousCount) ? evalRigidDiagonal(0U) : RigidDiagCheck{};
+    if (diag0.Quiet) {
+        ++gPlacePairingStats.Groups;
+        ++gPlacePairingStats.OrderKept;
+        return false;
     }
     scratch.Previous[1].resize(previousCount);
     scratch.Current[1].resize(currentCount);
@@ -5631,15 +6026,49 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
         }
     }
     ++gPlacePairingStats.Groups;
-    if (currentCount == previousCount) {
-        bool orderFits1 = true;
-        for (size_t n = 0; n < currentCount; ++n) {
-            if (PlaceCost(scratch.Current[1][n], scratch.Previous[1][n]) > kOrderKeptQuietCost) {
-                orderFits1 = false;
-                break;
+    const RigidDiagCheck diag1 =
+        (currentCount == previousCount) ? evalRigidDiagonal(1U) : RigidDiagCheck{};
+    if (diag1.Quiet) {
+        ++gPlacePairingStats.OrderKept;
+        return false;
+    }
+    if (currentCount == previousCount && (diag0.Rigid || diag1.Rigid)) {
+        const bool pick0 = diag0.Rigid && (!diag1.Rigid || diag0.DiagTotal <= diag1.DiagTotal);
+        const bool acceptRigid =
+            (diag0.Rigid && diag1.Rigid) ||
+            (pick0 ? (diag0.DiagTotal <= diag1.DiagTotal) : (diag1.DiagTotal <= diag0.DiagTotal));
+        if (acceptRigid) {
+            const size_t chosenReading = pick0 ? 0U : 1U;
+            const RigidDiagCheck& chosenDiag = pick0 ? diag0 : diag1;
+            if (chosenDiag.MaxTransSq >= 15.0F * 15.0F) {
+                PlaceMoveHistoryState* const activeMoveState =
+                    moveState != nullptr ? moveState : &gPlaceMoveState;
+                PlaceMoveHistory& moveBuilding = activeMoveState->Building;
+                const auto& curP = scratch.Current[chosenReading];
+                const auto& prevP = scratch.Previous[chosenReading];
+                for (size_t n = 0U; n < currentCount; ++n) {
+                    const size_t previousIndex = previousIndices[n].second;
+                    const size_t currentIndex = currentIndices[n].second;
+                    if (currentIndex >= moveBuilding.Delta.size() ||
+                        currentIndex >= moveBuilding.Known.size()) {
+                        continue;
+                    }
+                    const std::array<float, 3> delta{
+                        curP[n].Translation[0] - prevP[n].Translation[0],
+                        curP[n].Translation[1] - prevP[n].Translation[1],
+                        curP[n].Translation[2] - prevP[n].Translation[2],
+                    };
+                    const float distSq =
+                        delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
+                    if (distSq >= 15.0F * 15.0F &&
+                        HaveMatchingStructuralLayout(previousDraws[previousIndex],
+                                                     currentDraws[currentIndex])) {
+                        moveBuilding.Delta[currentIndex] = delta;
+                        moveBuilding.Known[currentIndex] = 1U;
+                        moveBuilding.HasEntries = true;
+                    }
+                }
             }
-        }
-        if (orderFits1) {
             ++gPlacePairingStats.OrderKept;
             return false;
         }
@@ -5830,7 +6259,7 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
             if (!HaveMatchingStructuralLayout(previousDraws[previousIndex], currentDraws[currentIndex])) continue;
             scratch.CurrentTaken[candidate.Current] = 1U;
             scratch.PreviousTaken[candidate.Previous] = 1U;
-            previousByCurrent[currentIndex] = VisualDrawMatch{previousIndex, kind, false, false};
+            previousByCurrent[currentIndex] = VisualDrawMatch{previousIndex, kind, false, false, true};
             recordPairVelocity(candidate.Current, candidate.Previous, currentIndex);
             ++matches;
             ++gPlacePairingStats.Pairs;
@@ -6212,7 +6641,7 @@ void MatchEqualCardinalityGroups(
             if (!HaveMatchingStructuralLayout(previousDraws[previousIndex], currentDraws[currentIndex])) {
                 continue;
             }
-            previousByCurrent[currentIndex] = VisualDrawMatch{previousIndex, kind, unique, true};
+            previousByCurrent[currentIndex] = VisualDrawMatch{previousIndex, kind, unique, true, true};
             previousMatched[previousIndex] = 1U;
             currentMatched[currentIndex] = 1U;
             if (unique) {
@@ -6366,27 +6795,39 @@ void AlignBanded(std::span<const VisualKeyedDraw> previousIndices, std::span<con
     const std::ptrdiff_t hi = std::max<std::ptrdiff_t>(0, difference) + static_cast<std::ptrdiff_t>(kAlignmentBand);
     VisualAlignmentCell unreachable;
     unreachable.Unreachable = 1U;
-    cells.assign((n + 1U) * rowWidth, unreachable);
+    cells.resize((n + 1U) * rowWidth);
     VisualAlignmentCell* const table = cells.data();
     table[0] = VisualAlignmentCell{};
+    size_t row0Last = 0U;
     for (size_t j = 1; j <= m && static_cast<std::ptrdiff_t>(j) <= hi; ++j) {
         table[j] = VisualAlignmentCell{};
         table[j].Action = 2U;
+        row0Last = j;
     }
-    for (size_t i = 1; i <= n && -static_cast<std::ptrdiff_t>(i) >= lo; ++i) {
-        table[i * rowWidth] = VisualAlignmentCell{};
-        table[i * rowWidth].Action = 1U;
+    if (row0Last + 1U <= m) {
+        table[row0Last + 1U] = unreachable;
     }
     for (size_t i = 1; i <= n; ++i) {
+        VisualAlignmentCell* const row = table + i * rowWidth;
+        const bool col0Reachable = -static_cast<std::ptrdiff_t>(i) >= lo;
+        if (col0Reachable) {
+            row[0] = VisualAlignmentCell{};
+            row[0].Action = 1U;
+        }
         const std::ptrdiff_t first = std::max<std::ptrdiff_t>(1, static_cast<std::ptrdiff_t>(i) + lo);
         const std::ptrdiff_t last = std::min<std::ptrdiff_t>(static_cast<std::ptrdiff_t>(m),
                                                              static_cast<std::ptrdiff_t>(i) + hi);
         if (first > last) continue;
+        if (first > 1 || !col0Reachable) {
+            row[static_cast<size_t>(first - 1)] = unreachable;
+        }
+        if (static_cast<size_t>(last) < m) {
+            row[static_cast<size_t>(last) + 1U] = unreachable;
+        }
         const size_t previousIndex = previousIndices[i - 1U].second;
         const auto& previousDraw = previousDraws[previousIndex];
         const double previousOrder =
             (static_cast<double>(previousIndex) + 0.5) / std::max<size_t>(previousDrawCount, 1U);
-        VisualAlignmentCell* const row = table + i * rowWidth;
         const VisualAlignmentCell* const above = row - rowWidth;
         for (std::ptrdiff_t signedJ = first; signedJ <= last; ++signedJ) {
             const size_t j = static_cast<size_t>(signedJ);
@@ -6538,7 +6979,8 @@ void MatchMonotonicGroups(
             if (action == 3U) {
                 const size_t previousIndex = previousIndices[previousCount - 1U].second;
                 const size_t currentIndex = currentIndices[currentCount - 1U].second;
-                previousByCurrent[currentIndex] = VisualDrawMatch{previousIndex, kind, false, false};
+                previousByCurrent[currentIndex] = VisualDrawMatch{
+                    previousIndex, kind, false, false, kind == VisualDrawMatchKind::StructuralOrdinal};
                 previousMatched[previousIndex] = 1U;
                 currentMatched[currentIndex] = 1U;
                 ++matchCount;
@@ -6673,7 +7115,8 @@ void BuildVisualDrawMatching(
         }
         bool anyUnmatchedPrevFlat = false;
         for (size_t i = 0; i < previous.Draws.size(); ++i) {
-            if (scratch.PreviousMatched[i] == 0U && FlatLayerDraw(previous.Draws[i])) {
+            if (scratch.PreviousMatched[i] == 0U && FlatLayerDraw(previous.Draws[i]) &&
+                !IsNw4cSpbdParticleDraw(previous.Draws[i])) {
                 anyUnmatchedPrevFlat = true;
                 break;
             }
@@ -6681,7 +7124,8 @@ void BuildVisualDrawMatching(
         bool anyUnmatchedCurrFlat = false;
         if (anyUnmatchedPrevFlat) {
             for (size_t i = 0; i < current.Draws.size(); ++i) {
-                if (scratch.CurrentMatched[i] == 0U && FlatLayerDraw(current.Draws[i])) {
+                if (scratch.CurrentMatched[i] == 0U && FlatLayerDraw(current.Draws[i]) &&
+                    !IsNw4cSpbdParticleDraw(current.Draws[i])) {
                     anyUnmatchedCurrFlat = true;
                     break;
                 }
@@ -6695,13 +7139,15 @@ void BuildVisualDrawMatching(
         prevKeys.clear();
         currKeys.clear();
         for (size_t i = 0; i < previous.Draws.size(); ++i) {
-            if (scratch.PreviousMatched[i] == 0U && FlatLayerDraw(previous.Draws[i])) {
+            if (scratch.PreviousMatched[i] == 0U && FlatLayerDraw(previous.Draws[i]) &&
+                !IsNw4cSpbdParticleDraw(previous.Draws[i])) {
                 prevKeys.push_back(
                     {ComputeDynamicFlatDrawIdentity(previous.Draws[i]), static_cast<uint32_t>(i)});
             }
         }
         for (size_t i = 0; i < current.Draws.size(); ++i) {
-            if (scratch.CurrentMatched[i] == 0U && FlatLayerDraw(current.Draws[i])) {
+            if (scratch.CurrentMatched[i] == 0U && FlatLayerDraw(current.Draws[i]) &&
+                !IsNw4cSpbdParticleDraw(current.Draws[i])) {
                 currKeys.push_back(
                     {ComputeDynamicFlatDrawIdentity(current.Draws[i]), static_cast<uint32_t>(i)});
             }
@@ -6890,7 +7336,8 @@ void BuildVisualDrawMatching(
                     const auto& previousDraw = previous.Draws[it->Index];
                     if (StencilDraw(previousDraw) && scratch.PreviousMatched[it->Index] != 0U) continue;
                     if (!HaveMatchingStructuralLayout(previousDraw, currentDraw)) continue;
-                    const double delta = NormalizedVertexUniformDelta(previousDraw, currentDraw);
+                    const double cutoff = std::min(second, (kFinalPairMaxDelta / kFinalPairRatio) + 1.0e-6);
+                    const double delta = NormalizedVertexUniformDelta(previousDraw, currentDraw, cutoff);
                     if (delta < best) {
                         second = best;
                         best = delta;
@@ -6980,7 +7427,7 @@ void BuildVisualDrawMatching(
                 const bool canPromote = pair.Promote && reverseUnique;
                 const auto matchKind =
                     canPromote ? VisualDrawMatchKind::StrictOrdinal : VisualDrawMatchKind::StructuralOrdinal;
-                matching.PreviousByCurrent[pair.Current] = VisualDrawMatch{pair.Previous, matchKind, false, false};
+                matching.PreviousByCurrent[pair.Current] = VisualDrawMatch{pair.Previous, matchKind, false, false, true};
                 previousTaken[pair.Previous] = 1U;
                 if (pair.HasMoveDelta &&
                     pair.Current < activeMoveState->Building.Delta.size() &&
@@ -7018,15 +7465,32 @@ void BuildVisualDrawMatching(
     // transform, or match strength, one pass blends while the other snaps or
     // drifts, leaving an uncancelled stencil ribbon across the screen.
     {
-        static thread_local std::vector<size_t> stencilWrites;
+        struct StencilBucketEntry {
+            uint64_t ShaderKey;
+            uint32_t VertexCount;
+            uint32_t IndexBytes;
+            uint32_t DrawIndex;
+            bool operator<(const StencilBucketEntry& other) const noexcept {
+                if (ShaderKey != other.ShaderKey) return ShaderKey < other.ShaderKey;
+                if (VertexCount != other.VertexCount) return VertexCount < other.VertexCount;
+                if (IndexBytes != other.IndexBytes) return IndexBytes < other.IndexBytes;
+                return DrawIndex < other.DrawIndex;
+            }
+        };
+        static thread_local std::vector<StencilBucketEntry> stencilWrites;
         static thread_local std::vector<uint8_t> stencilPaired;
         stencilWrites.clear();
         for (size_t c = 0U; c < current.Draws.size(); ++c) {
             if (IsStencilShadowVolumeWriteDraw(current.Draws[c])) {
-                stencilWrites.push_back(c);
+                const auto& d = current.Draws[c];
+                const uint32_t idxBytes =
+                    d.Indexed ? static_cast<uint32_t>(d.ResolvedIndexBytes().size()) : 0U;
+                stencilWrites.push_back({d.VertexShader.StateKey, d.VertexCount, idxBytes,
+                                         static_cast<uint32_t>(c)});
             }
         }
         if (stencilWrites.size() >= 2U) {
+            std::sort(stencilWrites.begin(), stencilWrites.end());
             stencilPaired.assign(stencilWrites.size(), 0U);
             const auto adjustCount = [&](VisualDrawMatchKind kind, int delta) noexcept {
                 size_t* counter = nullptr;
@@ -7070,51 +7534,64 @@ void BuildVisualDrawMatching(
                     adjustCount(newKind, 1);
                 }
             };
-            for (size_t i = 0U; i < stencilWrites.size(); ++i) {
-                if (stencilPaired[i] != 0U) continue;
-                const size_t a = stencilWrites[i];
-                size_t partnerPos = stencilWrites.size();
-                for (size_t j = i + 1U; j < stencilWrites.size(); ++j) {
-                    if (stencilPaired[j] != 0U) continue;
-                    if (AreCoupledStencilVolumePair(current.Draws[a], current.Draws[stencilWrites[j]])) {
-                        partnerPos = j;
-                        break;
+            for (size_t bucketBegin = 0U; bucketBegin < stencilWrites.size();) {
+                size_t bucketEnd = bucketBegin + 1U;
+                while (bucketEnd < stencilWrites.size() &&
+                       stencilWrites[bucketEnd].ShaderKey == stencilWrites[bucketBegin].ShaderKey &&
+                       stencilWrites[bucketEnd].VertexCount == stencilWrites[bucketBegin].VertexCount &&
+                       stencilWrites[bucketEnd].IndexBytes == stencilWrites[bucketBegin].IndexBytes) {
+                    ++bucketEnd;
+                }
+                if (bucketEnd - bucketBegin >= 2U) {
+                    for (size_t i = bucketBegin; i < bucketEnd; ++i) {
+                        if (stencilPaired[i] != 0U) continue;
+                        const size_t a = stencilWrites[i].DrawIndex;
+                        size_t partnerPos = bucketEnd;
+                        for (size_t j = i + 1U; j < bucketEnd; ++j) {
+                            if (stencilPaired[j] != 0U) continue;
+                            if (AreCoupledStencilVolumePair(current.Draws[a],
+                                                            current.Draws[stencilWrites[j].DrawIndex])) {
+                                partnerPos = j;
+                                break;
+                            }
+                        }
+                        if (partnerPos == bucketEnd) continue;
+                        stencilPaired[i] = 1U;
+                        stencilPaired[partnerPos] = 1U;
+                        const size_t b = stencilWrites[partnerPos].DrawIndex;
+                        auto& ma = matching.PreviousByCurrent[a];
+                        auto& mb = matching.PreviousByCurrent[b];
+                        if (!ma.has_value() && !mb.has_value()) {
+                            continue;
+                        }
+                        if (!ma.has_value() || !mb.has_value() ||
+                            !AreCoupledStencilVolumePair(previous.Draws[ma->PreviousIndex],
+                                                         previous.Draws[mb->PreviousIndex])) {
+                            resetMatch(a);
+                            resetMatch(b);
+                            continue;
+                        }
+                        VisualDrawMatchKind unified =
+                            kindRank(ma->Kind) <= kindRank(mb->Kind) ? ma->Kind : mb->Kind;
+                        if (unified == VisualDrawMatchKind::StructuralOrdinal &&
+                            SameTextureAddresses(previous.Draws[ma->PreviousIndex], current.Draws[a]) !=
+                                SameTextureAddresses(previous.Draws[mb->PreviousIndex], current.Draws[b])) {
+                            unified = VisualDrawMatchKind::PipelineOrdinal;
+                        }
+                        setMatchKind(a, unified);
+                        setMatchKind(b, unified);
+                        const bool eqCard = ma->EqualCardinality && mb->EqualCardinality;
+                        ma->EqualCardinality = eqCard;
+                        mb->EqualCardinality = eqCard;
+                        if (a < activeMoveState->Building.Known.size() && b < activeMoveState->Building.Known.size()) {
+                            if (activeMoveState->Building.Known[a] != activeMoveState->Building.Known[b]) {
+                                activeMoveState->Building.Known[a] = 0U;
+                                activeMoveState->Building.Known[b] = 0U;
+                            }
+                        }
                     }
                 }
-                if (partnerPos == stencilWrites.size()) continue;
-                stencilPaired[i] = 1U;
-                stencilPaired[partnerPos] = 1U;
-                const size_t b = stencilWrites[partnerPos];
-                auto& ma = matching.PreviousByCurrent[a];
-                auto& mb = matching.PreviousByCurrent[b];
-                if (!ma.has_value() && !mb.has_value()) {
-                    continue;
-                }
-                if (!ma.has_value() || !mb.has_value() ||
-                    !AreCoupledStencilVolumePair(previous.Draws[ma->PreviousIndex],
-                                                 previous.Draws[mb->PreviousIndex])) {
-                    resetMatch(a);
-                    resetMatch(b);
-                    continue;
-                }
-                VisualDrawMatchKind unified =
-                    kindRank(ma->Kind) <= kindRank(mb->Kind) ? ma->Kind : mb->Kind;
-                if (unified == VisualDrawMatchKind::StructuralOrdinal &&
-                    SameTextureAddresses(previous.Draws[ma->PreviousIndex], current.Draws[a]) !=
-                        SameTextureAddresses(previous.Draws[mb->PreviousIndex], current.Draws[b])) {
-                    unified = VisualDrawMatchKind::PipelineOrdinal;
-                }
-                setMatchKind(a, unified);
-                setMatchKind(b, unified);
-                const bool eqCard = ma->EqualCardinality && mb->EqualCardinality;
-                ma->EqualCardinality = eqCard;
-                mb->EqualCardinality = eqCard;
-                if (a < activeMoveState->Building.Known.size() && b < activeMoveState->Building.Known.size()) {
-                    if (activeMoveState->Building.Known[a] != activeMoveState->Building.Known[b]) {
-                        activeMoveState->Building.Known[a] = 0U;
-                        activeMoveState->Building.Known[b] = 0U;
-                    }
-                }
+                bucketBegin = bucketEnd;
             }
         }
     }
@@ -7303,6 +7780,7 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
     std::optional<PlaceView> previousPlaceView;
     std::optional<PlaceView> currentPlaceView;
     bool jumpRule = false;
+    bool viewsSameScale = false;
     if (PlaceJumpRulesEnabled() && nw4cView) {
         VisualPreparedViews localViews;
         VisualPreparedViews& views = preparedViews != nullptr ? *preparedViews : localViews;
@@ -7310,6 +7788,24 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
             previousPlaceView = views.PreviousPlace;
             currentPlaceView = views.CurrentPlace;
             jumpRule = true;
+            const auto isOrthonormal3x3 = [](const std::array<float, 9>& m) noexcept -> bool {
+                for (size_t r = 0U; r < 3U; ++r) {
+                    const float n = m[r * 3U] * m[r * 3U] + m[r * 3U + 1U] * m[r * 3U + 1U] +
+                                    m[r * 3U + 2U] * m[r * 3U + 2U];
+                    if (!(std::fabs(n - 1.0F) <= 1.0e-4F)) return false;
+                    for (size_t r2 = r + 1U; r2 < 3U; ++r2) {
+                        const float dot = m[r * 3U] * m[r2 * 3U] + m[r * 3U + 1U] * m[r2 * 3U + 1U] +
+                                          m[r * 3U + 2U] * m[r2 * 3U + 2U];
+                        if (!(std::fabs(dot) <= 1.0e-4F)) return false;
+                    }
+                }
+                return true;
+            };
+            viewsSameScale =
+                (std::memcmp(previousPlaceView->Inverse.data(), currentPlaceView->Inverse.data(),
+                             sizeof(previousPlaceView->Inverse)) == 0) ||
+                (isOrthonormal3x3(previousPlaceView->Inverse) &&
+                 isOrthonormal3x3(currentPlaceView->Inverse));
         }
     }
     // The moves of the transition that ended in this one's older frame.
@@ -7336,9 +7832,11 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
         bool Differ = false;
         bool Quiet = true;
         bool ExactChangedRowMask = false;
+        int8_t ExactIndexedState = 0;
         double MaxDelta = 0.0;
         uint32_t ChangedPageMask = 0x00FFFFFFU;
         std::array<uint64_t, 2> ChangedRowMask{{~0ULL, ~0ULL}};
+        std::array<uint64_t, 2> ExactIndexedReads{};
     };
     const auto analyzeContinuousVertexUniforms =
         [nw4cView](const Sm3dlPicaVulkanDrawPlan& previousDraw,
@@ -7350,40 +7848,53 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
         const auto& after = currentDraw.VertexShader.Uniforms.Floats;
         static_assert(std::tuple_size_v<std::remove_cvref_t<decltype(before)>> == 96U);
         const uint32_t activePages = ActiveVertexFloatPageMask(previousDraw, currentDraw);
-        bool quietReadMaskLoaded = false;
-        RowMask quietReadMask{{~0ULL, (uint64_t{1} << (0x56U - 64U)) - 1ULL}};
+        bool readsLoaded = false;
+        bool readsKnown = false;
+        DrawUniformReads drawReads{};
+        size_t minIndexedRow = 0x56U;
         const auto rowMayBeRead = [&](size_t rowIdx) -> bool {
-            if (!quietReadMaskLoaded) {
-                quietReadMaskLoaded = true;
-                if (nw4cView && currentDraw.VertexShader.TemporalProgram &&
-                    currentDraw.VertexShader.TemporalProgram->UsesWorldProjectionRows) {
-                    quietReadMask = EffectiveNonCameraReadMaskForPair(previousDraw, currentDraw);
+            if (!nw4cView || !currentDraw.VertexShader.TemporalProgram ||
+                !currentDraw.VertexShader.TemporalProgram->UsesWorldProjectionRows) {
+                return true;
+            }
+            if (!readsLoaded) {
+                readsLoaded = true;
+                drawReads = UniformReadsByDraw(currentDraw);
+                readsKnown = (drawReads.Direct[0] | drawReads.Direct[1] |
+                              drawReads.Indexed[0] | drawReads.Indexed[1]) != 0ULL;
+                if (readsKnown) {
+                    constexpr uint64_t kNonCameraHighMask = (uint64_t{1} << (0x56U - 64U)) - 1ULL;
+                    const uint64_t idx0 = drawReads.Indexed[0];
+                    const uint64_t idx1 = drawReads.Indexed[1] & kNonCameraHighMask;
+                    if (idx0 != 0ULL) {
+                        minIndexedRow = static_cast<size_t>(std::countr_zero(idx0));
+                    } else if (idx1 != 0ULL) {
+                        minIndexedRow = 64U + static_cast<size_t>(std::countr_zero(idx1));
+                    }
                 }
             }
-            return ((quietReadMask[rowIdx >> 6U] >> (rowIdx & 63U)) & 1ULL) != 0ULL;
+            if (!readsKnown) return true;
+            const uint64_t bit = uint64_t{1} << (rowIdx & 63U);
+            if ((drawReads.Direct[rowIdx >> 6U] & bit) != 0ULL) {
+                return true;
+            }
+            if (rowIdx < minIndexedRow) {
+                return false;
+            }
+            if (result.ExactIndexedState == 0) {
+                RowMask exactReads{};
+                const bool resolved =
+                    ResolveConstantIndexedUniformReads(previousDraw, currentDraw, drawReads, exactReads);
+                result.ExactIndexedState = resolved ? 1 : -1;
+                if (resolved) {
+                    result.ExactIndexedReads = exactReads;
+                }
+            }
+            if (result.ExactIndexedState > 0) {
+                return (result.ExactIndexedReads[rowIdx >> 6U] & bit) != 0ULL;
+            }
+            return true;
         };
-        if (!needDelta) {
-            result.Differ = ContinuousVertexUniformValuesDiffer(previousDraw, currentDraw);
-            if (result.Differ && needQuiet) {
-                const size_t rows = std::min<size_t>({before.size(), after.size(), 0x56U});
-                for (uint32_t pages = activePages & 0x003FFFFFU; pages != 0U;
-                     pages &= pages - 1U) {
-                    const size_t base = static_cast<size_t>(std::countr_zero(pages)) * 4U;
-                    const size_t end = std::min<size_t>(base + 4U, rows);
-                    for (size_t row = base; row < end; ++row) {
-                        if (!(std::abs(before[row][3] - after[row][3]) < kPlaceQuietMove) &&
-                            rowMayBeRead(row)) {
-                            result.Quiet = false;
-                            break;
-                        }
-                    }
-                    if (!result.Quiet) {
-                        break;
-                    }
-                }
-            }
-            return result;
-        }
         result.ChangedPageMask = 0U;
         result.ChangedRowMask = {0ULL, 0ULL};
         const size_t limit = std::min(before.size(), nw4cView ? size_t{0x5DU} : size_t{0x5CU});
@@ -7410,7 +7921,9 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                 rowMayBeRead(rowIdx)) {
                 result.Quiet = false;
             }
-            UpdateRowNormalizedDelta(before[rowIdx], after[rowIdx], result.MaxDelta);
+            if (needDelta) {
+                UpdateRowNormalizedDelta(before[rowIdx], after[rowIdx], result.MaxDelta);
+            }
         };
 #if defined(__aarch64__) && defined(__ARM_NEON)
         const uint32x4_t expMask = vdupq_n_u32(0x7F800000U);
@@ -7424,7 +7937,9 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
         // Scan camera rows 0x56..0x5C (view rows 0x5A..0x5C first) before pages
         // 0..20 so result.Differ latches immediately on moving-camera frames
         // and equal pages skip redundant non-finite checks whenever Quiet is
-        // not needed or already false.
+        // not needed or already false. Run for both top-target and offscreen
+        // draws so Sample's ChangedVertexFloatPageMask / ChangedVertexFloatRows
+        // fast-outs work on shadow maps and other non-top targets too.
         const auto checkCameraRow = [&](size_t rowIdx) noexcept {
             if ((activePages & (uint32_t{1U} << (rowIdx >> 2U))) == 0U) {
                 return;
@@ -7451,39 +7966,32 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
              pages &= pages - 1U) {
             const uint32_t pageIdx = static_cast<uint32_t>(std::countr_zero(pages));
             const size_t index = static_cast<size_t>(pageIdx) * 4U;
+            const bool checkEqNonFinite = !result.Differ || (result.Quiet && index < quietEnd);
+#if (defined(__aarch64__) && defined(__ARM_NEON)) || defined(__SSE2__)
+            const uint32_t diffMask = DiffFloatRows4MaskWithNonFinite(
+                &before[index], &after[index], checkEqNonFinite, expMask, expAdd, equalVecNonFinite);
+            if (diffMask == 0U) {
+                continue;
+            }
+#else
             const uint32_t diffMask = DiffFloatRows4Mask(&before[index], &after[index]);
             if (diffMask == 0U) {
-                if (!result.Differ || (result.Quiet && index < quietEnd)) {
-#if defined(__aarch64__) && defined(__ARM_NEON)
-                    const auto* ap = reinterpret_cast<const uint32_t*>(&after[index]);
-                    const uint32x4_t n0 = vaddq_u32(vandq_u32(vld1q_u32(ap), expMask), expAdd);
-                    const uint32x4_t n1 = vaddq_u32(vandq_u32(vld1q_u32(ap + 4U), expMask), expAdd);
-                    const uint32x4_t n2 = vaddq_u32(vandq_u32(vld1q_u32(ap + 8U), expMask), expAdd);
-                    const uint32x4_t n3 = vaddq_u32(vandq_u32(vld1q_u32(ap + 12U), expMask), expAdd);
-                    equalVecNonFinite = vorrq_u32(equalVecNonFinite,
-                                                  vorrq_u32(vorrq_u32(n0, n1), vorrq_u32(n2, n3)));
-#elif defined(__SSE2__)
-                    const auto* ap = reinterpret_cast<const __m128i*>(&after[index]);
-                    const __m128i n0 = _mm_add_epi32(_mm_and_si128(_mm_loadu_si128(ap), expMask), expAdd);
-                    const __m128i n1 = _mm_add_epi32(_mm_and_si128(_mm_loadu_si128(ap + 1), expMask), expAdd);
-                    const __m128i n2 = _mm_add_epi32(_mm_and_si128(_mm_loadu_si128(ap + 2), expMask), expAdd);
-                    const __m128i n3 = _mm_add_epi32(_mm_and_si128(_mm_loadu_si128(ap + 3), expMask), expAdd);
-                    equalVecNonFinite = _mm_or_si128(equalVecNonFinite,
-                                                     _mm_or_si128(_mm_or_si128(n0, n1), _mm_or_si128(n2, n3)));
-#else
+                if (checkEqNonFinite) {
                     for (size_t k = 0; k < 4U; ++k) {
                         accumulateRowNonFinite(after[index + k]);
                     }
-#endif
                 }
                 continue;
             }
+#endif
             result.ChangedPageMask |= (uint32_t{1U} << pageIdx);
             result.ChangedRowMask[index >> 6U] |= (static_cast<uint64_t>(diffMask) << (index & 63U));
             if (result.Differ && (!result.Quiet || index >= quietEnd)) {
-                for (uint32_t m = diffMask; m != 0U; m &= m - 1U) {
-                    const size_t k = static_cast<size_t>(std::countr_zero(m));
-                    UpdateRowNormalizedDelta(before[index + k], after[index + k], result.MaxDelta);
+                if (needDelta) {
+                    for (uint32_t m = diffMask; m != 0U; m &= m - 1U) {
+                        const size_t k = static_cast<size_t>(std::countr_zero(m));
+                        UpdateRowNormalizedDelta(before[index + k], after[index + k], result.MaxDelta);
+                    }
                 }
             } else {
                 for (size_t k = 0; k < 4U; ++k) {
@@ -7542,31 +8050,31 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
         if (!matching.PreviousByCurrent[currentIndex].has_value()) {
             continue;
         }
-        const auto& previousDraw = previous.Draws[matching.PreviousByCurrent[currentIndex]->PreviousIndex];
+        const auto& currentMatch = *matching.PreviousByCurrent[currentIndex];
+        const auto& previousDraw = previous.Draws[currentMatch.PreviousIndex];
         const auto& currentDraw = current.Draws[currentIndex];
         const bool isTopTarget =
             currentDraw.State.Framebuffer.ColorPhysicalAddress == topTargetAddress;
+        const bool isFlat = FlatLayerDraw(currentDraw);
+        const bool isSpbd = isFlat && IsNw4cSpbdParticleDraw(currentDraw);
         VisualDrawDeltaFlags delta;
-        const bool checkPerVertex =
+        const bool checkPerVertexBase =
             PerVertexBlendAllowed(currentDraw) &&
-            previousDraw.BaseVertex == currentDraw.BaseVertex &&
-            EqualIndexBytes(previousDraw, currentDraw);
-        bool perInstanceCandidateDiff = false;
-        bool perVertexCandidateDiff = false;
+            previousDraw.BaseVertex == currentDraw.BaseVertex;
+        uint32_t diffPerInstMask = 0U;
+        uint32_t diffPerVertMask = 0U;
         for (size_t idx = 0; idx < currentDraw.VertexBindings.size(); ++idx) {
             const auto& right = currentDraw.VertexBindings[idx];
             if (right.InputRate == Sm3dlPicaVertexInputRate::PerInstance) {
-                if (!perInstanceCandidateDiff) {
-                    const auto* left =
-                        FindVertexBindingHint(previousDraw, right.Binding, idx);
-                    if (left != nullptr &&
-                        left->InputRate == Sm3dlPicaVertexInputRate::PerInstance &&
-                        left->ByteStride == right.ByteStride &&
-                        !EqualBindingBytes(*left, right)) {
-                        perInstanceCandidateDiff = true;
-                    }
+                const auto* left =
+                    FindVertexBindingHint(previousDraw, right.Binding, idx);
+                if (left != nullptr &&
+                    left->InputRate == Sm3dlPicaVertexInputRate::PerInstance &&
+                    left->ByteStride == right.ByteStride &&
+                    !EqualBindingBytes(*left, right)) {
+                    diffPerInstMask |= right.Binding < 32U ? (uint32_t{1U} << right.Binding) : 0xFFFFFFFFU;
                 }
-            } else if (checkPerVertex && !perVertexCandidateDiff &&
+            } else if (checkPerVertexBase &&
                        right.InputRate == Sm3dlPicaVertexInputRate::PerVertex) {
                 const auto* left =
                     FindVertexBindingHint(previousDraw, right.Binding, idx);
@@ -7574,21 +8082,23 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                     left->InputRate == Sm3dlPicaVertexInputRate::PerVertex &&
                     left->ByteStride == right.ByteStride &&
                     !EqualBindingBytes(*left, right)) {
-                    perVertexCandidateDiff = true;
+                    diffPerVertMask |= right.Binding < 32U ? (uint32_t{1U} << right.Binding) : 0xFFFFFFFFU;
                 }
             }
         }
-        const bool allowFlatU8Color = FlatLayerDraw(currentDraw);
+        const bool skipSpbdVertexDiff = isSpbd && policy != 0;
+        const bool allowFlatU8Color = isFlat;
         delta.PerInstanceVertex =
-            perInstanceCandidateDiff &&
+            !skipSpbdVertexDiff && diffPerInstMask != 0U &&
             InterpolatableVertexValuesDiffer(
                 previousDraw, currentDraw, Sm3dlPicaVertexInputRate::PerInstance,
-                allowFlatU8Color);
+                allowFlatU8Color, diffPerInstMask);
         delta.PerVertex =
-            perVertexCandidateDiff &&
+            !skipSpbdVertexDiff && diffPerVertMask != 0U &&
+            (currentMatch.StructuralLayoutVerified || EqualIndexBytes(previousDraw, currentDraw)) &&
             InterpolatableVertexValuesDiffer(
                 previousDraw, currentDraw, Sm3dlPicaVertexInputRate::PerVertex,
-                allowFlatU8Color);
+                allowFlatU8Color, diffPerVertMask);
         const ContinuousVertexUniformAnalysis vertexUniformAnalysis =
             analyzeContinuousVertexUniforms(previousDraw, currentDraw, checkQuiet, isTopTarget);
         const bool continuousVertexUniformsDiffer = vertexUniformAnalysis.Differ;
@@ -7596,8 +8106,12 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
             VertexUniformBlendAllowed(currentDraw) && continuousVertexUniformsDiffer;
         delta.ChangedVertexFloatPageMask = vertexUniformAnalysis.ChangedPageMask;
         delta.ChangedVertexFloatRows = vertexUniformAnalysis.ChangedRowMask;
+        delta.ExactIndexedState = vertexUniformAnalysis.ExactIndexedState;
+        delta.ExactIndexedReads = vertexUniformAnalysis.ExactIndexedReads;
+        uint8_t fragDiffMask = 0U;
         delta.FragmentUniforms =
-            ContinuousFragmentUniformValuesDiffer(previousDraw, currentDraw, &lightingDiffMemo);
+            ComputeFragmentUniformDiffMask(previousDraw, currentDraw, fragDiffMask, &lightingDiffMemo);
+        delta.FragmentUniformsMask = delta.FragmentUniforms ? fragDiffMask : 0U;
         delta.Viewport =
             ContinuousViewportValuesDiffer(previousDraw, currentDraw);
         delta.Scissor =
@@ -7610,7 +8124,7 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
               currentDraw.HasKnownDefaultLightBinding()) &&
             (previousDraw.LightBinding != currentDraw.LightBinding);
         if (policy != 0) {
-            const auto kind = matching.PreviousByCurrent[currentIndex]->Kind;
+            const auto kind = currentMatch.Kind;
             bool jumps = false;
             PlaceMove measuredMove;
             bool measuredMoveAttempted = false;
@@ -7634,7 +8148,7 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                     moveBuildingStore.Known[currentIndex] = 1U;
                     moveBuildingStore.HasEntries = true;
                     if (move.Cost > kPlaceMaxThreshold && moveHistory) {
-                        const size_t previousIndex = matching.PreviousByCurrent[currentIndex]->PreviousIndex;
+                        const size_t previousIndex = currentMatch.PreviousIndex;
                         std::array<float, 3> before{};
                         if (previousIndex < moveHistoryStore.Known.size() &&
                             moveHistoryStore.Known[previousIndex] == 1U) {
@@ -7651,7 +8165,7 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                     // as well as untextured translucent light-shaft swaps:
                     // reject unconfirmed >95u StrictUnique jumps without
                     // collinear velocity.
-                    const auto& strictMatch = *matching.PreviousByCurrent[currentIndex];
+                    const auto& strictMatch = currentMatch;
                     if (!jumps && moveHistory && strictMatch.EqualCardinality &&
                         kind == VisualDrawMatchKind::StrictUnique && !StencilDraw(currentDraw) &&
                         move.TranslationDistance > 95.0F) {
@@ -7670,7 +8184,7 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                     }
                 }
             } else if (!nw4cView && PlaceJumpRulesEnabled() && continuousVertexUniformsDiffer) {
-                const size_t previousIndex = matching.PreviousByCurrent[currentIndex]->PreviousIndex;
+                const size_t previousIndex = currentMatch.PreviousIndex;
                 const bool prevHistOk = moveHistoryStore.Sequence == previous.Sequence &&
                                         previousIndex < moveHistoryStore.Known.size() &&
                                         moveHistoryStore.Known[previousIndex] == 1U;
@@ -7710,7 +8224,6 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                 }
 #endif
             }
-            const auto& currentMatch = *matching.PreviousByCurrent[currentIndex];
             bool textureSwapAllowed = IsStaticMeshTextureSwapPair(previousDraw, currentDraw, kind);
             if (textureSwapAllowed) {
                 const PlaceMove& swapMove = getMeasuredMove();
@@ -7735,14 +8248,44 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                 }
             }
             bool stencilScaleSnap = false;
-            if (StencilBlendEnabled() && StencilDraw(currentDraw) && StrictMatchKind(kind)) {
-                const PlaceMove& stencilMove = getMeasuredMove();
-                if (stencilMove.Known && stencilMove.ScaleCost > 12.0F) {
-                    stencilScaleSnap = true;
+            if (StencilBlendEnabled() && StencilDraw(currentDraw) && StrictMatchKind(kind) &&
+                continuousVertexUniformsDiffer) {
+                constexpr uint64_t kNonCameraHighMask = (uint64_t{1} << (0x56U - 64U)) - 1ULL;
+                const uint64_t nonCam0 = vertexUniformAnalysis.ChangedRowMask[0];
+                const uint64_t nonCam1 = vertexUniformAnalysis.ChangedRowMask[1] & kNonCameraHighMask;
+                bool mayHaveScaleChange = true;
+                if (vertexUniformAnalysis.ExactChangedRowMask) {
+                    if ((nonCam0 | nonCam1) == 0ULL) {
+                        mayHaveScaleChange = false;
+                    } else if (vertexUniformAnalysis.Quiet && viewsSameScale) {
+                        const auto& fa = previousDraw.VertexShader.Uniforms.Floats;
+                        const auto& fb = currentDraw.VertexShader.Uniforms.Floats;
+                        mayHaveScaleChange = false;
+                        const std::array<uint64_t, 2> nonCam{nonCam0, nonCam1};
+                        for (size_t w = 0U; w < 2U && !mayHaveScaleChange; ++w) {
+                            uint64_t bits = nonCam[w];
+                            while (bits != 0ULL) {
+                                const size_t r = w * 64U + static_cast<size_t>(std::countr_zero(bits));
+                                bits &= bits - 1ULL;
+                                if (std::memcmp(fa[r].data(), fb[r].data(), 12U) != 0) {
+                                    mayHaveScaleChange = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (mayHaveScaleChange) {
+                    const PlaceMove& stencilMove = getMeasuredMove();
+                    if (stencilMove.Known && stencilMove.ScaleCost > 12.0F) {
+                        stencilScaleSnap = true;
+                    }
                 }
             }
-            const bool dynamicFlatWipe = IsDynamicFlatWipePair(previousDraw, currentDraw, currentMatch);
-            const bool dynamicFlatUi = IsDynamicFlatUiPair(previousDraw, currentDraw, currentMatch);
+            const bool dynamicFlatWipe =
+                isFlat && !isSpbd && IsDynamicFlatWipePair(previousDraw, currentDraw, currentMatch);
+            const bool dynamicFlatUi =
+                isFlat && !isSpbd && IsDynamicFlatUiPair(previousDraw, currentDraw, currentMatch);
             const bool weakPair =
                 (kind == VisualDrawMatchKind::StructuralOrdinal &&
                  !textureSwapAllowed && !confidentStencil && !dynamicFlatWipe && !dynamicFlatUi) ||
@@ -7752,58 +8295,83 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
             const bool weakStencil =
                 stencilScaleSnap || (!confidentStencil && WeakStencilDraw(previousDraw, currentDraw, kind));
             const bool records = weakParticles || weakStencil;
-            if (FlatLayerDraw(currentDraw) || weakPair || records) {
-                const bool isFlat = FlatLayerDraw(currentDraw);
-                const bool cameraRows = (weakPair || records) && policy == 1 && delta.VertexUniforms && !isFlat;
-                const bool flatUnique = kind == VisualDrawMatchKind::StrictUnique || dynamicFlatWipe;
-                const bool flatPerVertexAllowed = flatUnique || currentMatch.EqualCardinality;
-                const bool flatStrict = isFlat && !weakPair && !records && FlatBlendEnabled();
-                bool flatColorPerInst = false;
-                bool flatColorPerVert = false;
-                const bool flatPerVertex =
-                    flatStrict && flatPerVertexAllowed &&
-                    FlatPerVertexPositionOnly(previousDraw, currentDraw, &flatColorPerInst, &flatColorPerVert,
-                                              flatUnique);
-                const bool flatSameGeo = flatStrict && FlatSameGeometry(previousDraw, currentDraw);
-                const bool flatColorOnly =
-                    flatStrict && !flatPerVertex && !flatSameGeo &&
-                    FlatColorOnlyVertexDiff(previousDraw, currentDraw, &flatColorPerInst, &flatColorPerVert);
-                const bool flatCompat = flatPerVertex || flatSameGeo || flatColorOnly;
-                std::array<uint64_t, 2> flatRows{};
-                bool flatPositionRejected = false;
-                const bool positionRows =
-                    flatCompat && FlatPositionRows(previousDraw, currentDraw, flatRows, flatUnique, flatPerVertex,
-                                                   &flatPositionRejected, currentMatch.EqualCardinality);
-                const bool keepFrag = flatCompat && delta.FragmentUniforms && !flatPositionRejected;
-                const bool keepBlend = flatCompat && delta.BlendConstantColor && !flatPositionRejected;
-                // The same piece of the 2D layer, placed elsewhere by the
-                // single-screen composer this step (its viewport moved or
-                // changed size within CompatibleFlatWidePlacement): the
-                // in-between frame places it part of the way, like its rows.
-                const bool keepViewport = flatCompat && delta.Viewport && !flatPositionRejected;
-                const bool keepScissor = flatCompat && delta.Scissor && !flatPositionRejected;
-                const bool keepPerInst = flatColorPerInst && delta.PerInstanceVertex && !flatPositionRejected;
-                const bool keepPerVert =
-                    (flatPerVertex || flatColorPerVert) && !flatPositionRejected;
-                delta = {};
-                delta.VertexUniforms = cameraRows || positionRows;
-                delta.VertexUniformsCameraOnly = cameraRows;
-                delta.VertexUniformsPositionOnly = positionRows;
-                delta.FlatPositionRowsValid = positionRows;
-                if (positionRows) {
-                    delta.ChangedVertexFloatRows = flatRows;
+            if (isFlat || weakPair || records) {
+                const uint8_t savedFragMask = delta.FragmentUniformsMask;
+                if (isSpbd) {
+                    const bool spbdStrict = !weakPair && !records && FlatBlendEnabled();
+                    const bool spbdNeedsGeoCheck =
+                        spbdStrict && diffPerInstMask == 0U && diffPerVertMask == 0U &&
+                        (delta.FragmentUniforms || delta.BlendConstantColor ||
+                         delta.Viewport || delta.Scissor);
+                    const bool spbdSameGeo =
+                        spbdNeedsGeoCheck && FlatSameGeometry(previousDraw, currentDraw);
+                    const bool keepFrag = spbdSameGeo && delta.FragmentUniforms;
+                    const bool keepBlend = spbdSameGeo && delta.BlendConstantColor;
+                    const bool keepViewport = spbdSameGeo && delta.Viewport;
+                    const bool keepScissor = spbdSameGeo && delta.Scissor;
+                    delta = {};
+                    delta.FragmentUniforms = keepFrag;
+                    delta.FragmentUniformsMask = keepFrag ? savedFragMask : 0U;
+                    delta.BlendConstantColor = keepBlend;
+                    delta.Viewport = keepViewport;
+                    delta.Scissor = keepScissor;
+                } else {
+                    const bool cameraRows = (weakPair || records) && policy == 1 && delta.VertexUniforms && !isFlat;
+                    const bool flatUnique = kind == VisualDrawMatchKind::StrictUnique || dynamicFlatWipe;
+                    const bool flatPerVertexAllowed = flatUnique || currentMatch.EqualCardinality;
+                    const bool flatStrict = isFlat && !weakPair && !records && FlatBlendEnabled();
+                    bool flatColorPerInst = false;
+                    bool flatColorPerVert = false;
+                    const bool flatPerVertex =
+                        flatStrict && flatPerVertexAllowed &&
+                        FlatPerVertexPositionOnly(previousDraw, currentDraw, &flatColorPerInst, &flatColorPerVert,
+                                                  flatUnique);
+                    const bool flatSameGeo = flatStrict && FlatSameGeometry(previousDraw, currentDraw);
+                    const bool flatColorOnly =
+                        flatStrict && !flatPerVertex && !flatSameGeo &&
+                        FlatColorOnlyVertexDiff(previousDraw, currentDraw, &flatColorPerInst, &flatColorPerVert);
+                    const bool flatCompat = flatPerVertex || flatSameGeo || flatColorOnly;
+                    std::array<uint64_t, 2> flatRows{};
+                    bool flatPositionRejected = false;
+                    const bool positionRows =
+                        flatCompat && FlatPositionRows(previousDraw, currentDraw, flatRows, flatUnique, flatPerVertex,
+                                                       &flatPositionRejected, currentMatch.EqualCardinality,
+                                                       /*geometryAlreadyVerified=*/true);
+                    const bool keepFrag = flatCompat && delta.FragmentUniforms && !flatPositionRejected;
+                    const bool keepBlend = flatCompat && delta.BlendConstantColor && !flatPositionRejected;
+                    // The same piece of the 2D layer, placed elsewhere by the
+                    // single-screen composer this step (its viewport moved or
+                    // changed size within CompatibleFlatWidePlacement): the
+                    // in-between frame places it part of the way, like its rows.
+                    const bool keepViewport = flatCompat && delta.Viewport && !flatPositionRejected;
+                    const bool keepScissor = flatCompat && delta.Scissor && !flatPositionRejected;
+                    const bool keepPerInst = flatColorPerInst && delta.PerInstanceVertex && !flatPositionRejected;
+                    const bool keepPerVert =
+                        (flatPerVertex || flatColorPerVert) && !flatPositionRejected;
+                    delta = {};
+                    delta.VertexUniforms = cameraRows || positionRows;
+                    delta.VertexUniformsCameraOnly = cameraRows;
+                    delta.VertexUniformsPositionOnly = positionRows;
+                    delta.FlatPositionRowsValid = positionRows;
+                    if (positionRows) {
+                        delta.ChangedVertexFloatRows = flatRows;
+                    }
+                    delta.FragmentUniforms = keepFrag;
+                    delta.FragmentUniformsMask = keepFrag ? savedFragMask : 0U;
+                    delta.BlendConstantColor = keepBlend;
+                    delta.Viewport = keepViewport;
+                    delta.Scissor = keepScissor;
+                    delta.PerInstanceVertex = keepPerInst;
+                    delta.PerVertex = keepPerVert;
                 }
-                delta.FragmentUniforms = keepFrag;
-                delta.BlendConstantColor = keepBlend;
-                delta.Viewport = keepViewport;
-                delta.Scissor = keepScissor;
-                delta.PerInstanceVertex = keepPerInst;
-                delta.PerVertex = keepPerVert;
             }
         }
         if (disableMask != 0U) {
             if (disableMask & 0x01U) delta.VertexUniforms = false;
-            if (disableMask & 0x02U) delta.FragmentUniforms = false;
+            if (disableMask & 0x02U) {
+                delta.FragmentUniforms = false;
+                delta.FragmentUniformsMask = 0U;
+            }
             if (disableMask & 0x04U) {
                 delta.Viewport = false;
                 delta.Scissor = false;
@@ -10208,61 +10776,39 @@ bool TryInvertAffine3x4(const std::array<float, 4>* rows,
 inline void MultiplyAffine3x4(const double a[3][4],
                               const std::array<float, 4>* b,
                               std::array<std::array<float, 4>, 3>& out) noexcept {
-#if defined(__SSE2__)
-    const __m128 bf0 = _mm_loadu_ps(b[0].data());
-    const __m128 bf1 = _mm_loadu_ps(b[1].data());
-    const __m128 bf2 = _mm_loadu_ps(b[2].data());
-    const __m128d b0lo = _mm_cvtps_pd(bf0);
-    const __m128d b0hi = _mm_cvtps_pd(_mm_movehl_ps(bf0, bf0));
-    const __m128d b1lo = _mm_cvtps_pd(bf1);
-    const __m128d b1hi = _mm_cvtps_pd(_mm_movehl_ps(bf1, bf1));
-    const __m128d b2lo = _mm_cvtps_pd(bf2);
-    const __m128d b2hi = _mm_cvtps_pd(_mm_movehl_ps(bf2, bf2));
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const float32x4_t b0 = vld1q_f32(b[0].data());
+    const float32x4_t b1 = vld1q_f32(b[1].data());
+    const float32x4_t b2 = vld1q_f32(b[2].data());
+    const float32x4_t zero = vdupq_n_f32(0.0F);
     for (int r = 0; r < 3; ++r) {
-        const __m128d a0 = _mm_set1_pd(a[r][0]);
-        const __m128d a1 = _mm_set1_pd(a[r][1]);
-        const __m128d a2 = _mm_set1_pd(a[r][2]);
-        const __m128d a3 = _mm_set_pd(a[r][3], 0.0);
-        const __m128d lo = _mm_add_pd(_mm_add_pd(_mm_mul_pd(a0, b0lo), _mm_mul_pd(a1, b1lo)),
-                                      _mm_mul_pd(a2, b2lo));
-        const __m128d hi = _mm_add_pd(
-            _mm_add_pd(_mm_add_pd(_mm_mul_pd(a0, b0hi), _mm_mul_pd(a1, b1hi)),
-                       _mm_mul_pd(a2, b2hi)),
-            a3);
-        const __m128 flo = _mm_cvtpd_ps(lo);
-        const __m128 fhi = _mm_cvtpd_ps(hi);
-        _mm_storeu_ps(out[r].data(), _mm_movelh_ps(flo, fhi));
+        float32x4_t acc = vsetq_lane_f32(static_cast<float>(a[r][3]), zero, 3);
+        acc = vfmaq_n_f32(acc, b0, static_cast<float>(a[r][0]));
+        acc = vfmaq_n_f32(acc, b1, static_cast<float>(a[r][1]));
+        acc = vfmaq_n_f32(acc, b2, static_cast<float>(a[r][2]));
+        vst1q_f32(out[r].data(), acc);
     }
-#elif defined(__aarch64__) && defined(__ARM_NEON)
-    const float32x4_t bf0 = vld1q_f32(b[0].data());
-    const float32x4_t bf1 = vld1q_f32(b[1].data());
-    const float32x4_t bf2 = vld1q_f32(b[2].data());
-    const float64x2_t b0lo = vcvt_f64_f32(vget_low_f32(bf0));
-    const float64x2_t b0hi = vcvt_high_f64_f32(bf0);
-    const float64x2_t b1lo = vcvt_f64_f32(vget_low_f32(bf1));
-    const float64x2_t b1hi = vcvt_high_f64_f32(bf1);
-    const float64x2_t b2lo = vcvt_f64_f32(vget_low_f32(bf2));
-    const float64x2_t b2hi = vcvt_high_f64_f32(bf2);
+#elif defined(__SSE2__)
+    const __m128 b0 = _mm_loadu_ps(b[0].data());
+    const __m128 b1 = _mm_loadu_ps(b[1].data());
+    const __m128 b2 = _mm_loadu_ps(b[2].data());
     for (int r = 0; r < 3; ++r) {
-        const float64x2_t a0 = vdupq_n_f64(a[r][0]);
-        const float64x2_t a1 = vdupq_n_f64(a[r][1]);
-        const float64x2_t a2 = vdupq_n_f64(a[r][2]);
-        const float64x2_t a3 = vsetq_lane_f64(a[r][3], vdupq_n_f64(0.0), 1);
-        const float64x2_t lo = vaddq_f64(vaddq_f64(vmulq_f64(a0, b0lo), vmulq_f64(a1, b1lo)),
-                                         vmulq_f64(a2, b2lo));
-        const float64x2_t hi = vaddq_f64(
-            vaddq_f64(vaddq_f64(vmulq_f64(a0, b0hi), vmulq_f64(a1, b1hi)),
-                      vmulq_f64(a2, b2hi)),
-            a3);
-        vst1q_f32(out[r].data(), vcombine_f32(vcvt_f32_f64(lo), vcvt_f32_f64(hi)));
+        const __m128 t = _mm_set_ps(static_cast<float>(a[r][3]), 0.0F, 0.0F, 0.0F);
+        const __m128 p0 = _mm_mul_ps(_mm_set1_ps(static_cast<float>(a[r][0])), b0);
+        const __m128 p1 = _mm_mul_ps(_mm_set1_ps(static_cast<float>(a[r][1])), b1);
+        const __m128 p2 = _mm_mul_ps(_mm_set1_ps(static_cast<float>(a[r][2])), b2);
+        _mm_storeu_ps(out[r].data(), _mm_add_ps(_mm_add_ps(p0, p1), _mm_add_ps(p2, t)));
     }
 #else
     for (int r = 0; r < 3; ++r) {
-        const double a0 = a[r][0], a1 = a[r][1], a2 = a[r][2], a3 = a[r][3];
-        out[r][0] = static_cast<float>(a0 * b[0][0] + a1 * b[1][0] + a2 * b[2][0]);
-        out[r][1] = static_cast<float>(a0 * b[0][1] + a1 * b[1][1] + a2 * b[2][1]);
-        out[r][2] = static_cast<float>(a0 * b[0][2] + a1 * b[1][2] + a2 * b[2][2]);
-        out[r][3] = static_cast<float>(a0 * b[0][3] + a1 * b[1][3] + a2 * b[2][3] + a3);
+        const float a0 = static_cast<float>(a[r][0]);
+        const float a1 = static_cast<float>(a[r][1]);
+        const float a2 = static_cast<float>(a[r][2]);
+        const float a3 = static_cast<float>(a[r][3]);
+        out[r][0] = a0 * b[0][0] + a1 * b[1][0] + a2 * b[2][0];
+        out[r][1] = a0 * b[0][1] + a1 * b[1][1] + a2 * b[2][1];
+        out[r][2] = a0 * b[0][2] + a1 * b[1][2] + a2 * b[2][2];
+        out[r][3] = a0 * b[0][3] + a1 * b[1][3] + a2 * b[2][3] + a3;
     }
 #endif
 }
@@ -10270,61 +10816,37 @@ inline void MultiplyAffine3x4(const double a[3][4],
 inline void ComposeAffine3x4(const std::array<std::array<float, 4>, 3>& a,
                              const std::array<std::array<float, 4>, 3>& b,
                              std::array<std::array<float, 4>, 3>& out) noexcept {
-#if defined(__SSE2__)
-    const __m128 bf0 = _mm_loadu_ps(b[0].data());
-    const __m128 bf1 = _mm_loadu_ps(b[1].data());
-    const __m128 bf2 = _mm_loadu_ps(b[2].data());
-    const __m128d b0lo = _mm_cvtps_pd(bf0);
-    const __m128d b0hi = _mm_cvtps_pd(_mm_movehl_ps(bf0, bf0));
-    const __m128d b1lo = _mm_cvtps_pd(bf1);
-    const __m128d b1hi = _mm_cvtps_pd(_mm_movehl_ps(bf1, bf1));
-    const __m128d b2lo = _mm_cvtps_pd(bf2);
-    const __m128d b2hi = _mm_cvtps_pd(_mm_movehl_ps(bf2, bf2));
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const float32x4_t b0 = vld1q_f32(b[0].data());
+    const float32x4_t b1 = vld1q_f32(b[1].data());
+    const float32x4_t b2 = vld1q_f32(b[2].data());
+    const float32x4_t zero = vdupq_n_f32(0.0F);
     for (int r = 0; r < 3; ++r) {
-        const __m128d a0 = _mm_set1_pd(static_cast<double>(a[r][0]));
-        const __m128d a1 = _mm_set1_pd(static_cast<double>(a[r][1]));
-        const __m128d a2 = _mm_set1_pd(static_cast<double>(a[r][2]));
-        const __m128d a3 = _mm_set_pd(static_cast<double>(a[r][3]), 0.0);
-        const __m128d lo = _mm_add_pd(_mm_add_pd(_mm_mul_pd(a0, b0lo), _mm_mul_pd(a1, b1lo)),
-                                      _mm_mul_pd(a2, b2lo));
-        const __m128d hi = _mm_add_pd(
-            _mm_add_pd(_mm_add_pd(_mm_mul_pd(a0, b0hi), _mm_mul_pd(a1, b1hi)),
-                       _mm_mul_pd(a2, b2hi)),
-            a3);
-        const __m128 flo = _mm_cvtpd_ps(lo);
-        const __m128 fhi = _mm_cvtpd_ps(hi);
-        _mm_storeu_ps(out[r].data(), _mm_movelh_ps(flo, fhi));
+        const float32x4_t ar = vld1q_f32(a[r].data());
+        float32x4_t acc = vsetq_lane_f32(a[r][3], zero, 3);
+        acc = vfmaq_laneq_f32(acc, b0, ar, 0);
+        acc = vfmaq_laneq_f32(acc, b1, ar, 1);
+        acc = vfmaq_laneq_f32(acc, b2, ar, 2);
+        vst1q_f32(out[r].data(), acc);
     }
-#elif defined(__aarch64__) && defined(__ARM_NEON)
-    const float32x4_t bf0 = vld1q_f32(b[0].data());
-    const float32x4_t bf1 = vld1q_f32(b[1].data());
-    const float32x4_t bf2 = vld1q_f32(b[2].data());
-    const float64x2_t b0lo = vcvt_f64_f32(vget_low_f32(bf0));
-    const float64x2_t b0hi = vcvt_high_f64_f32(bf0);
-    const float64x2_t b1lo = vcvt_f64_f32(vget_low_f32(bf1));
-    const float64x2_t b1hi = vcvt_high_f64_f32(bf1);
-    const float64x2_t b2lo = vcvt_f64_f32(vget_low_f32(bf2));
-    const float64x2_t b2hi = vcvt_high_f64_f32(bf2);
+#elif defined(__SSE2__)
+    const __m128 b0 = _mm_loadu_ps(b[0].data());
+    const __m128 b1 = _mm_loadu_ps(b[1].data());
+    const __m128 b2 = _mm_loadu_ps(b[2].data());
     for (int r = 0; r < 3; ++r) {
-        const float64x2_t a0 = vdupq_n_f64(static_cast<double>(a[r][0]));
-        const float64x2_t a1 = vdupq_n_f64(static_cast<double>(a[r][1]));
-        const float64x2_t a2 = vdupq_n_f64(static_cast<double>(a[r][2]));
-        const float64x2_t a3 = vsetq_lane_f64(static_cast<double>(a[r][3]), vdupq_n_f64(0.0), 1);
-        const float64x2_t lo = vaddq_f64(vaddq_f64(vmulq_f64(a0, b0lo), vmulq_f64(a1, b1lo)),
-                                         vmulq_f64(a2, b2lo));
-        const float64x2_t hi = vaddq_f64(
-            vaddq_f64(vaddq_f64(vmulq_f64(a0, b0hi), vmulq_f64(a1, b1hi)),
-                      vmulq_f64(a2, b2hi)),
-            a3);
-        vst1q_f32(out[r].data(), vcombine_f32(vcvt_f32_f64(lo), vcvt_f32_f64(hi)));
+        const __m128 t = _mm_set_ps(a[r][3], 0.0F, 0.0F, 0.0F);
+        const __m128 p0 = _mm_mul_ps(_mm_set1_ps(a[r][0]), b0);
+        const __m128 p1 = _mm_mul_ps(_mm_set1_ps(a[r][1]), b1);
+        const __m128 p2 = _mm_mul_ps(_mm_set1_ps(a[r][2]), b2);
+        _mm_storeu_ps(out[r].data(), _mm_add_ps(_mm_add_ps(p0, p1), _mm_add_ps(p2, t)));
     }
 #else
     for (int r = 0; r < 3; ++r) {
-        const double a0 = a[r][0], a1 = a[r][1], a2 = a[r][2], a3 = a[r][3];
-        out[r][0] = static_cast<float>(a0 * b[0][0] + a1 * b[1][0] + a2 * b[2][0]);
-        out[r][1] = static_cast<float>(a0 * b[0][1] + a1 * b[1][1] + a2 * b[2][1]);
-        out[r][2] = static_cast<float>(a0 * b[0][2] + a1 * b[1][2] + a2 * b[2][2]);
-        out[r][3] = static_cast<float>(a0 * b[0][3] + a1 * b[1][3] + a2 * b[2][3] + a3);
+        const float a0 = a[r][0], a1 = a[r][1], a2 = a[r][2], a3 = a[r][3];
+        out[r][0] = a0 * b[0][0] + a1 * b[1][0] + a2 * b[2][0];
+        out[r][1] = a0 * b[0][1] + a1 * b[1][1] + a2 * b[2][1];
+        out[r][2] = a0 * b[0][2] + a1 * b[1][2] + a2 * b[2][2];
+        out[r][3] = a0 * b[0][3] + a1 * b[1][3] + a2 * b[2][3] + a3;
     }
 #endif
 }
@@ -10450,15 +10972,18 @@ bool RootPlaceJumps(const std::array<std::array<float, 4>, 96>& before,
 //   into one of 16 clock-LRU slots; draws #3..#N replay bit-identical outputs
 //   after verifying every inspected input row (plus camera view if used).
 struct PaletteMemoEntry {
-    static constexpr size_t kMaxRows = 96U;
-    static constexpr size_t kMaxSlots = 32U;
+    static constexpr size_t kMaxRows = 66U;
+    static constexpr size_t kMaxSlots = 22U;
     uint32_t AlphaBits = 0U;
     uint8_t Base = 0U;
     uint8_t TrimmedEnd = 0U;
     uint8_t InspectedRows = 0U;
+    uint8_t PackedRows = 0U;
     uint8_t PendingCount = 0U;
     uint8_t PaletteSlotCount = 0U;
-    uint8_t Flags = 0U;  // bit0=Used, bit1=SawAnyValidBone, bit2=PaletteFailed, bit3=StoppedEarly, bit4=UsedCam
+    // bit0=Used, bit1=SawAnyValidBone, bit2=PaletteFailed, bit3=StoppedEarly,
+    // bit4=UsedCam, bit5=PackedByRefMask
+    uint8_t Flags = 0U;
     uint8_t CameraViewRow = 0x5AU;
     uint32_t ReferencedSlotMask = 0U;
     std::array<uint8_t, kMaxSlots> PaletteSlots{};
@@ -11198,14 +11723,27 @@ namespace {
 // draws (e.g. stacked Paragoombas sharing an NW4C palette) from poisoning the
 // consensus root vote or forcing an entire valid palette back to linear lerp.
 struct SkeletonSlotsMemoEntry {
+    uint64_t Hash = 0U;
     std::shared_ptr<const std::vector<uint8_t>> PrevBytes;
     std::shared_ptr<const std::vector<uint8_t>> CurBytes;
+    std::shared_ptr<const std::vector<uint8_t>> PrevIndices;
     std::shared_ptr<const std::vector<uint8_t>> Indices;
+    uint64_t PrevBackingVersion = 0U;
+    uint64_t CurBackingVersion = 0U;
+    size_t PrevIndexOffset = 0U;
+    size_t PrevIndexSize = 0U;
     std::array<uint64_t, 9> Layout{};
     uint32_t ScaleBits = 0U;
     uint16_t BaseAndMask = 0U;
     uint32_t Result = 0U;
     bool Valid = false;
+};
+
+struct SkeletonSlotsMemoTable {
+    static constexpr size_t kSets = 64U;
+    static constexpr size_t kWays = 4U;
+    std::array<std::array<SkeletonSlotsMemoEntry, kWays>, kSets> Sets{};
+    std::array<uint8_t, kSets> NextWay{};
 };
 
 uint32_t ComputeSkeletonPaletteVertexSlots(
@@ -11371,7 +11909,7 @@ uint32_t SkeletonPaletteVertexSlots(
         left->ComponentCount < maxBit || right->ComponentCount < maxBit ||
         current.VertexCount == 0U || previous.VertexCount != current.VertexCount ||
         previous.Indexed != current.Indexed || previous.BaseVertex != current.BaseVertex ||
-        previous.IndicesAre16Bit != current.IndicesAre16Bit || !EqualIndexBytes(previous, current)) {
+        previous.IndicesAre16Bit != current.IndicesAre16Bit) {
         return 0U;
     }
 
@@ -11379,8 +11917,10 @@ uint32_t SkeletonPaletteVertexSlots(
     const auto* curBinding = FindVertexBinding(current, right->Binding);
     const bool canMemo = prevBinding != nullptr && curBinding != nullptr &&
                          prevBinding->SharedBytes != nullptr && curBinding->SharedBytes != nullptr &&
-                         (!current.Indexed || current.SharedIndexBytes != nullptr);
+                         (!current.Indexed ||
+                          (previous.SharedIndexBytes != nullptr && current.SharedIndexBytes != nullptr));
     if (!canMemo) {
+        if (!EqualIndexBytes(previous, current)) return 0U;
         return ComputeSkeletonPaletteVertexSlots(previous, current, *left, *right, base, curScale, activeMask);
     }
     const auto layout = CmbSlotsLayout(*prevBinding, *left, *curBinding, *right, current, maxBit);
@@ -11388,23 +11928,52 @@ uint32_t SkeletonPaletteVertexSlots(
     const uint16_t baseAndMask = static_cast<uint16_t>((base << 8U) | activeMask);
     const auto* prevPtr = prevBinding->SharedBytes.get();
     const auto* curPtr = curBinding->SharedBytes.get();
+    const auto* prevIdxPtr = current.Indexed ? previous.SharedIndexBytes.get() : nullptr;
     const auto* idxPtr = current.Indexed ? current.SharedIndexBytes.get() : nullptr;
+    const uint64_t prevBackVer = prevBinding->SharedBackingVersion;
+    const uint64_t curBackVer = curBinding->SharedBackingVersion;
+    const size_t prevIdxOff = current.Indexed ? previous.SharedIndexByteOffset : 0U;
+    const size_t prevIdxSz = current.Indexed ? previous.SharedIndexByteSize : 0U;
     uint64_t hash = HashCmbSlotsKey(prevPtr, curPtr, idxPtr, layout);
+    hash ^= reinterpret_cast<uintptr_t>(prevIdxPtr) * 0xBF58476D1CE4E5B9ULL;
+    hash ^= (prevBackVer ^ (curBackVer * 0x94D049BB133111EBULL));
+    hash ^= (static_cast<uint64_t>(prevIdxOff) << 24U) ^ static_cast<uint64_t>(prevIdxSz);
     hash ^= (uint64_t{scaleBits} << 16U) | uint64_t{baseAndMask};
     hash *= 0x9E3779B97F4A7C15ULL;
-    constexpr size_t kCacheSize = 64U;
-    thread_local std::array<SkeletonSlotsMemoEntry, kCacheSize> cache{};
-    auto& slot = cache[(hash >> 32U) & (kCacheSize - 1U)];
-    if (slot.Valid && slot.PrevBytes.get() == prevPtr && slot.CurBytes.get() == curPtr &&
-        slot.Indices.get() == idxPtr && slot.Layout == layout &&
-        slot.ScaleBits == scaleBits && slot.BaseAndMask == baseAndMask) {
-        return slot.Result;
+    thread_local std::unique_ptr<SkeletonSlotsMemoTable> cacheStorage;
+    if (!cacheStorage) [[unlikely]] {
+        cacheStorage = std::make_unique<SkeletonSlotsMemoTable>();
+    }
+    const size_t setIdx = static_cast<size_t>((hash >> 32U) & (SkeletonSlotsMemoTable::kSets - 1U));
+    auto& set = cacheStorage->Sets[setIdx];
+    for (size_t way = 0U; way < SkeletonSlotsMemoTable::kWays; ++way) {
+        const auto& slot = set[way];
+        if (slot.Valid && slot.Hash == hash &&
+            slot.PrevBytes.get() == prevPtr && slot.CurBytes.get() == curPtr &&
+            slot.PrevBackingVersion == prevBackVer && slot.CurBackingVersion == curBackVer &&
+            slot.PrevIndices.get() == prevIdxPtr && slot.Indices.get() == idxPtr &&
+            slot.PrevIndexOffset == prevIdxOff && slot.PrevIndexSize == prevIdxSz &&
+            slot.Layout == layout && slot.ScaleBits == scaleBits &&
+            slot.BaseAndMask == baseAndMask) {
+            return slot.Result;
+        }
     }
     const uint32_t result =
-        ComputeSkeletonPaletteVertexSlots(previous, current, *left, *right, base, curScale, activeMask);
+        EqualIndexBytes(previous, current)
+            ? ComputeSkeletonPaletteVertexSlots(previous, current, *left, *right, base, curScale, activeMask)
+            : 0U;
+    const uint8_t way = cacheStorage->NextWay[setIdx];
+    cacheStorage->NextWay[setIdx] = static_cast<uint8_t>((way + 1U) & (SkeletonSlotsMemoTable::kWays - 1U));
+    auto& slot = set[way];
+    slot.Hash = hash;
     slot.PrevBytes = prevBinding->SharedBytes;
     slot.CurBytes = curBinding->SharedBytes;
+    slot.PrevIndices = current.Indexed ? previous.SharedIndexBytes : nullptr;
     slot.Indices = current.Indexed ? current.SharedIndexBytes : nullptr;
+    slot.PrevBackingVersion = prevBackVer;
+    slot.CurBackingVersion = curBackVer;
+    slot.PrevIndexOffset = prevIdxOff;
+    slot.PrevIndexSize = prevIdxSz;
     slot.Layout = layout;
     slot.ScaleBits = scaleBits;
     slot.BaseAndMask = baseAndMask;
@@ -12101,7 +12670,15 @@ void ApplyRigidUniformMatrixGroups(
             thread_local std::unique_ptr<PaletteMemoTable> paletteMemo;
             if (!paletteMemo) [[unlikely]] paletteMemo = std::make_unique<PaletteMemoTable>();
             memoTable = paletteMemo.get();
-            rootTag = HashPaletteRootTag(base, alphaBits, referencedSlotMask, &before[base], &after[base]);
+            size_t hashRow = base;
+            if (referencedSlotMask != 0U) {
+                const size_t firstRefRow =
+                    base + static_cast<size_t>(std::countr_zero(referencedSlotMask)) * 3U;
+                if (firstRefRow + 3U <= trimmedEnd) {
+                    hashRow = firstRefRow;
+                }
+            }
+            rootTag = HashPaletteRootTag(base, alphaBits, referencedSlotMask, &before[hashRow], &after[hashRow]);
 
             const auto matchesEntry = [&](const PaletteMemoEntry& e) noexcept -> bool {
                 if ((e.Flags & 1U) == 0U || e.Base != base || e.AlphaBits != alphaBits ||
@@ -12120,6 +12697,25 @@ void ApplyRigidUniformMatrixGroups(
                      !Sm3dlPicaBytesEqualFixed16<48>(&after[cameraViewRow], e.CamAfter.data()))) {
                     return false;
                 }
+                if ((e.Flags & 32U) != 0U && referencedSlotMask != 0U) {
+                    const size_t maxSlot = rowsToCheck / 3U;
+                    size_t packed = 0U;
+                    uint32_t m = referencedSlotMask;
+                    while (m != 0U) {
+                        const size_t slotIdx = static_cast<size_t>(std::countr_zero(m));
+                        m &= m - 1U;
+                        if (slotIdx >= maxSlot) break;
+                        const size_t srcRow = base + slotIdx * 3U;
+                        if (packed + 3U > e.PackedRows ||
+                            !SameFloatRows3Bits(&before[srcRow], &e.BeforeRows[packed]) ||
+                            !SameFloatRows3Bits(&after[srcRow], &e.AfterRows[packed])) {
+                            return false;
+                        }
+                        packed += 3U;
+                    }
+                    return packed == e.PackedRows;
+                }
+                if (rowsToCheck > PaletteMemoEntry::kMaxRows) return false;
                 return RowsRangeEqual(&before[base], e.BeforeRows.data(), rowsToCheck) &&
                        RowsRangeEqual(&after[base], e.AfterRows.data(), rowsToCheck);
             };
@@ -12206,40 +12802,67 @@ void ApplyRigidUniformMatrixGroups(
             inspectedEnd > base &&
             pendingCount <= PaletteMemoEntry::kMaxSlots &&
             paletteSlotCount <= PaletteMemoEntry::kMaxSlots) {
-            uint8_t slotIdx = memoTable->NextInsert;
-            while (memoTable->EntryTags[slotIdx] != 0U && memoTable->ClockRef[slotIdx] != 0U) {
-                memoTable->ClockRef[slotIdx] = 0U;
-                slotIdx = static_cast<uint8_t>((slotIdx + 1U) & (PaletteMemoTable::kEntries - 1U));
-            }
-            memoTable->NextInsert =
-                static_cast<uint8_t>((slotIdx + 1U) & (PaletteMemoTable::kEntries - 1U));
-            memoTable->EntryTags[slotIdx] = rootTag;
-            memoTable->ClockRef[slotIdx] = 1U;
-            PaletteMemoEntry& dst = memoTable->Entries[slotIdx];
             const size_t inspectedRows = inspectedEnd - base;
-            dst.AlphaBits = alphaBits;
-            dst.Base = static_cast<uint8_t>(base);
-            dst.TrimmedEnd = static_cast<uint8_t>(trimmedEnd);
-            dst.InspectedRows = static_cast<uint8_t>(inspectedRows);
-            dst.PendingCount = static_cast<uint8_t>(pendingCount);
-            dst.PaletteSlotCount = static_cast<uint8_t>(paletteSlotCount);
-            dst.Flags = static_cast<uint8_t>(
-                1U | (sawAnyValidBone ? 2U : 0U) | (paletteFailed ? 4U : 0U) |
-                (stoppedEarly ? 8U : 0U) | (usedCameraView ? 16U : 0U));
-            dst.ReferencedSlotMask = referencedSlotMask;
-            dst.CameraViewRow = static_cast<uint8_t>(cameraViewRow);
-            std::memcpy(dst.BeforeRows.data(), &before[base], inspectedRows * 16U);
-            std::memcpy(dst.AfterRows.data(), &after[base], inspectedRows * 16U);
-            if (usedCameraView && cameraViewRow + 3U <= before.size()) {
-                std::memcpy(dst.CamBefore.data(), &before[cameraViewRow], 48U);
-                std::memcpy(dst.CamAfter.data(), &after[cameraViewRow], 48U);
+            size_t requiredPackedRows = inspectedRows;
+            if (referencedSlotMask != 0U) {
+                const size_t maxSlot = inspectedRows / 3U;
+                const uint32_t boundedMask =
+                    maxSlot >= 32U ? referencedSlotMask
+                                   : (referencedSlotMask & ((uint32_t{1U} << maxSlot) - 1U));
+                requiredPackedRows = static_cast<size_t>(std::popcount(boundedMask)) * 3U;
             }
-            for (size_t i = 0; i < pendingCount; ++i) {
-                dst.PendingStarts[i] = static_cast<uint8_t>(pendingWrites[i].Start);
-                dst.PendingRows[i] = pendingWrites[i].Rows;
-            }
-            for (size_t i = 0; i < paletteSlotCount; ++i) {
-                dst.PaletteSlots[i] = static_cast<uint8_t>(paletteSlots[i]);
+            if (requiredPackedRows <= PaletteMemoEntry::kMaxRows) {
+                uint8_t slotIdx = memoTable->NextInsert;
+                while (memoTable->EntryTags[slotIdx] != 0U && memoTable->ClockRef[slotIdx] != 0U) {
+                    memoTable->ClockRef[slotIdx] = 0U;
+                    slotIdx = static_cast<uint8_t>((slotIdx + 1U) & (PaletteMemoTable::kEntries - 1U));
+                }
+                memoTable->NextInsert =
+                    static_cast<uint8_t>((slotIdx + 1U) & (PaletteMemoTable::kEntries - 1U));
+                memoTable->EntryTags[slotIdx] = rootTag;
+                memoTable->ClockRef[slotIdx] = 1U;
+                PaletteMemoEntry& dst = memoTable->Entries[slotIdx];
+                dst.AlphaBits = alphaBits;
+                dst.Base = static_cast<uint8_t>(base);
+                dst.TrimmedEnd = static_cast<uint8_t>(trimmedEnd);
+                dst.InspectedRows = static_cast<uint8_t>(inspectedRows);
+                dst.PackedRows = static_cast<uint8_t>(requiredPackedRows);
+                dst.PendingCount = static_cast<uint8_t>(pendingCount);
+                dst.PaletteSlotCount = static_cast<uint8_t>(paletteSlotCount);
+                dst.Flags = static_cast<uint8_t>(
+                    1U | (sawAnyValidBone ? 2U : 0U) | (paletteFailed ? 4U : 0U) |
+                    (stoppedEarly ? 8U : 0U) | (usedCameraView ? 16U : 0U) |
+                    (referencedSlotMask != 0U ? 32U : 0U));
+                dst.ReferencedSlotMask = referencedSlotMask;
+                dst.CameraViewRow = static_cast<uint8_t>(cameraViewRow);
+                if (referencedSlotMask != 0U) {
+                    const size_t maxSlot = inspectedRows / 3U;
+                    size_t packed = 0U;
+                    uint32_t m = referencedSlotMask;
+                    while (m != 0U) {
+                        const size_t refSlot = static_cast<size_t>(std::countr_zero(m));
+                        m &= m - 1U;
+                        if (refSlot >= maxSlot) break;
+                        const size_t srcRow = base + refSlot * 3U;
+                        std::memcpy(&dst.BeforeRows[packed], &before[srcRow], 48U);
+                        std::memcpy(&dst.AfterRows[packed], &after[srcRow], 48U);
+                        packed += 3U;
+                    }
+                } else {
+                    std::memcpy(dst.BeforeRows.data(), &before[base], inspectedRows * 16U);
+                    std::memcpy(dst.AfterRows.data(), &after[base], inspectedRows * 16U);
+                }
+                if (usedCameraView && cameraViewRow + 3U <= before.size()) {
+                    std::memcpy(dst.CamBefore.data(), &before[cameraViewRow], 48U);
+                    std::memcpy(dst.CamAfter.data(), &after[cameraViewRow], 48U);
+                }
+                for (size_t i = 0; i < pendingCount; ++i) {
+                    dst.PendingStarts[i] = static_cast<uint8_t>(pendingWrites[i].Start);
+                    dst.PendingRows[i] = pendingWrites[i].Rows;
+                }
+                for (size_t i = 0; i < paletteSlotCount; ++i) {
+                    dst.PaletteSlots[i] = static_cast<uint8_t>(paletteSlots[i]);
+                }
             }
         }
 
@@ -12848,7 +13471,9 @@ void InterpolateVisualVertexUniforms(
     VisualSampleMotionCache* motionCache = nullptr,
     uint32_t* dstNonZeroPageMask = nullptr,
     uint32_t changedPages = 0x00FFFFFFU,
-    const std::array<uint64_t, 2>* changedRows = nullptr) {
+    const std::array<uint64_t, 2>* changedRows = nullptr,
+    int cachedExactIndexedState = 0,
+    const std::array<uint64_t, 2>* cachedExactIndexedReads = nullptr) {
     if (rowMask != nullptr) {
         // The changed position rows of a 2D layer draw (FlatPositionRows):
         // blended, never extrapolated; every other row keeps the newer
@@ -13084,6 +13709,24 @@ void InterpolateVisualVertexUniforms(
                 *dstNonZeroPageMask = 0x00FFFFFFU;
             }
         }
+    } else if (cameraRowsOnly && nw4cView &&
+               vertexUniforms.Floats.data() != before.data() &&
+               vertexUniforms.Floats.data() != after.data() &&
+               limit > kCameraFirstRow) {
+        const size_t camCount = limit - kCameraFirstRow;
+        if (alpha == 0.0F) {
+            std::memcpy(&vertexUniforms.Floats[kCameraFirstRow], &before[kCameraFirstRow],
+                        camCount * sizeof(before[0]));
+        } else if (alpha == 1.0F) {
+            if (!initializedFromCurrent) {
+                std::memcpy(&vertexUniforms.Floats[kCameraFirstRow], &after[kCameraFirstRow],
+                            camCount * sizeof(after[0]));
+            }
+        } else {
+            InterpolateFloatRowsFast(&vertexUniforms.Floats[kCameraFirstRow],
+                                     &before[kCameraFirstRow], &after[kCameraFirstRow],
+                                     camCount, alpha);
+        }
     } else {
         const bool endpoint = alpha == 0.0F || alpha == 1.0F;
         const size_t firstRow = cameraRowsOnly ? kCameraFirstRow : 0U;
@@ -13215,8 +13858,11 @@ void InterpolateVisualVertexUniforms(
     const auto& currentProgram = current.VertexShader.TemporalProgram;
     DrawUniformReads precomputedReads{};
     bool hasPrecomputedReads = false;
-    int precomputedExactIndexedState = 0;
-    RowMask precomputedExactIndexedReads{};
+    int precomputedExactIndexedState = cachedExactIndexedState;
+    RowMask precomputedExactIndexedReads =
+        (cachedExactIndexedState > 0 && cachedExactIndexedReads != nullptr)
+            ? *cachedExactIndexedReads
+            : RowMask{};
     // Fast-out for static NW4C world chunks where only the camera rows (c86..c92)
     // or unread stale uniform registers changed: skip both the texture-unwrap
     // L1/taint probe and rigid matrix decomposition completely.
@@ -13556,19 +14202,15 @@ void InterpolateVisualVertexUniforms(
                     }
 
                     if (changedCount > 0U) {
-                        std::array<bool, 16> bools{};
-                        for (size_t i = 0; i < 16U; ++i) {
-                            bools[i] = ((current.VertexShader.Uniforms.BooleanMask >> i) & 1U) != 0U;
-                        }
                         std::array<std::array<uint8_t, 4>, 4> ints{};
                         for (size_t i = 0; i < 4U; ++i) {
                             for (size_t c = 0; c < 4U; ++c) {
                                 ints[i][c] = static_cast<uint8_t>(rawInts[i][c] & 0xFFU);
                             }
                         }
-                        // Build probe vertex vA honoring vertex attribute arity and
-                        // constant Instance-rate default attribute bindings (vB is
-                        // deferred until a probeMemo miss).
+                        // Extract attribute arity and constant Instance-rate default
+                        // bindings before probing probeMemo (vA/vB and texSessions
+                        // are deferred until a probeMemo miss or verify-required hit).
                         std::array<uint8_t, 16> attrArity{};
                         std::array<bool, 16> attrConstant{};
                         std::array<std::array<float, 4>, 16> attrConstantValues{};
@@ -13602,126 +14244,23 @@ void InterpolateVisualVertexUniforms(
                                     std::max(attrArity[attr.Location], attr.ComponentCount);
                             }
                         }
-                        std::array<std::array<float, 4>, 16> vA{};
-                        for (size_t r = 0; r < 16U; ++r) {
-                            if (attrConstant[r]) {
-                                vA[r] = attrConstantValues[r];
-                                continue;
-                            }
-                            const uint8_t arity = attrArity[r];
-                            vA[r] = {0.0F, 0.0F, 0.0F, 1.0F};
-                            if (arity >= 1U) vA[r][0] = 0.23F + 0.031F * float(r);
-                            if (arity >= 2U) vA[r][1] = 0.51F - 0.027F * float(r);
-                            if (arity >= 3U) vA[r][2] = 0.77F + 0.019F * float(r);
-                            if (arity >= 4U) vA[r][3] = 1.0F;
-                        }
 
                         const uint64_t progId = TemporalProgramCpuIdentity(*currentProgram);
-                        // BW17-2: When static taint proved straight-line execution with zero
-                        // MOVA, non-texcoord outputs cannot depend on pureRows, so evaluating
-                        // only the backward-sliced texcoord output register(s) via
-                        // PicaVertexProgramOutputSession is bit-identical and skips ~90% of
-                        // shader instructions (plus copies only sliceReadMask rows, ~32-64 B).
-                        static thread_local std::array<std::array<float, 4>, 96> texScratchBefore{};
-                        static thread_local std::array<std::array<float, 4>, 96> texScratchAfter{};
-                        std::array<PicaVertexProgramOutputSession, 4> texSessions;
-                        std::array<uint64_t, 2> sliceReadMask{};
-                        bool useTexSlice = false;
-                        bool afterScratchReady = false;
-                        if (staticTaint && texOutRegCount > 0U && texOutRegCount <= texSessions.size()) {
-                            PicaVertexProgramCpuInput sliceIn{};
-                            sliceIn.Program = *currentProgram->ProgramWords;
-                            sliceIn.Swizzles = *currentProgram->SwizzleWords;
-                            sliceIn.ProgramIdentity = progId;
-                            sliceIn.SwizzleIdentity = progId;
-                            sliceIn.FloatUniforms = &texScratchBefore;
-                            sliceIn.IntegerUniforms = &ints;
-                            sliceIn.BooleanUniforms = &bools;
-                            sliceIn.EntryPoint = currentProgram->MainOffset;
-                            bool allOk = true;
-                            for (size_t k = 0; k < texOutRegCount; ++k) {
-                                if (!texSessions[k].Init(sliceIn, texOutRegs[k]) ||
-                                    !texSessions[k].HasStraightLineSlice() ||
-                                    texSessions[k].Slice()->HasMova) {
-                                    allOk = false;
-                                    break;
-                                }
-                                sliceReadMask[0] |= texSessions[k].Slice()->StaticUniformReads[0];
-                                sliceReadMask[1] |= texSessions[k].Slice()->StaticUniformReads[1];
-                            }
-                            if (allOk) {
-                                for (size_t w = 0; w < 2U; ++w) {
-                                    uint64_t bits = sliceReadMask[w];
-                                    while (bits != 0ULL) {
-                                        const size_t r = w * 64U + static_cast<size_t>(std::countr_zero(bits));
-                                        bits &= bits - 1ULL;
-                                        if (r < 96U) texScratchBefore[r] = before[r];
-                                    }
-                                }
-                                useTexSlice = true;
-                            }
-                        }
-                        const auto ensureAfterScratch = [&]() noexcept {
-                            if (!useTexSlice || afterScratchReady) return;
-                            for (size_t w = 0; w < 2U; ++w) {
-                                uint64_t bits = sliceReadMask[w];
-                                while (bits != 0ULL) {
-                                    const size_t r = w * 64U + static_cast<size_t>(std::countr_zero(bits));
-                                    bits &= bits - 1ULL;
-                                    if (r < 96U) texScratchAfter[r] = after[r];
-                                }
-                            }
-                            afterScratchReady = true;
-                        };
-                        const auto evalSlice = [&](const std::array<std::array<float, 4>, 96>* floats,
-                                                   const std::array<std::array<float, 4>, 16>& verts) {
-                            PicaVertexProgramCpuResult res{};
-                            res.Completed = true;
-                            for (size_t k = 0; k < texOutRegCount; ++k) {
-                                texSessions[k].SetFloatUniforms(floats);
-                                if (!texSessions[k].Eval(verts, res.Outputs[texOutRegs[k]])) {
-                                    res.Completed = false;
-                                    break;
-                                }
-                            }
-                            return res;
-                        };
-                        const auto evalAt = [&](const std::array<std::array<float, 4>, 96>& floats,
-                                                const std::array<std::array<float, 4>, 16>& verts) {
-                            PicaVertexProgramCpuInput cpuIn{};
-                            cpuIn.Program = *currentProgram->ProgramWords;
-                            cpuIn.Swizzles = *currentProgram->SwizzleWords;
-                            cpuIn.ProgramIdentity = progId;
-                            cpuIn.SwizzleIdentity = progId;
-                            cpuIn.FloatUniforms = &floats;
-                            cpuIn.IntegerUniforms = &ints;
-                            cpuIn.BooleanUniforms = &bools;
-                            cpuIn.EntryPoint = currentProgram->MainOffset;
-                            return EvaluatePicaVertexProgramOnCpu(cpuIn, verts);
-                        };
                         struct ProvenTranslation {
                             uint8_t Row = 0U;
                             uint8_t Comp = 0U;
                             std::array<float, 6> Slopes{};
                         };
-                        const auto nonTexUnchanged = [&](const PicaVertexProgramCpuResult& p,
-                                                         const PicaVertexProgramCpuResult& base) noexcept {
-                            if (useTexSlice) return true;
-                            for (size_t s = 0; s < 24U; ++s) {
-                                if (s == 12U || s == 13U || s == 14U || s == 15U || s == 22U || s == 23U) {
-                                    continue;
-                                }
-                                const auto [reg, comp] = outSem[s];
-                                if (reg >= 16U || comp >= 4U) continue;
-                                if (p.Outputs[reg][comp] != base.Outputs[reg][comp]) return false;
-                            }
-                            return true;
-                        };
-                        // BW6d / BW16-2: Verified slope memo with 64-bit KeyHash pre-filter across
-                        // consecutive scrolling frames (cuts 4 + 8*k CPU shader evals down to 2).
+                        // BW6d / BW16-2 / Wave 24B: Full-outcome memo (positive, partial,
+                        // AND negative provenCount==0) probed BEFORE texSessions.Init() and
+                        // CPU eval. For straight-line zero-MOVA shaders proven purely affine
+                        // in changedComps (with unchanged constant bits in the key), cache
+                        // hits skip BOTH baseBA and testBA CPU shader evaluations completely.
                         struct TexProbeMemoEntry {
                             uint64_t KeyHash = 0U;
                             uint64_t ProgId = 0U;
+                            std::shared_ptr<const std::vector<uint32_t>> ProgramWords;
+                            std::shared_ptr<const std::vector<uint32_t>> SwizzleWords;
                             uint32_t MainOffset = 0U;
                             uint32_t BooleanMask = 0U;
                             std::array<std::array<uint8_t, 4>, 4> Integers{};
@@ -13732,8 +14271,11 @@ void InterpolateVisualVertexUniforms(
                             std::array<uint64_t, 2> TexRows{};
                             std::array<uint32_t, 96> UnchangedTexBits{};
                             uint8_t UnchangedTexCount = 0U;
+                            uint8_t ChangedCount = 0U;
                             uint8_t ProvenCount = 0U;
+                            bool PureAffineFastHit = false;
                             bool Valid = false;
+                            std::array<uint16_t, 16> ChangedKey{};
                             std::array<ProvenTranslation, 16> Proven{};
                         };
                         struct TexProbeMemoTable {
@@ -13767,6 +14309,7 @@ void InterpolateVisualVertexUniforms(
                         }
                         std::array<uint32_t, 96> curUnchangedBits{};
                         uint8_t curUnchangedCount = 0U;
+                        bool allUnchangedWellBehaved = true;
                         bool canMemoProbe = (changedCount <= 16U);
                         for (size_t w = 0; w < 2U && canMemoProbe; ++w) {
                             uint64_t bits = memoTexRows[w];
@@ -13789,14 +14332,35 @@ void InterpolateVisualVertexUniforms(
                                         canMemoProbe = false;
                                         break;
                                     }
+                                    const float val = before[row][c];
+                                    if (!std::isfinite(val) || std::abs(val) > 1.0e6F) {
+                                        allUnchangedWellBehaved = false;
+                                    }
                                     curUnchangedBits[curUnchangedCount++] = bBits;
                                 }
                             }
                         }
 
+                        std::array<uint16_t, 16> curChangedKey{};
+                        bool allChangedInRange = true;
+                        for (size_t ci = 0; ci < changedCount && ci < curChangedKey.size(); ++ci) {
+                            curChangedKey[ci] = static_cast<uint16_t>(
+                                (uint16_t{changedComps[ci].Row} << 8U) | changedComps[ci].Comp);
+                            if (std::abs(before[changedComps[ci].Row][changedComps[ci].Comp]) > 1.0e6F ||
+                                std::abs(after[changedComps[ci].Row][changedComps[ci].Comp]) > 1.0e6F) {
+                                allChangedInRange = false;
+                            }
+                        }
+
                         uint64_t probeKeyHash = 0U;
                         if (canMemoProbe) {
-                            probeKeyHash = progId ^
+                            const uint64_t progKey =
+                                progId != 0U
+                                    ? progId
+                                    : (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(progPtr)) ^
+                                       (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(swizPtr)) *
+                                        0x9E3779B97F4A7C15ULL));
+                            probeKeyHash = progKey ^
                                 (uint64_t{currentProgram->MainOffset} << 32U) ^
                                 uint64_t{current.VertexShader.Uniforms.BooleanMask};
                             probeKeyHash = (probeKeyHash ^ memoTexRows[0]) * 1099511628211ULL;
@@ -13806,18 +14370,38 @@ void InterpolateVisualVertexUniforms(
                                  ((uint64_t{curUnchangedCount} << 8U) | uint64_t{changedCount})) *
                                 1099511628211ULL;
                             for (size_t ci = 0; ci < changedCount; ++ci) {
+                                probeKeyHash = (probeKeyHash ^ curChangedKey[ci]) * 1099511628211ULL;
+                            }
+                            for (size_t u = 0; u < curUnchangedCount; ++u) {
+                                probeKeyHash = (probeKeyHash ^ curUnchangedBits[u]) * 1099511628211ULL;
+                            }
+                            for (size_t r = 0; r < 16U; ++r) {
                                 probeKeyHash =
                                     (probeKeyHash ^
-                                     ((uint64_t{changedComps[ci].Row} << 8U) | changedComps[ci].Comp)) *
+                                     ((uint64_t{attrArity[r]} << 1U) | uint64_t{attrConstant[r] ? 1U : 0U})) *
                                     1099511628211ULL;
+                                if (attrConstant[r]) {
+                                    uint64_t lo = 0ULL, hi = 0ULL;
+                                    std::memcpy(&lo, attrConstantValues[r].data(), 8U);
+                                    std::memcpy(&hi, attrConstantValues[r].data() + 2U, 8U);
+                                    probeKeyHash = (probeKeyHash ^ lo) * 1099511628211ULL;
+                                    probeKeyHash = (probeKeyHash ^ hi) * 1099511628211ULL;
+                                }
+                            }
+                            if (!staticTaint) {
+                                uint64_t iLo = 0ULL, iHi = 0ULL;
+                                std::memcpy(&iLo, ints.data(), 8U);
+                                std::memcpy(&iHi, reinterpret_cast<const uint8_t*>(ints.data()) + 8U, 8U);
+                                probeKeyHash = (probeKeyHash ^ iLo) * 1099511628211ULL;
+                                probeKeyHash = (probeKeyHash ^ iHi) * 1099511628211ULL;
                             }
                         }
 
                         std::array<ProvenTranslation, 16> proven{};
                         size_t provenCount = 0U;
                         bool probeMemoVerified = false;
-                        const auto baseBA = useTexSlice ? evalSlice(&texScratchBefore, vA) : evalAt(before, vA);
-                        if (canMemoProbe && baseBA.Completed && probeMemoValidMask != 0ULL) {
+                        size_t pendingVerifyMemoIdx = 64U;
+                        if (canMemoProbe && probeMemoValidMask != 0ULL) {
                             for (uint64_t validBits = probeMemoValidMask; validBits != 0ULL;
                                  validBits &= validBits - 1ULL) {
                                 const size_t memoIdx = static_cast<size_t>(std::countr_zero(validBits));
@@ -13827,13 +14411,17 @@ void InterpolateVisualVertexUniforms(
                                 const auto& entry = probeMemo[memoIdx];
                                 if (!entry.Valid ||
                                     entry.KeyHash != probeKeyHash ||
-                                    entry.ProvenCount != changedCount ||
-                                    entry.ProgId != progId ||
+                                    entry.ChangedCount != changedCount ||
+                                    (progId != 0U
+                                         ? entry.ProgId != progId
+                                         : (entry.ProgId != 0U ||
+                                            entry.ProgramWords.get() != progPtr ||
+                                            entry.SwizzleWords.get() != swizPtr)) ||
                                     entry.MainOffset != currentProgram->MainOffset ||
                                     entry.BooleanMask != current.VertexShader.Uniforms.BooleanMask ||
                                     entry.TexRows != memoTexRows ||
                                     entry.UnchangedTexCount != curUnchangedCount ||
-                                    entry.Integers != ints ||
+                                    (!staticTaint && entry.Integers != ints) ||
                                     entry.Semantics != outSem ||
                                     entry.AttrArity != attrArity ||
                                     entry.AttrConstant != attrConstant) {
@@ -13856,16 +14444,146 @@ void InterpolateVisualVertexUniforms(
                                 }
                                 bool compsMatch = true;
                                 for (size_t ci = 0; ci < changedCount; ++ci) {
-                                    if (entry.Proven[ci].Row != changedComps[ci].Row ||
-                                        entry.Proven[ci].Comp != changedComps[ci].Comp) {
+                                    if (entry.ChangedKey[ci] != curChangedKey[ci]) {
                                         compsMatch = false;
                                         break;
                                     }
                                 }
                                 if (!compsMatch) continue;
 
-                                // Verify cached linear slopes at the current (before, after) values
-                                // with a single delta evaluation on vA (2 evals total vs 4 + 8*k).
+                                if (entry.PureAffineFastHit && staticTaint && allChangedInRange) {
+                                    provenCount = entry.ProvenCount;
+                                    for (size_t ci = 0; ci < provenCount; ++ci) {
+                                        proven[ci] = entry.Proven[ci];
+                                    }
+                                    probeMemoVerified = true;
+                                    break;
+                                }
+                                if (entry.ProvenCount > 0U && entry.ProvenCount == changedCount) {
+                                    pendingVerifyMemoIdx = memoIdx;
+                                    break;
+                                }
+                            }
+                        }
+
+                        bool probeReady = probeMemoVerified;
+                        if (!probeMemoVerified) {
+                            std::array<bool, 16> bools{};
+                            for (size_t i = 0; i < 16U; ++i) {
+                                bools[i] = ((current.VertexShader.Uniforms.BooleanMask >> i) & 1U) != 0U;
+                            }
+                            std::array<std::array<float, 4>, 16> vA{};
+                            for (size_t r = 0; r < 16U; ++r) {
+                                if (attrConstant[r]) {
+                                    vA[r] = attrConstantValues[r];
+                                    continue;
+                                }
+                                const uint8_t arity = attrArity[r];
+                                vA[r] = {0.0F, 0.0F, 0.0F, 1.0F};
+                                if (arity >= 1U) vA[r][0] = 0.23F + 0.031F * float(r);
+                                if (arity >= 2U) vA[r][1] = 0.51F - 0.027F * float(r);
+                                if (arity >= 3U) vA[r][2] = 0.77F + 0.019F * float(r);
+                                if (arity >= 4U) vA[r][3] = 1.0F;
+                            }
+
+                            // BW17-2: When static taint proved straight-line execution with zero
+                            // MOVA, non-texcoord outputs cannot depend on pureRows, so evaluating
+                            // only the backward-sliced texcoord output register(s) via
+                            // PicaVertexProgramOutputSession is bit-identical and skips ~90% of
+                            // shader instructions (plus copies only sliceReadMask rows, ~32-64 B).
+                            static thread_local std::array<std::array<float, 4>, 96> texScratchBefore{};
+                            static thread_local std::array<std::array<float, 4>, 96> texScratchAfter{};
+                            std::array<PicaVertexProgramOutputSession, 4> texSessions;
+                            std::array<uint64_t, 2> sliceReadMask{};
+                            bool useTexSlice = false;
+                            bool afterScratchReady = false;
+                            if (staticTaint && texOutRegCount > 0U && texOutRegCount <= texSessions.size()) {
+                                PicaVertexProgramCpuInput sliceIn{};
+                                sliceIn.Program = *currentProgram->ProgramWords;
+                                sliceIn.Swizzles = *currentProgram->SwizzleWords;
+                                sliceIn.ProgramIdentity = progId;
+                                sliceIn.SwizzleIdentity = progId;
+                                sliceIn.FloatUniforms = &texScratchBefore;
+                                sliceIn.IntegerUniforms = &ints;
+                                sliceIn.BooleanUniforms = &bools;
+                                sliceIn.EntryPoint = currentProgram->MainOffset;
+                                bool allOk = true;
+                                for (size_t k = 0; k < texOutRegCount; ++k) {
+                                    if (!texSessions[k].Init(sliceIn, texOutRegs[k]) ||
+                                        !texSessions[k].HasStraightLineSlice() ||
+                                        texSessions[k].Slice()->HasMova) {
+                                        allOk = false;
+                                        break;
+                                    }
+                                    sliceReadMask[0] |= texSessions[k].Slice()->StaticUniformReads[0];
+                                    sliceReadMask[1] |= texSessions[k].Slice()->StaticUniformReads[1];
+                                }
+                                if (allOk) {
+                                    for (size_t w = 0; w < 2U; ++w) {
+                                        uint64_t bits = sliceReadMask[w];
+                                        while (bits != 0ULL) {
+                                            const size_t r = w * 64U + static_cast<size_t>(std::countr_zero(bits));
+                                            bits &= bits - 1ULL;
+                                            if (r < 96U) texScratchBefore[r] = before[r];
+                                        }
+                                    }
+                                    useTexSlice = true;
+                                }
+                            }
+                            const auto ensureAfterScratch = [&]() noexcept {
+                                if (!useTexSlice || afterScratchReady) return;
+                                for (size_t w = 0; w < 2U; ++w) {
+                                    uint64_t bits = sliceReadMask[w];
+                                    while (bits != 0ULL) {
+                                        const size_t r = w * 64U + static_cast<size_t>(std::countr_zero(bits));
+                                        bits &= bits - 1ULL;
+                                        if (r < 96U) texScratchAfter[r] = after[r];
+                                    }
+                                }
+                                afterScratchReady = true;
+                            };
+                            const auto evalSlice = [&](const std::array<std::array<float, 4>, 96>* floats,
+                                                       const std::array<std::array<float, 4>, 16>& verts) {
+                                PicaVertexProgramCpuResult res{};
+                                res.Completed = true;
+                                for (size_t k = 0; k < texOutRegCount; ++k) {
+                                    texSessions[k].SetFloatUniforms(floats);
+                                    if (!texSessions[k].Eval(verts, res.Outputs[texOutRegs[k]])) {
+                                        res.Completed = false;
+                                        break;
+                                    }
+                                }
+                                return res;
+                            };
+                            const auto evalAt = [&](const std::array<std::array<float, 4>, 96>& floats,
+                                                    const std::array<std::array<float, 4>, 16>& verts) {
+                                PicaVertexProgramCpuInput cpuIn{};
+                                cpuIn.Program = *currentProgram->ProgramWords;
+                                cpuIn.Swizzles = *currentProgram->SwizzleWords;
+                                cpuIn.ProgramIdentity = progId;
+                                cpuIn.SwizzleIdentity = progId;
+                                cpuIn.FloatUniforms = &floats;
+                                cpuIn.IntegerUniforms = &ints;
+                                cpuIn.BooleanUniforms = &bools;
+                                cpuIn.EntryPoint = currentProgram->MainOffset;
+                                return EvaluatePicaVertexProgramOnCpu(cpuIn, verts);
+                            };
+                            const auto nonTexUnchanged = [&](const PicaVertexProgramCpuResult& p,
+                                                             const PicaVertexProgramCpuResult& base) noexcept {
+                                if (useTexSlice) return true;
+                                for (size_t s = 0; s < 24U; ++s) {
+                                    if (s == 12U || s == 13U || s == 14U || s == 15U || s == 22U || s == 23U) {
+                                        continue;
+                                    }
+                                    const auto [reg, comp] = outSem[s];
+                                    if (reg >= 16U || comp >= 4U) continue;
+                                    if (p.Outputs[reg][comp] != base.Outputs[reg][comp]) return false;
+                                }
+                                return true;
+                            };
+                            const auto baseBA = useTexSlice ? evalSlice(&texScratchBefore, vA) : evalAt(before, vA);
+                            if (pendingVerifyMemoIdx < probeMemo.size() && baseBA.Completed) {
+                                const auto& entry = probeMemo[pendingVerifyMemoIdx];
                                 PicaVertexProgramCpuResult testBA{};
                                 if (useTexSlice) {
                                     for (size_t ci = 0; ci < changedCount; ++ci) {
@@ -13915,245 +14633,404 @@ void InterpolateVisualVertexUniforms(
                                             proven[ci] = entry.Proven[ci];
                                         }
                                         probeMemoVerified = true;
-                                        break;
+                                        probeReady = true;
                                     }
                                 }
                             }
-                        }
-
-                        bool probeReady = probeMemoVerified;
-                        if (!probeMemoVerified && baseBA.Completed) {
-                            std::array<std::array<float, 4>, 16> vB{};
-                            for (size_t r = 0; r < 16U; ++r) {
-                                if (attrConstant[r]) {
-                                    vB[r] = attrConstantValues[r];
-                                    continue;
+                            if (!probeMemoVerified && baseBA.Completed) {
+                                std::array<std::array<float, 4>, 16> vB{};
+                                for (size_t r = 0; r < 16U; ++r) {
+                                    if (attrConstant[r]) {
+                                        vB[r] = attrConstantValues[r];
+                                        continue;
+                                    }
+                                    const uint8_t arity = attrArity[r];
+                                    vB[r] = {0.0F, 0.0F, 0.0F, 1.0F};
+                                    if (arity >= 1U) vB[r][0] = 1.37F - 0.043F * float(r);
+                                    if (arity >= 2U) vB[r][1] = -0.69F + 0.053F * float(r);
+                                    if (arity >= 3U) vB[r][2] = 0.19F + 0.061F * float(r);
+                                    if (arity >= 4U) vB[r][3] = 0.37F + 0.023F * float(r);
                                 }
-                                const uint8_t arity = attrArity[r];
-                                vB[r] = {0.0F, 0.0F, 0.0F, 1.0F};
-                                if (arity >= 1U) vB[r][0] = 1.37F - 0.043F * float(r);
-                                if (arity >= 2U) vB[r][1] = -0.69F + 0.053F * float(r);
-                                if (arity >= 3U) vB[r][2] = 0.19F + 0.061F * float(r);
-                                if (arity >= 4U) vB[r][3] = 0.37F + 0.023F * float(r);
-                            }
-                            const auto baseBB = useTexSlice ? evalSlice(&texScratchBefore, vB) : evalAt(before, vB);
-                            if (baseBB.Completed) {
-                                if (!useTexSlice) {
-                                    texScratchBefore = before;
-                                }
-                                bool fullScratchAfterReady = false;
-                                bool afterBaseEvaluated = false;
-                                bool afterBaseCompleted = false;
-                                PicaVertexProgramCpuResult baseAA{};
-                                PicaVertexProgramCpuResult baseAB{};
-                                constexpr float kProbeDelta = 0.25F;
-                                // Exact necessary spread bound for the 8-sample check:
-                                // if maxS - minS <= 1e-4 * max(1, |meanS|), then since
-                                // |meanS| <= max(|s_k|) <= max(|sub|) + (maxS - minS),
-                                // any subset must satisfy (subMax - subMin) <= (1e-4 / (1 - 1e-4)) * max(1, |subMax|, |subMin|).
-                                constexpr double kSubsetSpreadTol = 1.0002e-4;
-                                bool afterBaseFailed = false;
-                                for (size_t i = 0; i < changedCount && provenCount < proven.size(); ++i) {
-                                    const uint8_t row = changedComps[i].Row;
-                                    const uint8_t comp = changedComps[i].Comp;
-                                    const float origB = before[row][comp];
-                                    const float origA = after[row][comp];
+                                const auto baseBB = useTexSlice ? evalSlice(&texScratchBefore, vB) : evalAt(before, vB);
+                                if (baseBB.Completed) {
+                                    if (!useTexSlice) {
+                                        texScratchBefore = before;
+                                    }
+                                    bool fullScratchAfterReady = false;
+                                    bool afterBaseEvaluated = false;
+                                    bool afterBaseCompleted = false;
+                                    PicaVertexProgramCpuResult baseAA{};
+                                    PicaVertexProgramCpuResult baseAB{};
+                                    constexpr float kProbeDelta = 0.25F;
+                                    // Exact necessary spread bound for the 8-sample check:
+                                    // if maxS - minS <= 1e-4 * max(1, |meanS|), then since
+                                    // |meanS| <= max(|s_k|) <= max(|sub|) + (maxS - minS),
+                                    // any subset must satisfy (subMax - subMin) <= (1e-4 / (1 - 1e-4)) * max(1, |subMax|, |subMin|).
+                                    constexpr double kSubsetSpreadTol = 1.0002e-4;
+                                    bool afterBaseFailed = false;
+                                    for (size_t i = 0; i < changedCount && provenCount < proven.size(); ++i) {
+                                        const uint8_t row = changedComps[i].Row;
+                                        const uint8_t comp = changedComps[i].Comp;
+                                        const float origB = before[row][comp];
+                                        const float origA = after[row][comp];
 
-                                    // Stage 1 (2 evals): +delta on before (vA, vB). Rejects
-                                    // vertex-dependent UV scales/rotations and aliased/leaking
-                                    // uniforms immediately before running the remaining 6 evals.
-                                    texScratchBefore[row][comp] = origB + kProbeDelta;
-                                    const auto bAp = useTexSlice ? evalSlice(&texScratchBefore, vA) : evalAt(texScratchBefore, vA);
-                                    const auto bBp = useTexSlice ? evalSlice(&texScratchBefore, vB) : evalAt(texScratchBefore, vB);
-                                    if (!bAp.Completed || !bBp.Completed ||
-                                        !nonTexUnchanged(bAp, baseBA) || !nonTexUnchanged(bBp, baseBB)) {
-                                        texScratchBefore[row][comp] = origB;
-                                        continue;
-                                    }
-                                    std::array<double, 6> s0Arr{};
-                                    std::array<double, 6> s2Arr{};
-                                    bool stage1Ok = true;
-                                    for (size_t tc = 0; tc < 6U; ++tc) {
-                                        const auto [reg, oComp] = outSem[kTexSemantics[tc]];
-                                        if (reg >= 16U || oComp >= 4U) continue;
-                                        const double s0 =
-                                            (double(bAp.Outputs[reg][oComp]) - double(baseBA.Outputs[reg][oComp])) / kProbeDelta;
-                                        const double s2 =
-                                            (double(bBp.Outputs[reg][oComp]) - double(baseBB.Outputs[reg][oComp])) / kProbeDelta;
-                                        if (!std::isfinite(s0) || !std::isfinite(s2)) {
-                                            stage1Ok = false;
-                                            break;
+                                        // Stage 1 (2 evals): +delta on before (vA, vB). Rejects
+                                        // vertex-dependent UV scales/rotations and aliased/leaking
+                                        // uniforms immediately before running the remaining 6 evals.
+                                        texScratchBefore[row][comp] = origB + kProbeDelta;
+                                        const auto bAp = useTexSlice ? evalSlice(&texScratchBefore, vA) : evalAt(texScratchBefore, vA);
+                                        const auto bBp = useTexSlice ? evalSlice(&texScratchBefore, vB) : evalAt(texScratchBefore, vB);
+                                        if (!bAp.Completed || !bBp.Completed ||
+                                            !nonTexUnchanged(bAp, baseBA) || !nonTexUnchanged(bBp, baseBB)) {
+                                            texScratchBefore[row][comp] = origB;
+                                            continue;
                                         }
-                                        if ((s0 != 0.0 || s2 != 0.0) && texAliased[tc]) {
-                                            stage1Ok = false;
-                                            break;
-                                        }
-                                        const double absMax = std::max(std::abs(s0), std::abs(s2));
-                                        if (std::abs(s0 - s2) > kSubsetSpreadTol * std::max(1.0, absMax)) {
-                                            stage1Ok = false;
-                                            break;
-                                        }
-                                        s0Arr[tc] = s0;
-                                        s2Arr[tc] = s2;
-                                    }
-                                    if (!stage1Ok) {
-                                        texScratchBefore[row][comp] = origB;
-                                        continue;
-                                    }
-
-                                    // Stage 2 (2 evals): -delta on before (vA, vB).
-                                    texScratchBefore[row][comp] = origB - kProbeDelta;
-                                    const auto bAm = useTexSlice ? evalSlice(&texScratchBefore, vA) : evalAt(texScratchBefore, vA);
-                                    const auto bBm = useTexSlice ? evalSlice(&texScratchBefore, vB) : evalAt(texScratchBefore, vB);
-                                    texScratchBefore[row][comp] = origB;
-                                    if (!bAm.Completed || !bBm.Completed ||
-                                        !nonTexUnchanged(bAm, baseBA) || !nonTexUnchanged(bBm, baseBB)) {
-                                        continue;
-                                    }
-                                    std::array<double, 6> s1Arr{};
-                                    std::array<double, 6> s3Arr{};
-                                    bool stage2Ok = true;
-                                    for (size_t tc = 0; tc < 6U; ++tc) {
-                                        const auto [reg, oComp] = outSem[kTexSemantics[tc]];
-                                        if (reg >= 16U || oComp >= 4U) continue;
-                                        const double s1 =
-                                            (double(baseBA.Outputs[reg][oComp]) - double(bAm.Outputs[reg][oComp])) / kProbeDelta;
-                                        const double s3 =
-                                            (double(baseBB.Outputs[reg][oComp]) - double(bBm.Outputs[reg][oComp])) / kProbeDelta;
-                                        if (!std::isfinite(s1) || !std::isfinite(s3)) {
-                                            stage2Ok = false;
-                                            break;
-                                        }
-                                        const double subMin = std::min({s0Arr[tc], s1, s2Arr[tc], s3});
-                                        const double subMax = std::max({s0Arr[tc], s1, s2Arr[tc], s3});
-                                        if ((subMin != 0.0 || subMax != 0.0) && texAliased[tc]) {
-                                            stage2Ok = false;
-                                            break;
-                                        }
-                                        const double absMax = std::max(std::abs(subMin), std::abs(subMax));
-                                        if ((subMax - subMin) > kSubsetSpreadTol * std::max(1.0, absMax)) {
-                                            stage2Ok = false;
-                                            break;
-                                        }
-                                        s1Arr[tc] = s1;
-                                        s3Arr[tc] = s3;
-                                    }
-                                    if (!stage2Ok) {
-                                        continue;
-                                    }
-
-                                    // Lazily evaluate after endpoints only once a component passes
-                                    // the before-side derivative check.
-                                    if (!afterBaseEvaluated) {
-                                        afterBaseEvaluated = true;
-                                        if (useTexSlice) {
-                                            ensureAfterScratch();
-                                            baseAA = evalSlice(&texScratchAfter, vA);
-                                            baseAB = evalSlice(&texScratchAfter, vB);
-                                        } else {
-                                            if (!fullScratchAfterReady) {
-                                                texScratchAfter = after;
-                                                fullScratchAfterReady = true;
+                                        std::array<double, 6> s0Arr{};
+                                        std::array<double, 6> s2Arr{};
+                                        bool stage1Ok = true;
+                                        for (size_t tc = 0; tc < 6U; ++tc) {
+                                            const auto [reg, oComp] = outSem[kTexSemantics[tc]];
+                                            if (reg >= 16U || oComp >= 4U) continue;
+                                            const double s0 =
+                                                (double(bAp.Outputs[reg][oComp]) - double(baseBA.Outputs[reg][oComp])) / kProbeDelta;
+                                            const double s2 =
+                                                (double(bBp.Outputs[reg][oComp]) - double(baseBB.Outputs[reg][oComp])) / kProbeDelta;
+                                            if (!std::isfinite(s0) || !std::isfinite(s2)) {
+                                                stage1Ok = false;
+                                                break;
                                             }
-                                            baseAA = evalAt(after, vA);
-                                            baseAB = evalAt(after, vB);
+                                            if ((s0 != 0.0 || s2 != 0.0) && texAliased[tc]) {
+                                                stage1Ok = false;
+                                                break;
+                                            }
+                                            const double absMax = std::max(std::abs(s0), std::abs(s2));
+                                            if (std::abs(s0 - s2) > kSubsetSpreadTol * std::max(1.0, absMax)) {
+                                                stage1Ok = false;
+                                                break;
+                                            }
+                                            s0Arr[tc] = s0;
+                                            s2Arr[tc] = s2;
                                         }
-                                        afterBaseCompleted = baseAA.Completed && baseAB.Completed;
-                                    }
-                                    if (!afterBaseCompleted) {
-                                        afterBaseFailed = true;
-                                        provenCount = 0U;
-                                        break;
-                                    }
+                                        if (!stage1Ok) {
+                                            texScratchBefore[row][comp] = origB;
+                                            continue;
+                                        }
 
-                                    // Stage 3 (4 evals): +/-delta on after (vA, vB).
-                                    texScratchAfter[row][comp] = origA + kProbeDelta;
-                                    const auto aAp = useTexSlice ? evalSlice(&texScratchAfter, vA) : evalAt(texScratchAfter, vA);
-                                    const auto aBp = useTexSlice ? evalSlice(&texScratchAfter, vB) : evalAt(texScratchAfter, vB);
-                                    texScratchAfter[row][comp] = origA - kProbeDelta;
-                                    const auto aAm = useTexSlice ? evalSlice(&texScratchAfter, vA) : evalAt(texScratchAfter, vA);
-                                    const auto aBm = useTexSlice ? evalSlice(&texScratchAfter, vB) : evalAt(texScratchAfter, vB);
-                                    texScratchAfter[row][comp] = origA;
+                                        // Stage 2 (2 evals): -delta on before (vA, vB).
+                                        texScratchBefore[row][comp] = origB - kProbeDelta;
+                                        const auto bAm = useTexSlice ? evalSlice(&texScratchBefore, vA) : evalAt(texScratchBefore, vA);
+                                        const auto bBm = useTexSlice ? evalSlice(&texScratchBefore, vB) : evalAt(texScratchBefore, vB);
+                                        texScratchBefore[row][comp] = origB;
+                                        if (!bAm.Completed || !bBm.Completed ||
+                                            !nonTexUnchanged(bAm, baseBA) || !nonTexUnchanged(bBm, baseBB)) {
+                                            continue;
+                                        }
+                                        std::array<double, 6> s1Arr{};
+                                        std::array<double, 6> s3Arr{};
+                                        bool stage2Ok = true;
+                                        for (size_t tc = 0; tc < 6U; ++tc) {
+                                            const auto [reg, oComp] = outSem[kTexSemantics[tc]];
+                                            if (reg >= 16U || oComp >= 4U) continue;
+                                            const double s1 =
+                                                (double(baseBA.Outputs[reg][oComp]) - double(bAm.Outputs[reg][oComp])) / kProbeDelta;
+                                            const double s3 =
+                                                (double(baseBB.Outputs[reg][oComp]) - double(bBm.Outputs[reg][oComp])) / kProbeDelta;
+                                            if (!std::isfinite(s1) || !std::isfinite(s3)) {
+                                                stage2Ok = false;
+                                                break;
+                                            }
+                                            const double subMin = std::min({s0Arr[tc], s1, s2Arr[tc], s3});
+                                            const double subMax = std::max({s0Arr[tc], s1, s2Arr[tc], s3});
+                                            if ((subMin != 0.0 || subMax != 0.0) && texAliased[tc]) {
+                                                stage2Ok = false;
+                                                break;
+                                            }
+                                            const double absMax = std::max(std::abs(subMin), std::abs(subMax));
+                                            if ((subMax - subMin) > kSubsetSpreadTol * std::max(1.0, absMax)) {
+                                                stage2Ok = false;
+                                                break;
+                                            }
+                                            s1Arr[tc] = s1;
+                                            s3Arr[tc] = s3;
+                                        }
+                                        if (!stage2Ok) {
+                                            continue;
+                                        }
 
-                                    if (!aAp.Completed || !aBp.Completed || !aAm.Completed || !aBm.Completed) {
-                                        continue;
-                                    }
-                                    if (!nonTexUnchanged(aAp, baseAA) || !nonTexUnchanged(aBp, baseAB) ||
-                                        !nonTexUnchanged(aAm, baseAA) || !nonTexUnchanged(aBm, baseAB)) {
-                                        continue;
-                                    }
+                                        // Lazily evaluate after endpoints only once a component passes
+                                        // the before-side derivative check.
+                                        if (!afterBaseEvaluated) {
+                                            afterBaseEvaluated = true;
+                                            if (useTexSlice) {
+                                                ensureAfterScratch();
+                                                baseAA = evalSlice(&texScratchAfter, vA);
+                                                baseAB = evalSlice(&texScratchAfter, vB);
+                                            } else {
+                                                if (!fullScratchAfterReady) {
+                                                    texScratchAfter = after;
+                                                    fullScratchAfterReady = true;
+                                                }
+                                                baseAA = evalAt(after, vA);
+                                                baseAB = evalAt(after, vB);
+                                            }
+                                            afterBaseCompleted = baseAA.Completed && baseAB.Completed;
+                                        }
+                                        if (!afterBaseCompleted) {
+                                            afterBaseFailed = true;
+                                            provenCount = 0U;
+                                            break;
+                                        }
 
-                                    ProvenTranslation cand{row, comp, {}};
-                                    bool valid = true;
-                                    bool anyAffected = false;
-                                    for (size_t tc = 0; tc < 6U; ++tc) {
-                                        const auto [reg, oComp] = outSem[kTexSemantics[tc]];
-                                        if (reg >= 16U || oComp >= 4U) continue;
-                                        const double s[8] = {
-                                            s0Arr[tc],
-                                            s1Arr[tc],
-                                            s2Arr[tc],
-                                            s3Arr[tc],
-                                            (double(aAp.Outputs[reg][oComp]) - double(baseAA.Outputs[reg][oComp])) / kProbeDelta,
-                                            (double(baseAA.Outputs[reg][oComp]) - double(aAm.Outputs[reg][oComp])) / kProbeDelta,
-                                            (double(aBp.Outputs[reg][oComp]) - double(baseAB.Outputs[reg][oComp])) / kProbeDelta,
-                                            (double(baseAB.Outputs[reg][oComp]) - double(aBm.Outputs[reg][oComp])) / kProbeDelta,
-                                        };
-                                        double minS = s[0], maxS = s[0], sumS = 0.0;
-                                        for (double v : s) {
-                                            if (!std::isfinite(v)) {
+                                        // Stage 3 (4 evals): +/-delta on after (vA, vB).
+                                        texScratchAfter[row][comp] = origA + kProbeDelta;
+                                        const auto aAp = useTexSlice ? evalSlice(&texScratchAfter, vA) : evalAt(texScratchAfter, vA);
+                                        const auto aBp = useTexSlice ? evalSlice(&texScratchAfter, vB) : evalAt(texScratchAfter, vB);
+                                        texScratchAfter[row][comp] = origA - kProbeDelta;
+                                        const auto aAm = useTexSlice ? evalSlice(&texScratchAfter, vA) : evalAt(texScratchAfter, vA);
+                                        const auto aBm = useTexSlice ? evalSlice(&texScratchAfter, vB) : evalAt(texScratchAfter, vB);
+                                        texScratchAfter[row][comp] = origA;
+
+                                        if (!aAp.Completed || !aBp.Completed || !aAm.Completed || !aBm.Completed) {
+                                            continue;
+                                        }
+                                        if (!nonTexUnchanged(aAp, baseAA) || !nonTexUnchanged(aBp, baseAB) ||
+                                            !nonTexUnchanged(aAm, baseAA) || !nonTexUnchanged(aBm, baseAB)) {
+                                            continue;
+                                        }
+
+                                        ProvenTranslation cand{row, comp, {}};
+                                        bool valid = true;
+                                        bool anyAffected = false;
+                                        for (size_t tc = 0; tc < 6U; ++tc) {
+                                            const auto [reg, oComp] = outSem[kTexSemantics[tc]];
+                                            if (reg >= 16U || oComp >= 4U) continue;
+                                            const double s[8] = {
+                                                s0Arr[tc],
+                                                s1Arr[tc],
+                                                s2Arr[tc],
+                                                s3Arr[tc],
+                                                (double(aAp.Outputs[reg][oComp]) - double(baseAA.Outputs[reg][oComp])) / kProbeDelta,
+                                                (double(baseAA.Outputs[reg][oComp]) - double(aAm.Outputs[reg][oComp])) / kProbeDelta,
+                                                (double(aBp.Outputs[reg][oComp]) - double(baseAB.Outputs[reg][oComp])) / kProbeDelta,
+                                                (double(baseAB.Outputs[reg][oComp]) - double(aBm.Outputs[reg][oComp])) / kProbeDelta,
+                                            };
+                                            double minS = s[0], maxS = s[0], sumS = 0.0;
+                                            for (double v : s) {
+                                                if (!std::isfinite(v)) {
+                                                    valid = false;
+                                                    break;
+                                                }
+                                                minS = std::min(minS, v);
+                                                maxS = std::max(maxS, v);
+                                                sumS += v;
+                                            }
+                                            if (!valid) break;
+                                            if (minS == 0.0 && maxS == 0.0) continue;
+                                            if (texAliased[tc]) {
                                                 valid = false;
                                                 break;
                                             }
-                                            minS = std::min(minS, v);
-                                            maxS = std::max(maxS, v);
-                                            sumS += v;
+                                            const double meanS = sumS * 0.125;
+                                            const double absMean = std::abs(meanS);
+                                            if (!(absMean > 1.0e-5) ||
+                                                (maxS - minS) > 1.0e-4 * std::max(1.0, absMean)) {
+                                                valid = false;
+                                                break;
+                                            }
+                                            cand.Slopes[tc] = static_cast<float>(meanS);
+                                            anyAffected = true;
                                         }
-                                        if (!valid) break;
-                                        if (minS == 0.0 && maxS == 0.0) continue;
-                                        if (texAliased[tc]) {
-                                            valid = false;
-                                            break;
-                                        }
-                                        const double meanS = sumS * 0.125;
-                                        const double absMean = std::abs(meanS);
-                                        if (!(absMean > 1.0e-5) ||
-                                            (maxS - minS) > 1.0e-4 * std::max(1.0, absMean)) {
-                                            valid = false;
-                                            break;
-                                        }
-                                        cand.Slopes[tc] = static_cast<float>(meanS);
-                                        anyAffected = true;
-                                    }
-                                    if (valid && anyAffected) {
-                                        proven[provenCount++] = cand;
-                                    }
-                                }
-                                if (!afterBaseFailed) {
-                                    if (canMemoProbe && provenCount > 0U && provenCount == changedCount) {
-                                        const size_t memoSlot = (probeMemoCursor++) & 63U;
-                                        auto& dst = probeMemo[memoSlot];
-                                        probeMemoHashes[memoSlot] = probeKeyHash;
-                                        probeMemoValidMask |= (uint64_t{1ULL} << memoSlot);
-                                        dst.KeyHash = probeKeyHash;
-                                        dst.ProgId = progId;
-                                        dst.MainOffset = currentProgram->MainOffset;
-                                        dst.BooleanMask = current.VertexShader.Uniforms.BooleanMask;
-                                        dst.Integers = ints;
-                                        dst.Semantics = outSem;
-                                        dst.AttrArity = attrArity;
-                                        dst.AttrConstant = attrConstant;
-                                        dst.AttrConstantValues = attrConstantValues;
-                                        dst.TexRows = memoTexRows;
-                                        dst.UnchangedTexBits = curUnchangedBits;
-                                        dst.UnchangedTexCount = curUnchangedCount;
-                                        dst.ProvenCount = static_cast<uint8_t>(provenCount);
-                                        dst.Valid = true;
-                                        for (size_t ci = 0; ci < provenCount; ++ci) {
-                                            dst.Proven[ci] = proven[ci];
+                                        if (valid && anyAffected) {
+                                            proven[provenCount++] = cand;
                                         }
                                     }
-                                    probeReady = true;
+                                    if (!afterBaseFailed) {
+                                        // Prove exact affine linearity in changedComps for straight-line
+                                        // zero-MOVA slices so future cache hits (positive, partial, or
+                                        // negative provenCount == 0) can skip all CPU shader evaluations.
+                                        bool pureAffineFastHit = false;
+                                        if (canMemoProbe && staticTaint && useTexSlice &&
+                                            allUnchangedWellBehaved && allChangedInRange) {
+                                            std::array<std::array<uint8_t, 4>, 96> unifDeg{};
+                                            for (size_t ci = 0; ci < changedCount; ++ci) {
+                                                unifDeg[changedComps[ci].Row][changedComps[ci].Comp] = 1U;
+                                            }
+                                            std::array<std::array<uint8_t, 4>, 16> outDeg{};
+                                            bool slicesAffine = true;
+                                            for (size_t k = 0; k < texOutRegCount && slicesAffine; ++k) {
+                                                const auto* slice = texSessions[k].Slice();
+                                                if (slice == nullptr || !slice->HasStraightLine ||
+                                                    slice->HasMova || slice->HasDynamicBranch ||
+                                                    slice->UsesLoopInts) {
+                                                    slicesAffine = false;
+                                                    break;
+                                                }
+                                                std::array<std::array<uint8_t, 4>, 16> tempDeg{};
+                                                const auto readDeg = [&](const PicaVertexProgramCpuDetail::DecodedOperand& op,
+                                                                         size_t lane) noexcept -> uint8_t {
+                                                    if (op.AddrReg != 0U) return 2U;
+                                                    const uint8_t sw = op.Swz[lane];
+                                                    if (op.Reg < 16U) return 0U;
+                                                    if (op.Reg < 32U) return tempDeg[op.Reg - 16U][sw];
+                                                    if (op.Reg < 128U) return unifDeg[op.Reg - 32U][sw];
+                                                    return 0U;
+                                                };
+                                                const auto mulDeg = [](uint8_t a, uint8_t b) noexcept -> uint8_t {
+                                                    if (a == 0U) return b;
+                                                    if (b == 0U) return a;
+                                                    return 2U;
+                                                };
+                                                for (const auto& inst : slice->Insts) {
+                                                    using Op = PicaVertexProgramCpuDetail::DecodedOp;
+                                                    std::array<uint8_t, 4> resDeg{};
+                                                    switch (inst.Op) {
+                                                        case Op::Nop:
+                                                        case Op::End:
+                                                            continue;
+                                                        case Op::MovFast:
+                                                        case Op::Mov:
+                                                            for (size_t c = 0; c < 4U; ++c) {
+                                                                resDeg[c] = readDeg(inst.Src[0], c);
+                                                            }
+                                                            break;
+                                                        case Op::Add:
+                                                            for (size_t c = 0; c < 4U; ++c) {
+                                                                resDeg[c] = std::max(readDeg(inst.Src[0], c),
+                                                                                     readDeg(inst.Src[1], c));
+                                                            }
+                                                            break;
+                                                        case Op::Mul:
+                                                            for (size_t c = 0; c < 4U; ++c) {
+                                                                resDeg[c] = mulDeg(readDeg(inst.Src[0], c),
+                                                                                   readDeg(inst.Src[1], c));
+                                                            }
+                                                            break;
+                                                        case Op::Mad:
+                                                            for (size_t c = 0; c < 4U; ++c) {
+                                                                resDeg[c] = std::max(
+                                                                    mulDeg(readDeg(inst.Src[0], c), readDeg(inst.Src[1], c)),
+                                                                    readDeg(inst.Src[2], c));
+                                                            }
+                                                            break;
+                                                        case Op::Dp4: {
+                                                            uint8_t d = 0U;
+                                                            for (size_t c = 0; c < 4U; ++c) {
+                                                                d = std::max(d, mulDeg(readDeg(inst.Src[0], c),
+                                                                                       readDeg(inst.Src[1], c)));
+                                                            }
+                                                            resDeg = {d, d, d, d};
+                                                            break;
+                                                        }
+                                                        case Op::Dp3: {
+                                                            uint8_t d = 0U;
+                                                            for (size_t c = 0; c < 3U; ++c) {
+                                                                d = std::max(d, mulDeg(readDeg(inst.Src[0], c),
+                                                                                       readDeg(inst.Src[1], c)));
+                                                            }
+                                                            resDeg = {d, d, d, d};
+                                                            break;
+                                                        }
+                                                        case Op::Dph: {
+                                                            uint8_t d = readDeg(inst.Src[1], 3U);
+                                                            for (size_t c = 0; c < 3U; ++c) {
+                                                                d = std::max(d, mulDeg(readDeg(inst.Src[0], c),
+                                                                                       readDeg(inst.Src[1], c)));
+                                                            }
+                                                            resDeg = {d, d, d, d};
+                                                            break;
+                                                        }
+                                                        case Op::Max:
+                                                        case Op::Min:
+                                                        case Op::Sge:
+                                                        case Op::Slt:
+                                                        case Op::Dst: {
+                                                            for (size_t c = 0; c < 4U; ++c) {
+                                                                const uint8_t d = std::max(readDeg(inst.Src[0], c),
+                                                                                           readDeg(inst.Src[1], c));
+                                                                resDeg[c] = d == 0U ? 0U : 2U;
+                                                            }
+                                                            break;
+                                                        }
+                                                        case Op::Flr:
+                                                            for (size_t c = 0; c < 4U; ++c) {
+                                                                resDeg[c] = readDeg(inst.Src[0], c) == 0U ? 0U : 2U;
+                                                            }
+                                                            break;
+                                                        case Op::Ex2:
+                                                        case Op::Lg2:
+                                                        case Op::Rcp:
+                                                        case Op::Rsq: {
+                                                            const uint8_t d = readDeg(inst.Src[0], 0U) == 0U ? 0U : 2U;
+                                                            resDeg = {d, d, d, d};
+                                                            break;
+                                                        }
+                                                        default:
+                                                            slicesAffine = false;
+                                                            break;
+                                                    }
+                                                    if (!slicesAffine) break;
+                                                    if (inst.Dst < 16U) {
+                                                        for (size_t c = 0; c < 4U; ++c) {
+                                                            if ((inst.WriteMask & (0x8U >> c)) != 0U) {
+                                                                outDeg[inst.Dst][c] = resDeg[c];
+                                                            }
+                                                        }
+                                                    } else if (inst.Dst < 32U) {
+                                                        for (size_t c = 0; c < 4U; ++c) {
+                                                            if ((inst.WriteMask & (0x8U >> c)) != 0U) {
+                                                                tempDeg[inst.Dst - 16U][c] = resDeg[c];
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if (slicesAffine) {
+                                                pureAffineFastHit = true;
+                                                for (size_t tc = 0; tc < 6U; ++tc) {
+                                                    const auto [reg, oComp] = outSem[kTexSemantics[tc]];
+                                                    if (reg >= 16U || oComp >= 4U) continue;
+                                                    if (outDeg[reg][oComp] > 1U) {
+                                                        pureAffineFastHit = false;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        const bool storeEntry =
+                                            canMemoProbe &&
+                                            (pureAffineFastHit || (provenCount > 0U && provenCount == changedCount));
+                                        if (storeEntry) {
+                                            const size_t memoSlot = (probeMemoCursor++) & 63U;
+                                            auto& dst = probeMemo[memoSlot];
+                                            probeMemoHashes[memoSlot] = probeKeyHash;
+                                            probeMemoValidMask |= (uint64_t{1ULL} << memoSlot);
+                                            dst.KeyHash = probeKeyHash;
+                                            dst.ProgId = progId;
+                                            dst.ProgramWords = currentProgram->ProgramWords;
+                                            dst.SwizzleWords = currentProgram->SwizzleWords;
+                                            dst.MainOffset = currentProgram->MainOffset;
+                                            dst.BooleanMask = current.VertexShader.Uniforms.BooleanMask;
+                                            dst.Integers = ints;
+                                            dst.Semantics = outSem;
+                                            dst.AttrArity = attrArity;
+                                            dst.AttrConstant = attrConstant;
+                                            dst.AttrConstantValues = attrConstantValues;
+                                            dst.TexRows = memoTexRows;
+                                            dst.UnchangedTexBits = curUnchangedBits;
+                                            dst.UnchangedTexCount = curUnchangedCount;
+                                            dst.ChangedCount = static_cast<uint8_t>(changedCount);
+                                            dst.ProvenCount = static_cast<uint8_t>(provenCount);
+                                            dst.PureAffineFastHit = pureAffineFastHit;
+                                            dst.Valid = true;
+                                            for (size_t ci = 0; ci < changedCount; ++ci) {
+                                                dst.ChangedKey[ci] = curChangedKey[ci];
+                                            }
+                                            for (size_t ci = 0; ci < provenCount; ++ci) {
+                                                dst.Proven[ci] = proven[ci];
+                                            }
+                                        }
+                                        probeReady = true;
+                                    }
                                 }
                             }
                         }
@@ -14336,12 +15213,124 @@ void InterpolateVisualVertexUniforms(
     }
 }
 
+void InterpolateFloatSlice4Fast(float* __restrict dst,
+                                const float* __restrict before,
+                                const float* __restrict after,
+                                size_t floatCount, float alpha) noexcept {
+    if (alpha == 0.0F) {
+        std::memcpy(dst, before, floatCount * sizeof(float));
+        return;
+    }
+    if (alpha == 1.0F) {
+        std::memcpy(dst, after, floatCount * sizeof(float));
+        return;
+    }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const float32x4_t vAlpha = vdupq_n_f32(alpha);
+    const uint32x4_t expMask = vdupq_n_u32(0x7F800000U);
+    const uint32x4_t expAdd = vdupq_n_u32(0x00800000U);
+    uint32x4_t anyNonFinite = vdupq_n_u32(0U);
+    size_t i = 0U;
+    for (; i + 16U <= floatCount; i += 16U) {
+        const float32x4_t vb0 = vld1q_f32(before + i);
+        const float32x4_t va0 = vld1q_f32(after + i);
+        const float32x4_t vb1 = vld1q_f32(before + i + 4U);
+        const float32x4_t va1 = vld1q_f32(after + i + 4U);
+        const float32x4_t vb2 = vld1q_f32(before + i + 8U);
+        const float32x4_t va2 = vld1q_f32(after + i + 8U);
+        const float32x4_t vb3 = vld1q_f32(before + i + 12U);
+        const float32x4_t va3 = vld1q_f32(after + i + 12U);
+        const float32x4_t vr0 = vb0 + (va0 - vb0) * vAlpha;
+        const float32x4_t vr1 = vb1 + (va1 - vb1) * vAlpha;
+        const float32x4_t vr2 = vb2 + (va2 - vb2) * vAlpha;
+        const float32x4_t vr3 = vb3 + (va3 - vb3) * vAlpha;
+        vst1q_f32(dst + i, vr0);
+        vst1q_f32(dst + i + 4U, vr1);
+        vst1q_f32(dst + i + 8U, vr2);
+        vst1q_f32(dst + i + 12U, vr3);
+        const uint32x4_t nf0 = vaddq_u32(vandq_u32(vreinterpretq_u32_f32(vr0), expMask), expAdd);
+        const uint32x4_t nf1 = vaddq_u32(vandq_u32(vreinterpretq_u32_f32(vr1), expMask), expAdd);
+        const uint32x4_t nf2 = vaddq_u32(vandq_u32(vreinterpretq_u32_f32(vr2), expMask), expAdd);
+        const uint32x4_t nf3 = vaddq_u32(vandq_u32(vreinterpretq_u32_f32(vr3), expMask), expAdd);
+        anyNonFinite = vorrq_u32(anyNonFinite, vorrq_u32(vorrq_u32(nf0, nf1), vorrq_u32(nf2, nf3)));
+    }
+    for (; i + 4U <= floatCount; i += 4U) {
+        const float32x4_t vb0 = vld1q_f32(before + i);
+        const float32x4_t va0 = vld1q_f32(after + i);
+        const float32x4_t vr0 = vb0 + (va0 - vb0) * vAlpha;
+        vst1q_f32(dst + i, vr0);
+        anyNonFinite = vorrq_u32(
+            anyNonFinite,
+            vaddq_u32(vandq_u32(vreinterpretq_u32_f32(vr0), expMask), expAdd));
+    }
+    for (; i < floatCount; ++i) {
+        dst[i] = InterpolateFinite(before[i], after[i], alpha);
+    }
+    const bool hasNonFinite = vmaxvq_u32(vshrq_n_u32(anyNonFinite, 31)) != 0U;
+#elif defined(__SSE2__) && !defined(__FMA__)
+    const __m128 vAlpha = _mm_set1_ps(alpha);
+    const __m128i expMask = _mm_set1_epi32(0x7F800000);
+    const __m128i expAdd = _mm_set1_epi32(0x00800000);
+    __m128i anyNonFinite = _mm_setzero_si128();
+    size_t i = 0U;
+    for (; i + 16U <= floatCount; i += 16U) {
+        const __m128 vb0 = _mm_loadu_ps(before + i);
+        const __m128 va0 = _mm_loadu_ps(after + i);
+        const __m128 vb1 = _mm_loadu_ps(before + i + 4U);
+        const __m128 va1 = _mm_loadu_ps(after + i + 4U);
+        const __m128 vb2 = _mm_loadu_ps(before + i + 8U);
+        const __m128 va2 = _mm_loadu_ps(after + i + 8U);
+        const __m128 vb3 = _mm_loadu_ps(before + i + 12U);
+        const __m128 va3 = _mm_loadu_ps(after + i + 12U);
+        const __m128 vr0 = _mm_add_ps(vb0, _mm_mul_ps(_mm_sub_ps(va0, vb0), vAlpha));
+        const __m128 vr1 = _mm_add_ps(vb1, _mm_mul_ps(_mm_sub_ps(va1, vb1), vAlpha));
+        const __m128 vr2 = _mm_add_ps(vb2, _mm_mul_ps(_mm_sub_ps(va2, vb2), vAlpha));
+        const __m128 vr3 = _mm_add_ps(vb3, _mm_mul_ps(_mm_sub_ps(va3, vb3), vAlpha));
+        _mm_storeu_ps(dst + i, vr0);
+        _mm_storeu_ps(dst + i + 4U, vr1);
+        _mm_storeu_ps(dst + i + 8U, vr2);
+        _mm_storeu_ps(dst + i + 12U, vr3);
+        const __m128i nf0 = _mm_add_epi32(_mm_and_si128(_mm_castps_si128(vr0), expMask), expAdd);
+        const __m128i nf1 = _mm_add_epi32(_mm_and_si128(_mm_castps_si128(vr1), expMask), expAdd);
+        const __m128i nf2 = _mm_add_epi32(_mm_and_si128(_mm_castps_si128(vr2), expMask), expAdd);
+        const __m128i nf3 = _mm_add_epi32(_mm_and_si128(_mm_castps_si128(vr3), expMask), expAdd);
+        anyNonFinite = _mm_or_si128(anyNonFinite, _mm_or_si128(_mm_or_si128(nf0, nf1), _mm_or_si128(nf2, nf3)));
+    }
+    for (; i + 4U <= floatCount; i += 4U) {
+        const __m128 vb0 = _mm_loadu_ps(before + i);
+        const __m128 va0 = _mm_loadu_ps(after + i);
+        const __m128 vr0 = _mm_add_ps(vb0, _mm_mul_ps(_mm_sub_ps(va0, vb0), vAlpha));
+        _mm_storeu_ps(dst + i, vr0);
+        anyNonFinite = _mm_or_si128(
+            anyNonFinite,
+            _mm_add_epi32(_mm_and_si128(_mm_castps_si128(vr0), expMask), expAdd));
+    }
+    for (; i < floatCount; ++i) {
+        dst[i] = InterpolateFinite(before[i], after[i], alpha);
+    }
+    const bool hasNonFinite = _mm_movemask_ps(_mm_castsi128_ps(anyNonFinite)) != 0;
+#else
+    bool hasNonFinite = false;
+    for (size_t i = 0U; i < floatCount; ++i) {
+        dst[i] = InterpolateFinite(before[i], after[i], alpha);
+    }
+#endif
+    if (hasNonFinite) [[unlikely]] {
+        for (size_t i = 0U; i < floatCount; ++i) {
+            if (!std::isfinite(dst[i])) {
+                dst[i] = InterpolateFinite(before[i], after[i], alpha);
+            }
+        }
+    }
+}
+
 void InterpolateVisualFragmentUniforms(
     const Sm3dlPicaVulkanDrawPlan& previous,
     const Sm3dlPicaVulkanDrawPlan& current, float alpha,
     Sm3dlPicaFragmentUniformState& fragmentUniforms,
     bool initializedFromCurrent = false,
-    VisualLightingSampleMemo* lightingMemo = nullptr) {
+    VisualLightingSampleMemo* lightingMemo = nullptr,
+    uint8_t changedSectionMask = kFragDiffAll) {
     alpha = std::clamp(alpha, 0.0F, 1.0F);
     const bool endpoint = alpha == 0.0F || alpha == 1.0F;
     const auto& prev = previous.FragmentShader.Uniforms;
@@ -14359,20 +15348,34 @@ void InterpolateVisualFragmentUniforms(
             dst[component] = InterpolateFinite(beforeRow[component], afterRow[component], alpha);
         }
     };
-    if (SameInterpolatedFloatBlock(prev.TevConstants, cur.TevConstants, endpoint)) {
+    if ((changedSectionMask & kFragDiffTev) == 0U) {
         if (!initializedFromCurrent) {
             fragmentUniforms.TevConstants = cur.TevConstants;
+            fragmentUniforms.CombinerBufferColor = cur.CombinerBufferColor;
         }
     } else {
-        for (size_t slot = 0; slot < fragmentUniforms.TevConstants.size(); ++slot) {
-            interpolateRow(fragmentUniforms.TevConstants[slot], prev.TevConstants[slot], cur.TevConstants[slot]);
+        if (SameInterpolatedFloatBlock(prev.TevConstants, cur.TevConstants, endpoint)) {
+            if (!initializedFromCurrent) {
+                fragmentUniforms.TevConstants = cur.TevConstants;
+            }
+        } else {
+            for (size_t slot = 0; slot < fragmentUniforms.TevConstants.size(); ++slot) {
+                interpolateRow(fragmentUniforms.TevConstants[slot], prev.TevConstants[slot], cur.TevConstants[slot]);
+            }
         }
+        interpolateRow(fragmentUniforms.CombinerBufferColor,
+                       prev.CombinerBufferColor, cur.CombinerBufferColor);
     }
-    interpolateRow(fragmentUniforms.CombinerBufferColor,
-                   prev.CombinerBufferColor, cur.CombinerBufferColor);
-    interpolateRow(fragmentUniforms.FogColor,
-                   prev.FogColor, cur.FogColor);
-    if ((prev.FogLut.SameStorage(cur.FogLut) &&
+    if ((changedSectionMask & kFragDiffFogColor) == 0U) {
+        if (!initializedFromCurrent) {
+            fragmentUniforms.FogColor = cur.FogColor;
+        }
+    } else {
+        interpolateRow(fragmentUniforms.FogColor,
+                       prev.FogColor, cur.FogColor);
+    }
+    if ((changedSectionMask & kFragDiffFogLut) == 0U ||
+        (prev.FogLut.SameStorage(cur.FogLut) &&
          (endpoint || prev.FogLut.IsCleanFinite())) ||
         SameInterpolatedFloatBlock(prev.FogLut.Values(), cur.FogLut.Values(),
                                    endpoint)) {
@@ -14380,20 +15383,25 @@ void InterpolateVisualFragmentUniforms(
             !fragmentUniforms.FogLut.SameStorage(cur.FogLut)) {
             fragmentUniforms.FogLut = cur.FogLut;
         }
+    } else if (alpha == 1.0F) {
+        if (!initializedFromCurrent &&
+            !fragmentUniforms.FogLut.SameStorage(cur.FogLut)) {
+            fragmentUniforms.FogLut = cur.FogLut;
+        }
+    } else if (alpha == 0.0F) {
+        if (!fragmentUniforms.FogLut.SameStorage(prev.FogLut)) {
+            fragmentUniforms.FogLut = prev.FogLut;
+        }
     } else {
         Sm3dlPicaFragmentUniformState::FogLutArray interpolatedFog{};
         const auto& prevFog = prev.FogLut.Values();
         const auto& curFog = cur.FogLut.Values();
-        for (size_t entry = 0; entry < interpolatedFog.size(); ++entry) {
-            for (size_t component = 0; component < 2U; ++component) {
-                interpolatedFog[entry][component] =
-                    InterpolateFinite(prevFog[entry][component],
-                                      curFog[entry][component], alpha);
-            }
-        }
+        InterpolateFloatSlice4Fast(interpolatedFog[0].data(), prevFog[0].data(),
+                                   curFog[0].data(), interpolatedFog.size() * 2U, alpha);
         fragmentUniforms.FogLut = interpolatedFog;
     }
-    if (SameInterpolatedFloatBlock(prev.TextureLodBias, cur.TextureLodBias, endpoint)) {
+    if ((changedSectionMask & kFragDiffLodBias) == 0U ||
+        SameInterpolatedFloatBlock(prev.TextureLodBias, cur.TextureLodBias, endpoint)) {
         if (!initializedFromCurrent) {
             fragmentUniforms.TextureLodBias = cur.TextureLodBias;
         }
@@ -14407,9 +15415,10 @@ void InterpolateVisualFragmentUniforms(
     }
     if (cur.LightingRevision == kSm3dlPicaLightingDisabledRevision) {
         fragmentUniforms.LightingRevision = kSm3dlPicaLightingDisabledRevision;
-    } else if ((prev.LightingRevision & cur.LightingRevision &
-                kSm3dlPicaLightingRevisionCleanBit) != 0U &&
-               prev.LightingRevision == cur.LightingRevision) {
+    } else if ((changedSectionMask & kFragDiffLighting) == 0U ||
+               ((prev.LightingRevision & cur.LightingRevision &
+                 kSm3dlPicaLightingRevisionCleanBit) != 0U &&
+                prev.LightingRevision == cur.LightingRevision)) {
         if (!initializedFromCurrent &&
             (cur.LightingRevision == 0U ||
              fragmentUniforms.LightingRevision != cur.LightingRevision)) {
@@ -14466,9 +15475,14 @@ void InterpolateVisualFragmentUniforms(
             } else {
                 const auto interpolateVectors = [&](auto& output,
                                                     const auto& previousValues,
-                                                    const auto& currentValues) {
-                    for (size_t vector = 0; vector < output.size(); ++vector) {
-                        interpolateRow(output[vector], previousValues[vector], currentValues[vector]);
+                                                    const auto& currentValues) noexcept {
+                    if (alpha == 0.0F) {
+                        output = previousValues;
+                    } else if (alpha == 1.0F) {
+                        output = currentValues;
+                    } else {
+                        InterpolateFloatRowsFast(output.data(), previousValues.data(),
+                                                 currentValues.data(), output.size(), alpha);
                     }
                 };
                 interpolateVectors(fragmentUniforms.Lighting.Specular0,
@@ -14516,12 +15530,19 @@ void InterpolateVisualFragmentUniforms(
             }
         }
     }
-    fragmentUniforms.ShadowBiasConstant = InterpolateFinite(
-        prev.ShadowBiasConstant,
-        cur.ShadowBiasConstant, alpha);
-    fragmentUniforms.ShadowBiasLinear = InterpolateFinite(
-        prev.ShadowBiasLinear,
-        cur.ShadowBiasLinear, alpha);
+    if ((changedSectionMask & kFragDiffShadowBias) == 0U) {
+        if (!initializedFromCurrent) {
+            fragmentUniforms.ShadowBiasConstant = cur.ShadowBiasConstant;
+            fragmentUniforms.ShadowBiasLinear = cur.ShadowBiasLinear;
+        }
+    } else {
+        fragmentUniforms.ShadowBiasConstant = InterpolateFinite(
+            prev.ShadowBiasConstant,
+            cur.ShadowBiasConstant, alpha);
+        fragmentUniforms.ShadowBiasLinear = InterpolateFinite(
+            prev.ShadowBiasLinear,
+            cur.ShadowBiasLinear, alpha);
+    }
 }
 
 void InterpolateVisualViewport(
@@ -15035,7 +16056,8 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
                     previousDraw, currentDraw, alpha, vu,
                     palette, sharedMotion, false,
                     nullptr, false, motionCachePtr, &nonZeroMask,
-                    delta.ChangedVertexFloatPageMask, &delta.ChangedVertexFloatRows);
+                    delta.ChangedVertexFloatPageMask, &delta.ChangedVertexFloatRows,
+                    delta.ExactIndexedState, &delta.ExactIndexedReads);
                 sampled.VertexUniformNonZeroPageMask = nonZeroMask;
             } else {
                 const uint32_t curMask =
@@ -15104,7 +16126,8 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
                 frag.ProcTexProgram.Registers = curFrag.ProcTexProgram.Registers;
             }
             InterpolateVisualFragmentUniforms(
-                previousDraw, currentDraw, alpha, frag, false, &lightingSampleMemo);
+                previousDraw, currentDraw, alpha, frag, false, &lightingSampleMemo,
+                delta.FragmentUniformsMask);
         } else {
             sampled.FragmentUniforms.reset();
         }
@@ -15564,6 +16587,281 @@ uint64_t CollectParticleMatrixBases(const Sm3dlPicaVulkanDrawPlan& draw) {
     cpuIn.BooleanUniforms = &bools;
     cpuIn.EntryPoint = program->MainOffset;
 
+    // Cache straight-line single-MOVA particle shader metadata keyed by
+    // (progId, MainOffset, BooleanMask, ints, positionW) so per-particle
+    // uniform read masks and clip-W checks run on minimal backward slices
+    // instead of executing the full vertex shader for every particle in a batch.
+    struct ParticleProgramCacheEntry {
+        bool Valid = false;
+        bool FastMovaValid = false;
+        bool ClipWFinitePreserving = false;
+        uint64_t ProgId = 0U;
+        std::shared_ptr<const std::vector<uint32_t>> ProgramWords;
+        std::shared_ptr<const std::vector<uint32_t>> SwizzleWords;
+        uint32_t MainOffset = 0U;
+        uint32_t BooleanMask = 0U;
+        std::array<std::array<uint8_t, 4>, 4> Integers{};
+        std::array<uint8_t, 2> PositionW{0xFFU, 0xFFU};
+        std::array<uint64_t, 2> StaticReads{};
+        std::array<uint64_t, 2> RelReadsA0X{};
+        std::array<uint64_t, 2> RelReadsA0Y{};
+        uint16_t MovaTempZeroMask = 0U;
+        uint16_t ClipWInputRegMask = 0xFFFFU;
+        std::vector<PicaVertexProgramCpuDetail::DecodedInst> MovaSlice;
+    };
+    constexpr size_t kParticleProgCacheSize = 16U;
+    struct ParticleProgramCacheTable {
+        std::array<ParticleProgramCacheEntry, kParticleProgCacheSize> Entries{};
+        uint8_t NextInsert = 0U;
+    };
+    static thread_local std::unique_ptr<ParticleProgramCacheTable> particleProgCache;
+    if (!particleProgCache) [[unlikely]] {
+        particleProgCache = std::make_unique<ParticleProgramCacheTable>();
+    }
+    const auto* progWordsPtr = program->ProgramWords.get();
+    const auto* swizWordsPtr = program->SwizzleWords.get();
+    const std::array<uint8_t, 2> posWKey =
+        clipWKnown ? positionW : std::array<uint8_t, 2>{0xFFU, 0xFFU};
+    const ParticleProgramCacheEntry* cachedProg = nullptr;
+    for (const auto& entry : particleProgCache->Entries) {
+        const bool sameProgram =
+            progId != 0U
+                ? (entry.ProgId == progId)
+                : (entry.ProgId == 0U &&
+                   entry.ProgramWords.get() == progWordsPtr &&
+                   entry.SwizzleWords.get() == swizWordsPtr);
+        if (entry.Valid && sameProgram &&
+            entry.MainOffset == program->MainOffset &&
+            entry.BooleanMask == draw.VertexShader.Uniforms.BooleanMask &&
+            entry.PositionW == posWKey &&
+            entry.Integers == ints) {
+            cachedProg = &entry;
+            break;
+        }
+    }
+    if (cachedProg == nullptr) {
+        auto& dst = particleProgCache->Entries[particleProgCache->NextInsert];
+        particleProgCache->NextInsert =
+            static_cast<uint8_t>((particleProgCache->NextInsert + 1U) & (kParticleProgCacheSize - 1U));
+        dst = {};
+        dst.Valid = true;
+        dst.ProgId = progId;
+        dst.ProgramWords = program->ProgramWords;
+        dst.SwizzleWords = program->SwizzleWords;
+        dst.MainOffset = program->MainOffset;
+        dst.BooleanMask = draw.VertexShader.Uniforms.BooleanMask;
+        dst.Integers = ints;
+        dst.PositionW = posWKey;
+
+        auto& decProg = PicaVertexProgramCpuDetail::GetDecodedProgram(
+            cpuIn.Program, cpuIn.Swizzles, progId, progId);
+        const uint16_t bMask =
+            decProg.HasBranches ? PicaVertexProgramCpuDetail::PackBooleanUniformMask(bools)
+                                : uint16_t{0U};
+        auto& variant = PicaVertexProgramCpuDetail::GetFlatVariant(
+            decProg, program->MainOffset, bMask, &ints);
+        if (variant.StraightLine && variant.HasMova && !variant.Insts.empty()) {
+            using Op = PicaVertexProgramCpuDetail::DecodedOp;
+            const auto srcCountOf = [](Op op) noexcept -> int {
+                switch (op) {
+                    case Op::Mad: return 3;
+                    case Op::Dp4:
+                    case Op::Dp3:
+                    case Op::Dph:
+                    case Op::Mul:
+                    case Op::Add:
+                    case Op::Max:
+                    case Op::Min:
+                    case Op::Sge:
+                    case Op::Slt:
+                    case Op::Dst:
+                    case Op::Cmp: return 2;
+                    case Op::MovFast:
+                    case Op::Mov:
+                    case Op::Mova:
+                    case Op::Flr:
+                    case Op::Ex2:
+                    case Op::Lg2:
+                    case Op::Rcp:
+                    case Op::Rsq: return 1;
+                    case Op::Nop:
+                    case Op::End: return 0;
+                    default: return -1;
+                }
+            };
+            bool ok = true;
+            bool sawIndexed = false;
+            size_t lastMovaIdx = 0U;
+            bool anyMova = false;
+            std::array<uint64_t, 2> staticReads{};
+            std::array<uint64_t, 2> relX{};
+            std::array<uint64_t, 2> relY{};
+            for (size_t idx = 0U; idx < variant.Insts.size(); ++idx) {
+                const auto& inst = variant.Insts[idx];
+                if (inst.Op == Op::End) break;
+                const int nSrc = srcCountOf(inst.Op);
+                if (nSrc < 0) {
+                    ok = false;
+                    break;
+                }
+                if (inst.Op == Op::Mova) {
+                    if (sawIndexed) {
+                        ok = false;
+                        break;
+                    }
+                    anyMova = true;
+                    lastMovaIdx = idx;
+                }
+                for (int s = 0; s < nSrc; ++s) {
+                    const auto& opnd = inst.Src[static_cast<size_t>(s)];
+                    if (opnd.Reg >= 0x20U && opnd.Reg < 0x80U) {
+                        const uint32_t row = opnd.Reg - 0x20U;
+                        const uint64_t bit = uint64_t{1} << (row & 63U);
+                        if (opnd.AddrReg == 0U) {
+                            staticReads[row >> 6U] |= bit;
+                        } else if (opnd.AddrReg == 1U) {
+                            sawIndexed = true;
+                            relX[row >> 6U] |= bit;
+                        } else if (opnd.AddrReg == 2U) {
+                            sawIndexed = true;
+                            relY[row >> 6U] |= bit;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (!ok) break;
+            }
+            if (ok && anyMova && sawIndexed) {
+                // Backward-slice only instructions feeding MOVA(s) in [0..lastMovaIdx].
+                std::vector<uint8_t> keep(lastMovaIdx + 1U, 0U);
+                uint16_t liveTemps = 0U;
+                for (size_t rev = lastMovaIdx + 1U; rev-- > 0U;) {
+                    const auto& inst = variant.Insts[rev];
+                    bool needed = (inst.Op == Op::Mova);
+                    if (!needed && inst.Dst >= 0x10U && inst.Dst < 0x20U &&
+                        inst.Op != Op::Cmp && inst.Op != Op::Nop && inst.Op != Op::End) {
+                        const uint16_t tBit = static_cast<uint16_t>(1U << (inst.Dst - 0x10U));
+                        if ((liveTemps & tBit) != 0U) {
+                            needed = true;
+                            if (inst.WriteMask == 0xFU) {
+                                liveTemps &= static_cast<uint16_t>(~tBit);
+                            }
+                        }
+                    }
+                    if (!needed) continue;
+                    keep[rev] = 1U;
+                    const int nSrc = srcCountOf(inst.Op);
+                    for (int s = 0; s < nSrc; ++s) {
+                        const auto& opnd = inst.Src[static_cast<size_t>(s)];
+                        if (opnd.Reg >= 0x10U && opnd.Reg < 0x20U) {
+                            liveTemps |= static_cast<uint16_t>(1U << (opnd.Reg - 0x10U));
+                        }
+                    }
+                }
+                dst.MovaTempZeroMask = static_cast<uint16_t>(liveTemps & variant.TempZeroMask);
+                dst.MovaSlice.clear();
+                for (size_t idx = 0U; idx <= lastMovaIdx; ++idx) {
+                    if (keep[idx] != 0U) {
+                        dst.MovaSlice.push_back(variant.Insts[idx]);
+                    }
+                }
+                if (!dst.MovaSlice.empty()) {
+                    PicaVertexProgramCpuDetail::DecodedInst endInst{};
+                    endInst.Op = Op::End;
+                    dst.MovaSlice.push_back(endInst);
+                    dst.FastMovaValid = true;
+                }
+                dst.StaticReads = staticReads;
+                dst.RelReadsA0X = relX;
+                dst.RelReadsA0Y = relY;
+                if (clipWKnown) {
+                    const auto& wSlice = PicaVertexProgramCpuDetail::GetOutputSlice(
+                        decProg, variant, &ints, positionW[0]);
+                    if (wSlice.HasStraightLine && !wSlice.HasDynamicBranch) {
+                        bool finitePres = true;
+                        for (const auto& wi : wSlice.Insts) {
+                            switch (wi.Op) {
+                                case Op::Dp4:
+                                case Op::Dp3:
+                                case Op::Dph:
+                                case Op::Mul:
+                                case Op::Add:
+                                case Op::Max:
+                                case Op::Min:
+                                case Op::Sge:
+                                case Op::Slt:
+                                case Op::Mad:
+                                case Op::MovFast:
+                                case Op::Mov:
+                                case Op::Mova:
+                                case Op::Flr:
+                                case Op::Nop:
+                                case Op::End:
+                                    break;
+                                default:
+                                    finitePres = false;
+                                    break;
+                            }
+                            if (!finitePres) break;
+                        }
+                        dst.ClipWFinitePreserving = finitePres;
+                        dst.ClipWInputRegMask = wSlice.InputRegMask;
+                    }
+                }
+            }
+        }
+        cachedProg = &dst;
+    }
+
+    PicaVertexProgramOutputSession clipWSession;
+    bool useFastMova = cachedProg->FastMovaValid;
+    bool clipWSessionReady = false;
+    bool staticClipWUniformsSafe = false;
+    if (useFastMova && clipWKnown) {
+        if (clipWSession.Init(cpuIn, positionW[0]) && clipWSession.HasStraightLineSlice()) {
+            clipWSessionReady = true;
+            if (cachedProg->ClipWFinitePreserving) {
+                staticClipWUniformsSafe = true;
+                const auto& wStat = clipWSession.Slice()->StaticUniformReads;
+                for (size_t w = 0U; w < 2U && staticClipWUniformsSafe; ++w) {
+                    uint64_t bits = wStat[w];
+                    while (bits != 0ULL) {
+                        const size_t row = w * 64U + static_cast<size_t>(std::countr_zero(bits));
+                        bits &= bits - 1ULL;
+                        if (row >= floats.size()) continue;
+                        for (size_t c = 0U; c < 4U; ++c) {
+                            const float v = floats[row][c];
+                            if (!std::isfinite(v) || std::abs(v) > 1.0e8F) {
+                                staticClipWUniformsSafe = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            useFastMova = false;
+        }
+    }
+    const auto addRelativeReads = [](const std::array<uint64_t, 2>& baseMask, int32_t addrVal,
+                                     std::array<uint64_t, 2>& outReads) noexcept {
+        if ((baseMask[0] | baseMask[1]) == 0ULL) return;
+        const int32_t offset = (addrVal < -128 || addrVal > 127) ? 0 : addrVal;
+        for (size_t w = 0U; w < 2U; ++w) {
+            uint64_t bits = baseMask[w];
+            while (bits != 0ULL) {
+                const uint32_t base = static_cast<uint32_t>(w * 64U + static_cast<size_t>(std::countr_zero(bits)));
+                bits &= bits - 1ULL;
+                const uint32_t idx = static_cast<uint32_t>((static_cast<int32_t>(base) + offset) & 0x7F);
+                if (idx < 96U) {
+                    outReads[idx >> 6U] |= uint64_t{1} << (idx & 63U);
+                }
+            }
+        }
+    };
+
     const bool hasHighIndexed = reads.Indexed[1] != 0ULL;
     const unsigned maxRel = hasHighIndexed ? 32U : 64U;
     const uint64_t lowAllowed = (reads.Direct[0] | reads.Indexed[0]) & 0xFFFFFFFFULL;
@@ -15687,13 +16985,72 @@ uint64_t CollectParticleMatrixBases(const Sm3dlPicaVulkanDrawPlan& draw) {
             }
         }
         std::array<uint64_t, 2> vertexReads{0ULL, 0ULL};
-        cpuIn.FloatUniformReads = &vertexReads;
-        const auto result = EvaluatePicaVertexProgramOnCpu(cpuIn, attrs);
-        if (!result.Completed) { gParticleReject = 13; return 0ULL; }
-        if (clipWKnown) {
-            const float clipW = result.Outputs[positionW[0]][positionW[1]];
-            if (!std::isfinite(clipW)) { gParticleReject = 14; return 0ULL; }
-            if (std::abs(clipW - 1.0F) > 1.0e-3F) perspective = true;
+        if (useFastMova) {
+            std::array<std::array<float, 4>, 16> dummyOutputs{};
+            PicaVertexProgramCpuDetail::FastContext<false> movaCtx(
+                attrs, floats, ints, bools, dummyOutputs, cachedProg->MovaTempZeroMask);
+            if (!movaCtx.RunStraightLineSlice(cachedProg->MovaSlice.data(), cachedProg->MovaSlice.size())) {
+                gParticleReject = 13;
+                return 0ULL;
+            }
+            vertexReads = cachedProg->StaticReads;
+            addRelativeReads(cachedProg->RelReadsA0X, movaCtx.Address[0], vertexReads);
+            addRelativeReads(cachedProg->RelReadsA0Y, movaCtx.Address[1], vertexReads);
+            if (clipWKnown) {
+                bool clipWChecked = false;
+                if (perspective && staticClipWUniformsSafe) {
+                    bool safe = true;
+                    for (uint16_t m = cachedProg->ClipWInputRegMask; m != 0U && safe; m &= static_cast<uint16_t>(m - 1U)) {
+                        const size_t r = static_cast<size_t>(std::countr_zero(m));
+                        for (size_t c = 0U; c < 4U; ++c) {
+                            const float v = attrs[r][c];
+                            if (!std::isfinite(v) || std::abs(v) > 1.0e8F) {
+                                safe = false;
+                                break;
+                            }
+                        }
+                    }
+                    const std::array<uint64_t, 2> dynOnly{
+                        vertexReads[0] & ~cachedProg->StaticReads[0],
+                        vertexReads[1] & ~cachedProg->StaticReads[1],
+                    };
+                    for (size_t w = 0U; w < 2U && safe; ++w) {
+                        uint64_t bits = dynOnly[w];
+                        while (bits != 0ULL) {
+                            const size_t row = w * 64U + static_cast<size_t>(std::countr_zero(bits));
+                            bits &= bits - 1ULL;
+                            if (row >= floats.size()) continue;
+                            for (size_t c = 0U; c < 4U; ++c) {
+                                const float v = floats[row][c];
+                                if (!std::isfinite(v) || std::abs(v) > 1.0e8F) {
+                                    safe = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    clipWChecked = safe;
+                }
+                if (!clipWChecked) {
+                    std::array<float, 4> posOut{};
+                    if (!clipWSessionReady || !clipWSession.Eval(attrs, posOut)) {
+                        gParticleReject = 13;
+                        return 0ULL;
+                    }
+                    const float clipW = posOut[positionW[1]];
+                    if (!std::isfinite(clipW)) { gParticleReject = 14; return 0ULL; }
+                    if (std::abs(clipW - 1.0F) > 1.0e-3F) perspective = true;
+                }
+            }
+        } else {
+            cpuIn.FloatUniformReads = &vertexReads;
+            const auto result = EvaluatePicaVertexProgramOnCpu(cpuIn, attrs);
+            if (!result.Completed) { gParticleReject = 13; return 0ULL; }
+            if (clipWKnown) {
+                const float clipW = result.Outputs[positionW[0]][positionW[1]];
+                if (!std::isfinite(clipW)) { gParticleReject = 14; return 0ULL; }
+                if (std::abs(clipW - 1.0F) > 1.0e-3F) perspective = true;
+            }
         }
         // Rows below c32: only rows the program names (direct, or an indexed base such as the game's
         // c6, read through an index that is 0 for the whole batch), and the same set for every vertex;
@@ -15746,41 +17103,67 @@ using VisualProjectionRows = std::array<std::array<float, 4>, 4>;
 // (e.g. (w,z,y,x)) component order.
 std::optional<std::array<uint8_t, 4>> MatchParticleSceneProjection(
     const VisualUniformFloats& drawFloats, const VisualProjectionRows& sceneProj) {
-    for (size_t r = 0; r < 4U; ++r) {
+    // Fast-reject non-perspective / HUD projections via row 3 before scanning
+    // all 16 elements or 24 permutations: both sceneProj[3] and drawFloats[3]
+    // must have exactly one nonzero perspective component (> 0.1) and zeros
+    // (<= 1e-3) elsewhere (kills HUD 3D icons like c3={289.706,-1,0,0} in 4 compares).
+    size_t sceneWCol = 4U;
+    size_t drawWCol = 4U;
+    for (size_t c = 0; c < 4U; ++c) {
+        const float sv = sceneProj[3][c];
+        const float dv = drawFloats[3][c];
+        if (!std::isfinite(sv) || !std::isfinite(dv)) return std::nullopt;
+        const float asv = std::abs(sv);
+        if (asv > 0.1F) {
+            if (sceneWCol != 4U) return std::nullopt;
+            sceneWCol = c;
+        } else if (asv > 1.0e-3F) {
+            return std::nullopt;
+        }
+        const float adv = std::abs(dv);
+        if (adv > 0.1F) {
+            if (drawWCol != 4U) return std::nullopt;
+            drawWCol = c;
+        } else if (adv > 1.0e-3F) {
+            return std::nullopt;
+        }
+    }
+    if (sceneWCol == 4U || drawWCol == 4U) return std::nullopt;
+    const float wTol = 1.0e-3F * std::max(1.0F, std::abs(sceneProj[3][sceneWCol]));
+    if (std::abs(drawFloats[3][drawWCol] - sceneProj[3][sceneWCol]) > wTol) {
+        return std::nullopt;
+    }
+    for (size_t r = 0; r < 3U; ++r) {
         for (size_t c = 0; c < 4U; ++c) {
             if (!std::isfinite(drawFloats[r][c]) || !std::isfinite(sceneProj[r][c])) {
                 return std::nullopt;
             }
         }
     }
-    // Require sceneProj to be a pure perspective projection: row 3 has exactly
-    // one nonzero perspective component and zero baked-in translation.
-    size_t wNonZero = 0U;
-    for (size_t c = 0; c < 4U; ++c) {
-        const float v = std::abs(sceneProj[3][c]);
-        if (v > 0.1F) {
-            ++wNonZero;
-        } else if (v > 1.0e-3F) {
-            return std::nullopt;
-        }
-    }
-    if (wNonZero != 1U) return std::nullopt;
 
-    std::array<uint8_t, 4> perm{0U, 1U, 2U, 3U};
-    do {
-        bool ok = true;
-        for (size_t r = 0; r < 4U && ok; ++r) {
+    const auto matchesPerm = [&](const std::array<uint8_t, 4>& perm) noexcept -> bool {
+        if (perm[sceneWCol] != drawWCol) return false;
+        for (size_t r = 0; r < 4U; ++r) {
             for (size_t c = 0; c < 4U; ++c) {
                 const float expected = sceneProj[r][c];
                 const float actual = drawFloats[r][perm[c]];
                 const float tol = 1.0e-3F * std::max(1.0F, std::abs(expected));
                 if (std::abs(actual - expected) > tol) {
-                    ok = false;
-                    break;
+                    return false;
                 }
             }
         }
-        if (ok) return perm;
+        return true;
+    };
+    constexpr std::array<uint8_t, 4> kIdentityPerm{0U, 1U, 2U, 3U};
+    if (matchesPerm(kIdentityPerm)) return kIdentityPerm;
+    constexpr std::array<uint8_t, 4> kReversePerm{3U, 2U, 1U, 0U};
+    if (matchesPerm(kReversePerm)) return kReversePerm;
+
+    std::array<uint8_t, 4> perm{0U, 1U, 2U, 3U};
+    do {
+        if (perm == kIdentityPerm || perm == kReversePerm) continue;
+        if (matchesPerm(perm)) return perm;
     } while (std::next_permutation(perm.begin(), perm.end()));
     return std::nullopt;
 }
@@ -16022,6 +17405,8 @@ struct ExtractedParticleSlot {
     std::array<double, 3> Scales{};
     double MaxScale = 0.0;
     double CamDist = 0.0;
+    double MaxDistRad = 0.0;
+    double MaxDistCam = 0.0;
     float Quat[4]{};
     float ScaleF[3]{};
     float PosF[3]{};
@@ -16121,6 +17506,8 @@ bool ExtractParticleWorldSlot(const VisualAffine& world, const VisualAffine& vie
     out.PosF[1] = static_cast<float>(world[1][3]);
     out.PosF[2] = static_cast<float>(world[2][3]);
     out.CamDist = camDist;
+    out.MaxDistRad = std::min(out.MaxScale * 4.0, 400.0);
+    out.MaxDistCam = std::min(220.0, camDist * 0.35);
     return true;
 }
 
@@ -16374,40 +17761,113 @@ struct FrameParticleBasesCache {
     }
 };
 
+struct FrameParticleWorldSlotCache {
+    uint64_t Sequence = 0U;
+    size_t DrawCount = 0U;
+    const Sm3dlPicaVulkanDrawPlan* DrawsData = nullptr;
+    uint64_t FirstSubmissionId = 0U;
+    uint64_t LastSubmissionId = 0U;
+    uint64_t FirstVertexKey = 0U;
+    uint64_t LastVertexKey = 0U;
+    VisualAffine ViewInv{};
+    bool Valid = false;
+    std::vector<uint8_t> DrawComputed;
+    std::vector<uint64_t> DrawBasesMask;
+    std::vector<uint32_t> DrawSlotOffset;
+    std::vector<uint32_t> DrawSlotCount;
+    std::vector<ExtractedParticleSlot> Slots;
+
+    [[nodiscard]] bool MatchesFrameAndView(const Sm3dlPicaVisualFrame& frame,
+                                           const VisualAffine& viewInv) const noexcept {
+        if (!Valid || Sequence == 0U || Sequence != frame.Sequence ||
+            DrawCount != frame.Draws.size() ||
+            DrawsData != frame.Draws.data() ||
+            DrawComputed.size() != frame.Draws.size() ||
+            std::memcmp(&ViewInv, &viewInv, sizeof(VisualAffine)) != 0) {
+            return false;
+        }
+        const uint64_t firstId = frame.Draws.empty() ? 0U : frame.Draws.front().SubmissionId;
+        const uint64_t lastId = frame.Draws.empty() ? 0U : frame.Draws.back().SubmissionId;
+        const uint64_t firstVk = frame.Draws.empty() ? 0U : frame.Draws.front().VertexShader.StateKey;
+        const uint64_t lastVk = frame.Draws.empty() ? 0U : frame.Draws.back().VertexShader.StateKey;
+        return FirstSubmissionId == firstId && LastSubmissionId == lastId &&
+               FirstVertexKey == firstVk && LastVertexKey == lastVk;
+    }
+
+    void PrepareForFrame(const Sm3dlPicaVisualFrame& frame, const VisualAffine& viewInv) {
+        if (MatchesFrameAndView(frame, viewInv)) return;
+        Sequence = frame.Sequence;
+        DrawCount = frame.Draws.size();
+        DrawsData = frame.Draws.data();
+        FirstSubmissionId = frame.Draws.empty() ? 0U : frame.Draws.front().SubmissionId;
+        LastSubmissionId = frame.Draws.empty() ? 0U : frame.Draws.back().SubmissionId;
+        FirstVertexKey = frame.Draws.empty() ? 0U : frame.Draws.front().VertexShader.StateKey;
+        LastVertexKey = frame.Draws.empty() ? 0U : frame.Draws.back().VertexShader.StateKey;
+        ViewInv = viewInv;
+        Valid = true;
+        DrawComputed.assign(frame.Draws.size(), 0U);
+        DrawBasesMask.assign(frame.Draws.size(), 0ULL);
+        DrawSlotOffset.assign(frame.Draws.size(), 0U);
+        DrawSlotCount.assign(frame.Draws.size(), 0U);
+        Slots.clear();
+    }
+};
+
 struct VisualUnmatchedCarryScratch {
     struct CurrentParticleDrawCandidate {
         uint32_t Current = 0U;
         uint64_t AllBasesMask = 0ULL;
         std::array<uint8_t, 4> ProjectionPerm{0U, 1U, 2U, 3U};
         ParticleBatchGroupKey Group{};
+        uint32_t GroupIndex = 0U;
         bool IsMatched = false;
         bool HasMovedMatchedParticle = false;
     };
     struct PreviousParticleDrawCandidate {
         uint32_t Previous = 0U;
         uint64_t AllBasesMask = 0ULL;
-        size_t GroupIndex = 0U;
+        uint32_t GroupIndex = 0U;
     };
     struct PairCandidate {
         double Cost = 0.0;
         uint32_t PrevIdx = 0U;
         uint32_t CurIdx = 0U;
+        float QDot = 0.0F;
+    };
+    struct CarryStencilBucketEntry {
+        uint64_t ShaderKey = 0U;
+        uint32_t VertexCount = 0U;
+        uint32_t IndexBytes = 0U;
+        uint32_t DrawIndex = 0U;
+        bool operator<(const CarryStencilBucketEntry& other) const noexcept {
+            if (ShaderKey != other.ShaderKey) return ShaderKey < other.ShaderKey;
+            if (VertexCount != other.VertexCount) return VertexCount < other.VertexCount;
+            if (IndexBytes != other.IndexBytes) return IndexBytes < other.IndexBytes;
+            return DrawIndex < other.DrawIndex;
+        }
     };
     FrameParticleBasesCache PrevParticleCache;
     FrameParticleBasesCache CurParticleCache;
+    FrameParticleWorldSlotCache PrevWorldSlotCache;
+    FrameParticleWorldSlotCache CurWorldSlotCache;
     std::vector<std::array<float, 3>> CurUnmatchedSkeletalPos;
     std::vector<std::array<float, 3>> PrevUnmatchedSkeletalPos;
     std::vector<CurrentParticleDrawCandidate> CurrentParticleDraws;
     std::vector<uint8_t> PrevDrawUsedByParticleMatch;
     std::vector<std::vector<VisualUnmatchedCarry::MatchedParticleSlot>> MatchedByDraw;
     std::vector<ParticleBatchGroupKey> ActiveGroups;
+    std::vector<uint32_t> GroupHashSlots;
+    std::vector<uint32_t> CurGroupHead;
+    std::vector<uint32_t> CurGroupNext;
+    std::vector<uint32_t> PrevGroupHead;
+    std::vector<uint32_t> PrevGroupNext;
     std::vector<PreviousParticleDrawCandidate> PrevParticleDraws;
     std::vector<ExtractedParticleSlot> PrevSlots;
     std::vector<ExtractedParticleSlot> CurSlots;
     std::vector<PairCandidate> Pairs;
     std::vector<uint8_t> PrevUsed;
     std::vector<uint8_t> CurUsed;
-    std::vector<size_t> CarryStencilWrites;
+    std::vector<CarryStencilBucketEntry> CarryStencilWrites;
     std::vector<uint8_t> CarryStencilPaired;
 };
 
@@ -16815,6 +18275,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                             bases,
                             *projPerm,
                             MakeParticleBatchGroupKey(draw),
+                            0U,
                             true,
                             false,
                         });
@@ -16913,6 +18374,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                     bases,
                     *projPerm,
                     MakeParticleBatchGroupKey(draw),
+                    0U,
                     false,
                     false,
                 });
@@ -16932,14 +18394,61 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
             matchedByDraw[d].clear();
         }
         if (carry.HasCameraViews) {
+            if (scratch.CurWorldSlotCache.MatchesFrameAndView(previous, carry.ViewPreviousInv)) {
+                std::swap(scratch.PrevWorldSlotCache, scratch.CurWorldSlotCache);
+            }
+            scratch.PrevWorldSlotCache.PrepareForFrame(previous, carry.ViewPreviousInv);
+            scratch.CurWorldSlotCache.PrepareForFrame(current, carry.ViewCurrentInv);
+
+            const auto hashGroupKey = [](const ParticleBatchGroupKey& k) noexcept -> size_t {
+                uint64_t h = k.VertexKey ^ (k.FragmentKey * 0x9E3779B97F4A7C15ULL) ^
+                             (k.TextureSignature * 0xBF58476D1CE4E5B9ULL);
+                h ^= h >> 32U;
+                return static_cast<size_t>(h);
+            };
             auto& activeGroups = scratch.ActiveGroups;
             activeGroups.clear();
             activeGroups.reserve(currentParticleDraws.size());
-            for (const auto& entry : currentParticleDraws) {
-                if (std::find(activeGroups.begin(), activeGroups.end(), entry.Group) == activeGroups.end()) {
-                    activeGroups.push_back(entry.Group);
+            size_t hashCap = 16U;
+            while (hashCap < currentParticleDraws.size() * 2U) hashCap <<= 1U;
+            const size_t hashMask = hashCap - 1U;
+            auto& groupHashSlots = scratch.GroupHashSlots;
+            groupHashSlots.assign(hashCap, ~uint32_t{0});
+            const auto findOrInsertGroup = [&](const ParticleBatchGroupKey& key) noexcept -> uint32_t {
+                size_t slot = hashGroupKey(key) & hashMask;
+                while (groupHashSlots[slot] != ~uint32_t{0}) {
+                    const uint32_t gIdx = groupHashSlots[slot];
+                    if (activeGroups[gIdx] == key) return gIdx;
+                    slot = (slot + 1U) & hashMask;
                 }
+                const uint32_t newIdx = static_cast<uint32_t>(activeGroups.size());
+                activeGroups.push_back(key);
+                groupHashSlots[slot] = newIdx;
+                return newIdx;
+            };
+            const auto findGroup = [&](const ParticleBatchGroupKey& key) noexcept -> uint32_t {
+                size_t slot = hashGroupKey(key) & hashMask;
+                while (groupHashSlots[slot] != ~uint32_t{0}) {
+                    const uint32_t gIdx = groupHashSlots[slot];
+                    if (activeGroups[gIdx] == key) return gIdx;
+                    slot = (slot + 1U) & hashMask;
+                }
+                return ~uint32_t{0};
+            };
+            for (auto& entry : currentParticleDraws) {
+                entry.GroupIndex = findOrInsertGroup(entry.Group);
             }
+            const size_t groupCount = activeGroups.size();
+            auto& curGroupHead = scratch.CurGroupHead;
+            auto& curGroupNext = scratch.CurGroupNext;
+            curGroupHead.assign(groupCount, ~uint32_t{0});
+            curGroupNext.resize(currentParticleDraws.size());
+            for (size_t d = currentParticleDraws.size(); d-- > 0U;) {
+                const uint32_t g = currentParticleDraws[d].GroupIndex;
+                curGroupNext[d] = curGroupHead[g];
+                curGroupHead[g] = static_cast<uint32_t>(d);
+            }
+
             auto& prevParticleDraws = scratch.PrevParticleDraws;
             prevParticleDraws.clear();
             const uint32_t prevTopInput = previous.TopTransfer.InputPhysicalAddress;
@@ -16958,8 +18467,8 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                     continue;
                 }
                 const ParticleBatchGroupKey key = MakeParticleBatchGroupKey(prevDraw);
-                const auto groupIt = std::find(activeGroups.begin(), activeGroups.end(), key);
-                if (groupIt == activeGroups.end()) {
+                const uint32_t gIdx = findGroup(key);
+                if (gIdx == ~uint32_t{0}) {
                     continue;
                 }
                 if (!MatchParticleSceneProjection(prevDraw.VertexShader.Uniforms.Floats, carry.ProjectionPrevious)
@@ -16973,10 +18482,58 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                 prevParticleDraws.push_back({
                     static_cast<uint32_t>(p),
                     bases,
-                    static_cast<size_t>(groupIt - activeGroups.begin()),
+                    gIdx,
                 });
             }
             if (!prevParticleDraws.empty()) {
+                auto& prevGroupHead = scratch.PrevGroupHead;
+                auto& prevGroupNext = scratch.PrevGroupNext;
+                prevGroupHead.assign(groupCount, ~uint32_t{0});
+                prevGroupNext.resize(prevParticleDraws.size());
+                for (size_t pIdx = prevParticleDraws.size(); pIdx-- > 0U;) {
+                    const uint32_t g = prevParticleDraws[pIdx].GroupIndex;
+                    prevGroupNext[pIdx] = prevGroupHead[g];
+                    prevGroupHead[g] = static_cast<uint32_t>(pIdx);
+                }
+
+                const auto appendDrawWorldSlots = [](const Sm3dlPicaVisualFrame& frame,
+                                                     uint32_t drawIdx, uint32_t ownerIdx,
+                                                     uint64_t basesMask, const VisualAffine& viewInv,
+                                                     FrameParticleWorldSlotCache& cache,
+                                                     std::vector<ExtractedParticleSlot>& outSlots) {
+                    if (cache.DrawComputed[drawIdx] != 0U && cache.DrawBasesMask[drawIdx] == basesMask) {
+                        const uint32_t off = cache.DrawSlotOffset[drawIdx];
+                        const uint32_t cnt = cache.DrawSlotCount[drawIdx];
+                        for (uint32_t k = 0U; k < cnt; ++k) {
+                            ExtractedParticleSlot s = cache.Slots[off + k];
+                            s.OwnerIndex = ownerIdx;
+                            outSlots.push_back(s);
+                        }
+                        return;
+                    }
+                    const uint32_t off = static_cast<uint32_t>(cache.Slots.size());
+                    const auto& floats = frame.Draws[drawIdx].VertexShader.Uniforms.Floats;
+                    uint64_t mask = basesMask;
+                    while (mask != 0ULL) {
+                        const unsigned relBase = static_cast<unsigned>(std::countr_zero(mask));
+                        mask &= mask - 1ULL;
+                        const size_t base = 32U + static_cast<size_t>(relBase);
+                        if (base + 3U > floats.size()) continue;
+                        const auto vm = ReadAffine(floats, base);
+                        const auto world = MultiplyAffine(viewInv, vm);
+                        ExtractedParticleSlot slot{};
+                        if (!ExtractParticleWorldSlot(world, vm, slot)) continue;
+                        slot.OwnerIndex = ownerIdx;
+                        slot.RelBase = static_cast<uint8_t>(relBase);
+                        cache.Slots.push_back(slot);
+                        outSlots.push_back(slot);
+                    }
+                    cache.DrawSlotOffset[drawIdx] = off;
+                    cache.DrawSlotCount[drawIdx] = static_cast<uint32_t>(cache.Slots.size()) - off;
+                    cache.DrawBasesMask[drawIdx] = basesMask;
+                    cache.DrawComputed[drawIdx] = 1U;
+                };
+
                 prevDrawUsedByParticleMatch.assign(previous.Draws.size(), 0U);
                 constexpr size_t kMaxParticlesPerGroup = 128U;
                 auto& prevSlots = scratch.PrevSlots;
@@ -16984,44 +18541,23 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                 auto& pairs = scratch.Pairs;
                 auto& prevUsed = scratch.PrevUsed;
                 auto& curUsed = scratch.CurUsed;
-                for (size_t g = 0U; g < activeGroups.size(); ++g) {
+                for (size_t g = 0U; g < groupCount; ++g) {
+                    if (prevGroupHead[g] == ~uint32_t{0} || curGroupHead[g] == ~uint32_t{0}) {
+                        continue;
+                    }
                     prevSlots.clear();
                     curSlots.clear();
-                    for (const auto& prevCand : prevParticleDraws) {
-                        if (prevCand.GroupIndex != g) continue;
-                        const auto& floats = previous.Draws[prevCand.Previous].VertexShader.Uniforms.Floats;
-                        uint64_t mask = prevCand.AllBasesMask;
-                        while (mask != 0ULL) {
-                            const unsigned relBase = static_cast<unsigned>(std::countr_zero(mask));
-                            mask &= mask - 1ULL;
-                            const size_t base = 32U + static_cast<size_t>(relBase);
-                            if (base + 3U > floats.size()) continue;
-                            const auto vm = ReadAffine(floats, base);
-                            const auto world = MultiplyAffine(carry.ViewPreviousInv, vm);
-                            ExtractedParticleSlot slot{};
-                            if (!ExtractParticleWorldSlot(world, vm, slot)) continue;
-                            slot.OwnerIndex = prevCand.Previous;
-                            slot.RelBase = static_cast<uint8_t>(relBase);
-                            prevSlots.push_back(slot);
-                        }
+                    for (uint32_t pIdx = prevGroupHead[g]; pIdx != ~uint32_t{0}; pIdx = prevGroupNext[pIdx]) {
+                        const auto& prevCand = prevParticleDraws[pIdx];
+                        appendDrawWorldSlots(previous, prevCand.Previous, prevCand.Previous,
+                                             prevCand.AllBasesMask, carry.ViewPreviousInv,
+                                             scratch.PrevWorldSlotCache, prevSlots);
                     }
-                    for (size_t d = 0U; d < currentParticleDraws.size(); ++d) {
-                        if (!(currentParticleDraws[d].Group == activeGroups[g])) continue;
-                        const auto& floats = current.Draws[currentParticleDraws[d].Current].VertexShader.Uniforms.Floats;
-                        uint64_t mask = currentParticleDraws[d].AllBasesMask;
-                        while (mask != 0ULL) {
-                            const unsigned relBase = static_cast<unsigned>(std::countr_zero(mask));
-                            mask &= mask - 1ULL;
-                            const size_t base = 32U + static_cast<size_t>(relBase);
-                            if (base + 3U > floats.size()) continue;
-                            const auto vm = ReadAffine(floats, base);
-                            const auto world = MultiplyAffine(carry.ViewCurrentInv, vm);
-                            ExtractedParticleSlot slot{};
-                            if (!ExtractParticleWorldSlot(world, vm, slot)) continue;
-                            slot.OwnerIndex = static_cast<uint32_t>(d);
-                            slot.RelBase = static_cast<uint8_t>(relBase);
-                            curSlots.push_back(slot);
-                        }
+                    for (uint32_t d = curGroupHead[g]; d != ~uint32_t{0}; d = curGroupNext[d]) {
+                        const auto& curCand = currentParticleDraws[d];
+                        appendDrawWorldSlots(current, curCand.Current, d,
+                                             curCand.AllBasesMask, carry.ViewCurrentInv,
+                                             scratch.CurWorldSlotCache, curSlots);
                     }
                     if (prevSlots.empty() || curSlots.empty() ||
                         prevSlots.size() > kMaxParticlesPerGroup ||
@@ -17031,32 +18567,45 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                     pairs.clear();
                     for (size_t i = 0U; i < prevSlots.size(); ++i) {
                         const auto& ps = prevSlots[i];
+                        const bool isRank2 = ps.Rank2 != 0U;
+                        const double pRadLim = ps.MaxDistRad;
+                        const double pCamLim = ps.MaxDistCam;
+                        const double px = ps.Pos[0];
+                        const double py = ps.Pos[1];
+                        const double pz = ps.Pos[2];
+                        const double ps0Min = 0.5 * ps.Scales[0], ps0Max = 2.0 * ps.Scales[0];
+                        const double ps1Min = 0.5 * ps.Scales[1], ps1Max = 2.0 * ps.Scales[1];
+                        const double ps2Min = 0.5 * ps.Scales[2], ps2Max = 2.0 * ps.Scales[2];
                         for (size_t j = 0U; j < curSlots.size(); ++j) {
                             const auto& cs = curSlots[j];
                             if (ps.Rank2 != cs.Rank2) continue;
-                            const size_t axisCount = ps.Rank2 != 0U ? 2U : 3U;
-                            bool scaleOk = true;
-                            double scaleDiff = 0.0;
-                            for (size_t a = 0U; a < axisCount; ++a) {
-                                if (cs.Scales[a] < 0.5 * ps.Scales[a] || cs.Scales[a] > 2.0 * ps.Scales[a]) {
-                                    scaleOk = false;
-                                    break;
-                                }
-                                scaleDiff += std::abs(cs.Scales[a] - ps.Scales[a]);
-                            }
-                            if (!scaleOk) continue;
-                            const double dx = cs.Pos[0] - ps.Pos[0];
-                            const double dy = cs.Pos[1] - ps.Pos[1];
-                            const double dz = cs.Pos[2] - ps.Pos[2];
+                            const double dx = cs.Pos[0] - px;
+                            const double dy = cs.Pos[1] - py;
+                            const double dz = cs.Pos[2] - pz;
                             const double distSq = dx * dx + dy * dy + dz * dz;
-                            const double maxRadius = std::max(ps.MaxScale, cs.MaxScale);
-                            const double minCamDist = std::min(ps.CamDist, cs.CamDist);
                             const double maxDist = std::max(
-                                std::min(maxRadius * 4.0, 400.0),
-                                std::min(220.0, minCamDist * 0.35));
+                                std::max(pRadLim, cs.MaxDistRad),
+                                std::min(pCamLim, cs.MaxDistCam));
                             if (distSq > maxDist * maxDist) continue;
+                            if (cs.Scales[0] < ps0Min || cs.Scales[0] > ps0Max ||
+                                cs.Scales[1] < ps1Min || cs.Scales[1] > ps1Max) {
+                                continue;
+                            }
+                            double scaleDiff =
+                                std::abs(cs.Scales[0] - ps.Scales[0]) +
+                                std::abs(cs.Scales[1] - ps.Scales[1]);
+                            if (!isRank2) {
+                                if (cs.Scales[2] < ps2Min || cs.Scales[2] > ps2Max) continue;
+                                scaleDiff += std::abs(cs.Scales[2] - ps.Scales[2]);
+                            }
+                            const float qDot =
+                                ps.Quat[0] * cs.Quat[0] + ps.Quat[1] * cs.Quat[1] +
+                                ps.Quat[2] * cs.Quat[2] + ps.Quat[3] * cs.Quat[3];
+                            if (!std::isfinite(qDot) || std::abs(qDot) < 0.25F) {
+                                continue;
+                            }
                             const double cost = std::sqrt(distSq) + 0.1 * scaleDiff;
-                            pairs.push_back({cost, static_cast<uint32_t>(i), static_cast<uint32_t>(j)});
+                            pairs.push_back({cost, static_cast<uint32_t>(i), static_cast<uint32_t>(j), qDot});
                         }
                     }
                     if (pairs.empty()) continue;
@@ -17073,12 +18622,6 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                         if (prevUsed[pair.PrevIdx] != 0U || curUsed[pair.CurIdx] != 0U) continue;
                         const auto& ps = prevSlots[pair.PrevIdx];
                         const auto& cs = curSlots[pair.CurIdx];
-                        const float qDot =
-                            ps.Quat[0] * cs.Quat[0] + ps.Quat[1] * cs.Quat[1] +
-                            ps.Quat[2] * cs.Quat[2] + ps.Quat[3] * cs.Quat[3];
-                        if (!std::isfinite(qDot) || std::abs(qDot) < 0.25F) {
-                            continue;
-                        }
                         prevUsed[pair.PrevIdx] = 1U;
                         curUsed[pair.CurIdx] = 1U;
                         prevDrawUsedByParticleMatch[ps.OwnerIndex] = 1U;
@@ -17088,7 +18631,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                         }
                         VisualUnmatchedCarry::MatchedParticleSlot matchedSlot{};
                         matchedSlot.RelBase = cs.RelBase;
-                        const float qSign = qDot < 0.0F ? -1.0F : 1.0F;
+                        const float qSign = pair.QDot < 0.0F ? -1.0F : 1.0F;
                         for (size_t k = 0U; k < 4U; ++k) {
                             matchedSlot.QuatPrev[k] = ps.Quat[k];
                             matchedSlot.QuatCur[k] = cs.Quat[k] * qSign;
@@ -17135,33 +18678,50 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         carryStencilWrites.clear();
         for (size_t c = 0U; c < current.Draws.size(); ++c) {
             if (!matching.PreviousByCurrent[c] && IsStencilShadowVolumeWriteDraw(current.Draws[c])) {
-                carryStencilWrites.push_back(c);
+                const auto& d = current.Draws[c];
+                const uint32_t idxBytes =
+                    d.Indexed ? static_cast<uint32_t>(d.ResolvedIndexBytes().size()) : 0U;
+                carryStencilWrites.push_back({d.VertexShader.StateKey, d.VertexCount, idxBytes,
+                                              static_cast<uint32_t>(c)});
             }
         }
         if (carryStencilWrites.size() >= 2U) {
+            std::sort(carryStencilWrites.begin(), carryStencilWrites.end());
             carryStencilPaired.assign(carryStencilWrites.size(), 0U);
-            for (size_t i = 0U; i < carryStencilWrites.size(); ++i) {
-                if (carryStencilPaired[i] != 0U) continue;
-                const size_t a = carryStencilWrites[i];
-                for (size_t j = i + 1U; j < carryStencilWrites.size(); ++j) {
-                    if (carryStencilPaired[j] != 0U) continue;
-                    const size_t b = carryStencilWrites[j];
-                    if (AreCoupledStencilVolumePair(current.Draws[a], current.Draws[b])) {
-                        carryStencilPaired[i] = 1U;
-                        carryStencilPaired[j] = 1U;
-                        if (carry.CarryCurrent[a] != carry.CarryCurrent[b]) {
-                            if (carry.CarryCurrent[a] != 0U && carry.Stats.CarriedCurrent > 0U) {
-                                --carry.Stats.CarriedCurrent;
+            for (size_t bucketBegin = 0U; bucketBegin < carryStencilWrites.size();) {
+                size_t bucketEnd = bucketBegin + 1U;
+                while (bucketEnd < carryStencilWrites.size() &&
+                       carryStencilWrites[bucketEnd].ShaderKey == carryStencilWrites[bucketBegin].ShaderKey &&
+                       carryStencilWrites[bucketEnd].VertexCount == carryStencilWrites[bucketBegin].VertexCount &&
+                       carryStencilWrites[bucketEnd].IndexBytes == carryStencilWrites[bucketBegin].IndexBytes) {
+                    ++bucketEnd;
+                }
+                if (bucketEnd - bucketBegin >= 2U) {
+                    for (size_t i = bucketBegin; i < bucketEnd; ++i) {
+                        if (carryStencilPaired[i] != 0U) continue;
+                        const size_t a = carryStencilWrites[i].DrawIndex;
+                        for (size_t j = i + 1U; j < bucketEnd; ++j) {
+                            if (carryStencilPaired[j] != 0U) continue;
+                            const size_t b = carryStencilWrites[j].DrawIndex;
+                            if (AreCoupledStencilVolumePair(current.Draws[a], current.Draws[b])) {
+                                carryStencilPaired[i] = 1U;
+                                carryStencilPaired[j] = 1U;
+                                if (carry.CarryCurrent[a] != carry.CarryCurrent[b]) {
+                                    if (carry.CarryCurrent[a] != 0U && carry.Stats.CarriedCurrent > 0U) {
+                                        --carry.Stats.CarriedCurrent;
+                                    }
+                                    if (carry.CarryCurrent[b] != 0U && carry.Stats.CarriedCurrent > 0U) {
+                                        --carry.Stats.CarriedCurrent;
+                                    }
+                                    carry.CarryCurrent[a] = 0U;
+                                    carry.CarryCurrent[b] = 0U;
+                                }
+                                break;
                             }
-                            if (carry.CarryCurrent[b] != 0U && carry.Stats.CarriedCurrent > 0U) {
-                                --carry.Stats.CarriedCurrent;
-                            }
-                            carry.CarryCurrent[a] = 0U;
-                            carry.CarryCurrent[b] = 0U;
                         }
-                        break;
                     }
                 }
+                bucketBegin = bucketEnd;
             }
         }
     }
@@ -17478,16 +19038,19 @@ void ApplyVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                                const VisualUnmatchedCarry& carry, float alpha,
                                Sm3dlPicaVisualFrameViewSample& output) {
     if (!carry.Camera || !(alpha > 0.0F && alpha < 1.0F)) return;
-    VisualAffine viewAlpha{};
+    std::array<std::array<float, 4>, 3> viewAlphaF{};
     bool hasViewAlpha = false;
     if (carry.HasCameraViews && !carry.MatchedParticleSlots.empty()) {
         if (!CarryCameraMoved(carry.Forward)) {
-            viewAlpha = carry.ViewCurrent;
-            hasViewAlpha = FiniteAffine(viewAlpha);
+            for (size_t r = 0U; r < 3U; ++r) {
+                for (size_t col = 0U; col < 4U; ++col) {
+                    viewAlphaF[r][col] = static_cast<float>(carry.ViewCurrent[r][col]);
+                }
+            }
+            hasViewAlpha = Rows3AllPlain(viewAlphaF.data());
         } else {
             std::array<std::array<float, 4>, 3> vPrevF{};
             std::array<std::array<float, 4>, 3> vCurF{};
-            std::array<std::array<float, 4>, 3> vOutF{};
             for (size_t r = 0U; r < 3U; ++r) {
                 for (size_t col = 0U; col < 4U; ++col) {
                     vPrevF[r][col] = static_cast<float>(carry.ViewPrevious[r][col]);
@@ -17496,17 +19059,28 @@ void ApplyVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
             }
             const bool rigidOk =
                 RigidMatrixBlendEnabled() &&
-                InterpolateRigidTransform3x4(vPrevF.data(), vCurF.data(), alpha, vOutF.data());
-            for (size_t r = 0U; r < 3U; ++r) {
-                for (size_t col = 0U; col < 4U; ++col) {
-                    viewAlpha[r][col] = rigidOk
-                        ? static_cast<double>(vOutF[r][col])
-                        : static_cast<double>(InterpolateFinite(vPrevF[r][col], vCurF[r][col], alpha));
+                InterpolateRigidTransform3x4(vPrevF.data(), vCurF.data(), alpha, viewAlphaF.data());
+            if (!rigidOk) {
+                for (size_t r = 0U; r < 3U; ++r) {
+                    for (size_t col = 0U; col < 4U; ++col) {
+                        viewAlphaF[r][col] = InterpolateFinite(vPrevF[r][col], vCurF[r][col], alpha);
+                    }
                 }
             }
-            hasViewAlpha = FiniteAffine(viewAlpha);
+            hasViewAlpha = Rows3AllPlain(viewAlphaF.data());
         }
     }
+    const auto prepareUniformCopy = [](Sm3dlPicaVisualDrawView& view,
+                                       const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
+        const uint32_t srcMask =
+            draw.DeferredMetaValid.Value ? draw.VertexFloatUniformNonZeroPageMask : 0x00FFFFFFU;
+        const bool reused = view.VertexUniforms.has_value();
+        auto& vu = reused ? *view.VertexUniforms
+                          : view.VertexUniforms.emplace(Sm3dlPicaUninitializedTag{});
+        const uint32_t dstDirtyMask = reused ? view.VertexUniformNonZeroPageMask : 0x00FFFFFFU;
+        CopyVertexUniformsSparse(vu, draw.VertexShader.Uniforms, srcMask, dstDirtyMask);
+        view.VertexUniformNonZeroPageMask = 0x00FFFFFFU;
+    };
     size_t particleIdx = 0U;
     for (size_t c = 0; c < carry.CarryCurrent.size() && c < output.Draws.size(); ++c) {
         const uint8_t kind = carry.CarryCurrent[c];
@@ -17523,8 +19097,7 @@ void ApplyVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         auto& view = output.Draws[c];
         if (view.VertexUniforms) continue;  // an actor's carried palette won
         const auto& draw = current.Draws[c];
-        view.VertexUniforms.emplace(draw.VertexShader.Uniforms);
-        view.VertexUniformNonZeroPageMask = 0x00FFFFFFU;
+        prepareUniformCopy(view, draw);
         if (kind == 2U) {
             if (particleEntry != nullptr) {
                 auto& floats = view.VertexUniforms->Floats;
@@ -17543,19 +19116,12 @@ void ApplyVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                             slot.QuatCur, slot.ScaleCur, slot.PosCur, false,
                             alpha, worldOutF.data());
                         if (blendedOk) {
-                            VisualAffine worldOut{};
-                            for (size_t r = 0U; r < 3U; ++r) {
-                                for (size_t col = 0U; col < 4U; ++col) {
-                                    worldOut[r][col] = static_cast<double>(worldOutF[r][col]);
-                                }
-                            }
-                            const VisualAffine vm = MultiplyAffine(viewAlpha, worldOut);
-                            if (FiniteAffine(vm)) {
-                                for (size_t r = 0U; r < 3U; ++r) {
-                                    for (size_t col = 0U; col < 4U; ++col) {
-                                        floats[base + r][col] = static_cast<float>(vm[r][col]);
-                                    }
-                                }
+                            std::array<std::array<float, 4>, 3> vmOutF{};
+                            ComposeAffine3x4(viewAlphaF, worldOutF, vmOutF);
+                            if (Rows3AllPlain(vmOutF.data())) {
+                                floats[base] = vmOutF[0];
+                                floats[base + 1U] = vmOutF[1];
+                                floats[base + 2U] = vmOutF[2];
                                 continue;
                             }
                         }
@@ -17630,9 +19196,14 @@ void ApplyVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
             const auto& entry = carry.Inserts[--insert];
             auto& view = output.Draws[--write];
             const auto& draw = previous.Draws[entry.Previous];
-            ResetVisualDrawView(view, &draw);
-            view.VertexUniforms.emplace(draw.VertexShader.Uniforms);
-            view.VertexUniformNonZeroPageMask = 0x00FFFFFFU;
+            view.BasePlan = &draw;
+            view.FragmentUniforms.reset();
+            view.Viewport.reset();
+            view.Scissor.reset();
+            view.BlendConstantColor.reset();
+            view.LightBinding.reset();
+            view.HasVertexBindingOverrides = false;
+            prepareUniformCopy(view, draw);
             if (entry.ParticleBases != 0ULL) {
                 CarryParticleUniforms(entry.ParticleBases, entry.ProjectionPerm, carry.Backward, false,
                                       carry.ProjectionPrevious, carry.ProjectionCurrent, alpha,
@@ -17691,7 +19262,15 @@ struct Sm3dlPicaPreparedVisualTransition::Impl {
     // touched by Reset; cleared on non-consecutive sequence jumps) so
     // StepPrePrepare <-> Render handoffs never lose velocity continuity.
     PlaceMoveHistoryState MoveHistoryState;
+    // Monotonic epoch bumped on every Prepare() and propagated through
+    // SyncTemporalHistoryFrom() so Render/StepPrePrepare skip redundant
+    // second deep copies of the exact same transition history.
+    uint64_t HistoryEpoch = 0U;
 };
+
+namespace {
+std::atomic<uint64_t> gNextTemporalHistoryEpoch{0U};
+} // namespace
 
 Sm3dlPicaPreparedVisualTransition::Sm3dlPicaPreparedVisualTransition()
     : mImpl(std::make_unique<Impl>()) {
@@ -18142,6 +19721,8 @@ bool Sm3dlPicaPreparedVisualTransition::Prepare(
     mImpl->CurrentSequence = current.Sequence;
     mImpl->PreviousDrawCount = previous.Draws.size();
     mImpl->CurrentDrawCount = current.Draws.size();
+    mImpl->HistoryEpoch =
+        gNextTemporalHistoryEpoch.fetch_add(1U, std::memory_order_relaxed) + 1U;
     mImpl->Prepared = !current.Draws.empty();
     return mImpl->Prepared;
 }
@@ -18250,6 +19831,10 @@ void Sm3dlPicaPreparedVisualTransition::Reset() noexcept {
     mImpl->Prepared = false;
 }
 
+uint64_t Sm3dlPicaPreparedVisualTransition::TemporalHistoryEpoch() const noexcept {
+    return mImpl != nullptr ? mImpl->HistoryEpoch : 0U;
+}
+
 void Sm3dlPicaPreparedVisualTransition::SyncTemporalHistoryFrom(
     const Sm3dlPicaPreparedVisualTransition& other) {
     if (this == &other || other.mImpl == nullptr) {
@@ -18257,6 +19842,10 @@ void Sm3dlPicaPreparedVisualTransition::SyncTemporalHistoryFrom(
     }
     if (mImpl == nullptr) {
         mImpl = std::make_unique<Impl>();
+    }
+    if (other.mImpl->HistoryEpoch != 0U &&
+        mImpl->HistoryEpoch == other.mImpl->HistoryEpoch) {
+        return;
     }
     mImpl->HistoryPreviousSequence = other.mImpl->HistoryPreviousSequence;
     mImpl->HistoryCurrentSequence = other.mImpl->HistoryCurrentSequence;
@@ -18268,6 +19857,8 @@ void Sm3dlPicaPreparedVisualTransition::SyncTemporalHistoryFrom(
     mImpl->MatchingScratch.CurrentStructural = other.mImpl->MatchingScratch.CurrentStructural;
     mImpl->MatchingScratch.CurrentPipeline = other.mImpl->MatchingScratch.CurrentPipeline;
     mImpl->CarryScratch.CurParticleCache = other.mImpl->CarryScratch.CurParticleCache;
+    mImpl->CarryScratch.CurWorldSlotCache = other.mImpl->CarryScratch.CurWorldSlotCache;
+    mImpl->HistoryEpoch = other.mImpl->HistoryEpoch;
 }
 
 void Sm3dlPicaPreparedVisualTransition::SetOptions(
