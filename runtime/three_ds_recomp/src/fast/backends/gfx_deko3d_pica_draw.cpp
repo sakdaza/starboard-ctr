@@ -5519,7 +5519,25 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaa(PicaTarget& target, const PicaScanout
     dkCmdBufBindColorWriteState(cmd, &writeState);
     dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
     dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
-    const DkScissor whole = {0, 0, contentW, contentH};
+    const uint32_t extraBlendMargin = (!fuseWithPost && postPassFollows) ? 1U : 0U;
+    const Deko3d::PicaRect smaaEdgeRect = Deko3d::PlanPicaPostPassScissor(
+        contentW, contentH, target.PrimaryTransferRectValid, target.PrimaryTransferRect,
+        Deko3d::kPicaSmaaEdgeScissorMarginPx + extraBlendMargin);
+    const Deko3d::PicaRect smaaWeightRect = Deko3d::PlanPicaPostPassScissor(
+        contentW, contentH, target.PrimaryTransferRectValid, target.PrimaryTransferRect,
+        Deko3d::kPicaSmaaWeightScissorMarginPx + extraBlendMargin);
+    const Deko3d::PicaRect smaaBlendRect = Deko3d::PlanPicaPostPassScissor(
+        contentW, contentH, target.PrimaryTransferRectValid, target.PrimaryTransferRect,
+        extraBlendMargin);
+    const DkScissor smaaEdgeScissor = {
+        static_cast<uint32_t>(smaaEdgeRect.X), static_cast<uint32_t>(smaaEdgeRect.Y),
+        static_cast<uint32_t>(smaaEdgeRect.Width), static_cast<uint32_t>(smaaEdgeRect.Height)};
+    const DkScissor smaaWeightScissor = {
+        static_cast<uint32_t>(smaaWeightRect.X), static_cast<uint32_t>(smaaWeightRect.Y),
+        static_cast<uint32_t>(smaaWeightRect.Width), static_cast<uint32_t>(smaaWeightRect.Height)};
+    const DkScissor smaaBlendScissor = {
+        static_cast<uint32_t>(smaaBlendRect.X), static_cast<uint32_t>(smaaBlendRect.Y),
+        static_cast<uint32_t>(smaaBlendRect.Width), static_cast<uint32_t>(smaaBlendRect.Height)};
     const Deko3d::PicaRect smaaClearRect = Deko3d::PlanPicaColorClearRect(
         smaa.HwCompressed, contentW, contentH, smaa.Width, smaa.Height);
     const DkScissor smaaClearScissor = {
@@ -5534,7 +5552,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaa(PicaTarget& target, const PicaScanout
     dkCmdBufSetScissors(cmd, 0, &smaaClearScissor, 1);
     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
     dkCmdBufClearDepthStencil(cmd, false, 1.0F, 0xFF, 0);
-    dkCmdBufSetScissors(cmd, 0, &whole, 1);
+    dkCmdBufSetScissors(cmd, 0, &smaaEdgeScissor, 1);
     dkCmdBufBindDepthStencilState(cmd, &smaaEdgeStencil);
     dkCmdBufSetStencil(cmd, DkFace_FrontAndBack, 0xFF, 1, 0xFF);
     UnbindPicaGeometryShaderIfActive(cmd);
@@ -5557,7 +5575,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaa(PicaTarget& target, const PicaScanout
     dkCmdBufBindRenderTargets(cmd, weightsRt, 1, &smaa.StencilView);
     dkCmdBufSetScissors(cmd, 0, &smaaClearScissor, 1);
     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
-    dkCmdBufSetScissors(cmd, 0, &whole, 1);
+    dkCmdBufSetScissors(cmd, 0, &smaaWeightScissor, 1);
     dkCmdBufBindDepthStencilState(cmd, &smaaWeightStencil);
     dkCmdBufSetStencil(cmd, DkFace_FrontAndBack, 0x00, 1, 0xFF);
     UnbindPicaGeometryShaderIfActive(cmd);
@@ -5587,6 +5605,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaa(PicaTarget& target, const PicaScanout
         // neighborhood blending (target.Color + smaa.Weights -> target.FxaaAlt).
         const DkImageView* altRt[] = {&target.FxaaAltView};
         dkCmdBufBindRenderTargets(cmd, altRt, 1, nullptr);
+        dkCmdBufSetScissors(cmd, 0, &smaaBlendScissor, 1);
         UnbindPicaGeometryShaderIfActive(cmd);
         const DkShader* blendShaders[] = {mScanoutVertex, mScanoutSmaaBlendFragment};
         dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, blendShaders, 2);
@@ -5732,7 +5751,18 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaaAndBloomInterleaved(PicaTarget& target
     dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
     dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
 
-    const DkScissor smaaScissor = {0, 0, contentW, contentH};
+    const Deko3d::PicaRect smaaEdgeRect = Deko3d::PlanPicaPostPassScissor(
+        contentW, contentH, target.PrimaryTransferRectValid, target.PrimaryTransferRect,
+        Deko3d::kPicaSmaaEdgeScissorMarginPx);
+    const Deko3d::PicaRect smaaWeightRect = Deko3d::PlanPicaPostPassScissor(
+        contentW, contentH, target.PrimaryTransferRectValid, target.PrimaryTransferRect,
+        Deko3d::kPicaSmaaWeightScissorMarginPx);
+    const DkScissor smaaEdgeScissor = {
+        static_cast<uint32_t>(smaaEdgeRect.X), static_cast<uint32_t>(smaaEdgeRect.Y),
+        static_cast<uint32_t>(smaaEdgeRect.Width), static_cast<uint32_t>(smaaEdgeRect.Height)};
+    const DkScissor smaaWeightScissor = {
+        static_cast<uint32_t>(smaaWeightRect.X), static_cast<uint32_t>(smaaWeightRect.Y),
+        static_cast<uint32_t>(smaaWeightRect.Width), static_cast<uint32_t>(smaaWeightRect.Height)};
     const Deko3d::PicaRect smaaClearRect = Deko3d::PlanPicaColorClearRect(
         smaa.HwCompressed, contentW, contentH, smaa.Width, smaa.Height);
     const DkScissor smaaClearScissor = {
@@ -5757,7 +5787,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaaAndBloomInterleaved(PicaTarget& target
     dkCmdBufSetScissors(cmd, 0, &smaaClearScissor, 1);
     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
     dkCmdBufClearDepthStencil(cmd, false, 1.0F, 0xFF, 0);
-    dkCmdBufSetScissors(cmd, 0, &smaaScissor, 1);
+    dkCmdBufSetScissors(cmd, 0, &smaaEdgeScissor, 1);
     dkCmdBufBindDepthStencilState(cmd, &smaaEdgeStencil);
     dkCmdBufSetStencil(cmd, DkFace_FrontAndBack, 0xFF, 1, 0xFF);
     UnbindPicaGeometryShaderIfActive(cmd);
@@ -5793,7 +5823,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaaAndBloomInterleaved(PicaTarget& target
     dkCmdBufBindRenderTargets(cmd, weightsRt, 1, &smaa.StencilView);
     dkCmdBufSetScissors(cmd, 0, &smaaClearScissor, 1);
     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
-    dkCmdBufSetScissors(cmd, 0, &smaaScissor, 1);
+    dkCmdBufSetScissors(cmd, 0, &smaaWeightScissor, 1);
     dkCmdBufBindDepthStencilState(cmd, &smaaWeightStencil);
     dkCmdBufSetStencil(cmd, DkFace_FrontAndBack, 0x00, 1, 0xFF);
     UnbindPicaGeometryShaderIfActive(cmd);
@@ -6260,7 +6290,10 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
 
     const DkImageView* colors[] = {&target.FxaaAltView};
     dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
-    const DkScissor whole = {0, 0, contentW, contentH};
+    const Deko3d::PicaRect postScissor = Deko3d::PlanPicaPostPassScissor(
+        contentW, contentH, target.PrimaryTransferRectValid, target.PrimaryTransferRect);
+    const DkScissor whole = {static_cast<uint32_t>(postScissor.X), static_cast<uint32_t>(postScissor.Y),
+                             static_cast<uint32_t>(postScissor.Width), static_cast<uint32_t>(postScissor.Height)};
     dkCmdBufSetScissors(cmd, 0, &whole, 1);
 
     DkRasterizerState rasterizer;

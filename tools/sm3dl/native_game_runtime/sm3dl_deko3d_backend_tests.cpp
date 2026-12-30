@@ -11036,7 +11036,8 @@ int main() {
         //       I1  barrier-or-elided == the pre-elision barrier decision (never both),
         //       I2  every elided barrier finds the model ZCULL already invalid,
         //       I3  CleanSinceInvalidate is never more optimistic than the model,
-        //       I4  a depth image switch (Target) is never elided,
+        //       I4  a live depth image switch (Target with prevDepthImageId != 0)
+        //           is never elided,
         //       I5  LastDepthImageId / LastDepthIsMsaa / LastCompareDir / PendingInvalidate and
         //           the clear-path barrier decision are identical to the pre-elision tracker,
         //       I6  the census accounts for every emitted and every elided barrier.
@@ -11155,7 +11156,8 @@ int main() {
                         if (a.Elided && !s.HwInvalid) {
                             ++SafetyViolations;
                         }
-                        if (a.Reason == PicaZcullBarrierReason::Target && !a.InvalidateBefore) {
+                        if (a.Reason == PicaZcullBarrierReason::Target && !a.TargetFromUnbound &&
+                            !a.InvalidateBefore) {
                             ++TargetViolations;
                         }
                         if (a.InvalidateBefore) {
@@ -11187,7 +11189,7 @@ int main() {
                     case EventKind::ExternalWrite:
                         s.Ref.OnExternalWrite(e.AlreadyInvalidated);
                         s.Now.OnDepthResolveOrExternalWrite(e.AlreadyInvalidated);
-                        s.HwInvalid = false;
+                        s.HwInvalid = e.AlreadyInvalidated;
                         break;
                     case EventKind::ResetFrame:
                         s.Ref = RefTracker{};
@@ -15982,6 +15984,107 @@ int main() {
               "Wave 31C: hard upload failure clears PackPending while temporary deferral preserves it");
     }
     std::puts("sm3dl_deko3d_backend_tests: Wave 31C smart aniso + ZCULL Fix A + SmoothWorld: ok");
+  }
+  // Wave 32C-Part1: ZCULL TargetUnbound elision after folded barrier + SMAA/post scissor margins.
+  {
+    using Fast::Deko3d::kPicaSmaaEdgeScissorMarginPx;
+    using Fast::Deko3d::kPicaSmaaWeightScissorMarginPx;
+    using Fast::Deko3d::PicaRect;
+    using Fast::Deko3d::PicaZcullBarrierCensus;
+    using Fast::Deko3d::PicaZcullBarrierReason;
+    using Fast::Deko3d::PicaZcullDrawInfo;
+    using Fast::Deko3d::PicaZcullTracker;
+    using Fast::Deko3d::PlanPicaPostPassScissor;
+
+    // 1) ZCULL TargetUnbound elision after folded invalidate vs non-folded resolve vs live switch.
+    {
+      PicaZcullTracker tr;
+      PicaZcullBarrierCensus cen;
+      PicaZcullDrawInfo drawA{};
+      drawA.ZcullEnabled = true;
+      drawA.HasBoundDepth = true;
+      drawA.DepthImageId = 100U;
+      drawA.DepthIsMsaa = false;
+      drawA.DepthTestEnabled = true;
+      drawA.DepthWriteEnabled = true;
+      drawA.DkDepthCompareOp = 2U; // Less
+
+      // (a) Folded invalidate (alreadyInvalidatedByBarrier == true) -> next draw from unbound elides Target(unb).
+      tr.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/true);
+      Require(tr.CleanSinceInvalidate && !tr.PendingInvalidate && !tr.PendingFromExternal &&
+                  tr.LastDepthImageId == 0U,
+              "Wave 32C-Part1: OnDepthResolveOrExternalWrite(true) leaves CleanSinceInvalidate armed");
+      const auto aElidedUnb = tr.PrepareDraw(drawA);
+      cen.NoteDraw(aElidedUnb);
+      Require(!aElidedUnb.InvalidateBefore && aElidedUnb.Elided &&
+                  aElidedUnb.Reason == PicaZcullBarrierReason::Target && aElidedUnb.TargetFromUnbound &&
+                  cen.Target == 0U && cen.TargetUnbound == 0U && cen.Elided == 1U && cen.Emitted() == 0U &&
+                  !tr.CleanSinceInvalidate,
+              "Wave 32C-Part1: draw from unbound after folded Zcull barrier elides Target(unb) without incrementing unb");
+
+      // (b) Non-folded resolve (alreadyInvalidatedByBarrier == false) MUST still emit Target(unb).
+      tr.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/false);
+      Require(!tr.CleanSinceInvalidate && tr.PendingInvalidate && tr.PendingFromExternal,
+              "Wave 32C-Part1: OnDepthResolveOrExternalWrite(false) clears CleanSinceInvalidate");
+      const auto aEmitUnb = tr.PrepareDraw(drawA);
+      cen.NoteDraw(aEmitUnb);
+      Require(aEmitUnb.InvalidateBefore && !aEmitUnb.Elided &&
+                  aEmitUnb.Reason == PicaZcullBarrierReason::Target && aEmitUnb.TargetFromUnbound &&
+                  cen.Target == 1U && cen.TargetUnbound == 1U && cen.Elided == 1U && cen.Emitted() == 1U,
+              "Wave 32C-Part1: non-folded resolve still emits Target(unb)");
+
+      // (c) Switching between two DIFFERENT non-zero depth images MUST still emit Target even if CleanSinceInvalidate.
+      PicaZcullDrawInfo drawAFd = drawA;
+      drawAFd.ShaderWritesFragDepth = true;
+      const auto aFd = tr.PrepareDraw(drawAFd);
+      cen.NoteDraw(aFd);
+      Require(aFd.InvalidateBefore && tr.CleanSinceInvalidate && tr.LastDepthImageId == 100U,
+              "Wave 32C-Part1: frag-depth draw leaves CleanSinceInvalidate on live depth image A");
+      PicaZcullDrawInfo drawB = drawA;
+      drawB.DepthImageId = 200U;
+      const auto aSwitch = tr.PrepareDraw(drawB);
+      cen.NoteDraw(aSwitch);
+      Require(aSwitch.InvalidateBefore && !aSwitch.Elided &&
+                  aSwitch.Reason == PicaZcullBarrierReason::Target && !aSwitch.TargetFromUnbound &&
+                  cen.Target == 2U && cen.TargetUnbound == 1U,
+              "Wave 32C-Part1: switching between two different non-zero depth images never elides Target");
+    }
+
+    // 2) PlanPicaPostPassScissor margin growth (+0 post, +1 weights, +14 edges) + clamping + fallback.
+    {
+      Require(kPicaSmaaWeightScissorMarginPx == 1U && kPicaSmaaEdgeScissorMarginPx == 14U,
+              "Wave 32C-Part1: SMAA scissor margins match +1 weights and +14 edges");
+
+      // Padded 720p-like target (768x1248, PrimaryTransferRect 720x1200 at origin).
+      const PicaRect visOrigin{0, 0, 720, 1200};
+      const PicaRect postR = PlanPicaPostPassScissor(768U, 1248U, true, visOrigin);
+      const PicaRect weightR = PlanPicaPostPassScissor(768U, 1248U, true, visOrigin, kPicaSmaaWeightScissorMarginPx);
+      const PicaRect edgeR = PlanPicaPostPassScissor(768U, 1248U, true, visOrigin, kPicaSmaaEdgeScissorMarginPx);
+      Require(postR.X == 0 && postR.Y == 0 && postR.Width == 720 && postR.Height == 1200,
+              "Wave 32C-Part1: post scissor matches PrimaryTransferRect (+0 px)");
+      Require(weightR.X == 0 && weightR.Y == 0 && weightR.Width == 721 && weightR.Height == 1201,
+              "Wave 32C-Part1: SMAA weights scissor grows PrimaryTransferRect by +1 px clamped to origin");
+      Require(edgeR.X == 0 && edgeR.Y == 0 && edgeR.Width == 734 && edgeR.Height == 1214,
+              "Wave 32C-Part1: SMAA edge scissor grows PrimaryTransferRect by +14 px clamped to origin");
+
+      // Non-zero origin rect near right/bottom edge: verifies clamping on all 4 sides.
+      const PicaRect visOffset{10, 20, 750, 1220}; // x1=760 (8 px from 768), y1=1240 (8 px from 1248)
+      const PicaRect offW = PlanPicaPostPassScissor(768U, 1248U, true, visOffset, kPicaSmaaWeightScissorMarginPx);
+      const PicaRect offE = PlanPicaPostPassScissor(768U, 1248U, true, visOffset, kPicaSmaaEdgeScissorMarginPx);
+      Require(offW.X == 9 && offW.Y == 19 && offW.Width == 752 && offW.Height == 1222,
+              "Wave 32C-Part1: +1 px margin expands all 4 sides when inside content bounds");
+      Require(offE.X == 0 && offE.Y == 6 && offE.Width == 768 && offE.Height == 1242,
+              "Wave 32C-Part1: +14 px margin clamps cleanly to [0, contentW) x [0, contentH)");
+
+      // Fallback when !PrimaryTransferRectValid or rect exceeds content bounds.
+      const PicaRect fbInvalid = PlanPicaPostPassScissor(768U, 1248U, false, visOrigin, kPicaSmaaEdgeScissorMarginPx);
+      const PicaRect oobRect{0, 0, 769, 1200};
+      const PicaRect fbOob = PlanPicaPostPassScissor(768U, 1248U, true, oobRect, kPicaSmaaWeightScissorMarginPx);
+      Require(fbInvalid.X == 0 && fbInvalid.Y == 0 && fbInvalid.Width == 768 && fbInvalid.Height == 1248 &&
+                  fbOob.X == 0 && fbOob.Y == 0 && fbOob.Width == 768 && fbOob.Height == 1248,
+              "Wave 32C-Part1: invalid or out-of-bounds PrimaryTransferRect falls back to full content rect");
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Wave 32C-Part1 ZCULL TargetUnbound elision + SMAA scissors: ok");
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;

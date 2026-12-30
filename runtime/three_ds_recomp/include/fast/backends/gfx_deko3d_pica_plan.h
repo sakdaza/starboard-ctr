@@ -2517,20 +2517,27 @@ struct PicaZcullBarrierCensus {
 //      INVALID at the draw; they do not need a fresh barrier. The tracker
 //      therefore remembers whether ZCULL is still invalidated:
 //        CleanSinceInvalidate == true  <=>  this tracker's last ZCULL event was
-//        its own DkBarrier_Fragments | DkInvalidateFlags_Zcull (pipeline
+//        its own DkBarrier_Fragments | DkInvalidateFlags_Zcull or a caller's
+//        folded draining barrier with DkInvalidateFlags_Zcull (pipeline
 //        drained, ZCULL invalid) and nothing since could have repopulated it.
-//      Set by:     a barrier PrepareDraw() itself returns (InvalidateBefore).
+//      Set by:     a barrier PrepareDraw() itself returns (InvalidateBefore),
+//                  or OnDepthResolveOrExternalWrite(true) when the caller
+//                  already folded DkInvalidateFlags_Zcull into a draining
+//                  post-pass barrier.
 //      Cleared by: any draw for which PicaZcullDrawRepopulates() holds (early-Z
 //                  depth write), every depth clear (a full extremal clear
 //                  repopulates ZCULL; a partial/mid-range one is only followed
 //                  by DkBarrier_None, which does not drain in-flight
-//                  fragments), every resolve/blit/upload/external write, a
-//                  depth-using draw on an untracked (id 0) image, ResetFrame().
+//                  fragments), an un-invalidated resolve/blit/upload/external
+//                  write (OnDepthResolveOrExternalWrite(false)), a depth-using
+//                  draw on an untracked (id 0) image, ResetFrame().
 //      Kept by:    gl_FragDepth draws (late-Z, no ZCULL update, even with
 //                  DepthWriteEnabled), read-only depth/stencil draws, unsafe
 //                  stencil draws that do not write depth, inert draws.
-//      While it holds, the FragDepth / Stencil / Flip / Pending barriers are
-//      elided (PicaZcullDrawActions::Elided). A Target barrier is never elided.
+//      While it holds, the FragDepth / Stencil / Flip / Pending barriers and
+//      Target-from-unbound (prevDepthImageId == 0) barriers are elided
+//      (PicaZcullDrawActions::Elided). Switching between two live non-zero
+//      depth images (or 1x<->MSAA) is never elided.
 //      Every other piece of state (LastDepthImageId, LastCompareDir,
 //      PendingInvalidate) evolves exactly as it did before elision existed, so
 //      the emitted barriers are always a subset of the pre-elision ones and
@@ -2602,8 +2609,11 @@ struct PicaZcullTracker {
         LastCompareDir = 0;
         PendingInvalidate = !alreadyInvalidatedByBarrier;
         PendingFromExternal = !alreadyInvalidatedByBarrier;
-        // The next depth draw re-binds an image (Target barrier, never elided).
-        CleanSinceInvalidate = false;
+        // When the caller already folded DkInvalidateFlags_Zcull into a
+        // draining post-pass barrier, hardware ZCULL is already drained and
+        // invalid, so the next depth draw from unbound (prevDepthImageId == 0)
+        // can elide its redundant Target(unb) barrier.
+        CleanSinceInvalidate = alreadyInvalidatedByBarrier;
         InvalidatedForCurrentDraw = false;
     }
 
@@ -2669,9 +2679,13 @@ struct PicaZcullTracker {
             reason = PicaZcullBarrierReason::Pending;
         }
         const bool wantsInvalid = reason != PicaZcullBarrierReason::None;
+        const bool fromUnbound = depthImageChanged && prevDepthImageId == 0U;
         // ZCULL is still invalidated: a second barrier would invalidate
-        // nothing. A depth image switch always pays its barrier.
-        const bool elided = wantsInvalid && !depthImageChanged && CleanSinceInvalidate;
+        // nothing. A switch between two live depth images always pays its
+        // barrier, whereas binding from unbound right after a folded
+        // ZCULL-invalidating barrier elides it.
+        const bool elided = wantsInvalid && CleanSinceInvalidate &&
+                            (!depthImageChanged || fromUnbound);
         const bool invBefore = wantsInvalid && !elided;
 
         LastDepthImageId = info.DepthImageId;

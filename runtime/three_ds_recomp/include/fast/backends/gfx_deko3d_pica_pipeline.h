@@ -3353,18 +3353,33 @@ struct PicaLightroomBands {
            (bloomMode && tuning.LightroomStrength > 1.0e-4F);
 }
 
-// Active output scissor for fullscreen in-target post/resolve passes: on padded
-// single-eye top targets (e.g. 256x416 presenting 240x400), restricts fragment
-// execution to the visible PrimaryTransferRect (saving ~10.9% shaded pixels)
-// without changing gl_FragCoord.xy or viewport UV mapping.
+// Active output scissor for fullscreen in-target post/resolve/SMAA passes: on
+// padded single-eye top targets (e.g. 256x416 presenting 240x400), restricts
+// fragment execution to the visible PrimaryTransferRect grown by marginPx
+// (clamped to [0, contentW) x [0, contentH)) without changing gl_FragCoord.xy
+// or viewport UV mapping (saving ~6.25%-10.9% shaded pixels).
 [[nodiscard]] constexpr PicaRect PlanPicaPostPassScissor(uint32_t contentW, uint32_t contentH,
                                                          bool primaryTransferRectValid,
-                                                         const PicaRect& primaryTransferRect) noexcept {
+                                                         const PicaRect& primaryTransferRect,
+                                                         uint32_t marginPx = 0U) noexcept {
     if (primaryTransferRectValid && primaryTransferRect.X >= 0 && primaryTransferRect.Y >= 0 &&
         primaryTransferRect.Width > 0 && primaryTransferRect.Height > 0 &&
         static_cast<uint64_t>(primaryTransferRect.X) + static_cast<uint64_t>(primaryTransferRect.Width) <= contentW &&
         static_cast<uint64_t>(primaryTransferRect.Y) + static_cast<uint64_t>(primaryTransferRect.Height) <= contentH) {
-        return primaryTransferRect;
+        if (marginPx == 0U) {
+            return primaryTransferRect;
+        }
+        const int64_t m = static_cast<int64_t>(marginPx);
+        const int64_t x0 = std::max<int64_t>(0, static_cast<int64_t>(primaryTransferRect.X) - m);
+        const int64_t y0 = std::max<int64_t>(0, static_cast<int64_t>(primaryTransferRect.Y) - m);
+        const int64_t x1 = std::min<int64_t>(
+            static_cast<int64_t>(contentW),
+            static_cast<int64_t>(primaryTransferRect.X) + static_cast<int64_t>(primaryTransferRect.Width) + m);
+        const int64_t y1 = std::min<int64_t>(
+            static_cast<int64_t>(contentH),
+            static_cast<int64_t>(primaryTransferRect.Y) + static_cast<int64_t>(primaryTransferRect.Height) + m);
+        return {static_cast<int32_t>(x0), static_cast<int32_t>(y0),
+                static_cast<int32_t>(x1 - x0), static_cast<int32_t>(y1 - y0)};
     }
     return {0, 0, static_cast<int32_t>(contentW), static_cast<int32_t>(contentH)};
 }
@@ -4339,6 +4354,13 @@ inline void ApplyPicaDrsCasAttenuation(PicaScanoutPostParams& params, float curr
 
 inline constexpr uint32_t kPicaSmaaDefaultMaxSearchSteps = 12U;
 inline constexpr float kPicaSmaaDefaultEdgeThreshold = 0.08F;
+// Scissor margins around PrimaryTransferRect so 1x SMAA Edge/Weights/Blend
+// produce bit-identical pixels inside PrimaryTransferRect:
+// - Weights (+1 px): blend fetches weights at p, p+(1,0), p+(0,1).
+// - Edges (+14 px): weights searches +/-12 px and checks crossing end-caps at
+//   +13 from weights (+14 from post/blend).
+inline constexpr uint32_t kPicaSmaaWeightScissorMarginPx = 1U;
+inline constexpr uint32_t kPicaSmaaEdgeScissorMarginPx = kPicaSmaaDefaultMaxSearchSteps + 2U;
 
 // Shared UBO layout for scanout_smaa_{edge,weight,blend}_fsh.glsl (std140, 64 B).
 struct PicaSmaaPassParams {
