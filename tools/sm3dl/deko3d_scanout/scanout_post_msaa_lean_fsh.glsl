@@ -3,6 +3,9 @@
 // pass for deko3d (<= 28 GPRs, < 6 KB code, 0 B scratch). Used right after the
 // 9-GPR resolve+grade fast path whenever AO / convex shine, EdgeAA, Lightroom,
 // depth-attenuated CAS (casfar), and debug views are all disabled.
+// Center pixel performs full 2x MSAA resolve (samples 0 + 1); the 4 cardinal
+// CAS neighbors read sample 0 only (6 2DMS fetches/pixel instead of 10), as
+// casEdgeDamp already attenuates CAS on high-contrast MSAA silhouettes.
 //
 // Reuses PicaScanoutPostParams verbatim:
 //   pica_post10.zw = max valid pixel coordinate (contentW - 1, contentH - 1)
@@ -35,10 +38,6 @@ layout(location = 0) out vec4 pica_color;
 
 vec4 Resolve2(ivec2 q) {
     return 0.5 * (texelFetch(pica_color_ms, q, 0) + texelFetch(pica_color_ms, q, 1));
-}
-
-vec3 Resolve2Rgb(ivec2 q) {
-    return 0.5 * (texelFetch(pica_color_ms, q, 0).rgb + texelFetch(pica_color_ms, q, 1).rgb);
 }
 
 vec3 CasRgbSum(vec3 c, vec3 cSum, vec3 mn, vec3 mx) {
@@ -79,11 +78,15 @@ vec3 Grade(vec3 c) {
 }
 
 void main() {
-    vec4 rgbaM = Resolve2(min(ivec2(gl_FragCoord.xy), ivec2(pica_post10.zw)));
+    ivec2 maxCoord = ivec2(pica_post10.zw);
+    ivec2 p = min(ivec2(gl_FragCoord.xy), maxCoord);
+    vec4 rgbaM = Resolve2(p);
     vec3 color = rgbaM.rgb;
 
     if (pica_post0.y > 0.0) {
         // Uniform-bounded 4-cardinal loop keeps only 1 neighbor vec3 live at a time.
+        // Reading sample 0 for CAS neighbors cuts 2DMS traffic from 10 to 6 fetches/px
+        // while keeping full 2x MSAA center resolve (casEdgeDamp damps silhouettes).
         vec3 rgbMin = color;
         vec3 rgbMax = color;
         vec3 cSum = vec3(0.0);
@@ -92,9 +95,8 @@ void main() {
         float lumaMax = lumaM;
         for (int i = 0; i < int(step(0.0, pica_post0.y)) * 4; ++i) {
             ivec2 off = (i < 2) ? ivec2(0, i * 2 - 1) : ivec2((i - 2) * 2 - 1, 0);
-            ivec2 q = clamp(min(ivec2(gl_FragCoord.xy), ivec2(pica_post10.zw)) + off,
-                            ivec2(0), ivec2(pica_post10.zw));
-            vec3 cn = Resolve2Rgb(q);
+            ivec2 q = clamp(p + off, ivec2(0), maxCoord);
+            vec3 cn = texelFetch(pica_color_ms, q, 0).rgb;
             rgbMin = min(rgbMin, cn);
             rgbMax = max(rgbMax, cn);
             cSum += cn;

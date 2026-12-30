@@ -2,7 +2,8 @@
 // Direct 2x MSAA bloom stage 1 of the 3D-only remaster pass (config/post_bloom):
 // threshold + box downsample directly from a 2DMS RGBA8 color target
 // (pica_source_ms) into the 1/8 RGBA16F bloom image without a standalone
-// full-resolution MSAA color resolve pass.
+// full-resolution MSAA color resolve pass. Reads sample 0 per tap (16 fetches
+// instead of 32 per 1/8-res texel; invisible behind separable Gaussian blur).
 //
 // Reuses PicaBloomPassParams verbatim:
 //   pica_params.x:  flip (0/1)
@@ -29,10 +30,6 @@ layout(std140, binding = 0) uniform BloomParams {
 };
 layout(location = 0) in vec2 pica_uv;
 layout(location = 0) out vec4 pica_color;
-
-vec3 Resolve2Rgb(ivec2 q) {
-    return 0.5 * (texelFetch(pica_source_ms, q, 0).rgb + texelFetch(pica_source_ms, q, 1).rgb);
-}
 
 vec3 SatStep(vec3 c) {
     vec3 diff = (c - vec3(dot(c, vec3(1.0 / 3.0)))) * pica_bloom1.z;
@@ -78,9 +75,9 @@ void main() {
         for (int gy = 0; gy < coarseRows; ++gy) {
             float sv = (float(gy) + 0.5) * (1.0 / 3.0);
             int cy = clamp(int(floor(sv * contentPx.y + offsetPx.y)), minCoord.y, maxCoord.y);
-            vec3 s0 = Resolve2Rgb(ivec2(cx0, cy));
-            vec3 s1 = Resolve2Rgb(ivec2(cx1, cy));
-            vec3 s2 = Resolve2Rgb(ivec2(cx2, cy));
+            vec3 s0 = texelFetch(pica_source_ms, ivec2(cx0, cy), 0).rgb;
+            vec3 s1 = texelFetch(pica_source_ms, ivec2(cx1, cy), 0).rgb;
+            vec3 s2 = texelFetch(pica_source_ms, ivec2(cx2, cy), 0).rgb;
             if (pica_bloom0.w != 0.0) {
                 s0 = clamp(s0 * pica_bloom1.x, 0.0, 1.0);
                 s1 = clamp(s1 * pica_bloom1.x, 0.0, 1.0);
@@ -113,8 +110,8 @@ void main() {
         int vy = clamp(int(floor(centerPx.y + float(row) * (7.0 / 3.0) - 3.5)), minCoord.y, maxCoord.y);
         int xa = hi ? x2 : x0;
         int xb = hi ? x3 : x1;
-        vec3 c0 = Resolve2Rgb(ivec2(xa, vy));
-        vec3 c1 = Resolve2Rgb(ivec2(xb, vy));
+        vec3 c0 = texelFetch(pica_source_ms, ivec2(xa, vy), 0).rgb;
+        vec3 c1 = texelFetch(pica_source_ms, ivec2(xb, vy), 0).rgb;
 
         if (pica_bloom0.w != 0.0) {
             c0 = clamp(c0 * pica_bloom1.x, 0.0, 1.0);

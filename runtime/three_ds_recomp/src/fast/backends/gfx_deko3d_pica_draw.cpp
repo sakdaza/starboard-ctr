@@ -4827,10 +4827,12 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
     // down: source -> [0]; blur U: [0] -> [1]; blur V: [1] -> [2].
     const auto& outputs = Deko3d::kPicaBloomPassOutputIndices;
     const uint32_t inputs[3] = {sourceSlot, images.Slot[0], images.Slot[1]};
-    // Bloom images are never CBC-compressed and bind no depth/stencil, so the
-    // between-pass plan depends only on config/deko3d_lean_barriers.
+    // Bloom images are strictly uncompressed RGBA16F color-only targets with no
+    // depth/stencil or 2D-engine work and distinct Pass 0/1/2 destinations, so
+    // between-pass ROP -> TEX ordering uses DkBarrier_Fragments | Image while
+    // opening/closing barriers remain DkBarrier_Full and RenderTargetDirty stays set.
     const Deko3d::PicaPostFxBarrierPlan betweenPasses =
-        Deko3d::PlanPicaPostColorChainBarrier(mLeanBarriers, /*anyTargetHwCompressed=*/false);
+        Deko3d::PlanPicaBloomBetweenPassesBarrier(/*anyTargetHwCompressed=*/false);
     for (int pass = 0; pass < 3; ++pass) {
         if (pass > 0) {
             EmitPicaPostBarrier(mDevice, cmd, betweenPasses);
@@ -5956,7 +5958,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaaAndBloomInterleaved(PicaTarget& target
     const Deko3d::PicaPostFxBarrierPlan afterWeightsWave =
         Deko3d::PlanPicaPostColorChainBarrier(mLeanBarriers, smaa.HwCompressed);
     const Deko3d::PicaPostFxBarrierPlan betweenBloomPasses =
-        Deko3d::PlanPicaPostColorChainBarrier(mLeanBarriers, /*anyTargetHwCompressed=*/false);
+        Deko3d::PlanPicaBloomBetweenPassesBarrier(/*anyTargetHwCompressed=*/false);
 
     // Barrier 1 wave: SMAA Pass 1 (target.Color -> smaa.Edges + stencil=1) + Bloom Pass 0
     // (target.Color -> bloom[0]). Both read target.Color with zero dependency.

@@ -2233,6 +2233,24 @@ struct PicaPostBetweenPassesInputs {
     return PlanPicaPostBetweenPassesBarrier(in);
 }
 
+// Between-pass barrier inside the strictly uncompressed, depthless,
+// non-aliasing, Subch-0-only RGBA16F bloom blur chain (Pass 0 -> Pass 1 ->
+// Pass 2, plus optional Wide Passes 2 -> 3 -> 4 -> 5). Uses the leanest valid
+// Maxwell ROP -> TEX barrier (DkBarrier_Fragments | DkInvalidateFlags_Image),
+// keeping RenderTargetDirty set while falling back to strict DkBarrier_Full on
+// any compression, descriptor, shader-code, or image-upload hazard.
+[[nodiscard]] constexpr PicaPostFxBarrierPlan PlanPicaBloomBetweenPassesBarrier(
+    bool anyTargetHwCompressed = false, bool descriptorWritten = false,
+    bool codeWritten = false, bool imageUploaded = false) noexcept {
+    PicaPostBetweenPassesInputs in{};
+    in.LeanBarriers = true;
+    in.AnyTargetHwCompressed = anyTargetHwCompressed;
+    in.DescriptorWritten = descriptorWritten;
+    in.CodeWritten = codeWritten;
+    in.ImageUploaded = imageUploaded;
+    return PlanPicaPostBetweenPassesBarrier(in);
+}
+
 // Wave that cleared/wrote a stencil plane the next wave tests against (SMAA
 // edge detection -> blend weights): always the strict plan.
 [[nodiscard]] constexpr PicaPostFxBarrierPlan PlanPicaPostStencilWaveBarrier(

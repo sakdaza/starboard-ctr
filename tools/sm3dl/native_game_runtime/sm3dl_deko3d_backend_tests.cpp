@@ -18190,6 +18190,133 @@ int main() {
     }
     std::puts("sm3dl_deko3d_backend_tests: Wave 41 depth probes + miss-regs + post-FX headroom: ok");
   }
+  // Wave 42: MSAA post/bloom 2DMS bandwidth cuts (10->6 & 32->16 fetches),
+  // subtle-vibrance Pass-0 bloom grade bypass, and lean uncompressed bloom
+  // between-pass barriers (DkBarrier_Fragments | Image).
+  {
+    using namespace Fast::Deko3d;
+
+    // 42A: ShouldApplyPicaBloomPass0Grade & BuildPicaBloomPassParams subtle-vibrance bypass.
+    {
+      PicaPostTuning base{};
+      base.Exposure = 1.0F;
+      base.Gamma = 1.0F;
+      base.Saturation = 0.0F;
+      base.Vibrance = 0.0F;
+      base.Lift = 1.0F;
+      base.LightroomStrength = 0.0F;
+
+      auto subtlePos = base;
+      subtlePos.Vibrance = 0.05F;
+      auto subtleNeg = base;
+      subtleNeg.Vibrance = -0.05F;
+      auto strongPos = base;
+      strongPos.Vibrance = 0.06F;
+      auto strongNeg = base;
+      strongNeg.Vibrance = -0.06F;
+
+      Require(!ShouldApplyPicaBloomPass0Grade(true, base) &&
+                  !ShouldApplyPicaBloomPass0Grade(true, subtlePos) &&
+                  !ShouldApplyPicaBloomPass0Grade(true, subtleNeg),
+              "Wave 42A: neutral bloom Pass 0 must bypass Grade() for |Vibrance| <= 0.05");
+      Require(ShouldApplyPicaBloomPass0Grade(true, strongPos) &&
+                  ShouldApplyPicaBloomPass0Grade(true, strongNeg),
+              "Wave 42A negative: |Vibrance| > 0.05 must keep bloom Pass 0 Grade() enabled");
+
+      // Any non-neutral Exposure / Gamma / Saturation / Lift / Lightroom must keep Grade() enabled
+      // even when Vibrance is subtle (0.05).
+      auto withEv = subtlePos;
+      withEv.Exposure = 1.05F;
+      auto withGamma = subtlePos;
+      withGamma.Gamma = 1.05F;
+      auto withSat = subtlePos;
+      withSat.Saturation = 0.03F;
+      auto withLift = subtlePos;
+      withLift.Lift = 1.05F;
+      auto withLr = subtlePos;
+      withLr.LightroomStrength = 0.25F;
+      Require(ShouldApplyPicaBloomPass0Grade(true, withEv) &&
+                  ShouldApplyPicaBloomPass0Grade(true, withGamma) &&
+                  ShouldApplyPicaBloomPass0Grade(true, withSat) &&
+                  ShouldApplyPicaBloomPass0Grade(true, withLift) &&
+                  ShouldApplyPicaBloomPass0Grade(true, withLr) &&
+                  !ShouldApplyPicaBloomPass0Grade(false, withEv),
+              "Wave 42A negative: any non-neutral grade channel keeps bloom Pass 0 Grade() unless applyGrade=false");
+
+      PicaScanoutUvParams uv{};
+      const PicaBloomPlan bloomPlan = PlanPicaBloom(1080U, 1920U, 1080U, 1920U);
+      const PicaBloomPassParams subtlePass0 =
+          BuildPicaBloomPassParams(uv, true, bloomPlan, 0, subtlePos, /*applyGrade=*/true);
+      const PicaBloomPassParams strongPass0 =
+          BuildPicaBloomPassParams(uv, true, bloomPlan, 0, strongPos, /*applyGrade=*/true);
+      Require(subtlePass0.Grade == 0.0F && subtlePass0.Vibrance == 0.0F &&
+                  strongPass0.Grade == 1.0F && strongPass0.Vibrance == 0.06F,
+              "Wave 42A: BuildPicaBloomPassParams must emit Grade=0 for vib<=0.05 and Grade=1 for vib=0.06");
+    }
+
+    // 42B: PlanPicaBloomBetweenPassesBarrier (lean Fragments+Image for uncompressed bloom chain,
+    //      strict Full fallback on any hazard).
+    {
+      constexpr PicaPostFxBarrierPlan bloomLean = PlanPicaBloomBetweenPassesBarrier();
+      static_assert(!bloomLean.EmitPreWfi &&
+                    bloomLean.Mode == kDekoBarrierFragments &&
+                    bloomLean.Flags == kDekoInvalidateImage &&
+                    !PicaPostBarrierDrainsRop(bloomLean));
+      Require(!bloomLean.EmitPreWfi && bloomLean.Mode == kDekoBarrierFragments &&
+                  bloomLean.Flags == kDekoInvalidateImage && !PicaPostBarrierDrainsRop(bloomLean),
+              "Wave 42B: uncompressed bloom between-pass barrier uses Fragments | Image and preserves RenderTargetDirty");
+
+      const PicaPostFxBarrierPlan compressed = PlanPicaBloomBetweenPassesBarrier(/*anyTargetHwCompressed=*/true);
+      const PicaPostFxBarrierPlan descDirty = PlanPicaBloomBetweenPassesBarrier(false, /*descriptorWritten=*/true);
+      const PicaPostFxBarrierPlan codeDirty = PlanPicaBloomBetweenPassesBarrier(false, false, /*codeWritten=*/true);
+      const PicaPostFxBarrierPlan imgDirty = PlanPicaBloomBetweenPassesBarrier(false, false, false, /*imageUploaded=*/true);
+      Require(compressed.Mode == kDekoBarrierFull && !compressed.EmitPreWfi &&
+                  descDirty.Mode == kDekoBarrierFull && descDirty.EmitPreWfi &&
+                  (descDirty.Flags & (kDekoInvalidateImage | kDekoInvalidateL2Cache | kDekoInvalidateDescriptors)) ==
+                      (kDekoInvalidateImage | kDekoInvalidateL2Cache | kDekoInvalidateDescriptors) &&
+                  codeDirty.Mode == kDekoBarrierFull && codeDirty.EmitPreWfi &&
+                  (codeDirty.Flags & (kDekoInvalidateImage | kDekoInvalidateL2Cache | kDekoInvalidateShader)) ==
+                      (kDekoInvalidateImage | kDekoInvalidateL2Cache | kDekoInvalidateShader) &&
+                  imgDirty.Mode == kDekoBarrierFull && imgDirty.EmitPreWfi &&
+                  (imgDirty.Flags & (kDekoInvalidateImage | kDekoInvalidateL2Cache)) ==
+                      (kDekoInvalidateImage | kDekoInvalidateL2Cache),
+              "Wave 42B negative: CBC, descriptor, code, or image-upload hazards must fall back to strict Full barrier");
+    }
+
+    // 42C: GLSL shader source invariants for single-sample CAS neighbors & bloom downsample.
+    {
+      const std::filesystem::path scanoutDir =
+          std::filesystem::path(__FILE__).parent_path().parent_path() / "deko3d_scanout";
+      const auto readFile = [](const std::filesystem::path& p) -> std::string {
+        std::ifstream f(p);
+        Require(static_cast<bool>(f), "Wave 42C: scanout GLSL source file must be readable");
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+      };
+      const std::string leanSrc = readFile(scanoutDir / "scanout_post_msaa_lean_fsh.glsl");
+      const size_t leanMainPos = leanSrc.find("void main()");
+      Require(leanMainPos != std::string::npos, "Wave 42C: lean MSAA post shader must define main()");
+      const std::string_view leanMain(leanSrc.data() + leanMainPos, leanSrc.size() - leanMainPos);
+      Require(leanSrc.find("vec4 Resolve2(") != std::string::npos &&
+                  leanSrc.find("Resolve2Rgb") == std::string::npos &&
+                  leanMain.find("Resolve2(p)") != std::string_view::npos &&
+                  leanMain.find("texelFetch(pica_color_ms, q, 0).rgb") != std::string_view::npos &&
+                  leanMain.find("return") == std::string_view::npos &&
+                  leanSrc.find("textureGather(") == std::string::npos,
+              "Wave 42C: scanout_post_msaa_lean_fsh.glsl must keep 2x center Resolve2, sample-0 CAS neighbors, 0 early returns, 0 textureGather");
+
+      const std::string bloomSrc = readFile(scanoutDir / "scanout_bloom_down_msaa_fsh.glsl");
+      const size_t bloomMainPos = bloomSrc.find("void main()");
+      Require(bloomMainPos != std::string::npos, "Wave 42C: MSAA bloom down shader must define main()");
+      const std::string_view bloomMain(bloomSrc.data() + bloomMainPos, bloomSrc.size() - bloomMainPos);
+      Require(bloomSrc.find("Resolve2Rgb") == std::string::npos &&
+                  bloomSrc.find("texelFetch(pica_source_ms, ") != std::string::npos &&
+                  bloomSrc.find(", 1)") == std::string::npos &&
+                  bloomMain.find("return") == std::string_view::npos &&
+                  bloomSrc.find("textureGather(") == std::string::npos,
+              "Wave 42C: scanout_bloom_down_msaa_fsh.glsl must fetch sample 0 only (no sample 1), 0 early returns, 0 textureGather");
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Wave 42 MSAA fetch cuts + bloom grade bypass + lean bloom barriers: ok");
+  }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;
 }

@@ -3597,6 +3597,26 @@ struct PicaLightroomBands {
            (bloomMode && tuning.LightroomStrength > 1.0e-4F);
 }
 
+// Vibrance threshold below which vibrance-only grading is skipped inside bloom
+// Pass 0 downsample (avoiding 16 VibStep ALU sequences per 1/8-res bloom texel
+// when Exposure/Gamma/Saturation/Lift/Lightroom are all neutral).
+inline constexpr float kPicaBloomGradeSubtleVibranceMax = 0.05F;
+
+[[nodiscard]] inline bool ShouldApplyPicaBloomPass0Grade(bool applyGrade,
+                                                         const PicaPostTuning& tuning) noexcept {
+    if (!applyGrade) {
+        return false;
+    }
+    if (std::fabs(tuning.Exposure - 1.0F) > 1.0e-4F ||
+        std::fabs(tuning.Gamma - 1.0F) > 1.0e-4F ||
+        std::fabs(tuning.Saturation) > 1.0e-4F ||
+        std::fabs(tuning.Lift - 1.0F) > 1.0e-4F ||
+        tuning.LightroomStrength > 1.0e-4F) {
+        return true;
+    }
+    return std::fabs(tuning.Vibrance) > kPicaBloomGradeSubtleVibranceMax + 1.0e-6F;
+}
+
 // Active output scissor for fullscreen in-target post/resolve/SMAA passes: on
 // padded single-eye top targets (e.g. 256x416 presenting 240x400), restricts
 // fragment execution to the visible PrimaryTransferRect grown by marginPx
@@ -4249,7 +4269,7 @@ static_assert(sizeof(PicaBloomPassParams) == 208 && sizeof(PicaBloomPassParams) 
         params.Uv = source;
         params.Uv.Flip = flip ? 1.0F : 0.0F;
         params.Uv.Reserved = 1.0F;
-        if (applyGrade && IsPicaPostGradeNonIdentity(tuning, /*bloomMode=*/true)) {
+        if (ShouldApplyPicaBloomPass0Grade(applyGrade, tuning)) {
             const PicaScanoutPostParams grade = BuildPicaScanoutPostParams(source, false, true, true, tuning, false);
             params.Grade = 1.0F;
             params.Exposure = grade.Exposure;
