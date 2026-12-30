@@ -700,6 +700,10 @@ bool PicaResources::Init(Device& device) {
             mTexturePackTrace = first != '0';
         }
     }
+    if (mTexturePackTrace) {
+        ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetTraceCallback(
+            [](const char* line) { Log("%s", line); });
+    }
     if (ConfigFilePresent("dump_textures")) {
         if (std::FILE* dump = std::fopen(SwitchPath("config/dump_textures").c_str(), "rb")) {
             const int first = std::fgetc(dump);
@@ -5038,16 +5042,30 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 entry.PackPending = false;
             }
             if (entry.PackPending) {
+                if (is2dUi && !transitionBlockingWait && !preferSyncPack && baseSyncWaitMs != 0U &&
+                    entry.PackPendingWaitLastFrame != mFrame) {
+                    entry.PackPendingWaitLastFrame = mFrame;
+                    if (entry.PackPendingWaitFrames < 255U) {
+                        ++entry.PackPendingWaitFrames;
+                    }
+                }
                 NotePackPendingThisFrame();
+            } else {
+                entry.PackPendingWaitFrames = 0U;
+                entry.PackPendingWaitLastFrame = ~0ULL;
             }
             return 0U;
         }
         // Wait cleanly for confirmed HD replacements in Title/File Select/Menus,
-        // any 2D UI texture, or true opaque transitions so native low-res art
-        // never flashes before the installed HD pack finishes decoding.
+        // the first 2 pending frames of live 2D UI textures, or true opaque
+        // transitions so native low-res art never flashes before fast HD decodes
+        // while slow cold PNGs never stall live gameplay indefinitely.
         const bool alreadyHasReplacement = (entry.PackSourceId != 0U && entry.ReplacementWidth != 0U);
+        const bool liveUiWaitCapped =
+            !alreadyHasReplacement && !transitionBlockingWait && !preferSyncPack && is2dUi &&
+            !AllowsLive2dUiSyncWait(entry.PackPendingWaitFrames);
         const uint32_t basePollWaitMs =
-            alreadyHasReplacement
+            (alreadyHasReplacement || liveUiWaitCapped)
                 ? kLiveFrameSyncPackWaitBudgetMs
                 : EffectiveSyncPackWaitBudgetMs(transitionBlockingWait, preferSyncPack, is2dUi,
                                                 mSyncPackWaitUsedNsThisFrame);
@@ -5057,6 +5075,13 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                                                opaqueBlackout, mSyncPackWaitUsedNsThisFrame)
                 : 0U;
         const uint32_t pollWaitMs = std::max(basePollWaitMs, curtainPollWaitMs);
+        if (!alreadyHasReplacement && !transitionBlockingWait && !preferSyncPack && is2dUi &&
+            basePollWaitMs != 0U && entry.PackPendingWaitLastFrame != mFrame) {
+            entry.PackPendingWaitLastFrame = mFrame;
+            if (entry.PackPendingWaitFrames < 255U) {
+                ++entry.PackPendingWaitFrames;
+            }
+        }
         const auto pollWaitStart =
             pollWaitMs != 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         auto polled = packRuntime.PollQueued(entry.PackHash, pollWaitMs);
@@ -5078,6 +5103,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             }
             if (alreadyHasReplacement && polled.Replacement->SourceId == entry.PackSourceId) {
                 entry.PackPending = false;
+                entry.PackPendingWaitFrames = 0U;
+                entry.PackPendingWaitLastFrame = ~0ULL;
                 packRuntime.RetireReplacement(entry.PackHash, std::move(polled.Replacement));
                 return replacementEntryHandle(entry);
             }
@@ -5089,6 +5116,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                                       isAlphaTestDissolve)) {
                 if (!alreadyHasReplacement) {
                     entry.PackPending = false; // emplace may rehash: the reference stays valid, `found` not
+                    entry.PackPendingWaitFrames = 0U;
+                    entry.PackPendingWaitLastFrame = ~0ULL;
                 }
                 return storedRepl != nullptr
                            ? maybeScaleForceReplacement(*storedRepl, handle, /*canInsertL1=*/true)
@@ -5096,6 +5125,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             }
         } else if (polled.State != ::Sm3dl::Renderer::AzaharTextureResolveState::Pending) {
             entry.PackPending = false;
+            entry.PackPendingWaitFrames = 0U;
+            entry.PackPendingWaitLastFrame = ~0ULL;
             if (alreadyHasReplacement) {
                 return replacementEntryHandle(entry);
             }
@@ -6184,10 +6215,9 @@ DkResHandle PicaResources::UploadReplacement(
     const bool starvationRescue =
         mConsecutiveOptionalDeferFrames >= kMaxConsecutiveOptionalUploadDefers &&
         mReplacementBytesThisFrame == 0U && mReplacementUploadNsThisFrame == 0U;
-    const uint64_t usedUploadNsThisFrame =
-        starvationRescue ? mReplacementUploadNsThisFrame
-                         : (mReplacementUploadNsThisFrame + mNativeTexCreateNsThisFrame +
-                            mSyncPackWaitUsedNsThisFrame);
+    const uint64_t usedUploadNsThisFrame = ComputeReplacementUploadUsedNsThisFrame(
+        starvationRescue, is2dUi, mReplacementUploadNsThisFrame,
+        mNativeTexCreateNsThisFrame, mSyncPackWaitUsedNsThisFrame);
     const bool bypassUploadCapBase =
         curtainHdDrain ||
         ShouldBypassReplacementUploadCap(livePreviewBoosted, preferSyncPack, curtainDrain, is2dUi, srcBaseBytes,

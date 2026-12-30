@@ -582,9 +582,11 @@ void NativeA32CtrHostServices::CompleteParkedFileRead(ParkedFileRead& read) {
     hitchReads.Bytes.fetch_add(success ? returned : 0U, std::memory_order_relaxed);
     hitchReads.Nanoseconds.fetch_add(RuntimeProfileElapsedNanoseconds(start),
                                      std::memory_order_relaxed);
+    const std::string_view parkedSession =
+        read.SessionType ? std::string_view(*read.SessionType) : std::string_view{};
     if (!success) {
         static_cast<void>(FailFsRequest(
-            *state, memory, read.CommandBuffer, read.SessionType, std::move(read.Event),
+            *state, memory, read.CommandBuffer, parkedSession, std::move(read.Event),
             targetWriteFailed ? kInvalidBufferDescriptor : kFsBackendFailure,
             targetWriteFailed ? "target-write-failed" : "backend-read-failed",
             read.FileOffset, read.Length));
@@ -598,7 +600,7 @@ void NativeA32CtrHostServices::CompleteParkedFileRead(ParkedFileRead& read) {
         read.Event.Handled = true;
         mSvcEvents.push_back(std::move(read.Event));
     } else {
-        static_cast<void>(FailFsRequest(*state, memory, read.CommandBuffer, read.SessionType,
+        static_cast<void>(FailFsRequest(*state, memory, read.CommandBuffer, parkedSession,
                                         std::move(read.Event), kFsBackendFailure,
                                         "reply-write-failed", read.FileOffset, read.Length));
     }
@@ -745,7 +747,7 @@ void NativeA32CtrHostServices::WriteFsRequestSummary() const {
 
 NativeA32HostResult NativeA32CtrHostServices::FailFsRequest(
     sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-    uint32_t commandBuffer, const std::optional<std::string>& sessionType,
+    uint32_t commandBuffer, std::string_view sessionType,
     NativeA32CtrSvcEvent event, uint32_t result, std::string_view reason,
     uint64_t offset, uint64_t length) {
     const uint32_t header = event.Detail;
@@ -776,7 +778,7 @@ NativeA32HostResult NativeA32CtrHostServices::FailFsRequest(
     if (count <= 8U || (count & (count - 1U)) == 0U) {
         std::ostringstream diagnostic;
         diagnostic << "SM3DL_FS_REQUEST_UNSERVED count=" << count
-                   << " session=" << sessionType.value_or("invalid")
+                   << " session=" << (sessionType.empty() ? std::string_view("invalid") : sessionType)
                    << " header=0x" << std::hex << header
                    << " handle=0x" << state.r[0] << " pc=0x" << event.Pc
                    << std::dec << " thread=" << event.ThreadId
@@ -799,7 +801,7 @@ NativeA32HostResult NativeA32CtrHostServices::FailFsRequest(
     }
     std::array<uint32_t, 5> reply{(header & 0xFFFF0000U) | 0x40U, result};
     size_t words = 2U;
-    const bool file = sessionType && sessionType->starts_with("client_session:file:");
+    const bool file = sessionType.starts_with("client_session:file:");
     if (file && (header == kFileReadRequest || header == kFileWriteRequest)) {
         const uint32_t descriptorOffset = header == kFileReadRequest ? 16U : 20U;
         reply[0] = (header & 0xFFFF0000U) | 0x82U;
@@ -836,7 +838,7 @@ NativeA32HostResult NativeA32CtrHostServices::FailFsRequest(
 // SendSyncRequest on a client session of a RomFS file or archive session.
 NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
     sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-    NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+    NativeA32HostContext& context, std::string_view sessionType,
     uint32_t commandBuffer, NativeA32CtrSvcEvent event) {
     const auto* fileHandle = LookupHandle(state.r[0]);
     const auto fail = [&](uint32_t result, std::string_view reason,
@@ -851,16 +853,16 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
     if (file.FileClosed) {
         return fail(kSessionClosed, "closed-file");
     }
-    const bool exefs = *sessionType == kExeFsSectionFileType;
-    const bool romfs = *sessionType == "client_session:file:romfs" ||
-                       *sessionType == kCtrSystemArchiveFileType || exefs;
+    const bool exefs = sessionType == kExeFsSectionFileType;
+    const bool romfs = sessionType == "client_session:file:romfs" ||
+                       sessionType == kCtrSystemArchiveFileType || exefs;
     // Save file in the folder backend (Switch NRO and PC): the I/O goes
     // through the journal (sm3dl_native_a32_ctr_save_safety.h). The first
     // write copies the file to <name>.sm3dl-tmp, which receives the writes and
     // the reads. The Flush/Close of the last handle that wrote commits, or
     // ControlArchive; a read-only handle does not commit; a failed write
     // prevents the commit. Extdata is written directly.
-    CtrSaveJournal* journal = !romfs && !file.FileBackend && *sessionType == "client_session:file:savedata"
+    CtrSaveJournal* journal = !romfs && !file.FileBackend && sessionType == "client_session:file:savedata"
                                   ? SaveJournal() : nullptr;
     if (journal != nullptr && !journal->Covers(file.FilePath)) journal = nullptr;
     const auto diskPath = [&]() { return journal ? journal->ActivePath(file.FilePath) : file.FilePath; };
@@ -1095,7 +1097,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
                     parked.CommandBuffer = commandBuffer;
                     parked.Descriptor = descriptor;
                     parked.Address = address;
-                    parked.SessionType = sessionType;
+                    parked.SessionType = std::string(sessionType);
                     auto parkedEvent = event;
                     parkedEvent.Name += ":Read:parked";
                     parkedEvent.Handled = true;
@@ -1121,7 +1123,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
                     parked.CommandBuffer = commandBuffer;
                     parked.Descriptor = descriptor;
                     parked.Address = address;
-                    parked.SessionType = sessionType;
+                    parked.SessionType = std::string(sessionType);
                     // The dispatcher lets a thread wait only for a request with a
                     // handled event of its own (not whatever came before it).
                     auto parkedEvent = event;
@@ -1356,7 +1358,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
 // ExeFS) answer "not found", as Azahar without NAND.
 NativeA32HostResult NativeA32CtrHostServices::OpenCtrSystemArchiveRomFs(
     sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-    uint32_t commandBuffer, const std::optional<std::string>& sessionType,
+    uint32_t commandBuffer, std::string_view sessionType,
     NativeA32CtrSvcEvent event, const std::array<uint32_t, 12>& words) {
     std::array<uint8_t, 16> archivePath{};
     std::array<uint8_t, 20> filePath{};
@@ -1554,7 +1556,7 @@ NativeA32HostResult NativeA32CtrHostServices::OpenSelfNcchFile(
 // SendSyncRequest on a client session of fs:USER.
 NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
     sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-    NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+    NativeA32HostContext& context, std::string_view sessionType,
     uint32_t commandBuffer, NativeA32CtrSvcEvent event) {
     // Validate before opening, creating, deleting, or resizing host files.
     const uint32_t replyBytes = event.Detail == kFsOpenFileRequest ||

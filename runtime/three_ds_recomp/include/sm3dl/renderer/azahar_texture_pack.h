@@ -248,6 +248,11 @@ struct AzaharTexturePackConfiguration {
     std::filesystem::path PrewarmCachePath;
     // Automatic persistent hardware-compressed texture cache (texcache/*.sbt).
     bool TextureCacheEnabled = false;
+#if defined(__SWITCH__)
+    bool TextureCacheIdleConvert = true;
+#else
+    bool TextureCacheIdleConvert = false;
+#endif
     std::filesystem::path TextureCacheDirectory;
     uint64_t TextureCacheMaxBytes = 1024ULL << 20;
 
@@ -659,16 +664,28 @@ void CompactRgba8ToFormat(std::span<const uint8_t> rgba8, AzaharTexturePixelForm
 }
 
 // Priority for the 3rd auxiliary decode worker on Switch (Core 1|2 only), which
-// overlaps microSD read stalls with zlib PNG decoding exclusively during boot
-// prewarm and black-curtain transition drains without competing with gameplay.
+// overlaps microSD read stalls with zlib PNG decoding during boot prewarm,
+// black-curtain transition drains, or live foreground demand backlogs (>= 3
+// pending demand loads) without starving gameplay rendering (0x2C..0x2E).
+inline constexpr uint32_t kSwitchDemandAssistBacklogThreshold = 3U;
+
+[[nodiscard]] constexpr bool ShouldActivateSwitchTransitionDecodeAssist(
+    bool curtainDrain, bool sceneTransitionUploadBoost, bool bootBlockingActive,
+    uint32_t pendingDemandLoads) noexcept {
+    return curtainDrain || sceneTransitionUploadBoost || bootBlockingActive ||
+           pendingDemandLoads >= kSwitchDemandAssistBacklogThreshold;
+}
+
 [[nodiscard]] constexpr int ResolveSwitchTransitionDecodeWorkerPriority(bool drainActive) noexcept {
     return drainActive ? 0x34 : 0x3B;
 }
 
 #if defined(__SWITCH__)
 inline constexpr uint64_t kAzaharProactivePrewarmBudgetBytes = 48ULL << 20;
+inline constexpr uint64_t kAzaharBackgroundPrewarmBudgetBytes = 48ULL << 20;
 #else
 inline constexpr uint64_t kAzaharProactivePrewarmBudgetBytes = 64ULL << 20;
+inline constexpr uint64_t kAzaharBackgroundPrewarmBudgetBytes = 64ULL << 20;
 #endif
 inline constexpr uint16_t kAzaharProactiveSmallMaxDimension = 512U;
 inline constexpr uint16_t kAzaharOverlayCacheMaxNativeDim = 128U;
@@ -834,12 +851,18 @@ class AzaharTexturePackRuntime final {
     // boot prewarm and proactive prewarm so RomFS warming is never starved).
     [[nodiscard]] bool HasPendingDemandLoads() const noexcept;
     [[nodiscard]] uint32_t PendingLoadsCount() const noexcept;
+    [[nodiscard]] uint32_t PendingDemandLoadsCount() const noexcept;
     [[nodiscard]] size_t ProactivePrewarmLoadedCount() const noexcept;
     [[nodiscard]] uint64_t ProactivePrewarmResidentBytes() const noexcept;
+    [[nodiscard]] uint64_t BackgroundPrewarmResidentBytes() const noexcept;
     void SetProactivePrewarmBudgetBytesForTest(uint64_t budgetBytes) noexcept;
+    void SetBackgroundPrewarmBudgetBytesForTest(uint64_t budgetBytes) noexcept;
     void SetEnforceSwitchTextureLimitsForTest(bool enabled) noexcept;
     void SetTexCacheQueueLimitsForTest(size_t maxJobs, uint64_t maxBytes) noexcept;
     [[nodiscard]] AzaharTexCacheQueueStatsForTest TexCacheQueueStatsForTest() const noexcept;
+    // Optional diagnostic trace sink (zero cost when null; wired by backends
+    // when config/texture_pack_trace is enabled).
+    void SetTraceCallback(void (*callback)(const char* line)) noexcept;
     void WaitForProactivePrewarm();
     [[nodiscard]] std::vector<AzaharMaterialCatalogEntry> MaterialCatalog() const;
     // Image imports share the existing pack worker; no file decoding in UI/frame code.
@@ -865,10 +888,12 @@ class AzaharTexturePackRuntime final {
     std::unique_ptr<Impl> mImpl;
 };
 
-// Two-tier FIFO job queue for async texture-pack decode requests:
-// high-priority requests (transitions, UI, blocking boot prewarm) drain in
-// FIFO submission order ahead of normal-priority requests instead of reversing
-// into LIFO order via push_front.
+// Multi-tier FIFO job queue for async texture-pack decode requests:
+// - mPriority: urgent small UI (front), live 2D UI / PrioritizeFront / blocking
+//   boot prewarm (back).
+// - mNormal: live on-demand 3D world textures (FIFO).
+// - mBackground: non-blocking boot prewarm, popped only when both foreground
+//   tiers are empty so boot prewarm never starves live world textures.
 template <typename T>
 class AzaharTwoTierPriorityQueue {
   public:
@@ -884,12 +909,20 @@ class AzaharTwoTierPriorityQueue {
         mNormal.push_back(std::move(item));
     }
 
+    void PushBackground(T&& item) {
+        mBackground.push_back(std::move(item));
+    }
+
     [[nodiscard]] bool Empty() const noexcept {
+        return mPriority.empty() && mNormal.empty() && mBackground.empty();
+    }
+
+    [[nodiscard]] bool ForegroundEmpty() const noexcept {
         return mPriority.empty() && mNormal.empty();
     }
 
     [[nodiscard]] size_t Size() const noexcept {
-        return mPriority.size() + mNormal.size();
+        return mPriority.size() + mNormal.size() + mBackground.size();
     }
 
     [[nodiscard]] size_t PrioritySize() const noexcept {
@@ -898,6 +931,10 @@ class AzaharTwoTierPriorityQueue {
 
     [[nodiscard]] size_t NormalSize() const noexcept {
         return mNormal.size();
+    }
+
+    [[nodiscard]] size_t BackgroundSize() const noexcept {
+        return mBackground.size();
     }
 
     bool Pop(T& out) {
@@ -909,6 +946,58 @@ class AzaharTwoTierPriorityQueue {
         if (!mNormal.empty()) {
             out = std::move(mNormal.front());
             mNormal.pop_front();
+            return true;
+        }
+        if (!mBackground.empty()) {
+            out = std::move(mBackground.front());
+            mBackground.pop_front();
+            return true;
+        }
+        return false;
+    }
+
+    bool PopWorldFirst(T& out) {
+        if (!mNormal.empty()) {
+            out = std::move(mNormal.front());
+            mNormal.pop_front();
+            return true;
+        }
+        if (!mPriority.empty()) {
+            out = std::move(mPriority.front());
+            mPriority.pop_front();
+            return true;
+        }
+        if (!mBackground.empty()) {
+            out = std::move(mBackground.front());
+            mBackground.pop_front();
+            return true;
+        }
+        return false;
+    }
+
+    bool PopForeground(T& out) {
+        if (!mPriority.empty()) {
+            out = std::move(mPriority.front());
+            mPriority.pop_front();
+            return true;
+        }
+        if (!mNormal.empty()) {
+            out = std::move(mNormal.front());
+            mNormal.pop_front();
+            return true;
+        }
+        return false;
+    }
+
+    bool PopForegroundWorldFirst(T& out) {
+        if (!mNormal.empty()) {
+            out = std::move(mNormal.front());
+            mNormal.pop_front();
+            return true;
+        }
+        if (!mPriority.empty()) {
+            out = std::move(mPriority.front());
+            mPriority.pop_front();
             return true;
         }
         return false;
@@ -934,6 +1023,14 @@ class AzaharTwoTierPriorityQueue {
                 return true;
             }
         }
+        for (auto it = mBackground.begin(); it != mBackground.end(); ++it) {
+            if (pred(*it)) {
+                T item = std::move(*it);
+                mBackground.erase(it);
+                mPriority.push_front(std::move(item));
+                return true;
+            }
+        }
         return false;
     }
 
@@ -952,6 +1049,37 @@ class AzaharTwoTierPriorityQueue {
                 return true;
             }
         }
+        for (auto it = mBackground.begin(); it != mBackground.end(); ++it) {
+            if (pred(*it)) {
+                T item = std::move(*it);
+                mBackground.erase(it);
+                mPriority.push_back(std::move(item));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    template <typename Pred>
+    bool PromoteToNormal(Pred&& pred) {
+        for (const auto& item : mPriority) {
+            if (pred(item)) {
+                return true;
+            }
+        }
+        for (const auto& item : mNormal) {
+            if (pred(item)) {
+                return true;
+            }
+        }
+        for (auto it = mBackground.begin(); it != mBackground.end(); ++it) {
+            if (pred(*it)) {
+                T item = std::move(*it);
+                mBackground.erase(it);
+                mNormal.push_back(std::move(item));
+                return true;
+            }
+        }
         return false;
     }
 
@@ -967,16 +1095,32 @@ class AzaharTwoTierPriorityQueue {
                 return;
             }
         }
+        for (auto& item : mBackground) {
+            if (!fn(item)) {
+                return;
+            }
+        }
+    }
+
+    template <typename Fn>
+    void ClearBackground(Fn&& onDropped) {
+        while (!mBackground.empty()) {
+            T item = std::move(mBackground.front());
+            mBackground.pop_front();
+            onDropped(item);
+        }
     }
 
     void Clear() noexcept {
         mPriority.clear();
         mNormal.clear();
+        mBackground.clear();
     }
 
   private:
     std::deque<T> mPriority;
     std::deque<T> mNormal;
+    std::deque<T> mBackground;
 };
 
 } // namespace Sm3dl::Renderer

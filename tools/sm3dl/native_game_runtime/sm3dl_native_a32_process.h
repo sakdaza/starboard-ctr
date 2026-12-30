@@ -10,6 +10,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Sm3dlNativeGame {
@@ -58,6 +59,9 @@ class NativeA32HostServices {
         sm3dl::recomp::a32::GuestState& state,
         NativeA32Memory& memory, NativeA32HostContext& context,
         std::string* error = nullptr);
+    // Optional diagnostic name of the most recently handled SVC, queried only
+    // when an SVC exceeds the >2 ms spike threshold.
+    virtual std::string_view LastSvcEventName() const noexcept { return {}; }
 };
 
 struct NativeA32PrimaryThreadConfig {
@@ -128,6 +132,9 @@ struct NativeA32ThreadTime {
 inline constexpr size_t kNativeA32ThreadTimeSlots = 16U;
 
 struct NativeA32GuestSpikeProfile {
+    static constexpr uint64_t kMaxSvcNameThresholdNs = 2'000'000ULL;
+    static constexpr size_t kMaxSvcNameCapacity = 96U;
+
     uint64_t MaxAotNanoseconds = 0U;
     uint32_t MaxAotEntryPc = 0U;
     uint32_t MaxAotExitPc = 0U;
@@ -135,6 +142,7 @@ struct NativeA32GuestSpikeProfile {
     uint64_t MaxSvcNanoseconds = 0U;
     uint32_t MaxSvcImmediate = 0U;
     uint32_t MaxSvcPc = 0U;
+    std::array<char, kMaxSvcNameCapacity> MaxSvcName{};
 };
 
 class NativeA32Process {

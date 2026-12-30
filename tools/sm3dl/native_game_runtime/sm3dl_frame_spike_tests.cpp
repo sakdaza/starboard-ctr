@@ -405,6 +405,17 @@ void TestClassificationRingAndFormat() {
             "guest_top formatted with entry, exit, thread, and ms");
     Require(formatted.find("svc_top=0x32@0021c044:1.75") != std::string::npos,
             "svc_top formatted with immediate, pc, and ms");
+    Require(formatted.find("svc_name=") == std::string::npos,
+            "svc_name omitted when svc_top < 2 ms");
+    profRec.Sample.SvcTopMs = 9.07F;
+    std::snprintf(profRec.Sample.SvcTopName.data(), profRec.Sample.SvcTopName.size(),
+                  "%s", "SendSyncRequest:file:romfs:Read");
+    const int n2 = FormatFrameSpike(profRec, line, sizeof(line));
+    Require(n2 > 0 && static_cast<size_t>(n2) < sizeof(line), "guest spike line with svc_name fits");
+    const std::string formatted2(line, static_cast<size_t>(n2));
+    Require(formatted2.find("svc_top=0x32@0021c044:9.07 svc_name=SendSyncRequest:file:romfs:Read") !=
+                std::string::npos,
+            "svc_name appended when svc_top >= 2 ms");
   }
 }
 

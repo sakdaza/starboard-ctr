@@ -7449,6 +7449,29 @@ int main() {
                 "active 3D gameplay (>= 900 frames and > 48 draws) runs normal paced RomFS warm");
     }
 
+    // Event history name-buffer recycling via TakeNameBuffer() reuses heap capacity across ring wrap.
+    {
+        detail::NativeA32CtrSvcEventHistory history(/*retainFullHistory=*/false);
+        const size_t ringCap = detail::NativeA32CtrSvcEventHistory::RecentEventCapacity;
+        for (size_t i = 0U; i < ringCap + 8U; ++i) {
+            NativeA32CtrSvcEvent ev;
+            ev.Name = history.TakeNameBuffer();
+            ev.Immediate = 0x32U;
+            ev.ThreadId = 0U;
+            ev.Handled = true;
+            ev.Name.reserve(96U);
+            ev.Name.assign("SendSyncRequest:gsp::Gpu:SetBufferSwap:screen=0:shown=1");
+            history.push_back(std::move(ev));
+        }
+        const std::string recycled = history.TakeNameBuffer();
+        Require(recycled.empty() && recycled.capacity() >= 96U,
+                "TakeNameBuffer recycles cleared heap capacity from evicted recent-ring entries");
+        Require(history.LastEvent() != nullptr &&
+                    history.LastEvent()->Name ==
+                        "SendSyncRequest:gsp::Gpu:SetBufferSwap:screen=0:shown=1",
+                "LastEvent retains the latest pushed event name");
+    }
+
     std::cout << "sm3dl_native_a32_ctr_host_tests: ok\n";
     return 0;
 }

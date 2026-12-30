@@ -126,7 +126,7 @@ void main() {
 
         if (sL != 0.0 || sR != 0.0) {
             vec2 w = EvalTrapezoid(float(dL), float(dR), sL, sR);
-            float diagBoost = (e.g > 0.5 && (dL + dR) <= 1) ? 2.0 : 1.0;
+            float diagBoost = ((dL + dR) == 0 && sL * sR < 0.0) ? 2.0 : 1.0;
             wBot = min(0.5, w.x * diagBoost);
             wTop = min(0.5, w.y * diagBoost);
         }
@@ -186,7 +186,7 @@ void main() {
 
         if (sT != 0.0 || sB != 0.0) {
             vec2 w = EvalTrapezoid(float(dT), float(dB), sT, sB);
-            float diagBoost = (e.r > 0.5 && (dT + dB) <= 1) ? 2.0 : 1.0;
+            float diagBoost = ((dT + dB) == 0 && sT * sB < 0.0) ? 2.0 : 1.0;
             wRight = min(0.5, w.x * diagBoost);
             wLeft = min(0.5, w.y * diagBoost);
         }

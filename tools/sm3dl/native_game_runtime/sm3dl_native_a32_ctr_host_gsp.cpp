@@ -411,9 +411,10 @@ NativeA32HostResult NativeA32CtrHostServices::HandleGspRequest(
                 mConfig.FrameBoundary->ObserveFramebufferCommit(
                     words[0], FrameBoundaryCommitKind::SetBufferSwap);
             }
-            event.Name +=
-                ":SetBufferSwap:screen=" + std::to_string(words[0]) +
-                ":shown=" + std::to_string(words[6]);
+            event.Name.append(":SetBufferSwap:screen=");
+            AppendDec(event.Name, words[0]);
+            event.Name.append(":shown=");
+            AppendDec(event.Name, words[6]);
             event.Detail = words[2];
             event.Handled = true;
             mSvcEvents.push_back(std::move(event));

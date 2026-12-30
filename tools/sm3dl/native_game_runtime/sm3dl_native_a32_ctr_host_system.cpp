@@ -70,7 +70,7 @@ std::optional<std::vector<uint8_t>> AzaharDefaultConfigBlock(uint32_t blockId, u
 // SendSyncRequest on a client session of ndm:u.
 NativeA32HostResult NativeA32CtrHostServices::HandleNdmRequest(
     sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-    NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+    NativeA32HostContext& context, std::string_view sessionType,
     uint32_t commandBuffer, NativeA32CtrSvcEvent event) {
     if (event.Detail == kNdmSuspendSchedulerRequest) {
         uint32_t performInBackground = 0;
@@ -322,7 +322,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleErrfRequest(
 // SendSyncRequest on a client session of cfg:u.
 NativeA32HostResult NativeA32CtrHostServices::HandleCfgRequest(
     sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-    NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+    NativeA32HostContext& context, std::string_view sessionType,
     uint32_t commandBuffer, NativeA32CtrSvcEvent event) {
     if (event.Detail == kCfgGetConfigRequest) {
         uint32_t size = 0;
@@ -451,7 +451,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleCfgRequest(
 // SendSyncRequest on a client session of y2r:u.
 NativeA32HostResult NativeA32CtrHostServices::HandleY2rRequest(
     sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-    NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+    NativeA32HostContext& context, std::string_view sessionType,
     uint32_t commandBuffer, NativeA32CtrSvcEvent event) {
     const uint16_t command = static_cast<uint16_t>(event.Detail >> 16);
     std::vector<uint32_t> arguments((event.Detail >> 6) & 63U);
@@ -495,7 +495,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleY2rRequest(
 // SendSyncRequest on a client session of APT:U.
 NativeA32HostResult NativeA32CtrHostServices::HandleAptRequest(
     sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-    NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+    NativeA32HostContext& context, std::string_view sessionType,
     uint32_t commandBuffer, NativeA32CtrSvcEvent event) {
     if (auto applet = HandleAptAppletRequest(state, memory, commandBuffer, event)) {
         return *applet;

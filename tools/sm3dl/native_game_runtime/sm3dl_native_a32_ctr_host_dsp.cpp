@@ -115,10 +115,8 @@ NativeA32HostResult NativeA32CtrHostServices::HandleDspRequest(
             memory.Write32(commandBuffer + 4U, kResultSuccess)) {
             mDspSemaphoreMask = static_cast<uint16_t>(mask);
             state.r[0] = kResultSuccess;
-            event.Name += ":SetSemaphoreMask:mask=0x";
-            std::ostringstream maskDetail;
-            maskDetail << std::hex << mDspSemaphoreMask;
-            event.Name += maskDetail.str();
+            event.Name.append(":SetSemaphoreMask:mask=0x");
+            AppendHex(event.Name, mDspSemaphoreMask);
             event.Detail = mDspSemaphoreMask;
             event.Handled = true;
             mSvcEvents.push_back(std::move(event));
@@ -190,9 +188,10 @@ NativeA32HostResult NativeA32CtrHostServices::HandleDspRequest(
                                kDspWriteProcessPipeResponse) &&
                 memory.Write32(commandBuffer + 4U, kResultSuccess)) {
                 state.r[0] = kResultSuccess;
-                event.Name += ":WriteProcessPipe:channel=" +
-                              std::to_string(channel) +
-                              ":size=" + std::to_string(size);
+                event.Name.append(":WriteProcessPipe:channel=");
+                AppendDec(event.Name, channel);
+                event.Name.append(":size=");
+                AppendDec(event.Name, size);
                 event.Detail = size;
                 event.Handled = true;
                 mSvcEvents.push_back(std::move(event));
@@ -207,10 +206,8 @@ NativeA32HostResult NativeA32CtrHostServices::HandleDspRequest(
             memory.Write32(commandBuffer + 4U, kResultSuccess)) {
             mDspSemaphoreValue = static_cast<uint16_t>(value);
             state.r[0] = kResultSuccess;
-            event.Name += ":SetSemaphore:value=0x";
-            std::ostringstream valueDetail;
-            valueDetail << std::hex << mDspSemaphoreValue;
-            event.Name += valueDetail.str();
+            event.Name.append(":SetSemaphore:value=0x");
+            AppendHex(event.Name, mDspSemaphoreValue);
             event.Detail = mDspSemaphoreValue;
             event.Handled = true;
             mSvcEvents.push_back(std::move(event));
@@ -254,12 +251,14 @@ NativeA32HostResult NativeA32CtrHostServices::HandleDspRequest(
                 memory.Write32(commandBuffer + 16U, targetAddress)) {
                 pipe.erase(pipe.begin(), pipe.begin() + returnedSize);
                 state.r[0] = kResultSuccess;
-                event.Name +=
-                    ":ReadPipeIfPossible:channel=" +
-                    std::to_string(channel) +
-                    ":peer=" + std::to_string(peer) +
-                    ":requested=" + std::to_string(requestedSize) +
-                    ":returned=" + std::to_string(returnedSize);
+                event.Name.append(":ReadPipeIfPossible:channel=");
+                AppendDec(event.Name, channel);
+                event.Name.append(":peer=");
+                AppendDec(event.Name, peer);
+                event.Name.append(":requested=");
+                AppendDec(event.Name, requestedSize);
+                event.Name.append(":returned=");
+                AppendDec(event.Name, returnedSize);
                 event.Detail = returnedSize;
                 event.Handled = true;
                 mSvcEvents.push_back(std::move(event));
@@ -280,11 +279,10 @@ NativeA32HostResult NativeA32CtrHostServices::HandleDspRequest(
                 memory.Write32(commandBuffer + 4U, kResultSuccess) &&
                 memory.Write32(commandBuffer + 8U, processAddress)) {
                 state.r[0] = kResultSuccess;
-                std::ostringstream conversion;
-                conversion << ":ConvertProcessAddressFromDspDram:dsp=0x"
-                           << std::hex << dspWordAddress << ":arm=0x"
-                           << processAddress;
-                event.Name += conversion.str();
+                event.Name.append(":ConvertProcessAddressFromDspDram:dsp=0x");
+                AppendHex(event.Name, dspWordAddress);
+                event.Name.append(":arm=0x");
+                AppendHex(event.Name, processAddress);
                 event.Detail = processAddress;
                 event.Handled = true;
                 mSvcEvents.push_back(std::move(event));

@@ -673,7 +673,7 @@ struct Sm3dlPicaDrawSubmission {
     Sm3dlPicaDecodedDrawState State;
     uint32_t MinimumVertexIndex = 0;
     uint32_t MaximumVertexIndex = 0;
-    Sm3dlPicaSmallVector<Sm3dlPicaResourceSnapshot, 5> Resources;
+    Sm3dlPicaSmallVector<Sm3dlPicaResourceSnapshot, 8> Resources;
 };
 static_assert(std::is_nothrow_move_constructible_v<Sm3dlPicaDrawSubmission>);
 
@@ -1184,8 +1184,10 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
       uint64_t ContentVersion = 0;
       uint64_t SourceWriteGeneration = 0;
       uint64_t LastVerifiedGlobalCert = 0;
+      uint64_t LastFalseShareEpoch = 0;
       uint64_t LastUsedSequence = 0;
       uint32_t CachedGuestAddress = 0;
+      uint8_t RecentFalseShares = 0;
       bool HasCachedGuestAddress = false;
       // Intrusive doubly-linked LRU pointers (GeometrySnapshotCacheMap::value_type*).
       void* LruPrev = nullptr;
@@ -1285,8 +1287,10 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         uint64_t BaseLevelContentHash = 0;
         uint64_t SourceWriteGeneration = 0;
         uint64_t LastVerifiedGlobalCert = 0;
+        uint64_t LastFalseShareEpoch = 0;
         uint64_t LastUsedSequence = 0;
         uint32_t CachedGuestAddress = 0;
+        uint8_t RecentFalseShares = 0;
         bool HasCachedGuestAddress = false;
     };
 
@@ -1344,8 +1348,10 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         std::shared_ptr<const std::vector<uint8_t>> Bytes;
         uint64_t SourceWriteGeneration = 0;
         uint64_t LastVerifiedGlobalCert = 0;
+        uint64_t LastFalseShareEpoch = 0;
         uint64_t LastUsedSequence = 0;
         uint32_t CachedGuestAddress = 0;
+        uint8_t RecentFalseShares = 0;
         bool HasCachedGuestAddress = false;
     };
     // Certify all aliases, including pointers that escaped since the last draw.
@@ -1395,17 +1401,21 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         Sm3dlPicaResourceKind kind, uint8_t slot, uint32_t physicalAddress,
         uint32_t firstElement, size_t byteCount, uint64_t &drawGlobalCert,
         size_t l1SetMask, CertStampBatch &certStamps,
-        Sm3dlPicaSmallVector<Sm3dlPicaResourceSnapshot, 5> &resources,
+        Sm3dlPicaSmallVector<Sm3dlPicaResourceSnapshot, 8> &resources,
         std::string *error, GeometrySnapshotCacheEntry **entry = nullptr,
         uint32_t vertexBaseAddress = 0U, bool allowDefer = false,
         size_t stagedDrawIndex = 0U);
     bool TryHitVertexSpanCacheLocked(
         uint32_t baseAddress, uint8_t slot, uint32_t physicalAddress,
         uint32_t firstElement, size_t byteCount, size_t l1SetMask,
-        Sm3dlPicaSmallVector<Sm3dlPicaResourceSnapshot, 5> &resources);
+        Sm3dlPicaSmallVector<Sm3dlPicaResourceSnapshot, 8> &resources);
     void ResolveDeferredVertexCapturesLocked();
     [[nodiscard]] bool IsDynamicVertexBaseLocked(uint32_t baseAddress) noexcept;
     void RecordVertexBaseMutationLocked(uint32_t baseAddress);
+    [[nodiscard]] bool IsCertFalseSharingLocked(uint64_t lastEpoch,
+                                                uint8_t recentCount) const noexcept;
+    void RecordCertFalseShareLocked(uint64_t &lastEpoch,
+                                    uint8_t &recentCount) const noexcept;
     void InvalidateVertexSpanForRangeLocked(uint32_t baseAddress,
                                             uint32_t physicalAddress,
                                             size_t byteCount) noexcept;
@@ -1414,7 +1424,8 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         uint8_t slot, uint32_t baseAddress, uint32_t physicalAddress,
         size_t byteCount, const VertexSpanEntry &span,
         uint32_t sharedByteOffset, std::optional<uint64_t> sourceWriteGen,
-        size_t l1SetMask);
+        size_t l1SetMask, bool hasCachedGuestAddr, uint32_t cachedGuestAddr,
+        bool registerCertPages);
     bool SubmitDrawLocked(
         Sm3dlPicaDrawSubmission& submission, bool statePredecoded,
         const std::array<uint32_t, 0x300>* rawRegisters, std::string* error);
@@ -1656,6 +1667,9 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     static constexpr uint32_t kDynamicVertexBaseThreshold = 3U;
     static constexpr uint64_t kDynamicVertexMutationWindowEpochs = 8U;
     static constexpr uint64_t kDynamicVertexRecoveryEpochs = 16U;
+    static constexpr uint8_t kCertFalseShareThreshold = 3U;
+    static constexpr uint64_t kCertFalseShareWindowEpochs = 8U;
+    static constexpr uint64_t kCertFalseShareRecoveryEpochs = 16U;
     static constexpr size_t kSeenStaticVertexBoundsLimit = 4096U;
     struct DynamicVertexBaseState {
         uint64_t LastMutationEpoch = 0U;

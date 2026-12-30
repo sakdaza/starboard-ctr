@@ -153,7 +153,7 @@ bool FileInArchivePath(const std::filesystem::path& root, const std::filesystem:
 
 NativeA32HostResult NativeA32CtrHostServices::OpenFsDirectory(
     sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-    const std::optional<std::string>& sessionType, uint32_t commandBuffer,
+    std::string_view sessionType, uint32_t commandBuffer,
     NativeA32CtrSvcEvent event) {
     uint64_t archiveHandle = 0;
     uint32_t pathType = 0, pathSize = 0, descriptor = 0, pathAddress = 0;
@@ -228,7 +228,7 @@ NativeA32HostResult NativeA32CtrHostServices::OpenFsDirectory(
 // path UnexpectedFileOrDirectory. Titles use this to create extdata folders.
 NativeA32HostResult NativeA32CtrHostServices::CreateFsDirectory(
     sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-    const std::optional<std::string>& sessionType, uint32_t commandBuffer,
+    std::string_view sessionType, uint32_t commandBuffer,
     NativeA32CtrSvcEvent event) {
     uint64_t archiveHandle = 0;
     uint32_t pathType = 0, pathSize = 0, attributes = 0, descriptor = 0, pathAddress = 0;
@@ -300,7 +300,7 @@ NativeA32HostResult NativeA32CtrHostServices::CreateFsDirectory(
 // UnexpectedFileOrDirectory. A journal temporary counts as an entry.
 NativeA32HostResult NativeA32CtrHostServices::DeleteFsDirectory(
     sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-    const std::optional<std::string>& sessionType, uint32_t commandBuffer,
+    std::string_view sessionType, uint32_t commandBuffer,
     NativeA32CtrSvcEvent event) {
     uint64_t archiveHandle = 0;
     uint32_t pathType = 0, pathSize = 0, descriptor = 0, pathAddress = 0;
@@ -374,7 +374,7 @@ NativeA32HostResult NativeA32CtrHostServices::DeleteFsDirectory(
 // renamed (CommandNotAllowed): the game closes or commits it first.
 NativeA32HostResult NativeA32CtrHostServices::RenameFsFile(
     sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-    const std::optional<std::string>& sessionType, uint32_t commandBuffer,
+    std::string_view sessionType, uint32_t commandBuffer,
     NativeA32CtrSvcEvent event) {
     uint64_t sourceHandle = 0, destinationHandle = 0;
     uint32_t sourceType = 0, sourceSize = 0, destinationType = 0, destinationSize = 0;
@@ -468,7 +468,7 @@ NativeA32HostResult NativeA32CtrHostServices::RenameFsFile(
 
 NativeA32HostResult NativeA32CtrHostServices::HandleDirectoryRequest(
     sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-    const std::optional<std::string>& sessionType, uint32_t commandBuffer,
+    std::string_view sessionType, uint32_t commandBuffer,
     NativeA32CtrSvcEvent event) {
     const auto* handle = LookupHandle(state.r[0]);
     if (handle == nullptr || handle->Object == nullptr) {

@@ -107,7 +107,7 @@ void main() {
         rgbaM = (wPos * cPos + wNeg * cNeg) / max(wPos + wNeg, 1.0e-5);
     }
 
-    if (maxW < 0.25 && pica_clamp.z > 0.0 && pica_clamp.w > 0.0 && pica_post0.y > 0.0) {
+    if (maxW < 0.125 && pica_clamp.z > 0.0 && pica_clamp.w > 0.0 && pica_post0.y > 0.0) {
         vec3 color0 = rgbaM.rgb;
         vec3 rgbMin = color0;
         vec3 rgbMax = color0;
@@ -119,8 +119,8 @@ void main() {
             rgbMax = max(rgbMax, cn);
             cSum += cn;
         }
-        float casEdgeDamp = 1.0 - smoothstep(0.18, 0.42, Luma(rgbMax) - Luma(rgbMin));
-        float casSmaaDamp = 1.0 - smoothstep(0.0, 0.25, maxW);
+        float casEdgeDamp = 1.0 - smoothstep(0.35, 0.70, Luma(rgbMax) - Luma(rgbMin));
+        float casSmaaDamp = 1.0 - smoothstep(0.0, 0.125, maxW);
         rgbaM.rgb = color0 + CasRgbSum(color0, cSum, rgbMin, rgbMax) * (casEdgeDamp * casSmaaDamp);
     }
 

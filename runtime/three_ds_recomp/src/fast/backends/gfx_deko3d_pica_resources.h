@@ -467,6 +467,8 @@ class PicaResources {
         uint64_t PackHash = 0;          // texture pack identity while its image is still being decoded
         bool PackPending = false;
         bool PackNeedsResolve = false;  // texture arrived before pack index finished scanning
+        uint8_t PackPendingWaitFrames = 0U; // distinct frames this entry waited in live-UI sync poll
+        uint64_t PackPendingWaitLastFrame = ~0ULL;
         uint64_t PackSourceId = 0;      // AzaharTextureReplacement::SourceId of the pack image held (0 = none)
         uint64_t UpscalePollFrame = ~0ULL; // rate-limit async UI upscale polls to once per frame
         bool UpscaleFailed = false;

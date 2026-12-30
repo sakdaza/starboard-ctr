@@ -25,7 +25,7 @@ float EdgeMetric(vec3 a, vec3 b) {
     float dLuma = abs(dot(diff, vec3(0.299, 0.587, 0.114)));
     vec3 ad = abs(diff);
     float dRgb = max(ad.r, max(ad.g, ad.b));
-    return max(dLuma, dRgb * 0.75);
+    return max(dLuma, dRgb * 0.50);
 }
 
 void main() {

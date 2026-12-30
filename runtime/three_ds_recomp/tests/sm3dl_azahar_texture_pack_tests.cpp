@@ -2122,7 +2122,14 @@ TEST_F(Sm3dlAzaharTexturePackTest, AlphaOnlyCompactToleratesFringeAndChromaJitte
     EXPECT_GT(ResolveSwitchTransitionDecodeWorkerPriority(true), ResolveSwitchTexturePackWorkerPriority(true));
     EXPECT_EQ(ResolveSwitchTransitionDecodeWorkerPriority(true), 0x34);
     EXPECT_EQ(ResolveSwitchTransitionDecodeWorkerPriority(false), 0x3B);
+    EXPECT_FALSE(ShouldActivateSwitchTransitionDecodeAssist(false, false, false, 0U));
+    EXPECT_FALSE(ShouldActivateSwitchTransitionDecodeAssist(false, false, false, 2U));
+    EXPECT_TRUE(ShouldActivateSwitchTransitionDecodeAssist(false, false, false, kSwitchDemandAssistBacklogThreshold));
+    EXPECT_TRUE(ShouldActivateSwitchTransitionDecodeAssist(true, false, false, 0U));
+    EXPECT_TRUE(ShouldActivateSwitchTransitionDecodeAssist(false, true, false, 0U));
+    EXPECT_TRUE(ShouldActivateSwitchTransitionDecodeAssist(false, false, true, 0U));
     EXPECT_EQ(runtime.PendingLoadsCount(), 0U);
+    EXPECT_EQ(runtime.PendingDemandLoadsCount(), 0U);
     EXPECT_FALSE(runtime.TransitionCurtainDrainActive());
     runtime.SetTransitionCurtainDrainActive(true);
     EXPECT_TRUE(runtime.TransitionCurtainDrainActive());
@@ -6923,4 +6930,274 @@ TEST_F(Sm3dlAzaharTexturePackTest, GameplayLearnedUiPrewarmPersistsImmediatelyAn
         EXPECT_TRUE(titleAfter.ends_with(" 1") || titleAfter.ends_with(" 1\r")) << titleAfter;
         EXPECT_TRUE(hud1After.ends_with(" 2") || hud1After.ends_with(" 2\r")) << hud1After;
     }
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, ThreeTierQueueWorldFirstBackgroundPromotionAndClear) {
+    using namespace Sm3dl::Renderer;
+    AzaharTwoTierPriorityQueue<int> q;
+    q.PushBackground(100);
+    q.PushBackground(101);
+    q.PushBackground(102);
+    q.PushPriority(10);
+    q.PushPriority(11);
+    q.PushNormal(20);
+    q.PushNormal(21);
+
+    EXPECT_EQ(q.PrioritySize(), 2U);
+    EXPECT_EQ(q.NormalSize(), 2U);
+    EXPECT_EQ(q.BackgroundSize(), 3U);
+    EXPECT_EQ(q.Size(), 7U);
+    EXPECT_FALSE(q.ForegroundEmpty());
+
+    // Promote a background item to normal demand tier.
+    EXPECT_TRUE(q.PromoteToNormal([](int v) noexcept { return v == 101; }));
+    EXPECT_EQ(q.NormalSize(), 3U);
+    EXPECT_EQ(q.BackgroundSize(), 2U);
+
+    // PopWorldFirst drains mNormal (20, 21, 101) ahead of mPriority (10, 11).
+    int out = 0;
+    EXPECT_TRUE(q.PopWorldFirst(out));
+    EXPECT_EQ(out, 20);
+    EXPECT_TRUE(q.PopForegroundWorldFirst(out));
+    EXPECT_EQ(out, 21);
+    EXPECT_TRUE(q.PopForegroundWorldFirst(out));
+    EXPECT_EQ(out, 101);
+    // Once mNormal is empty, PopForegroundWorldFirst helps drain mPriority.
+    EXPECT_TRUE(q.PopForegroundWorldFirst(out));
+    EXPECT_EQ(out, 10);
+    EXPECT_TRUE(q.PopForegroundWorldFirst(out));
+    EXPECT_EQ(out, 11);
+    // Foreground is now empty: PopForeground* must NOT pop mBackground.
+    EXPECT_TRUE(q.ForegroundEmpty());
+    EXPECT_FALSE(q.PopForeground(out));
+    EXPECT_FALSE(q.PopForegroundWorldFirst(out));
+
+    // ClearBackground drops remaining background items and invokes callback.
+    std::vector<int> dropped;
+    q.ClearBackground([&](int& v) { dropped.push_back(v); });
+    const std::vector<int> expectedDropped{100, 102};
+    EXPECT_EQ(dropped, expectedDropped);
+    EXPECT_TRUE(q.Empty());
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, WarmSbtBc7CacheHitRecoversOpaqueAlpha) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "warm_bc7_opaque_pack";
+    const auto cacheDir = Root / "warm_bc7_opaque_cache";
+    std::filesystem::create_directories(packDir);
+    WriteTextFile(packDir / "pack.json", R"({"options":{"use_new_hash":true,"flip_png_files":true}})");
+
+    const std::vector<uint8_t> nativeOpaque(16U * 16U * 4U, 0x51U);
+    const std::vector<uint8_t> nativeCutout(16U * 16U * 4U, 0x52U);
+    const uint64_t hashOpaque = AzaharCityHash64(nativeOpaque);
+    const uint64_t hashCutout = AzaharCityHash64(nativeCutout);
+
+    // Solid even-channel opaque PNG exercises BC7 Mode 6 constant block (a0=255, a1=254, idx=7).
+    std::vector<uint8_t> hdOpaque(256U * 256U * 4U);
+    for (size_t i = 0U; i < 256U * 256U; ++i) {
+        hdOpaque[i * 4U + 0U] = 132U;
+        hdOpaque[i * 4U + 1U] = 200U;
+        hdOpaque[i * 4U + 2U] = 44U;
+        hdOpaque[i * 4U + 3U] = 255U;
+    }
+    std::vector<uint8_t> hdCutout = hdOpaque;
+    hdCutout[3U] = 0U;
+
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, hashOpaque, 0U, 0U), 256U, 256U, hdOpaque);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, hashCutout, 0U, 0U), 256U, 256U, hdCutout);
+
+    // Cold session encodes both to .sbt BC7.
+    {
+        AzaharTexturePackRuntime rt1;
+        rt1.SetProactivePrewarmBudgetBytesForTest(0U);
+        rt1.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .TextureCacheEnabled = true,
+            .TextureCacheDirectory = cacheDir,
+            .TextureCacheMaxBytes = 64ULL << 20,
+        });
+        rt1.WaitForPendingLoads();
+        const auto coldOpaque = rt1.ResolveAndMaybeDump({16U, 16U, 0U, 0U, nativeOpaque, {}});
+        const auto coldCutout = rt1.ResolveAndMaybeDump({16U, 16U, 0U, 0U, nativeCutout, {}});
+        ASSERT_NE(coldOpaque, nullptr);
+        ASSERT_NE(coldCutout, nullptr);
+        EXPECT_TRUE(coldOpaque->OpaqueAlpha);
+        EXPECT_FALSE(coldCutout->OpaqueAlpha);
+        rt1.WaitForPendingTexCacheEncodes();
+        EXPECT_EQ(rt1.Snapshot().TexCacheEncoded, 2U);
+    }
+
+    // Warm session loads from .sbt BC7 and must recover exact OpaqueAlpha parity.
+    {
+        AzaharTexturePackRuntime rt2;
+        rt2.SetProactivePrewarmBudgetBytesForTest(0U);
+        rt2.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .TextureCacheEnabled = true,
+            .TextureCacheDirectory = cacheDir,
+            .TextureCacheMaxBytes = 64ULL << 20,
+        });
+        rt2.WaitForPendingLoads();
+        const auto warmOpaque = rt2.ResolveAndMaybeDump({16U, 16U, 0U, 0U, nativeOpaque, {}});
+        const auto warmCutout = rt2.ResolveAndMaybeDump({16U, 16U, 0U, 0U, nativeCutout, {}});
+        ASSERT_NE(warmOpaque, nullptr);
+        ASSERT_NE(warmCutout, nullptr);
+        EXPECT_EQ(warmOpaque->Format, AzaharTexturePixelFormat::Bc7Rgba);
+        EXPECT_TRUE(warmOpaque->OpaqueAlpha);
+        EXPECT_EQ(warmCutout->Format, AzaharTexturePixelFormat::Bc7Rgba);
+        EXPECT_FALSE(warmCutout->OpaqueAlpha);
+        EXPECT_EQ(rt2.Snapshot().TexCacheHits, 2U);
+    }
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, IdleTexCacheConverterEncodesUncachedWorldTexturesAndSkipsUi) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "idle_convert_pack";
+    const auto cacheDir = Root / "idle_convert_cache";
+    std::filesystem::create_directories(packDir / "ui");
+    WriteTextFile(packDir / "pack.json", R"({"options":{"use_new_hash":true,"flip_png_files":true}})");
+
+    const std::vector<uint8_t> nativeWorldA(16U * 16U * 4U, 0x61U);
+    const std::vector<uint8_t> nativeWorldB(16U * 16U * 4U, 0x62U);
+    const std::vector<uint8_t> nativeUi(16U * 16U * 4U, 0x63U);
+    const uint64_t hashWorldA = AzaharCityHash64(nativeWorldA);
+    const uint64_t hashWorldB = AzaharCityHash64(nativeWorldB);
+    const uint64_t hashUi = AzaharCityHash64(nativeUi);
+
+    std::vector<uint8_t> hdRgba(256U * 256U * 4U, 0xAAU);
+    for (size_t i = 0U; i < 256U * 256U; ++i) {
+        hdRgba[i * 4U + 0U] = static_cast<uint8_t>((i * 7U) & 0xFFU);
+        hdRgba[i * 4U + 3U] = 255U;
+    }
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, hashWorldA, 0U, 0U), 256U, 256U, hdRgba);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, hashWorldB, 0U, 0U), 256U, 256U, hdRgba);
+    WriteAzaharTexturePng(packDir / "ui" / MakeAzaharTextureFilename(16U, 16U, hashUi, 0U, 0U), 256U, 256U, hdRgba);
+
+    // Session 1: idle converter must encode both world textures without live draws, and skip ui/.
+    {
+        AzaharTexturePackRuntime rt1;
+        rt1.SetProactivePrewarmBudgetBytesForTest(0U);
+        rt1.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .TextureCacheEnabled = true,
+            .TextureCacheIdleConvert = true,
+            .TextureCacheDirectory = cacheDir,
+            .TextureCacheMaxBytes = 64ULL << 20,
+        });
+        rt1.WaitForPendingLoads();
+        rt1.WaitForPendingTexCacheEncodes();
+        EXPECT_EQ(rt1.Snapshot().TexCacheEncoded, 2U);
+    }
+
+    // Session 2: fresh headers on disk must be skipped with 0 re-encodes, and live binds hit BC7.
+    {
+        AzaharTexturePackRuntime rt2;
+        rt2.SetProactivePrewarmBudgetBytesForTest(0U);
+        rt2.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .TextureCacheEnabled = true,
+            .TextureCacheIdleConvert = true,
+            .TextureCacheDirectory = cacheDir,
+            .TextureCacheMaxBytes = 64ULL << 20,
+        });
+        rt2.WaitForPendingLoads();
+        rt2.WaitForPendingTexCacheEncodes();
+        EXPECT_EQ(rt2.Snapshot().TexCacheEncoded, 0U);
+        const auto hitA = rt2.ResolveAndMaybeDump({16U, 16U, 0U, 0U, nativeWorldA, {}});
+        ASSERT_NE(hitA, nullptr);
+        EXPECT_EQ(hitA->Format, AzaharTexturePixelFormat::Bc7Rgba);
+        EXPECT_TRUE(hitA->OpaqueAlpha);
+    }
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, BackgroundPrewarmByteBudgetAndTraceCallback) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "bg_budget_pack";
+    const auto manifestPath = Root / "bg_budget_prewarm.txt";
+    std::filesystem::create_directories(packDir);
+    WriteTextFile(packDir / "pack.json", R"({"options":{"use_new_hash":true,"flip_png_files":true}})");
+
+    std::vector<uint8_t> hdRgba(128U * 128U * 4U, 0x88U);
+    for (size_t i = 0U; i < 128U * 128U; ++i) {
+        hdRgba[i * 4U + 0U] = static_cast<uint8_t>(i & 0xFFU);
+        hdRgba[i * 4U + 3U] = 255U;
+    }
+    std::vector<uint64_t> hashes;
+    std::ostringstream mf;
+    mf << "v1\n";
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        std::vector<uint8_t> nat(16U * 16U * 4U, static_cast<uint8_t>(0x70U + i));
+        const uint64_t h = AzaharCityHash64(nat);
+        hashes.push_back(h);
+        WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, h, 0U, 0U), 128U, 128U, hdRgba);
+        mf << std::hex << std::nouppercase << std::setw(16) << std::setfill('0') << h
+           << " 1 16 16 0 0\n";
+    }
+    WriteTextFile(manifestPath, mf.str());
+
+    static std::mutex traceMutex;
+    static std::vector<std::string> traceLines;
+    {
+        std::scoped_lock lk(traceMutex);
+        traceLines.clear();
+    }
+
+    AzaharTexturePackRuntime rt;
+    rt.SetProactivePrewarmBudgetBytesForTest(0U);
+    // Allow at most 1 non-blocking 128x128 RGBA8 texture (~64 KiB) in background prewarm cache.
+    rt.SetBackgroundPrewarmBudgetBytesForTest(80ULL * 1024ULL);
+    rt.SetTraceCallback([](const char* line) {
+        std::scoped_lock lk(traceMutex);
+        traceLines.emplace_back(line != nullptr ? line : "");
+    });
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = false,
+        .CompactFormats = false,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+        .PrewarmCachePath = manifestPath,
+    });
+    rt.WaitForPendingLoads();
+    EXPECT_LE(rt.BackgroundPrewarmResidentBytes(), 80ULL * 1024ULL);
+    EXPECT_LE(rt.LoadedTexturesCount(), 1U);
+    EXPECT_EQ(rt.PendingLoadsCount(), 0U);
+    EXPECT_EQ(rt.PendingDemandLoadsCount(), 0U);
+
+    rt.Shutdown();
+    rt.SetTraceCallback(nullptr);
+
+    bool sawLoadTrace = false;
+    bool sawShutdownTrace = false;
+    {
+        std::scoped_lock lk(traceMutex);
+        for (const auto& s : traceLines) {
+            if (s.find("texpack-load:") != std::string::npos &&
+                s.find("tier=bg") != std::string::npos) {
+                sawLoadTrace = true;
+            }
+            if (s.find("texpack-shutdown:") != std::string::npos &&
+                s.find("bg=") != std::string::npos) {
+                sawShutdownTrace = true;
+            }
+        }
+    }
+    EXPECT_TRUE(sawLoadTrace);
+    EXPECT_TRUE(sawShutdownTrace);
 }

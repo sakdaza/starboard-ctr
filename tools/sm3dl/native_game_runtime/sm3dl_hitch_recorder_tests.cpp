@@ -204,6 +204,7 @@ int main() {
     sample.SvcTopPc = 0x00234560U;
     sample.SvcTopMs = 2.15F;
     sample.InputDelayMs = 6.25;
+    sample.SvcTopName = "SendSyncRequest:file:romfs:Read";
     t += 0.0195;
     auto hitchLine = recorder.Observe(t, 12, kTarget60, sample);
     Require(hitchLine && hitchLine->find("pacer_ms=5.25 kind=step drs=3.75 prepass=1 tail_late=1") !=
@@ -211,8 +212,16 @@ int main() {
             "extended hitch fields logged");
     Require(hitchLine->find("guest_top=00123456->00123490@00100000:14.25") != std::string::npos &&
                 hitchLine->find("svc_top=0x32@00234560:2.15") != std::string::npos &&
+                hitchLine->find("svc_name=SendSyncRequest:file:romfs:Read") != std::string::npos &&
                 hitchLine->find("delay_ms=6.25") != std::string::npos,
-            "guest_top, svc_top, and delay_ms logged on hitch");
+            "guest_top, svc_top, svc_name, and delay_ms logged on hitch");
+    sample.SvcTopMs = 1.50F;
+    t += 0.0195;
+    auto hitchLineSub2ms = recorder.Observe(t, 13, kTarget60, sample);
+    Require(hitchLineSub2ms &&
+                hitchLineSub2ms->find("svc_top=0x32@00234560:1.50") != std::string::npos &&
+                hitchLineSub2ms->find("svc_name=") == std::string::npos,
+            "svc_name omitted when svc_top is below 2 ms");
     const std::string marker = FormatHitchMarker(42U, 1.25, "stage", "Overworld_A16");
     Require(marker == "marker frame=42 t=1.250 event=stage detail=Overworld_A16\n",
             "FormatHitchMarker format");

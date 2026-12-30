@@ -105,6 +105,7 @@ struct FrameSpikeSample {
   uint32_t SvcTopImm = 0U;
   uint32_t SvcTopPc = 0U;
   float SvcTopMs = 0.0F;
+  std::array<char, 96> SvcTopName{};
 };
 
 struct FrameSpikeRecord {
@@ -267,7 +268,7 @@ inline int FormatFrameSpike(const FrameSpikeRecord &record, char *out, size_t si
     if (wrote <= 0 || static_cast<size_t>(wrote) >= sizeof(context) - used) break;
     used += static_cast<size_t>(wrote);
   }
-  char guestExtra[128] = "";
+  char guestExtra[256] = "";
   size_t extraUsed = 0U;
   if (s.GuestTopMs >= 0.5F) {
     const int n = std::snprintf(
@@ -288,6 +289,14 @@ inline int FormatFrameSpike(const FrameSpikeRecord &record, char *out, size_t si
         static_cast<unsigned>(s.SvcTopPc), s.SvcTopMs);
     if (n > 0 && static_cast<size_t>(n) < sizeof(guestExtra) - extraUsed) {
       extraUsed += static_cast<size_t>(n);
+    }
+    if (s.SvcTopMs >= 2.0F && s.SvcTopName[0] != '\0') {
+      const int nameN = std::snprintf(
+          guestExtra + extraUsed, sizeof(guestExtra) - extraUsed,
+          " svc_name=%s", s.SvcTopName.data());
+      if (nameN > 0 && static_cast<size_t>(nameN) < sizeof(guestExtra) - extraUsed) {
+        extraUsed += static_cast<size_t>(nameN);
+      }
     }
   }
   return std::snprintf(

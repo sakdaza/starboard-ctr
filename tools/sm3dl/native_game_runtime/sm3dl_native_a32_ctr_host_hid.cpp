@@ -143,7 +143,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleHidRequest(
 // SendSyncRequest on a client session of ir:rst (New 3DS C-Stick and ZL/ZR).
 NativeA32HostResult NativeA32CtrHostServices::HandleIrRstRequest(
     sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-    NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+    NativeA32HostContext& context, std::string_view sessionType,
     uint32_t commandBuffer, NativeA32CtrSvcEvent event) {
     static_cast<void>(context);
     static_cast<void>(sessionType);
@@ -361,7 +361,7 @@ bool NativeA32CtrHostServices::WriteIrUserExtraHidSample(
 // SendSyncRequest on a client session of ir:USER (Circle Pad Pro / ExtraHID).
 NativeA32HostResult NativeA32CtrHostServices::HandleIrUserRequest(
     sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-    NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+    NativeA32HostContext& context, std::string_view sessionType,
     uint32_t commandBuffer, NativeA32CtrSvcEvent event) {
     static_cast<void>(context);
     static_cast<void>(sessionType);

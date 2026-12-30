@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -48,6 +49,22 @@ void AppendHex8(std::string& out, uint32_t value) {
     constexpr char kDigits[] = "0123456789abcdef";
     for (int shift = 28; shift >= 0; shift -= 4) {
         out.push_back(kDigits[(value >> shift) & 0xFU]);
+    }
+}
+
+inline void AppendDec(std::string& out, uint32_t value) {
+    char digits[10];
+    const auto [ptr, ec] = std::to_chars(digits, digits + sizeof(digits), value);
+    if (ec == std::errc{}) {
+        out.append(digits, static_cast<size_t>(ptr - digits));
+    }
+}
+
+inline void AppendHex(std::string& out, uint32_t value) {
+    char digits[8];
+    const auto [ptr, ec] = std::to_chars(digits, digits + sizeof(digits), value, 16);
+    if (ec == std::errc{}) {
+        out.append(digits, static_cast<size_t>(ptr - digits));
     }
 }
 

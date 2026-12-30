@@ -877,6 +877,20 @@ NativeA32ProcessRunResult NativeA32Process::Run(
                 mGuestSpikeProfile.MaxSvcNanoseconds = svcNanoseconds;
                 mGuestSpikeProfile.MaxSvcImmediate = exit.detail;
                 mGuestSpikeProfile.MaxSvcPc = exit.pc;
+                mGuestSpikeProfile.MaxSvcName[0] = '\0';
+                if (svcNanoseconds >= NativeA32GuestSpikeProfile::kMaxSvcNameThresholdNs) {
+                    const std::string_view svcName = mHostServices.LastSvcEventName();
+                    if (!svcName.empty()) {
+                        const size_t copyLen = std::min(
+                            svcName.size(), mGuestSpikeProfile.MaxSvcName.size() - 1U);
+                        for (size_t i = 0U; i < copyLen; ++i) {
+                            const unsigned char ch = static_cast<unsigned char>(svcName[i]);
+                            mGuestSpikeProfile.MaxSvcName[i] =
+                                (ch > 0x20U && ch < 0x7FU) ? static_cast<char>(ch) : '_';
+                        }
+                        mGuestSpikeProfile.MaxSvcName[copyLen] = '\0';
+                    }
+                }
             }
             if (mTimingEnabled) {
                 ++mTimingStats.SvcCalls;

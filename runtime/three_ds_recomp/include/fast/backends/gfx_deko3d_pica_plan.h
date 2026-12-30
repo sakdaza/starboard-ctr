@@ -4153,6 +4153,9 @@ constexpr uint64_t kBoostedReplacementBytesPerFrame = 64ULL << 20;
 constexpr uint32_t kLiveFrameSyncPackWaitBudgetMs = 0U;
 constexpr uint32_t kLive2dUiPackWaitBudgetMs = 2U;
 constexpr uint64_t kLive2dUiPackFrameWaitBudgetNs = 2'000'000ULL;
+// Bound live-gameplay 2D UI synchronous wait to the first 2 pending frames per
+// texture entry so a slow cold PNG decode never stalls gameplay indefinitely.
+constexpr uint8_t kMaxLive2dUiSyncWaitFrames = 2U;
 constexpr uint32_t kPreferSyncUiPackWaitBudgetMs = 3U;
 constexpr uint64_t kPreferSyncUiPackFrameWaitBudgetNs = 4'000'000ULL;
 constexpr uint32_t kTransitionSyncPackWaitBudgetMs = 6U;
@@ -4165,6 +4168,22 @@ constexpr uint64_t kPreferSyncUiPackUploadBudgetNs = 4'000'000ULL;
 constexpr uint64_t kTransitionSyncPackUploadBudgetNs = 2'500'000ULL;
 constexpr uint64_t kTransitionCurtainDrainPackUploadBudgetNs = 3'000'000ULL;
 constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
+
+[[nodiscard]] constexpr bool AllowsLive2dUiSyncWait(uint8_t waitedFrames) noexcept {
+    return waitedFrames < kMaxLive2dUiSyncWaitFrames;
+}
+
+// Live-UI sync waits are only charged against 2D UI upload pacing, never
+// against non-UI 3D world replacement upload budgets.
+[[nodiscard]] constexpr uint64_t ComputeReplacementUploadUsedNsThisFrame(
+    bool starvationRescue, bool is2dUi, uint64_t replacementUploadNsThisFrame,
+    uint64_t nativeTexCreateNsThisFrame, uint64_t syncPackWaitUsedNsThisFrame) noexcept {
+    if (starvationRescue) {
+        return replacementUploadNsThisFrame;
+    }
+    return replacementUploadNsThisFrame + nativeTexCreateNsThisFrame +
+           (is2dUi ? syncPackWaitUsedNsThisFrame : 0ULL);
+}
 
 [[nodiscard]] constexpr uint32_t RemainingSyncPackWaitBudgetMs(uint64_t usedWaitNsThisFrame) noexcept {
     if (usedWaitNsThisFrame >= kPreferSyncUiPackFrameWaitBudgetNs) {

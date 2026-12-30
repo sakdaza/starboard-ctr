@@ -200,6 +200,13 @@ struct SbtLoadedTexture {
 [[nodiscard]] bool Rgba8HasNonOpaqueAlphaScalar(const uint8_t* rgba8, uint32_t width, uint32_t height) noexcept;
 [[nodiscard]] bool Rgba8HasNonOpaqueAlphaNeon(const uint8_t* rgba8, uint32_t width, uint32_t height) noexcept;
 [[nodiscard]] bool Rgba8HasNonOpaqueAlpha(const uint8_t* rgba8, uint32_t width, uint32_t height) noexcept;
+// True iff every texel in the BC7 block/mip chain decodes to exact alpha 255
+// (handles modes 0-3, mode 6 with a0=a1=255, and constant even-channel mode 6
+// blocks such as a0=255, a1=254 with index 7).
+[[nodiscard]] bool Bc7BlockAlphaOpaque(const uint8_t block[16]) noexcept;
+[[nodiscard]] bool Bc7LevelsAlphaOpaque(
+    std::span<const uint8_t> base,
+    const std::vector<std::vector<uint8_t>>* extraMips = nullptr) noexcept;
 
 void EncodeBc1BlockScalar(const uint8_t* rgba8, uint32_t width, uint32_t height, uint32_t x0, uint32_t y0,
                           uint8_t out8[8], bool weightByAlpha = false) noexcept;
@@ -230,6 +237,9 @@ void EncodeBc7BlockNeon(const uint8_t* rgba8, uint32_t width, uint32_t height, u
 [[nodiscard]] bool EncodeRgba8ToBc7Scalar(const uint8_t* rgba8, uint32_t width, uint32_t height,
                                           std::vector<uint8_t>& out);
 
+[[nodiscard]] bool HasFreshSbtHeader(const std::filesystem::path& cacheDir, uint64_t srcPathHash,
+                                     uint64_t expectedSrcFileSize, int64_t expectedSrcMtimeSec,
+                                     uint32_t expectedEncodeFlags, bool generateMipmaps) noexcept;
 [[nodiscard]] bool TryLoadSbtFile(const std::filesystem::path& cacheDir, uint64_t srcPathHash,
                                   uint64_t expectedSrcFileSize, int64_t expectedSrcMtimeSec,
                                   uint32_t expectedEncodeFlags, bool generateMipmaps, SbtLoadedTexture& out);

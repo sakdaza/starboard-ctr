@@ -261,11 +261,11 @@ void main() {
         rgbaM = (wPos * cPos + wNeg * cNeg) / max(wPos + wNeg, 1.0e-5);
     }
 
-    // Smoothly attenuate CAS across weak SMAA edges (maxW in [0, 0.25)) instead
+    // Smoothly attenuate CAS across weak SMAA edges (maxW in [0, 0.125)) instead
     // of a hard binary cutoff at maxW == 0, preventing 1px foliage/grass detail
-    // from popping between 0% and 100% CAS frame-to-frame while keeping strong
-    // antialiased silhouettes (maxW >= 0.25) free of re-sharpening.
-    if (maxW < 0.25 && pica_clamp.z > 0.0 && pica_clamp.w > 0.0 && pica_post0.y > 0.0) {
+    // from popping between 0% and 100% CAS frame-to-frame while keeping
+    // antialiased silhouettes (maxW >= 0.125) free of re-sharpening.
+    if (maxW < 0.125 && pica_clamp.z > 0.0 && pica_clamp.w > 0.0 && pica_post0.y > 0.0) {
         vec3 color0 = rgbaM.rgb;
 #if POST_COMPACT_CAS
         vec3 cN = texelFetch(pica_scanout, ivec2(p.x, max(p.y - 1, 0)), 0).rgb;
@@ -296,8 +296,8 @@ void main() {
 #endif
         vec3 casDelta = CasRgbSum(color0, cSum, rgbMin, rgbMax);
         float casLumaRange = Luma(rgbMax) - Luma(rgbMin);
-        float casEdgeDamp = 1.0 - smoothstep(0.18, 0.42, casLumaRange);
-        float casSmaaDamp = 1.0 - smoothstep(0.0, 0.25, maxW);
+        float casEdgeDamp = 1.0 - smoothstep(0.35, 0.70, casLumaRange);
+        float casSmaaDamp = 1.0 - smoothstep(0.0, 0.125, maxW);
         casDelta *= casEdgeDamp * casSmaaDamp;
 #if POST_ENABLE_FAR_CAS
         if (pica_post9.z > 0.0) {

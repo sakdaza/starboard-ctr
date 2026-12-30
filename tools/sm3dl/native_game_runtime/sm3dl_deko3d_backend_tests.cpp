@@ -1565,8 +1565,14 @@ void TestTransferAndScanout() {
               Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(true, false, false, 0ULL) ==
                   Fast::Deko3d::kTransitionSyncPackWaitBudgetMs &&
               Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(true, true, true, 5'000'000ULL) == 1U &&
-              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(true, true, true, 6'000'000ULL) == 0U,
-          "preferSyncPack caps 2D UI sync wait to 3ms/4ms and upload to 4ms so animated slides stay 60 FPS");
+              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(true, true, true, 6'000'000ULL) == 0U &&
+              Fast::Deko3d::AllowsLive2dUiSyncWait(0U) &&
+              Fast::Deko3d::AllowsLive2dUiSyncWait(1U) &&
+              !Fast::Deko3d::AllowsLive2dUiSyncWait(2U) &&
+              Fast::Deko3d::ComputeReplacementUploadUsedNsThisFrame(false, false, 100ULL, 200ULL, 2'000'000ULL) == 300ULL &&
+              Fast::Deko3d::ComputeReplacementUploadUsedNsThisFrame(false, true, 100ULL, 200ULL, 2'000'000ULL) == 2'000'300ULL &&
+              Fast::Deko3d::ComputeReplacementUploadUsedNsThisFrame(true, true, 100ULL, 200ULL, 2'000'000ULL) == 100ULL,
+          "preferSyncPack caps 2D UI sync wait to 3ms/4ms, live UI wait to 2 frames, and excludes UI wait from world upload budget");
   Require(Fast::Deko3d::ResolveDeko3dFbCompression(false, "") &&
               Fast::Deko3d::ResolveDeko3dFbCompression(true, "") &&
               !Fast::Deko3d::ResolveDeko3dFbCompression(true, "0\n") &&

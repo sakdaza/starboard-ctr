@@ -877,7 +877,10 @@ void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind, double pac
                                               hitchGuestSpike.MaxSvcImmediate,
                                               hitchGuestSpike.MaxSvcPc,
                                               static_cast<float>(hitchGuestSpike.MaxSvcNanoseconds) / 1.0e6F,
-                                              hitchInputDelayMs};
+                                              hitchInputDelayMs,
+                                              hitchGuestSpike.MaxSvcName[0] != '\0'
+                                                  ? hitchGuestSpike.MaxSvcName.data()
+                                                  : nullptr};
     if (auto line = hitchRecorder.Observe(now, hitchPresents, 1000.0 / rateHz, sample)) {
       (void)hitchWriter->Push(std::move(*line));
       for (size_t cause = 0U; cause < hitchCounts.size(); ++cause)
@@ -941,6 +944,7 @@ void NativeA32WindowSession::ObserveFrameSpike(uint8_t frameKind,
     spikePending->SvcTopPc = hitchGuestSpike.MaxSvcPc;
     spikePending->SvcTopMs =
         static_cast<float>(hitchGuestSpike.MaxSvcNanoseconds) / 1.0e6F;
+    spikePending->SvcTopName = hitchGuestSpike.MaxSvcName;
     (void)Sm3dlNativeGame::ObserveFrameSpike(*spikePending, spikePendingPeriodMs,
                                              spikeTotals, spikeRing);
     spikePending.reset();

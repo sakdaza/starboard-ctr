@@ -361,6 +361,9 @@ void detail::NativeA32CtrSvcEventHistory::push_back(
     mLastSequenceByThread[event.ThreadId] = sequence;
     mArchivedLastByThread[event.ThreadId].reset();
     mRecentEvents.Push(sequence, std::move(event));
+    if (event.Name.capacity() > mSpareName.capacity()) {
+        mSpareName = std::move(event.Name);
+    }
     mSnapshotDirty = true;
 }
 
@@ -1373,6 +1376,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
     NativeA32Memory& memory, NativeA32HostContext& context) {
     static_cast<void>(memory);
     NativeA32CtrSvcEvent event;
+    event.Name = mSvcEvents.TakeNameBuffer();
     event.Immediate = immediate;
     event.Pc = state.r[15];
     event.ThreadId = context.ThreadId;
@@ -1394,7 +1398,8 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
             state.r[3] = block->Permissions;
             state.r[4] = block->State;
             state.r[5] = 0U;  // page flags
-            event.Name += ":state=" + std::to_string(block->State);
+            event.Name.append(":state=");
+            AppendDec(event.Name, block->State);
         }
         event.Handled = true;
         mSvcEvents.push_back(std::move(event));
@@ -1965,7 +1970,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
             sessionObj->Kind == KernelObjectKind::ClientSession;
         if (isClientSession) {
             const std::string& fullType = sessionObj->Type;
-            event.Name.reserve(16U + (fullType.size() - 15U) + 24U);
+            event.Name.reserve(16U + (fullType.size() - 15U) + 64U);
             event.Name.assign("SendSyncRequest:", 16U);
             event.Name.append(fullType.data() + 15U, fullType.size() - 15U);
         } else {
@@ -1975,17 +1980,17 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
         const bool headerReadable = state.thread_pointer <= UINT32_MAX - 0x80U &&
                                     memory.Read32(commandBuffer, &event.Detail);
         if (!isClientSession) {
-            const std::optional<std::string> sessionType =
-                sessionObj != nullptr ? std::optional<std::string>(sessionObj->Type)
-                                      : std::nullopt;
+            const std::string_view sessionType =
+                sessionObj != nullptr ? std::string_view(sessionObj->Type)
+                                      : std::string_view{};
             return FailFsRequest(state, memory, state.thread_pointer + 0x80U,
                                  sessionType, event, kInvalidSessionHandle, "invalid-session");
         }
         if (!headerReadable) {
-            const std::optional<std::string> sessionType(sessionObj->Type);
             return FailFsRequest(state, memory, state.thread_pointer + 0x80U,
-                                 sessionType, event, kInvalidBufferDescriptor, "unreadable-header");
+                                 sessionObj->Type, event, kInvalidBufferDescriptor, "unreadable-header");
         }
+        const std::string_view sessionType(sessionObj->Type);
         switch (sessionObj->Service) {
         case KernelServiceKind::GspGpu:
             return HandleGspRequest(state, memory, context,
@@ -1996,57 +2001,39 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
         case KernelServiceKind::HidUser:
             return HandleHidRequest(state, memory, context,
                                     commandBuffer, std::move(event));
-        case KernelServiceKind::FileSession: {
-            const std::optional<std::string> sessionType(sessionObj->Type);
+        case KernelServiceKind::FileSession:
             return HandleRomFsRequest(state, memory, context, sessionType,
                                       commandBuffer, std::move(event));
-        }
-        case KernelServiceKind::FsUser: {
-            const std::optional<std::string> sessionType(sessionObj->Type);
+        case KernelServiceKind::FsUser:
             return HandleFsRequest(state, memory, context, sessionType,
                                    commandBuffer, std::move(event));
-        }
-        case KernelServiceKind::AptU: {
-            const std::optional<std::string> sessionType(sessionObj->Type);
+        case KernelServiceKind::AptU:
             return HandleAptRequest(state, memory, context, sessionType,
                                     commandBuffer, std::move(event));
-        }
-        case KernelServiceKind::IrRst: {
-            const std::optional<std::string> sessionType(sessionObj->Type);
+        case KernelServiceKind::IrRst:
             return HandleIrRstRequest(state, memory, context, sessionType,
                                       commandBuffer, std::move(event));
-        }
-        case KernelServiceKind::IrUser: {
-            const std::optional<std::string> sessionType(sessionObj->Type);
+        case KernelServiceKind::IrUser:
             return HandleIrUserRequest(state, memory, context, sessionType,
                                        commandBuffer, std::move(event));
-        }
-        case KernelServiceKind::Y2rU: {
-            const std::optional<std::string> sessionType(sessionObj->Type);
+        case KernelServiceKind::Y2rU:
             return HandleY2rRequest(state, memory, context, sessionType,
                                     commandBuffer, std::move(event));
-        }
-        case KernelServiceKind::CfgU: {
-            const std::optional<std::string> sessionType(sessionObj->Type);
+        case KernelServiceKind::CfgU:
             return HandleCfgRequest(state, memory, context, sessionType,
                                     commandBuffer, std::move(event));
-        }
         case KernelServiceKind::PtmU:
             return HandlePtmRequest(state, memory, commandBuffer, std::move(event));
         case KernelServiceKind::Frd:
             return HandleFrdRequest(state, memory, commandBuffer, std::move(event));
-        case KernelServiceKind::NdmU: {
-            const std::optional<std::string> sessionType(sessionObj->Type);
+        case KernelServiceKind::NdmU:
             return HandleNdmRequest(state, memory, context, sessionType,
                                     commandBuffer, std::move(event));
-        }
         case KernelServiceKind::Errf:
             return HandleErrfRequest(state, memory, commandBuffer, std::move(event));
-        case KernelServiceKind::FsDirectory: {
-            const std::optional<std::string> sessionType(sessionObj->Type);
+        case KernelServiceKind::FsDirectory:
             return HandleDirectoryRequest(state, memory, sessionType,
                                           commandBuffer, std::move(event));
-        }
         case KernelServiceKind::Stub:
             return HandleStubServiceRequest(state, memory, sessionObj->Type,
                                             commandBuffer, std::move(event));

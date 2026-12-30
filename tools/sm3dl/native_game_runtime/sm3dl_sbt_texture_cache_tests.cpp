@@ -739,6 +739,89 @@ void TestSbtFormatAndDiskCache() {
     std::filesystem::remove_all(root, ec);
 }
 
+void TestBc7AlphaOpaqueDetection() {
+    using namespace Sm3dl::Renderer;
+
+    // 1. Modes 0..3 have no alpha channel and must report opaque; modes 4/5/7
+    //    and the reserved 0 mode byte must conservatively report non-opaque.
+    for (uint8_t modeBit : std::array<uint8_t, 4>{0x01U, 0x02U, 0x04U, 0x08U}) {
+        uint8_t blk[16] = {};
+        blk[0] = modeBit;
+        Require(Bc7BlockAlphaOpaque(blk), "BC7 modes 0-3 report opaque alpha");
+    }
+    for (uint8_t modeBit : std::array<uint8_t, 4>{0x00U, 0x10U, 0x20U, 0x80U}) {
+        uint8_t blk[16] = {};
+        blk[0] = modeBit;
+        Require(!Bc7BlockAlphaOpaque(blk), "BC7 modes 4/5/7 and 0 report non-opaque");
+    }
+
+    // 2. Mode 6 non-constant opaque (a0=255, a1=255): must report opaque.
+    {
+        std::vector<uint8_t> opaqueGrad(16U * 16U * 4U);
+        for (uint32_t i = 0U; i < 16U * 16U; ++i) {
+            opaqueGrad[i * 4U + 0U] = static_cast<uint8_t>((i * 11U) & 0xFFU);
+            opaqueGrad[i * 4U + 1U] = static_cast<uint8_t>((i * 23U + 40U) & 0xFFU);
+            opaqueGrad[i * 4U + 2U] = static_cast<uint8_t>((255U - i) & 0xFFU);
+            opaqueGrad[i * 4U + 3U] = 255U;
+        }
+        std::vector<uint8_t> bc7;
+        Require(EncodeRgba8ToBc7(opaqueGrad.data(), 16U, 16U, bc7), "BC7 opaque grad encode");
+        Require(Bc7LevelsAlphaOpaque(bc7, nullptr), "BC7 non-constant opaque reports true");
+    }
+
+    // 3. Mode 6 constant block with even RGB channels (a0=255, a1=254, idx=7)
+    //    and all-odd constant block (a0=255, a1=255, idx=0): both must report opaque.
+    {
+        std::vector<uint8_t> solidEven(4U * 4U * 4U);
+        std::vector<uint8_t> solidOdd(4U * 4U * 4U);
+        for (uint32_t i = 0U; i < 16U; ++i) {
+            solidEven[i * 4U + 0U] = 132U;
+            solidEven[i * 4U + 1U] = 200U;
+            solidEven[i * 4U + 2U] = 44U;
+            solidEven[i * 4U + 3U] = 255U;
+            solidOdd[i * 4U + 0U] = 65U;
+            solidOdd[i * 4U + 1U] = 129U;
+            solidOdd[i * 4U + 2U] = 193U;
+            solidOdd[i * 4U + 3U] = 255U;
+        }
+        std::vector<uint8_t> bc7Even, bc7Odd;
+        Require(EncodeRgba8ToBc7(solidEven.data(), 4U, 4U, bc7Even), "BC7 solid even encode");
+        Require(EncodeRgba8ToBc7(solidOdd.data(), 4U, 4U, bc7Odd), "BC7 solid odd encode");
+        Require(bc7Even.size() == 16U && Bc7BlockAlphaOpaque(bc7Even.data()),
+                "BC7 constant even-channel block (a0=255,a1=254,idx=7) reports opaque");
+        Require(bc7Odd.size() == 16U && Bc7BlockAlphaOpaque(bc7Odd.data()),
+                "BC7 constant odd-channel block reports opaque");
+
+        // Flip texel 1's 4-bit index from 7 to 8 (bits 68..71 -> hi bits 4..7):
+        // at a0=255, a1=254, weight[8]=34 decodes alpha to 254, so must report false.
+        std::vector<uint8_t> tampered = bc7Even;
+        tampered[8] = static_cast<uint8_t>((tampered[8] & 0x0FU) | (8U << 4U));
+        Require(!Bc7BlockAlphaOpaque(tampered.data()),
+                "BC7 mode 6 (a0=255,a1=254) with index 8 reports non-opaque");
+    }
+
+    // 4. Mode 6 translucent block and multi-mip chain with translucent mip 1.
+    {
+        std::vector<uint8_t> opaqueBase(8U * 8U * 4U, 255U);
+        std::vector<uint8_t> opaqueMip1(4U * 4U * 4U, 255U);
+        std::vector<uint8_t> transMip1(4U * 4U * 4U, 255U);
+        transMip1[3U] = 128U;
+        std::vector<uint8_t> bc7Base, bc7OpaqueMip, bc7TransMip;
+        Require(EncodeRgba8ToBc7(opaqueBase.data(), 8U, 8U, bc7Base), "BC7 base encode");
+        Require(EncodeRgba8ToBc7(opaqueMip1.data(), 4U, 4U, bc7OpaqueMip), "BC7 opaque mip encode");
+        Require(EncodeRgba8ToBc7(transMip1.data(), 4U, 4U, bc7TransMip), "BC7 translucent mip encode");
+        Require(!Bc7LevelsAlphaOpaque(bc7TransMip, nullptr), "BC7 translucent block reports false");
+        const std::vector<std::vector<uint8_t>> mipsOpaque{bc7OpaqueMip};
+        const std::vector<std::vector<uint8_t>> mipsTrans{bc7TransMip};
+        Require(Bc7LevelsAlphaOpaque(bc7Base, &mipsOpaque), "BC7 all-opaque multi-mip reports true");
+        Require(!Bc7LevelsAlphaOpaque(bc7Base, &mipsTrans),
+                "BC7 multi-mip with translucent mip 1 reports false");
+        const std::vector<uint8_t> badLen(15U, 0x01U);
+        Require(!Bc7LevelsAlphaOpaque({}, nullptr), "BC7 empty span reports false");
+        Require(!Bc7LevelsAlphaOpaque(badLen, nullptr), "BC7 non-16B-aligned span reports false");
+    }
+}
+
 void Benchmark1024x1024() {
     using namespace Sm3dl::Renderer;
     constexpr uint32_t kDim = 1024U;
@@ -781,6 +864,7 @@ int main() {
     TestBc1QualityAndParity();
     TestBc3QualityAndParity();
     TestBc7QualityAndParity();
+    TestBc7AlphaOpaqueDetection();
     TestSbtFormatAndDiskCache();
     Benchmark1024x1024();
     if (gFailures != 0) {

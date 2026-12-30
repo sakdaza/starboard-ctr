@@ -2714,6 +2714,104 @@ int main() {
                 "recycled 1 MiB atlas slot reuses backing buffer with O(dirty pages) copy & hash");
     }
 
+    // 4. Inline Resources capacity >= 8, single-pass 4 KiB mipmapped texture hash,
+    //    and certificate-page false-sharing suppression guard.
+    {
+        using namespace Sm3dlNativeGame;
+        Sm3dlPicaDrawSubmission emptySub{};
+        Require(emptySub.Resources.capacity() >= 8U,
+                "Sm3dlPicaDrawSubmission::Resources inline capacity raised to >= 8");
+
+        NativeA32Memory mem;
+        constexpr uint32_t kGuestBase = 0x14000000U;
+        constexpr uint32_t kPhysBase = 0x20000000U;
+        constexpr uint32_t kRegionBytes = 0x00100000U;
+        std::string err;
+        Require(mem.MapRegion({"fcram_fs", kGuestBase, kRegionBytes, true, true, {}}, &err), err);
+
+        // Place a small 16x16 RGBA8 texture (1024 B) at page offset 0 and a noisy
+        // unrelated byte at offset +2048 inside the SAME 4 KiB page (false sharing),
+        // plus a separate clean 16x16 RGBA8 texture on another page.
+        constexpr uint32_t kSharedPageOff = 0x00010000U;
+        constexpr uint32_t kCleanPageOff = 0x00020000U;
+        constexpr uint32_t kVtxOff = 0x00030000U;
+        std::vector<uint8_t> texShared(16U * 16U * 4U, 0x3AU);
+        std::vector<uint8_t> texClean(16U * 16U * 4U, 0x7CU);
+        for (size_t i = 0U; i < texShared.size(); ++i) {
+            texShared[i] = static_cast<uint8_t>((i * 5U + 11U) & 0xFFU);
+            texClean[i] = static_cast<uint8_t>((i * 9U + 3U) & 0xFFU);
+        }
+        Require(mem.WriteBytes(kGuestBase + kSharedPageOff, texShared), "seed shared-page tex");
+        Require(mem.WriteBytes(kGuestBase + kCleanPageOff, texClean), "seed clean-page tex");
+        std::array<uint8_t, 36> triVerts{};
+        Require(mem.WriteBytes(kGuestBase + kVtxOff, triVerts), "seed verts");
+
+        Sm3dlPicaPhysicalMemoryView memView(mem, {{kPhysBase, kGuestBase, kRegionBytes}});
+        Sm3dlNativePicaSubmissionQueue q(memView);
+        q.SetLeanCapture(true);
+
+        auto makeDualTexDraw = [&]() {
+            Sm3dlPicaDrawPacket p{};
+            p.CommandListAddress = kGuestBase + 0x1000U;
+            p.Indexed = false;
+            p.Registers[0x11CU] = (kPhysBase + 0x00040000U) >> 3U;
+            p.Registers[0x11DU] = (kPhysBase + 0x00050000U) >> 3U;
+            p.Registers[0x11EU] = 16U | (15U << 12U);
+            p.Registers[0x080U] = 3U; // enable TEX0 + TEX1
+            p.Registers[0x082U] = (16U << 16U) | 16U;
+            p.Registers[0x085U] = (kPhysBase + kSharedPageOff) >> 3U;
+            p.Registers[0x08EU] = 0U; // RGBA8
+            p.Registers[0x092U] = (16U << 16U) | 16U;
+            p.Registers[0x095U] = (kPhysBase + kCleanPageOff) >> 3U;
+            p.Registers[0x096U] = 0U; // RGBA8
+            p.Registers[0x200U] = kPhysBase >> 3U;
+            p.Registers[0x201U] = 0x0000000BU;
+            p.Registers[0x202U] = 0U;
+            p.Registers[0x203U] = kVtxOff;
+            p.Registers[0x204U] = 0U;
+            p.Registers[0x205U] = (12U << 16U) | (1U << 28U);
+            p.Registers[0x228U] = 3U;
+            p.Registers[0x22AU] = 0U;
+            return p;
+        };
+
+        // Initial capture registers both pages.
+        Require(q.SubmitDrawPacket(makeDualTexDraw(), &err), err);
+        auto firstDraws = q.TakePendingDraws();
+        Require(firstDraws.size() == 1U, "dual-tex first draw");
+        uint64_t hash0 = 0U, hash1 = 0U;
+        for (const auto& r : firstDraws[0].Resources) {
+            if (r.Kind == Sm3dlPicaResourceKind::Texture && r.Slot == 0U) hash0 = r.ContentHash;
+            if (r.Kind == Sm3dlPicaResourceKind::Texture && r.Slot == 1U) hash1 = r.ContentHash;
+        }
+        Require(hash0 == HashSm3dlPicaSnapshot(texShared) && hash1 == HashSm3dlPicaSnapshot(texClean),
+                "single-pass 4 KiB first-seen texture hash matches HashSm3dlPicaSnapshot");
+
+        // Trigger false-sharing writes to the unrelated tail of kSharedPageOff's 4 KiB page.
+        // The first write fires the armed one-shot GPU cert bit (bumping GpuRegisteredPagesWriteGen);
+        // after kCertFalseShareThreshold (3) consecutive epochs of equal bytes after page bumps,
+        // texShared stops re-arming its GPU cert page so subsequent noisy writes stop invalidating
+        // GpuRegisteredPagesWriteGen!
+        const uint64_t gpuGenInitial = mem.GpuRegisteredPagesWriteGen();
+        for (uint8_t iter = 0U; iter < 4U; ++iter) {
+            const uint8_t noise = static_cast<uint8_t>(0x10U + iter);
+            Require(mem.WriteBytes(kGuestBase + kSharedPageOff + 2048U,
+                                   std::span<const uint8_t>(&noise, 1U)),
+                    "false-share write");
+            Require(q.SubmitDrawPacket(makeDualTexDraw(), &err), err);
+            (void)q.TakePendingDraws();
+        }
+        Require(mem.GpuRegisteredPagesWriteGen() > gpuGenInitial,
+                "initial false-share writes bumped GpuRegisteredPagesWriteGen before suppression");
+        const uint64_t gpuGenAfterSuppression = mem.GpuRegisteredPagesWriteGen();
+        const uint8_t noiseAfter = 0xAAU;
+        Require(mem.WriteBytes(kGuestBase + kSharedPageOff + 2048U,
+                               std::span<const uint8_t>(&noiseAfter, 1U)),
+                "post-suppression false-share write");
+        Require(mem.GpuRegisteredPagesWriteGen() == gpuGenAfterSuppression,
+                "false-sharing guard stops re-arming noisy page so GpuRegisteredPagesWriteGen stays unbroken");
+    }
+
     std::cout << "sm3dl_native_pica_submission_tests: ok\n";
     return 0;
 }

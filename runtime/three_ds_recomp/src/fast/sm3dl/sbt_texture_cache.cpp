@@ -1055,6 +1055,72 @@ bool Rgba8HasNonOpaqueAlpha(const uint8_t* rgba8, uint32_t width, uint32_t heigh
 #endif
 }
 
+bool Bc7BlockAlphaOpaque(const uint8_t block[16]) noexcept {
+    if (block == nullptr) {
+        return false;
+    }
+    const uint8_t mode = block[0];
+    if ((mode & 0x7FU) != 0x40U) {
+        // Modes 0-3 have no alpha channel (decoder supplies 255). Modes 4/5/7
+        // and the reserved 0 mode byte are conservatively treated as non-opaque.
+        return (mode & 0x0FU) != 0U;
+    }
+    const uint64_t lo = LoadLe64(block);
+    const uint64_t hi = LoadLe64(block + 8U);
+    const uint32_t a0 =
+        (static_cast<uint32_t>((lo >> 49U) & 0x7FU) << 1U) | static_cast<uint32_t>(lo >> 63U);
+    const uint32_t a1 =
+        (static_cast<uint32_t>((lo >> 56U) & 0x7FU) << 1U) | static_cast<uint32_t>(hi & 1U);
+    if (a0 == 255U && a1 == 255U) {
+        return true;
+    }
+    if (a0 != 255U && a1 != 255U) {
+        return false; // Interpolation never exceeds max(a0, a1).
+    }
+    uint32_t opaqueIdx = 0U;
+    for (uint32_t k = 0U; k < 16U; ++k) {
+        const uint32_t w = kBc7Weights4[k];
+        if ((((64U - w) * a0 + w * a1 + 32U) >> 6U) == 255U) {
+            opaqueIdx |= 1U << k;
+        }
+    }
+    if (((opaqueIdx >> ((hi >> 1U) & 7U)) & 1U) == 0U) {
+        return false; // Anchor texel (3-bit index).
+    }
+    for (uint32_t i = 1U; i < 16U; ++i) {
+        if (((opaqueIdx >> ((hi >> (i * 4U)) & 15U)) & 1U) == 0U) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Bc7LevelsAlphaOpaque(std::span<const uint8_t> base,
+                          const std::vector<std::vector<uint8_t>>* extraMips) noexcept {
+    const auto levelOpaque = [](std::span<const uint8_t> level) noexcept {
+        if (level.empty() || (level.size() % 16U) != 0U) {
+            return false;
+        }
+        for (size_t off = 0U; off < level.size(); off += 16U) {
+            if (!Bc7BlockAlphaOpaque(level.data() + off)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!levelOpaque(base)) {
+        return false;
+    }
+    if (extraMips != nullptr) {
+        for (const auto& mip : *extraMips) {
+            if (!levelOpaque(mip)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 void EncodeBc1BlockScalar(const uint8_t* rgba8, uint32_t width, uint32_t height, uint32_t x0, uint32_t y0,
                           uint8_t out8[8], bool weightByAlpha) noexcept {
     uint8_t block[64];
@@ -1712,6 +1778,61 @@ bool EncodeRgba8ToBc7Scalar(const uint8_t* rgba8, uint32_t width, uint32_t heigh
         }
     }
     return true;
+}
+
+bool HasFreshSbtHeader(const std::filesystem::path& cacheDir, uint64_t srcPathHash, uint64_t expectedSrcFileSize,
+                       int64_t expectedSrcMtimeSec, uint32_t expectedEncodeFlags, bool generateMipmaps) noexcept {
+    if (cacheDir.empty() || expectedSrcFileSize == 0U) {
+        return false;
+    }
+    try {
+        const std::filesystem::path path = cacheDir / SbtCacheFilename(srcPathHash);
+        uint64_t fileSize = 0U;
+        int64_t fileMtime = 0;
+        if (!QueryFileSizeAndMtime(path, fileSize, fileMtime) || fileSize <= 64U) {
+            return false;
+        }
+        std::FILE* fp = std::fopen(path.string().c_str(), "rb");
+        if (fp == nullptr) {
+            return false;
+        }
+        std::array<uint8_t, 64> rawHeader{};
+        const size_t got = std::fread(rawHeader.data(), 1U, rawHeader.size(), fp);
+        std::fclose(fp);
+        if (got != rawHeader.size()) {
+            return false;
+        }
+        const SbtFileHeader header = DeserializeSbtHeader(rawHeader);
+        const uint32_t blockBytes = SbtFormatBlockBytes(header.Format);
+        if (header.Magic != kSbtMagic || header.Version != kSbtVersion || blockBytes == 0U ||
+            header.MipCount == 0U || header.MipCount > kSbtMaxMipLevels || header.Reserved != 0U ||
+            header.Width < 4U || header.Height < 4U || header.Width > 4096U || header.Height > 4096U ||
+            (header.Width % 4U) != 0U || (header.Height % 4U) != 0U) {
+            return false;
+        }
+        if (header.SrcPathHash != srcPathHash || header.SrcFileSize != expectedSrcFileSize) {
+            return false;
+        }
+        const bool pcPrebaked = (header.EncodeFlags & kSbtFlagPcPrebaked) != 0U;
+        const uint32_t flagCompareMask = pcPrebaked
+                                             ? ~(kSbtFlagPcPrebaked | kSbtFlagAutoCodecBc7)
+                                             : ~kSbtFlagPcPrebaked;
+        if ((header.EncodeFlags & flagCompareMask) != (expectedEncodeFlags & flagCompareMask)) {
+            return false;
+        }
+        if (!pcPrebaked && header.SrcMtimeSec != expectedSrcMtimeSec) {
+            return false;
+        }
+        const uint32_t neededMips = SbtExpectedMipCount(header.Width, header.Height, generateMipmaps);
+        if (generateMipmaps && header.MipCount < neededMips) {
+            return false;
+        }
+        const uint64_t expectedPayload = SbtTotalPayloadBytes(header.Width, header.Height, header.MipCount, blockBytes);
+        return expectedPayload != 0U && header.PayloadBytes == expectedPayload &&
+               expectedPayload <= (64ULL << 20) && fileSize == 64ULL + expectedPayload;
+    } catch (...) {
+        return false;
+    }
 }
 
 bool TryLoadSbtFile(const std::filesystem::path& cacheDir, uint64_t srcPathHash, uint64_t expectedSrcFileSize,

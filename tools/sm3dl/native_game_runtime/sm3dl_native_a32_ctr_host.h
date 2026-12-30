@@ -73,6 +73,11 @@ class NativeA32CtrSvcEventHistory final {
                                          size_t threadCapacityHint = 0U);
 
     void push_back(NativeA32CtrSvcEvent event);
+    std::string TakeNameBuffer() noexcept {
+        std::string buffer = std::move(mSpareName);
+        buffer.clear();
+        return buffer;
+    }
     const std::vector<NativeA32CtrSvcEvent>& Events() const;
     const std::map<std::string, uint64_t>& IpcNameCounts() const noexcept;
     uint64_t TotalEventCount() const noexcept;
@@ -119,7 +124,7 @@ class NativeA32CtrSvcEventHistory final {
                 ++Size;
             }
             Records[slot].Sequence = sequence;
-            Records[slot].Event = std::move(event);
+            std::swap(Records[slot].Event, event);
         }
     };
 
@@ -137,6 +142,7 @@ class NativeA32CtrSvcEventHistory final {
     std::vector<std::optional<RecordedEvent>> mArchivedLastByThread;
     std::map<std::string, uint64_t> mIpcNameCounts;
     std::vector<NativeA32CtrSvcEvent> mFullEvents;
+    std::string mSpareName;
     mutable std::vector<const RecordedEvent*> mSnapshotCandidates;
     mutable std::vector<NativeA32CtrSvcEvent> mSnapshot;
     mutable bool mSnapshotDirty = true;
@@ -552,6 +558,10 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
                                  NativeA32Memory& memory,
                                  NativeA32HostContext& context,
                                  std::string* error = nullptr) override;
+    std::string_view LastSvcEventName() const noexcept override {
+        const auto* last = mSvcEvents.LastEvent();
+        return last != nullptr ? std::string_view(last->Name) : std::string_view{};
+    }
 
     const std::vector<NativeA32CtrSvcEvent>& SvcEvents() const;
     const std::map<std::string, uint64_t>& IpcNameCounts() const noexcept;
@@ -649,7 +659,7 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
         NativeA32Memory& memory, NativeA32HostContext& context);
     NativeA32HostResult FailFsRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-        uint32_t commandBuffer, const std::optional<std::string>& sessionType,
+        uint32_t commandBuffer, std::string_view sessionType,
         NativeA32CtrSvcEvent event, uint32_t result, std::string_view reason,
         uint64_t offset = 0U, uint64_t length = 0U);
     // fs:USER OpenFileDirectly of the NCCH archive 0x2345678A: RomFS of the
@@ -657,7 +667,7 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     // words = the 12 request words after the header.
     NativeA32HostResult OpenCtrSystemArchiveRomFs(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-        uint32_t commandBuffer, const std::optional<std::string>& sessionType,
+        uint32_t commandBuffer, std::string_view sessionType,
         NativeA32CtrSvcEvent event, const std::array<uint32_t, 12>& words);
     // File session of the title's RomFS (OpenFileDirectly and SelfNCCH type 0).
     // 0 = RomFS unavailable or backend failure.
@@ -906,7 +916,7 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
                                           NativeA32CtrSvcEvent event);
     NativeA32HostResult HandleNdmRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-        NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+        NativeA32HostContext& context, std::string_view sessionType,
         uint32_t commandBuffer, NativeA32CtrSvcEvent event);
     NativeA32HostResult HandleFrdRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
@@ -916,7 +926,7 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
         uint32_t commandBuffer, NativeA32CtrSvcEvent event);
     NativeA32HostResult HandleCfgRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-        NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+        NativeA32HostContext& context, std::string_view sessionType,
         uint32_t commandBuffer, NativeA32CtrSvcEvent event);
     NativeA32HostResult HandleHidRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
@@ -924,15 +934,15 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
         uint32_t commandBuffer, NativeA32CtrSvcEvent event);
     NativeA32HostResult HandleIrRstRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-        NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+        NativeA32HostContext& context, std::string_view sessionType,
         uint32_t commandBuffer, NativeA32CtrSvcEvent event);
     NativeA32HostResult HandleIrUserRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-        NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+        NativeA32HostContext& context, std::string_view sessionType,
         uint32_t commandBuffer, NativeA32CtrSvcEvent event);
     NativeA32HostResult HandleY2rRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-        NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+        NativeA32HostContext& context, std::string_view sessionType,
         uint32_t commandBuffer, NativeA32CtrSvcEvent event);
     NativeA32HostResult HandleDspRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
@@ -940,7 +950,7 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
         uint32_t commandBuffer, NativeA32CtrSvcEvent event);
     NativeA32HostResult HandleRomFsRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-        NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+        NativeA32HostContext& context, std::string_view sessionType,
         uint32_t commandBuffer, NativeA32CtrSvcEvent event);
     NativeA32HostResult HandleGspRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
@@ -948,7 +958,7 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
         uint32_t commandBuffer, NativeA32CtrSvcEvent event);
     NativeA32HostResult HandleAptRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-        NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+        NativeA32HostContext& context, std::string_view sessionType,
         uint32_t commandBuffer, NativeA32CtrSvcEvent event);
     // Library applet and generic APT parameters; nullopt = a command that is
     // not handled here (continues in HandleAptRequest).
@@ -958,31 +968,31 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     void SendAptParameter(AptParameter parameter);
     NativeA32HostResult HandleFsRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-        NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+        NativeA32HostContext& context, std::string_view sessionType,
         uint32_t commandBuffer, NativeA32CtrSvcEvent event);
     // fs:USER OpenDirectory and the directory session (Read/Close), only in
     // the folder backend (sm3dl_native_a32_ctr_host_directory.cpp).
     NativeA32HostResult OpenFsDirectory(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-        const std::optional<std::string>& sessionType, uint32_t commandBuffer,
+        std::string_view sessionType, uint32_t commandBuffer,
         NativeA32CtrSvcEvent event);
     NativeA32HostResult HandleDirectoryRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-        const std::optional<std::string>& sessionType, uint32_t commandBuffer,
+        std::string_view sessionType, uint32_t commandBuffer,
         NativeA32CtrSvcEvent event);
     // fs:USER CreateDirectory, DeleteDirectory and RenameFile in a save or
     // extdata archive on disk.
     NativeA32HostResult CreateFsDirectory(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-        const std::optional<std::string>& sessionType, uint32_t commandBuffer,
+        std::string_view sessionType, uint32_t commandBuffer,
         NativeA32CtrSvcEvent event);
     NativeA32HostResult DeleteFsDirectory(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-        const std::optional<std::string>& sessionType, uint32_t commandBuffer,
+        std::string_view sessionType, uint32_t commandBuffer,
         NativeA32CtrSvcEvent event);
     NativeA32HostResult RenameFsFile(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
-        const std::optional<std::string>& sessionType, uint32_t commandBuffer,
+        std::string_view sessionType, uint32_t commandBuffer,
         NativeA32CtrSvcEvent event);
     bool WriteHidSample(NativeA32Memory& memory, const NativeA32HidState& state,
                         uint64_t sampleTick);
