@@ -1056,19 +1056,20 @@ void RunSyntheticTests() {
     //    into a 300s blocking boot wait, aligns runtime v7/v8/v9 fast-math dialect
     //    to the on-disk pack, and caps any update recompile at <= 15s.
     {
-        Require(Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion == 12U &&
+        Require(Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion == 13U &&
                     Sm3dlNativeGame::kSwitchShaderPrecompileFastV8RecipeVersion == 8U &&
                     Sm3dlNativeGame::kSwitchShaderPrecompileFastV9RecipeVersion == 9U &&
-                    Sm3dlNativeGame::kSwitchShaderPrecompileFastV10RecipeVersion == 10U,
-                "kSwitchShaderPrecompileRecipeVersion must be 12U");
+                    Sm3dlNativeGame::kSwitchShaderPrecompileFastV10RecipeVersion == 10U &&
+                    Sm3dlNativeGame::kSwitchShaderPrecompileFastV11RecipeVersion == 13U,
+                "kSwitchShaderPrecompileRecipeVersion must be 13U with FastV11 at 13U");
         Require(Sm3dlNativeGame::kSwitchShaderPrecompileFastCodegenMinVersion == 2U &&
                     Sm3dlNativeGame::kSwitchShaderPrecompileMinCompatibleRecipeVersion == 2U &&
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true) == 2U &&
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, true) == 2U &&
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(6U, true) == 6U &&
-                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true, true) == 12U &&
-                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, true, true) == 12U &&
-                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(13U, true, true) == 13U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true, true) == 13U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, true, true) == 13U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(14U, true, true) == 14U &&
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, false) == 2U &&
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, false) == 2U,
                 "EffectiveMinCompatibleShaderRecipeVersion must preserve recipe >= 2 compatibility by default");
@@ -1154,6 +1155,7 @@ void RunSyntheticTests() {
                     Sm3dlNativeGame::ResolveFastMathV10Mode(true, true, 10U) &&
                     Sm3dlNativeGame::ResolveFastMathV10Mode(true, true, 11U) &&
                     Sm3dlNativeGame::ResolveFastMathV10Mode(true, true, 12U) &&
+                    Sm3dlNativeGame::ResolveFastMathV10Mode(true, true, 13U) &&
                     Sm3dlNativeGame::ResolveFastMathV10Mode(true, false, 0U) &&
                     !Sm3dlNativeGame::ResolveFastMathV10Mode(false, false, 0U) &&
                     Sm3dlNativeGame::ResolveFastMathV10Mode(
@@ -1161,6 +1163,20 @@ void RunSyntheticTests() {
                     !Sm3dlNativeGame::ResolveFastMathV10Mode(
                         true, true, 10U, Sm3dlNativeGame::FastMathV8Override::ForceLegacyV7),
                 "ResolveFastMathV10Mode must keep existing recipe=9 packs on v9 dialect and fresh/v10+ packs on v10");
+        Require(!Sm3dlNativeGame::ResolveFastMathV11Mode(true, true, 6U) &&
+                    !Sm3dlNativeGame::ResolveFastMathV11Mode(true, true, 8U) &&
+                    !Sm3dlNativeGame::ResolveFastMathV11Mode(true, true, 9U) &&
+                    !Sm3dlNativeGame::ResolveFastMathV11Mode(true, true, 10U) &&
+                    !Sm3dlNativeGame::ResolveFastMathV11Mode(true, true, 11U) &&
+                    !Sm3dlNativeGame::ResolveFastMathV11Mode(true, true, 12U) &&
+                    Sm3dlNativeGame::ResolveFastMathV11Mode(true, true, 13U) &&
+                    Sm3dlNativeGame::ResolveFastMathV11Mode(true, false, 0U) &&
+                    !Sm3dlNativeGame::ResolveFastMathV11Mode(false, false, 0U) &&
+                    Sm3dlNativeGame::ResolveFastMathV11Mode(
+                        true, true, 12U, Sm3dlNativeGame::FastMathV8Override::ForceV8) &&
+                    !Sm3dlNativeGame::ResolveFastMathV11Mode(
+                        true, true, 13U, Sm3dlNativeGame::FastMathV8Override::ForceLegacyV7),
+                "ResolveFastMathV11Mode must keep existing recipe 2..12 packs on v7..v10 dialect and fresh/recipe=13 packs on v11");
 
         // Regression guard: both fresh installs and explicit rebuilds compile the
         // complete shader set without truncating or overwriting a valid pack with
@@ -1205,8 +1221,8 @@ void RunSyntheticTests() {
         Sm3dlNativeGame::SetActiveShaderPackRecipeVersion(9U);
         Require(Sm3dlNativeGame::ActiveShaderPackRecipeVersion() == 9U,
                 "ActiveShaderPackRecipeVersion must record active recipe");
-        Sm3dlNativeGame::SetActiveShaderPackRecipeVersion(12U);
-        Require(Sm3dlNativeGame::ActiveShaderPackRecipeVersion() == 12U,
+        Sm3dlNativeGame::SetActiveShaderPackRecipeVersion(13U);
+        Require(Sm3dlNativeGame::ActiveShaderPackRecipeVersion() == 13U,
                 "ActiveShaderPackRecipeVersion must update to latest recipe after rebuild");
         Sm3dlNativeGame::SetActiveShaderPackRecipeVersion(0U);
 
@@ -1609,13 +1625,13 @@ void RunSyntheticTests() {
             using Sm3dlNativeGame::FastMathV8Override;
             using Sm3dlNativeGame::ShouldStartBackgroundV8Upgrade;
 
-            // (a) Trigger matrix: recipe 2..11 upgrade to recipe=12; no-op on recipe 12 or disabled modes.
-            for (uint32_t r = 2U; r <= 11U; ++r) {
+            // (a) Trigger matrix: recipe 2..12 upgrade to recipe=13; no-op on recipe 13 or disabled modes.
+            for (uint32_t r = 2U; r <= 12U; ++r) {
                 Require(ShouldStartBackgroundV8Upgrade(true, true, true, true, true, r, FastMathV8Override::Auto),
-                        "background upgrade must trigger for recipe 2..11 fast-math packs");
+                        "background upgrade must trigger for recipe 2..12 fast-math packs");
             }
-            Require(!ShouldStartBackgroundV8Upgrade(true, true, true, true, true, 12U, FastMathV8Override::Auto),
-                    "background upgrade must be a no-op when already on recipe=12");
+            Require(!ShouldStartBackgroundV8Upgrade(true, true, true, true, true, 13U, FastMathV8Override::Auto),
+                    "background upgrade must be a no-op when already on recipe=13");
             Require(!ShouldStartBackgroundV8Upgrade(true, true, true, true, true, 1U, FastMathV8Override::Auto),
                     "background v8 upgrade must not trigger below min compatible recipe");
             Require(!ShouldStartBackgroundV8Upgrade(false, true, true, true, true, 6U, FastMathV8Override::Auto),
@@ -2146,7 +2162,7 @@ void RunSyntheticTests() {
             uint32_t newRecipe = 0U;
             Require(Sm3dlNativeGame::ParseShaderPrecompileStampRecipeVersion(newStampLine, newRecipe) &&
                         newRecipe == Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion,
-                    "swapped stamp after v9->v12 background upgrade must be recipe=12");
+                    "swapped stamp after v9->v13 background upgrade must be recipe=13");
 
             // 10. Crash-recovery swap path + chunked >256 KiB pack read + progress text formatting.
             {

@@ -11897,10 +11897,11 @@ int main() {
                       (v10UnlitFlags & kShaderStageFlagCompactFragmentUbo) != 0U,
                   "v10 unlit unfogged shader must set CompactFragmentUbo and clear FloatLut");
 
-          // (d) ShaderStateMapCache v9 vs v10 dialect isolation and flag round-trip.
-          Require(EncodeShaderStateHeaderDialectFlags(true, true, true, false) == 7U &&
-                      EncodeShaderStateHeaderDialectFlags(true, true, true, true) == 15U,
-                  "EncodeShaderStateHeaderDialectFlags must allocate bit 3 for fastMathV10");
+          // (d) ShaderStateMapCache v9 vs v10 vs v11 dialect isolation and flag round-trip.
+          Require(EncodeShaderStateHeaderDialectFlags(true, true, true, false, false) == 7U &&
+                      EncodeShaderStateHeaderDialectFlags(true, true, true, true, false) == 15U &&
+                      EncodeShaderStateHeaderDialectFlags(true, true, true, true, true) == 31U,
+                  "EncodeShaderStateHeaderDialectFlags must allocate bit 3 for fastMathV10 and bit 4 for fastMathV11");
           {
             ShaderStateMapCache v10Map;
             const uint16_t v10Dialect = kShaderDialectFastMath | kShaderDialectFastMathV8 |
@@ -11908,19 +11909,40 @@ int main() {
             Require(v10Map.Insert(ShaderStage::Fragment, 0xCAFEBABE12345678ULL, v10Dialect,
                                   0x1010101010101010ULL, 1072U, v10LitFlags),
                     "insert v10 entry into ShaderStateMapCache");
-            const auto blob = v10Map.Serialize("uam-v10-test", true, true, 1668U, true, true);
+            const auto blob = v10Map.Serialize("uam-v10-test", true, true, 1668U, true, true, false);
             ShaderStateMapCache wrongV9;
-            Require(!wrongV9.Deserialize(blob, "uam-v10-test", true, true, 1668U, true, false, nullptr, false),
+            Require(!wrongV9.Deserialize(blob, "uam-v10-test", true, true, 1668U, true, false, nullptr, false, false),
                     "v10 state map must not load into a v9 session");
+            ShaderStateMapCache wrongV11;
+            Require(!wrongV11.Deserialize(blob, "uam-v10-test", true, true, 1668U, true, false, nullptr, true, true),
+                    "v10 state map must not load into a v11 session");
             ShaderStateMapCache loadedV10;
             uint64_t outKey = 0U;
             uint32_t outUsed = 0U;
             uint8_t outFlags = 0U;
-            Require(loadedV10.Deserialize(blob, "uam-v10-test", true, true, 1668U, true, false, nullptr, true) &&
+            Require(loadedV10.Deserialize(blob, "uam-v10-test", true, true, 1668U, true, false, nullptr, true, false) &&
                         loadedV10.Find(ShaderStage::Fragment, 0xCAFEBABE12345678ULL, v10Dialect, outKey, outUsed,
                                        outFlags) &&
                         outKey == 0x1010101010101010ULL && outUsed == 1072U && outFlags == v10LitFlags,
                     "v10 state map must round-trip compact used bytes and FloatLut|CompactFragmentUbo flags");
+
+            ShaderStateMapCache v11Map;
+            const uint16_t v11Dialect = v10Dialect | kShaderDialectFastMathV11;
+            Require(v11Map.Insert(ShaderStage::Fragment, 0xCAFEBABE12345678ULL, v11Dialect,
+                                  0x1111111111111111ULL, 1072U, v10LitFlags),
+                    "insert v11 entry into ShaderStateMapCache");
+            const auto blobV11 = v11Map.Serialize("uam-v11-test", true, true, 1668U, true, true, true);
+            ShaderStateMapCache wrongV10FromV11;
+            Require(!wrongV10FromV11.Deserialize(blobV11, "uam-v11-test", true, true, 1668U, true, false, nullptr, true,
+                                                 false),
+                    "v11 state map must not load into a v10 session");
+            ShaderStateMapCache loadedV11;
+            Require(loadedV11.Deserialize(blobV11, "uam-v11-test", true, true, 1668U, true, false, nullptr, true,
+                                          true) &&
+                        loadedV11.Find(ShaderStage::Fragment, 0xCAFEBABE12345678ULL, v11Dialect, outKey, outUsed,
+                                       outFlags) &&
+                        outKey == 0x1111111111111111ULL && outUsed == 1072U && outFlags == v10LitFlags,
+                    "v11 state map must round-trip with kShaderDialectFastMathV11");
           }
 
           // (e) Compact v10 fragment UBO layout size (-1,024 B) & packing/dedup compatibility.
@@ -14915,6 +14937,37 @@ int main() {
           "void main() {\n    gl_FragDepth = 0.5;\n    pica_color = vec4(combiner_output.rgb, combiner_output.a);\n}\n"));
       Require(!PicaNoDiscardFragmentKeepsTestAlpha(canonical) && !PicaNoDiscardFragmentKeepsTestAlpha(derived),
               "Wave B2: discard stages never qualify as the pass-2 color stage");
+
+      // Wave 30A v11 hoisted kill shape (direct pica_early_alpha_byte + `{ discard; return; }`).
+      const std::string canonicalV11 =
+          "#version 450\n"
+          "layout(location=0) in vec4 pica_primary_color;\n"
+          "layout(location=0) out vec4 pica_color;\n"
+          "layout(std140, binding=4) uniform PicaFragmentUniforms { vec4 tev_constant[6]; int alpha_reference; };\n"
+          "layout(binding=1) uniform sampler2D pica_texture0;\n"
+          "uniform sampler2D pica_lighting_lut;\n"
+          "void main() {\n"
+          "    vec4 combiner_output = texture(pica_texture0, vec2(0.5));\n"
+          "    float pica_early_alpha_byte = floor(fma(combiner_output.a, 255.0, 0.5));\n"
+          "    float pica_early_alpha = combiner_output.a;\n"
+          "    int alpha_byte = int(pica_early_alpha_byte);\n"
+          "    if (alpha_byte <= alpha_reference) { discard; return; }\n"
+          "    vec3 lit = combiner_output.rgb * texture(pica_lighting_lut, vec2(0.5)).r;\n"
+          "    combiner_output.a = pica_early_alpha;\n"
+          "    pica_color = vec4(lit, combiner_output.a);\n"
+          "}\n";
+      const std::string_view killLineV11 = "    if (alpha_byte <= alpha_reference) { discard; return; }\n";
+      const size_t cutV11 = canonicalV11.find(killLineV11) + killLineV11.size();
+      std::string derivedV11;
+      std::string twiceV11;
+      Require(BuildPicaAlphaOnlyDiscardFragmentSource(canonicalV11, derivedV11) &&
+                  derivedV11 == canonicalV11.substr(0U, cutV11) + std::string(Fast::Deko3d::kPicaAlphaOnlyDiscardEpilogue) &&
+                  derivedV11.find("vec3 lit") == std::string::npos &&
+                  BuildPicaAlphaOnlyDiscardFragmentSource(derivedV11, twiceV11) && twiceV11 == derivedV11,
+              "Wave 30A: BuildPicaAlphaOnlyDiscardFragmentSource must derive and round-trip v11 { discard; return; }");
+      std::string badEmptyV11 = canonicalV11;
+      badEmptyV11.replace(badEmptyV11.find("alpha_byte <= alpha_reference"), 29U, "");
+      Require(rejects(badEmptyV11), "Wave 30A: empty v11 kill condition must be rejected");
     }
     std::puts("sm3dl_deko3d_backend_tests: Wave B2 cutout two-pass: ok");
   }

@@ -332,6 +332,10 @@ using TevExpressions::ColorModifier;
 using TevExpressions::AlphaModifier;
 using TevExpressions::ColorOperation;
 using TevExpressions::AlphaOperation;
+using TevExpressions::ColorModifierBase;
+using TevExpressions::AlphaModifierBase;
+using TevExpressions::ColorOperationFastV11;
+using TevExpressions::AlphaOperationFastV11;
 
 std::string AlphaDiscardCondition(uint8_t function) {
     switch (function) {
@@ -479,21 +483,24 @@ struct ResolvedFragmentDialect {
     bool FastMathV8 = false;
     bool FastMathV9 = false;
     bool FastMathV10 = false;
+    bool FastMathV11 = false;
     bool Deko3dHw = false;
 };
 
 ResolvedFragmentDialect ResolveFragmentDialect(Sm3dlPicaFastMathDialect dialect) noexcept {
     switch (dialect) {
     case Sm3dlPicaFastMathDialect::ForceFastV7:
-        return {true, false, false, false, false};
+        return {true, false, false, false, false, false};
     case Sm3dlPicaFastMathDialect::ForceFastV8:
-        return {true, true, false, false, false};
+        return {true, true, false, false, false, false};
     case Sm3dlPicaFastMathDialect::ForceFastV9:
-        return {true, true, true, false, true};
+        return {true, true, true, false, false, true};
     case Sm3dlPicaFastMathDialect::ForceFastV10:
-        return {true, true, true, true, true};
+        return {true, true, true, true, false, true};
+    case Sm3dlPicaFastMathDialect::ForceFastV11:
+        return {true, true, true, true, true, true};
     case Sm3dlPicaFastMathDialect::ForceExact:
-        return {false, false, false, false, false};
+        return {false, false, false, false, false, false};
     case Sm3dlPicaFastMathDialect::GlobalDefault:
     default:
         return {
@@ -501,6 +508,7 @@ ResolvedFragmentDialect ResolveFragmentDialect(Sm3dlPicaFastMathDialect dialect)
             TevExpressions::FragmentFastMathV8(),
             TevExpressions::FragmentFastMathV9(),
             TevExpressions::FragmentFastMathV10(),
+            TevExpressions::FragmentFastMathV11(),
             TevExpressions::FragmentDeko3dHwFeaturesEnabled(),
         };
     }
@@ -1128,8 +1136,10 @@ bool GenerateSm3dlPicaFragmentShader(
     const bool fastMathV8 = resolvedDialect.FastMathV8;
     const bool fastMathV9 = resolvedDialect.FastMathV9;
     const bool fastMathV10 = resolvedDialect.FastMathV10;
+    const bool fastMathV11 = resolvedDialect.FastMathV11;
     const bool deko3dHw = resolvedDialect.Deko3dHw;
     const bool useV10Deko3d = fastMathV10 && deko3dHw && !parametric;
+    const bool useV11Fast = fastMathV11 && !parametric;
     const uint32_t alphaTest = packet.Registers[0x104U];
     const bool alphaTestEnabled = (alphaTest & 1U) != 0U;
     const uint8_t alphaFunction = static_cast<uint8_t>((alphaTest >> 4U) & 7U);
@@ -1593,7 +1603,7 @@ bool GenerateSm3dlPicaFragmentShader(
                 packet, effectiveBumpTextureSample, effectiveShadowTextureSample,
                 lightingDeclarations,
                 lightingMainBody, error, purpose, parametric, fastMathV8,
-                effectiveLiveness, useV10Deko3d)) {
+                effectiveLiveness, useV10Deko3d, useV11Fast)) {
             return false;
         }
         if (!fastMathV9 || parametric ||
@@ -1648,24 +1658,152 @@ bool GenerateSm3dlPicaFragmentShader(
         Sm3dl::Renderer::PicaShaderHook::MainPrologue)] =
         StreamOffset(source);
     const char* tevPrec = (fastMathV8 && !parametric) ? "" : "precise ";
-    if (parametric || (livePrimaryRgb && livePrimaryAlpha)) {
-        source << "    " << tevPrec << "vec4 rounded_primary_color = vec4(byteround3(pica_primary_color.rgb), byteround1(pica_primary_color.a));\n";
-    } else if (livePrimaryRgb) {
-        source << "    vec4 rounded_primary_color = vec4(byteround3(pica_primary_color.rgb), pica_primary_color.a);\n";
-    } else if (livePrimaryAlpha) {
-        source << "    vec4 rounded_primary_color = vec4(pica_primary_color.rgb, byteround1(pica_primary_color.a));\n";
-    } else {
-        source << "    vec4 rounded_primary_color = pica_primary_color;\n";
+    auto emitRoundedPrimaryDecl = [&]() {
+        if (parametric || (livePrimaryRgb && livePrimaryAlpha)) {
+            source << "    " << tevPrec << "vec4 rounded_primary_color = vec4(byteround3(pica_primary_color.rgb), byteround1(pica_primary_color.a));\n";
+        } else if (livePrimaryRgb) {
+            source << "    vec4 rounded_primary_color = vec4(byteround3(pica_primary_color.rgb), pica_primary_color.a);\n";
+        } else if (livePrimaryAlpha) {
+            source << "    vec4 rounded_primary_color = vec4(pica_primary_color.rgb, byteround1(pica_primary_color.a));\n";
+        } else {
+            source << "    vec4 rounded_primary_color = pica_primary_color;\n";
+        }
+    };
+    auto emitCombinerBuffersDecl = [&]() {
+        source << "    vec4 combiner_buffer = vec4(0.0);\n";
+        if (parametric || liveInitNextBufRgb || liveInitNextBufAlpha) {
+            source << "    vec4 next_combiner_buffer = fragment_uniforms.combiner_buffer_color;\n";
+        } else {
+            source << "    vec4 next_combiner_buffer = vec4(0.0);\n";
+        }
+    };
+    auto emitCombinerOutputDecl = [&]() {
+        source << "    vec4 combiner_output = vec4(0.0);\n";
+    };
+
+    bool earlyAlphaUsesPrimary = false;
+    bool earlyAlphaUsesBuffer = false;
+    if (hoistEarlyAlphaKill) {
+        for (size_t stage = 0; stage < kTevStageRegisters.size(); ++stage) {
+            const auto& sp = stages[stage];
+            if (sp.AdvanceBufAlpha || sp.WriteBufAlpha) {
+                earlyAlphaUsesBuffer = true;
+            }
+            if (sp.ComputeAlpha) {
+                for (size_t inp = 0; inp < 3U; ++inp) {
+                    if ((sp.AlphaInputMask & (1U << inp)) == 0U) continue;
+                    if (sp.AlphaSources[inp] == 0x0U) earlyAlphaUsesPrimary = true;
+                    if (sp.AlphaSources[inp] == 0xDU) earlyAlphaUsesBuffer = true;
+                }
+            }
+        }
+    }
+    const bool sinkRoundedPrimary = useV11Fast && materialLighting && !earlyAlphaUsesPrimary;
+    const bool sinkCombinerBuffers = useV11Fast && materialLighting && !earlyAlphaUsesBuffer;
+    const bool sinkCombinerOutput = useV11Fast && materialLighting && !hoistEarlyAlphaKill;
+
+    if (!sinkRoundedPrimary) {
+        emitRoundedPrimaryDecl();
     }
     source << "    vec4 primary_fragment_color = vec4(0.0);\n"
-              "    vec4 secondary_fragment_color = vec4(0.0);\n"
-              "    vec4 combiner_buffer = vec4(0.0);\n";
-    if (parametric || liveInitNextBufRgb || liveInitNextBufAlpha) {
-        source << "    vec4 next_combiner_buffer = fragment_uniforms.combiner_buffer_color;\n";
-    } else {
-        source << "    vec4 next_combiner_buffer = vec4(0.0);\n";
+              "    vec4 secondary_fragment_color = vec4(0.0);\n";
+    if (!sinkCombinerBuffers) {
+        emitCombinerBuffersDecl();
     }
-    source << "    vec4 combiner_output = vec4(0.0);\n";
+    if (!sinkCombinerOutput) {
+        emitCombinerOutputDecl();
+    }
+    const auto isUnitBoundedTevSource = [&](uint8_t src, bool isRgb) noexcept {
+        // ProcTex LUT interpolation can exceed [0, 1]. On non-Deko3D Vulkan
+        // paths, optional surface-lighting instrumentation may rewrite
+        // rounded_primary_color.rgb outside [0, 1].
+        if (src == 0x6U) return false;
+        if (isRgb && src == 0x0U && !deko3dHw) return false;
+        return true;
+    };
+    const auto stageInputsUnitBounded = [&](const std::array<uint8_t, 3>& srcs,
+                                            uint8_t inputMask, bool isRgb) noexcept {
+        for (size_t inp = 0; inp < 3U; ++inp) {
+            if ((inputMask & (1U << inp)) != 0U &&
+                !isUnitBoundedTevSource(srcs[inp], isRgb)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const auto canElideTevClamp = [&](uint8_t op, const std::array<uint8_t, 3>& srcs,
+                                      uint8_t inputMask, bool isRgb) noexcept {
+        if (!useV11Fast) return false;
+        if (op != 0U && op != 1U) return false;
+        return stageInputsUnitBounded(srcs, inputMask, isRgb);
+    };
+    const auto buildColorResult = [&](const SpecializedStagePlan& sp, size_t stage) {
+        if (useV11Fast) {
+            std::array<std::string, 3> bases;
+            std::array<bool, 3> invs{};
+            for (size_t input = 0; input < 3U; ++input) {
+                if ((sp.ColorInputMask & (1U << input)) == 0U) continue;
+                bool modOk = true;
+                const std::string_view srcExpr = HoistedSourceExpressionView(
+                    sp.ColorSources[input], stage, state, procTexEnabled);
+                bases[input] = ColorModifierBase(srcExpr, sp.ColorModifiers[input], invs[input], modOk);
+            }
+            bool opOk = true;
+            return ColorOperationFastV11(sp.ColorOperation, bases[0], invs[0], bases[1], invs[1],
+                                         bases[2], invs[2], opOk);
+        }
+        std::array<std::string, 3> colorValues;
+        for (size_t input = 0; input < 3U; ++input) {
+            if ((sp.ColorInputMask & (1U << input)) == 0U) continue;
+            bool modOk = true;
+            const std::string_view srcExpr = HoistedSourceExpressionView(
+                sp.ColorSources[input], stage, state, procTexEnabled);
+            colorValues[input] = ColorModifier(srcExpr, sp.ColorModifiers[input], modOk);
+        }
+        bool opOk = true;
+        return ColorOperation(sp.ColorOperation, colorValues[0], colorValues[1], colorValues[2], opOk);
+    };
+    const auto buildAlphaResult = [&](const SpecializedStagePlan& sp, size_t stage) {
+        if (useV11Fast) {
+            std::array<std::string, 3> bases;
+            std::array<bool, 3> invs{};
+            for (size_t input = 0; input < 3U; ++input) {
+                if ((sp.AlphaInputMask & (1U << input)) == 0U) continue;
+                bool modOk = true;
+                const std::string_view srcExpr = HoistedSourceExpressionView(
+                    sp.AlphaSources[input], stage, state, procTexEnabled);
+                bases[input] = AlphaModifierBase(srcExpr, sp.AlphaModifiers[input], invs[input], modOk);
+            }
+            bool opOk = true;
+            return AlphaOperationFastV11(sp.AlphaOperation, bases[0], invs[0], bases[1], invs[1],
+                                         bases[2], invs[2], opOk);
+        }
+        std::array<std::string, 3> alphaValues;
+        for (size_t input = 0; input < 3U; ++input) {
+            if ((sp.AlphaInputMask & (1U << input)) == 0U) continue;
+            bool modOk = true;
+            const std::string_view srcExpr = HoistedSourceExpressionView(
+                sp.AlphaSources[input], stage, state, procTexEnabled);
+            alphaValues[input] = AlphaModifier(srcExpr, sp.AlphaModifiers[input], modOk);
+        }
+        bool opOk = true;
+        return AlphaOperation(sp.AlphaOperation, alphaValues[0], alphaValues[1], alphaValues[2], opOk);
+    };
+    size_t lastComputedAlphaStage = kTevStageRegisters.size();
+    if (!parametric) {
+        for (size_t stage = 0; stage < kTevStageRegisters.size(); ++stage) {
+            if (stages[stage].ComputeAlpha) {
+                lastComputedAlphaStage = stage;
+            }
+        }
+    }
+    const bool directEarlyAlphaByte =
+        useV11Fast && hoistEarlyAlphaKill &&
+        lastComputedAlphaStage < kTevStageRegisters.size();
+    const bool directLateAlphaByte =
+        useV11Fast && deko3dHw && effectiveAlphaTest && !hoistEarlyAlphaKill &&
+        lastComputedAlphaStage < kTevStageRegisters.size() &&
+        stages[lastComputedAlphaStage].ColorOperation != 7U;
     const auto appendScaledRgb = [&](size_t stageIdx, uint32_t scale) {
         if (scale == 1U) {
             source << "color_output_" << stageIdx;
@@ -1706,20 +1844,28 @@ bool GenerateSm3dlPicaFragmentShader(
         for (size_t stage = 0; stage < kTevStageRegisters.size(); ++stage) {
             const auto& sp = stages[stage];
             if (sp.ComputeAlpha) {
-                std::array<std::string, 3> alphaValues;
-                for (size_t input = 0; input < 3U; ++input) {
-                    if ((sp.AlphaInputMask & (1U << input)) == 0U) continue;
-                    bool modOk = true;
-                    const std::string_view srcExpr = HoistedSourceExpressionView(
-                        sp.AlphaSources[input], stage, state, procTexEnabled);
-                    alphaValues[input] = AlphaModifier(srcExpr, sp.AlphaModifiers[input], modOk);
+                const std::string alphaResult = buildAlphaResult(sp, stage);
+                const bool elideClamp = canElideTevClamp(
+                    sp.AlphaOperation, sp.AlphaSources, sp.AlphaInputMask, false);
+                if (directEarlyAlphaByte && stage == lastComputedAlphaStage) {
+                    source << "    float pica_early_alpha_byte = floor(fma(";
+                    if (elideClamp) {
+                        source << alphaResult;
+                    } else {
+                        source << "clamp(" << alphaResult << ", 0.0, 1.0)";
+                    }
+                    source << ", 255.0, 0.5));\n"
+                           << "    float alpha_output_" << stage
+                           << " = pica_early_alpha_byte * (1.0 / 255.0);\n";
+                } else {
+                    source << "    " << tevPrec << "float alpha_output_" << stage
+                           << " = byteround1(";
+                    if (elideClamp) {
+                        source << alphaResult << ");\n";
+                    } else {
+                        source << "clamp(" << alphaResult << ", 0.0, 1.0));\n";
+                    }
                 }
-                bool opOk = true;
-                const std::string alphaResult = AlphaOperation(
-                    sp.AlphaOperation, alphaValues[0], alphaValues[1], alphaValues[2], opOk);
-                source << "    " << tevPrec << "float alpha_output_" << stage
-                       << " = byteround1(clamp(" << alphaResult
-                       << ", 0.0, 1.0));\n";
                 source << "    combiner_output.a = ";
                 appendScaledAlpha(stage, sp.AlphaScale, false);
                 source << ";\n";
@@ -1731,12 +1877,31 @@ bool GenerateSm3dlPicaFragmentShader(
                 source << "    next_combiner_buffer.a = combiner_output.a;\n";
             }
         }
-        source << "    float pica_early_alpha = combiner_output.a;\n"
-                  "    int alpha_byte = int(pica_early_alpha * 255.0);\n"
-                  "    if (" << AlphaDiscardCondition(alphaFunction)
-               << ") discard;\n";
+        source << "    float pica_early_alpha = combiner_output.a;\n";
+        if (directEarlyAlphaByte) {
+            const uint32_t lastScale = stages[lastComputedAlphaStage].AlphaScale;
+            if (lastScale == 1U) {
+                source << "    int alpha_byte = int(pica_early_alpha_byte);\n";
+            } else {
+                source << "    int alpha_byte = min(int(pica_early_alpha_byte) * "
+                       << lastScale << ", 255);\n";
+            }
+        } else {
+            source << "    int alpha_byte = int(pica_early_alpha * 255.0);\n";
+        }
+        source << "    if (" << AlphaDiscardCondition(alphaFunction)
+               << (useV11Fast ? ") { discard; return; }\n" : ") discard;\n");
     }
     source << lightingMainBody;
+    if (sinkRoundedPrimary) {
+        emitRoundedPrimaryDecl();
+    }
+    if (sinkCombinerBuffers) {
+        emitCombinerBuffersDecl();
+    }
+    if (sinkCombinerOutput) {
+        emitCombinerOutputDecl();
+    }
     source << "    // SM3DL_PICA_LIGHTING_EXTENSION_POINT";
     hooks.Offsets[static_cast<size_t>(
         Sm3dl::Renderer::PicaShaderHook::PicaLighting)] =
@@ -1777,36 +1942,40 @@ bool GenerateSm3dlPicaFragmentShader(
             const bool advanceBufAlphaHere = sp.AdvanceBufAlpha && !hoistEarlyAlphaKill;
             const bool writeBufAlphaHere = sp.WriteBufAlpha && !hoistEarlyAlphaKill;
             if (sp.ComputeRgb) {
-                std::array<std::string, 3> colorValues;
-                for (size_t input = 0; input < 3U; ++input) {
-                    if ((sp.ColorInputMask & (1U << input)) == 0U) continue;
-                    bool modOk = true;
-                    const std::string_view srcExpr = HoistedSourceExpressionView(
-                        sp.ColorSources[input], stage, state, procTexEnabled);
-                    colorValues[input] = ColorModifier(srcExpr, sp.ColorModifiers[input], modOk);
-                }
-                bool opOk = true;
-                const std::string colorResult = ColorOperation(
-                    sp.ColorOperation, colorValues[0], colorValues[1], colorValues[2], opOk);
+                const std::string colorResult = buildColorResult(sp, stage);
+                const bool elideClamp = canElideTevClamp(
+                    sp.ColorOperation, sp.ColorSources, sp.ColorInputMask, true);
                 source << "    " << tevPrec << "vec3 color_output_" << stage
-                       << " = byteround3(clamp(" << colorResult
-                       << ", vec3(0.0), vec3(1.0)));\n";
+                       << " = byteround3(";
+                if (elideClamp) {
+                    source << colorResult << ");\n";
+                } else {
+                    source << "clamp(" << colorResult << ", vec3(0.0), vec3(1.0)));\n";
+                }
             }
             if (emitAlphaHere && sp.ColorOperation != 7U) {
-                std::array<std::string, 3> alphaValues;
-                for (size_t input = 0; input < 3U; ++input) {
-                    if ((sp.AlphaInputMask & (1U << input)) == 0U) continue;
-                    bool modOk = true;
-                    const std::string_view srcExpr = HoistedSourceExpressionView(
-                        sp.AlphaSources[input], stage, state, procTexEnabled);
-                    alphaValues[input] = AlphaModifier(srcExpr, sp.AlphaModifiers[input], modOk);
+                const std::string alphaResult = buildAlphaResult(sp, stage);
+                const bool elideClamp = canElideTevClamp(
+                    sp.AlphaOperation, sp.AlphaSources, sp.AlphaInputMask, false);
+                if (directLateAlphaByte && stage == lastComputedAlphaStage) {
+                    source << "    float pica_alpha_byte = floor(fma(";
+                    if (elideClamp) {
+                        source << alphaResult;
+                    } else {
+                        source << "clamp(" << alphaResult << ", 0.0, 1.0)";
+                    }
+                    source << ", 255.0, 0.5));\n"
+                           << "    float alpha_output_" << stage
+                           << " = pica_alpha_byte * (1.0 / 255.0);\n";
+                } else {
+                    source << "    " << tevPrec << "float alpha_output_" << stage
+                           << " = byteround1(";
+                    if (elideClamp) {
+                        source << alphaResult << ");\n";
+                    } else {
+                        source << "clamp(" << alphaResult << ", 0.0, 1.0));\n";
+                    }
                 }
-                bool opOk = true;
-                const std::string alphaResult = AlphaOperation(
-                    sp.AlphaOperation, alphaValues[0], alphaValues[1], alphaValues[2], opOk);
-                source << "    " << tevPrec << "float alpha_output_" << stage
-                       << " = byteround1(clamp(" << alphaResult
-                       << ", 0.0, 1.0));\n";
             }
             if (sp.ComputeRgb && emitAlphaHere) {
                 source << "    combiner_output = vec4(";
@@ -1896,9 +2065,19 @@ bool GenerateSm3dlPicaFragmentShader(
                   "        if (alpha_discard) discard;\n"
                   "    }\n";
     } else if (effectiveAlphaTest && !hoistEarlyAlphaKill) {
-        source << "    int alpha_byte = int(combiner_output.a * 255.0);\n"
-               << "    if (" << AlphaDiscardCondition(alphaFunction)
-               << ") discard;\n";
+        if (directLateAlphaByte) {
+            const uint32_t lastScale = stages[lastComputedAlphaStage].AlphaScale;
+            if (lastScale == 1U) {
+                source << "    int alpha_byte = int(pica_alpha_byte);\n";
+            } else {
+                source << "    int alpha_byte = min(int(pica_alpha_byte) * "
+                       << lastScale << ", 255);\n";
+            }
+        } else {
+            source << "    int alpha_byte = int(combiner_output.a * 255.0);\n";
+        }
+        source << "    if (" << AlphaDiscardCondition(alphaFunction)
+               << (useV11Fast ? ") { discard; return; }\n" : ") discard;\n");
     }
     hooks.Offsets[static_cast<size_t>(
         Sm3dl::Renderer::PicaShaderHook::BeforeDepth)] =

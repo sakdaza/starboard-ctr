@@ -20,10 +20,11 @@
 
 namespace Sm3dlNativeGame {
 
-inline constexpr uint32_t kSwitchShaderPrecompileRecipeVersion = 12U;
+inline constexpr uint32_t kSwitchShaderPrecompileRecipeVersion = 13U;
 inline constexpr uint32_t kSwitchShaderPrecompileFastV8RecipeVersion = 8U;
 inline constexpr uint32_t kSwitchShaderPrecompileFastV9RecipeVersion = 9U;
 inline constexpr uint32_t kSwitchShaderPrecompileFastV10RecipeVersion = 10U;
+inline constexpr uint32_t kSwitchShaderPrecompileFastV11RecipeVersion = 13U;
 // Minimum recipe version accepted without forcing a blocking boot recompile on
 // existing installations. Keeping this at 2U guarantees users updating from
 // earlier releases (e.g. recipe=2, recipe=6, or recipe=8 packs) boot
@@ -130,8 +131,7 @@ struct PrecompileBootBudget {
 // Selects whether runtime fast-math fragment codegen enables Wave 23 v10
 // optimizations (pre-decoded RG16F lighting+fog LUT, compact -1,024 B fragment
 // UBO, and CPU-normalized directional lights). Existing recipe 2..9 packs stay
-// on their matching v7/v8/v9 dialect until the silent Core-1 background
-// upgrader swaps in the verified recipe=10 pack.
+// on their matching v7/v8/v9 dialect until rebuilt or upgraded.
 [[nodiscard]] constexpr bool ResolveFastMathV10Mode(
     bool fastMath,
     bool hasValidExistingPack,
@@ -148,6 +148,33 @@ struct PrecompileBootBudget {
     }
     if (hasValidExistingPack &&
         existingStampRecipeVersion < kSwitchShaderPrecompileFastV10RecipeVersion) {
+        return false;
+    }
+    return true;
+}
+
+// Selects whether runtime fast-math fragment codegen enables Wave 30A v11
+// Maxwell optimizations (scalar-first lighting FMA accumulation, half-vector
+// algebra without h_norm, hoisted N.V LUT taps, rational quaternion-to-normal,
+// operand-aware TEV templates, early alpha-kill return, and live-range
+// sinking). Existing recipe 2..12 packs stay on their matching v7..v10 dialect
+// with zero boot wait until rebuilt or upgraded to recipe 13.
+[[nodiscard]] constexpr bool ResolveFastMathV11Mode(
+    bool fastMath,
+    bool hasValidExistingPack,
+    uint32_t existingStampRecipeVersion,
+    FastMathV8Override overrideMode = FastMathV8Override::Auto) noexcept {
+    if (!fastMath) {
+        return false;
+    }
+    if (overrideMode == FastMathV8Override::ForceV8) {
+        return true;
+    }
+    if (overrideMode == FastMathV8Override::ForceLegacyV7) {
+        return false;
+    }
+    if (hasValidExistingPack &&
+        existingStampRecipeVersion < kSwitchShaderPrecompileFastV11RecipeVersion) {
         return false;
     }
     return true;

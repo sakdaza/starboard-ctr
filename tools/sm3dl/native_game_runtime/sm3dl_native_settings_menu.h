@@ -1592,7 +1592,7 @@ struct CornerDebugBoxRect {
 
 // Current latest DKP1 shader precompile recipe version displayed in
 // Settings -> Display -> Graphics -> Rebuild Shader Cache.
-inline constexpr uint32_t kLatestShaderPackRecipeVersion = 11U;
+inline constexpr uint32_t kLatestShaderPackRecipeVersion = 13U;
 
 // True when a valid older shader pack is active and an optional full rebuild
 // would upgrade it to a newer recipe version.

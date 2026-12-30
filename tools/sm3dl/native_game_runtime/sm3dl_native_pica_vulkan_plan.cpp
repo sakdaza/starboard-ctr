@@ -1708,6 +1708,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             const bool fastMathV8 = TevExpressions::FragmentFastMathV8();
             const bool fastMathV9 = TevExpressions::FragmentFastMathV9();
             const bool fastMathV10 = TevExpressions::FragmentFastMathV10();
+            const bool fastMathV11 = TevExpressions::FragmentFastMathV11();
             const bool deko3dHw = TevExpressions::FragmentDeko3dHwFeaturesEnabled();
             const bool useFoldedDepth = fastMathV9 && deko3dHw;
             const bool hasValidLuts =
@@ -1754,6 +1755,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             if (fastMathV9) flags |= 1U << 26U;
             if (deko3dHw) flags |= 1U << 27U;
             if (fastMathV10) flags |= 1U << 28U;
+            if (fastMathV11) flags |= 1U << 29U;
 
             Sm3dlPicaVulkanShaderSourceCache::FragmentStructuralMap::value_type*
                 fNode = nullptr;
@@ -1940,6 +1942,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         const bool fragFastMathV8 = TevExpressions::FragmentFastMathV8();
         const bool fragFastMathV9 = TevExpressions::FragmentFastMathV9();
         const bool fragFastMathV10 = TevExpressions::FragmentFastMathV10();
+        const bool fragFastMathV11 = TevExpressions::FragmentFastMathV11();
         const uint16_t fragDialectFlags = static_cast<uint16_t>(
             (fragFastMath ? Fast::Deko3d::kShaderDialectFastMath : 0U) |
             ((fragFastMath && fragFastMathV8)
@@ -1950,6 +1953,10 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                  : 0U) |
             ((fragFastMath && fragFastMathV8 && fragFastMathV9 && fragFastMathV10)
                  ? Fast::Deko3d::kShaderDialectFastMathV10
+                 : 0U) |
+            ((fragFastMath && fragFastMathV8 && fragFastMathV9 &&
+              fragFastMathV10 && fragFastMathV11)
+                 ? Fast::Deko3d::kShaderDialectFastMathV11
                  : 0U) |
             (activeTevMode == Sm3dlPicaTevMode::Parametric
                  ? Fast::Deko3d::kShaderDialectParametric
@@ -1964,7 +1971,8 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             (fragFastMath ? 0x9E3779B97F4A7C15ULL : 0ULL) ^
             (fragFastMathV8 ? 0xD1B54A32D192ED03ULL : 0ULL) ^
             (fragFastMathV9 ? 0x94D049BB133111EBULL : 0ULL) ^
-            (fragFastMathV10 ? 0xBF58476D1CE4E5B9ULL : 0ULL);
+            (fragFastMathV10 ? 0xBF58476D1CE4E5B9ULL : 0ULL) ^
+            (fragFastMathV11 ? 0x2545F4914F6CDD1DULL : 0ULL);
         const auto cachedFragment =
             shaderCache != nullptr
                 ? shaderCache->FragmentSources.find(fragmentCacheKey)
@@ -2174,7 +2182,8 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                     (fragFastMath ? 0x9E3779B97F4A7C15ULL : 0ULL) ^
                     (fragFastMathV8 ? 0xD1B54A32D192ED03ULL : 0ULL) ^
                     (fragFastMathV9 ? 0x94D049BB133111EBULL : 0ULL) ^
-                    (fragFastMathV10 ? 0xBF58476D1CE4E5B9ULL : 0ULL);
+                    (fragFastMathV10 ? 0xBF58476D1CE4E5B9ULL : 0ULL) ^
+                    (fragFastMathV11 ? 0x2545F4914F6CDD1DULL : 0ULL);
                 bool resolvedNoDiscard = false;
                 if (shaderCache != nullptr) {
                     const auto cachedNoDiscard =

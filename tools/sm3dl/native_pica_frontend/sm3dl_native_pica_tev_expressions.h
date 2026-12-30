@@ -69,6 +69,11 @@ inline std::atomic<int8_t>& FastMathV10Override() noexcept {
     static std::atomic<int8_t> state{-1};
     return state;
 }
+inline std::atomic<int8_t>& FastMathV11Override() noexcept {
+    // -1 = unset (platform/env default), 0 = pin v10 dialect, 1 = Wave 30A v11 fast-math.
+    static std::atomic<int8_t> state{-1};
+    return state;
+}
 inline std::atomic<int8_t>& Deko3dHwShaderFeaturesOverride() noexcept {
     // -1 = platform default (Deko3dRendererSelected on Switch, true on host fast-math).
     static std::atomic<int8_t> state{-1};
@@ -91,6 +96,11 @@ inline int8_t& ThreadLocalFastMathV9Override() noexcept {
 }
 inline int8_t& ThreadLocalFastMathV10Override() noexcept {
     // -1 = inherit global, 0 = pin v9 dialect, 1 = force v10 Maxwell (thread-isolated).
+    static thread_local int8_t state = -1;
+    return state;
+}
+inline int8_t& ThreadLocalFastMathV11Override() noexcept {
+    // -1 = inherit global, 0 = pin v10 dialect, 1 = force v11 Maxwell (thread-isolated).
     static thread_local int8_t state = -1;
     return state;
 }
@@ -214,6 +224,41 @@ inline bool FragmentFastMathV10() {
     return FragmentFastMath() && FragmentFastMathV10Configured();
 }
 
+inline void SetFragmentFastMathV11Enabled(bool enabled) noexcept {
+    Detail::FastMathV11Override().store(enabled ? 1 : 0, std::memory_order_release);
+}
+
+inline void ResetFragmentFastMathV11Override() noexcept {
+    Detail::FastMathV11Override().store(-1, std::memory_order_release);
+}
+
+inline bool FragmentFastMathV11Configured() noexcept {
+    if (!FragmentFastMathV10Configured()) {
+        return false;
+    }
+    const int8_t tl = Detail::ThreadLocalFastMathV11Override();
+    if (tl >= 0) {
+        return tl != 0;
+    }
+    const int8_t ov = Detail::FastMathV11Override().load(std::memory_order_acquire);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+#if defined(__SWITCH__)
+    return true;
+#else
+    const char* value = std::getenv("SM3DL_SHADER_FAST_V11");
+    if (value != nullptr && value[0] == '0') {
+        return false;
+    }
+    return true;
+#endif
+}
+
+inline bool FragmentFastMathV11() {
+    return FragmentFastMath() && FragmentFastMathV11Configured();
+}
+
 // True when the active backend supports Deko3D hardware viewport depth-range
 // folding and read-only-Z/S fixed-function ROP alpha testing.
 inline void SetFragmentDeko3dHwFeaturesEnabled(bool enabled) noexcept {
@@ -269,34 +314,52 @@ struct ScopedFragmentFastMathV10Override {
     ScopedFragmentFastMathV10Override& operator=(const ScopedFragmentFastMathV10Override&) = delete;
 };
 
+struct ScopedFragmentFastMathV11Override {
+    int8_t Prev = -1;
+    explicit ScopedFragmentFastMathV11Override(bool enabled) noexcept
+        : Prev(Detail::FastMathV11Override().exchange(enabled ? 1 : 0, std::memory_order_acq_rel)) {}
+    ~ScopedFragmentFastMathV11Override() {
+        Detail::FastMathV11Override().store(Prev, std::memory_order_release);
+    }
+    ScopedFragmentFastMathV11Override(const ScopedFragmentFastMathV11Override&) = delete;
+    ScopedFragmentFastMathV11Override& operator=(const ScopedFragmentFastMathV11Override&) = delete;
+};
+
 // Thread-isolated override for offline/background shader compilation so a
-// background upgrader can generate v10 GLSL concurrently while live gameplay
-// threads remain strictly on the active session's v7/v8/v9 dialect with zero
-// global state mutation.
+// background upgrader can generate v11 GLSL concurrently while live gameplay
+// threads remain strictly on the active session's v7/v8/v9/v10 dialect with
+// zero global state mutation.
 struct ScopedThreadLocalFastMathDialect {
     int8_t PrevFast = -1;
     int8_t PrevV8 = -1;
     int8_t PrevV9 = -1;
     int8_t PrevV10 = -1;
+    int8_t PrevV11 = -1;
     ScopedThreadLocalFastMathDialect(bool fastMath, bool fastMathV8) noexcept
-        : ScopedThreadLocalFastMathDialect(fastMath, fastMathV8, false, false) {}
+        : ScopedThreadLocalFastMathDialect(fastMath, fastMathV8, false, false, false) {}
     ScopedThreadLocalFastMathDialect(bool fastMath, bool fastMathV8, bool fastMathV9) noexcept
-        : ScopedThreadLocalFastMathDialect(fastMath, fastMathV8, fastMathV9, false) {}
+        : ScopedThreadLocalFastMathDialect(fastMath, fastMathV8, fastMathV9, false, false) {}
     ScopedThreadLocalFastMathDialect(bool fastMath, bool fastMathV8, bool fastMathV9, bool fastMathV10) noexcept
+        : ScopedThreadLocalFastMathDialect(fastMath, fastMathV8, fastMathV9, fastMathV10, false) {}
+    ScopedThreadLocalFastMathDialect(bool fastMath, bool fastMathV8, bool fastMathV9, bool fastMathV10,
+                                     bool fastMathV11) noexcept
         : PrevFast(Detail::ThreadLocalFastMathOverride()),
           PrevV8(Detail::ThreadLocalFastMathV8Override()),
           PrevV9(Detail::ThreadLocalFastMathV9Override()),
-          PrevV10(Detail::ThreadLocalFastMathV10Override()) {
+          PrevV10(Detail::ThreadLocalFastMathV10Override()),
+          PrevV11(Detail::ThreadLocalFastMathV11Override()) {
         Detail::ThreadLocalFastMathOverride() = fastMath ? 1 : 0;
         Detail::ThreadLocalFastMathV8Override() = fastMathV8 ? 1 : 0;
         Detail::ThreadLocalFastMathV9Override() = fastMathV9 ? 1 : 0;
         Detail::ThreadLocalFastMathV10Override() = fastMathV10 ? 1 : 0;
+        Detail::ThreadLocalFastMathV11Override() = fastMathV11 ? 1 : 0;
     }
     ~ScopedThreadLocalFastMathDialect() {
         Detail::ThreadLocalFastMathOverride() = PrevFast;
         Detail::ThreadLocalFastMathV8Override() = PrevV8;
         Detail::ThreadLocalFastMathV9Override() = PrevV9;
         Detail::ThreadLocalFastMathV10Override() = PrevV10;
+        Detail::ThreadLocalFastMathV11Override() = PrevV11;
     }
     ScopedThreadLocalFastMathDialect(const ScopedThreadLocalFastMathDialect&) = delete;
     ScopedThreadLocalFastMathDialect& operator=(const ScopedThreadLocalFastMathDialect&) = delete;
@@ -420,6 +483,138 @@ inline std::string AlphaOperation(uint8_t operation, std::string_view a,
         return ConcatViews("fma(", a, ", ", b, ", ", c, ")");
     case 9:
         return ConcatViews("min(", a, " + ", b, ", 1.0) * ", c);
+    default:
+        supported = false;
+        return "0.0";
+    }
+}
+
+// Wave 30A v11 operand-aware TEV helpers: decompose (1 - x) modifiers so
+// INTERPOLATE flips mix(b, a, 1 - c) -> mix(a, b, c), MODULATE folds
+// a * (1 - b) -> fma(-a, b, a), and ADD_MULT uses clamp(a + b, 0, 1) * c
+// so Maxwell .SAT folds into FADD.SAT.
+inline std::string ColorModifierBase(std::string_view source, uint8_t modifier,
+                                     bool& inverted, bool& supported) {
+    inverted = (modifier & 1U) != 0U;
+    switch (modifier & 0xEU) {
+    case 0x0:
+        return ConcatViews(source, ".rgb");
+    case 0x2:
+        return ConcatViews(source, ".aaa");
+    case 0x4:
+        return ConcatViews(source, ".rrr");
+    case 0x8:
+        return ConcatViews(source, ".ggg");
+    case 0xC:
+        return ConcatViews(source, ".bbb");
+    default:
+        inverted = false;
+        supported = false;
+        return "vec3(0.0)";
+    }
+}
+
+inline std::string AlphaModifierBase(std::string_view source, uint8_t modifier,
+                                     bool& inverted, bool& supported) {
+    inverted = (modifier & 1U) != 0U;
+    switch (modifier & 0x6U) {
+    case 0:
+        return ConcatViews(source, ".a");
+    case 2:
+        return ConcatViews(source, ".r");
+    case 4:
+        return ConcatViews(source, ".g");
+    case 6:
+        return ConcatViews(source, ".b");
+    default:
+        inverted = false;
+        supported = false;
+        return "0.0";
+    }
+}
+
+inline std::string ColorOperationFastV11(uint8_t operation,
+                                         std::string_view baseA, bool invA,
+                                         std::string_view baseB, bool invB,
+                                         std::string_view baseC, bool invC,
+                                         bool& supported) {
+    const auto full = [](std::string_view base, bool inv) {
+        return inv ? ConcatViews("(vec3(1.0) - ", base, ")") : std::string(base);
+    };
+    switch (operation) {
+    case 0:
+        return full(baseA, invA);
+    case 1:
+        if (!invA && invB) {
+            return ConcatViews("fma(-", baseA, ", ", baseB, ", ", baseA, ")");
+        }
+        if (invA && !invB) {
+            return ConcatViews("fma(-", baseB, ", ", baseA, ", ", baseB, ")");
+        }
+        return ConcatViews(full(baseA, invA), " * ", full(baseB, invB));
+    case 2:
+        return ConcatViews(full(baseA, invA), " + ", full(baseB, invB));
+    case 3:
+        return ConcatViews(full(baseA, invA), " + ", full(baseB, invB), " - vec3(0.5)");
+    case 4:
+        if (invC) {
+            return ConcatViews("mix(", full(baseA, invA), ", ", full(baseB, invB), ", ", baseC, ")");
+        }
+        return ConcatViews("mix(", full(baseB, invB), ", ", full(baseA, invA), ", ", baseC, ")");
+    case 5:
+        return ConcatViews(full(baseA, invA), " - ", full(baseB, invB));
+    case 6:
+    case 7:
+        return ConcatViews("vec3(dot(", full(baseA, invA), " - vec3(0.5), ",
+                           full(baseB, invB), " - vec3(0.5)) * 4.0)");
+    case 8:
+        return ConcatViews("fma(", full(baseA, invA), ", ", full(baseB, invB), ", ",
+                           full(baseC, invC), ")");
+    case 9:
+        return ConcatViews("clamp(", full(baseA, invA), " + ", full(baseB, invB),
+                           ", vec3(0.0), vec3(1.0)) * ", full(baseC, invC));
+    default:
+        supported = false;
+        return "vec3(0.0)";
+    }
+}
+
+inline std::string AlphaOperationFastV11(uint8_t operation,
+                                         std::string_view baseA, bool invA,
+                                         std::string_view baseB, bool invB,
+                                         std::string_view baseC, bool invC,
+                                         bool& supported) {
+    const auto full = [](std::string_view base, bool inv) {
+        return inv ? ConcatViews("(1.0 - ", base, ")") : std::string(base);
+    };
+    switch (operation) {
+    case 0:
+        return full(baseA, invA);
+    case 1:
+        if (!invA && invB) {
+            return ConcatViews("fma(-", baseA, ", ", baseB, ", ", baseA, ")");
+        }
+        if (invA && !invB) {
+            return ConcatViews("fma(-", baseB, ", ", baseA, ", ", baseB, ")");
+        }
+        return ConcatViews(full(baseA, invA), " * ", full(baseB, invB));
+    case 2:
+        return ConcatViews(full(baseA, invA), " + ", full(baseB, invB));
+    case 3:
+        return ConcatViews(full(baseA, invA), " + ", full(baseB, invB), " - 0.5");
+    case 4:
+        if (invC) {
+            return ConcatViews("mix(", full(baseA, invA), ", ", full(baseB, invB), ", ", baseC, ")");
+        }
+        return ConcatViews("mix(", full(baseB, invB), ", ", full(baseA, invA), ", ", baseC, ")");
+    case 5:
+        return ConcatViews(full(baseA, invA), " - ", full(baseB, invB));
+    case 8:
+        return ConcatViews("fma(", full(baseA, invA), ", ", full(baseB, invB), ", ",
+                           full(baseC, invC), ")");
+    case 9:
+        return ConcatViews("clamp(", full(baseA, invA), " + ", full(baseB, invB),
+                           ", 0.0, 1.0) * ", full(baseC, invC));
     default:
         supported = false;
         return "0.0";

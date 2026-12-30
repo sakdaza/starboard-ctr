@@ -7524,12 +7524,12 @@ int main() {
                         "rebuild_shader_cache must sit under Display > Graphics within the 8-row zero-scroll limit");
 
                 // Live shader pack recipe label & update availability indicator.
-                Require(kLatestShaderPackRecipeVersion == 11U &&
-                            FormatShaderCacheVersionLabel(10U) == "v10 -> v11" &&
-                            FormatShaderCacheVersionLabel(11U) == "v11 (Latest)" &&
-                            IsShaderCacheUpdateAvailable(10U) &&
-                            !IsShaderCacheUpdateAvailable(11U),
-                        "kLatestShaderPackRecipeVersion must match recipe v11 and flag v10 -> v11");
+                Require(kLatestShaderPackRecipeVersion == 13U &&
+                            FormatShaderCacheVersionLabel(12U) == "v12 -> v13" &&
+                            FormatShaderCacheVersionLabel(13U) == "v13 (Latest)" &&
+                            IsShaderCacheUpdateAvailable(12U) &&
+                            !IsShaderCacheUpdateAvailable(13U),
+                        "kLatestShaderPackRecipeVersion must match recipe v13 and flag v12 -> v13");
                 Require(FormatShaderCacheVersionLabel(7U, 10U) == "v7 -> v10" &&
                             FormatShaderCacheVersionLabel(9U, 10U) == "v9 -> v10" &&
                             FormatShaderCacheVersionLabel(10U, 10U) == "v10 (Latest)" &&

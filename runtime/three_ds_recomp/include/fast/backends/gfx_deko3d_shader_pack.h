@@ -61,6 +61,10 @@ inline std::atomic<bool>& ActiveFragmentFastMathV10Flag() noexcept {
     static std::atomic<bool> flag{true};
     return flag;
 }
+inline std::atomic<bool>& ActiveFragmentFastMathV11Flag() noexcept {
+    static std::atomic<bool> flag{true};
+    return flag;
+}
 } // namespace detail
 
 inline void SetActiveFragmentFastMathV8(bool enabled) noexcept {
@@ -85,6 +89,14 @@ inline void SetActiveFragmentFastMathV10(bool enabled) noexcept {
 
 [[nodiscard]] inline bool ActiveFragmentFastMathV10() noexcept {
     return detail::ActiveFragmentFastMathV10Flag().load(std::memory_order_acquire);
+}
+
+inline void SetActiveFragmentFastMathV11(bool enabled) noexcept {
+    detail::ActiveFragmentFastMathV11Flag().store(enabled, std::memory_order_release);
+}
+
+[[nodiscard]] inline bool ActiveFragmentFastMathV11() noexcept {
+    return detail::ActiveFragmentFastMathV11Flag().load(std::memory_order_acquire);
 }
 
 #if defined(__SWITCH__)
@@ -730,6 +742,7 @@ inline constexpr uint16_t kShaderDialectFastMathV9 = 1U << 4U;
 inline constexpr uint16_t kShaderDialectPositionOnly = 1U << 5U;
 inline constexpr uint16_t kShaderDialectBoolSpecialized = 1U << 6U;
 inline constexpr uint16_t kShaderDialectFastMathV10 = 1U << 7U;
+inline constexpr uint16_t kShaderDialectFastMathV11 = 1U << 8U;
 
 // Optional optimization vertex-shader variants (PositionOnly, 0x20/0x28, added
 // in shader-pack recipe 10) must only be used when already ready in the shader
@@ -825,13 +838,18 @@ inline constexpr std::string_view kPicaAlphaOnlyDiscardMarker =
     "    float pica_early_alpha = combiner_output.a;\n"
     "    int alpha_byte = int(pica_early_alpha * 255.0);\n"
     "    if (";
+inline constexpr std::string_view kPicaAlphaOnlyDiscardPrefix =
+    "    float pica_early_alpha = combiner_output.a;\n"
+    "    int alpha_byte = ";
+inline constexpr std::string_view kPicaAlphaOnlyDiscardIfPrefix = "    if (";
 inline constexpr std::string_view kPicaAlphaOnlyDiscardKill = ") discard;\n";
+inline constexpr std::string_view kPicaAlphaOnlyDiscardKillV11 = ") { discard; return; }\n";
 inline constexpr std::string_view kPicaAlphaOnlyDiscardEpilogue = "    pica_color = vec4(0.0);\n}\n";
 
 // Builds the AlphaOnlyDiscard stage of a canonical specialized fragment
 // stage. Fails (and leaves `out` empty) unless the text has exactly the
-// hoisted shape: one main(), one discard (the hoisted one, at main's top
-// brace level), the color output declared ahead of it, and neither
+// hoisted shape (v10 or v11): one main(), one discard (the hoisted one, at
+// main's top brace level), the color output declared ahead of it, and neither
 // early_fragment_tests nor a depth or image write anywhere.
 [[nodiscard]] inline bool BuildPicaAlphaOnlyDiscardFragmentSource(std::string_view canonical, std::string& out) {
     constexpr size_t npos = std::string_view::npos;
@@ -844,7 +862,7 @@ inline constexpr std::string_view kPicaAlphaOnlyDiscardEpilogue = "    pica_colo
         }
         return count;
     };
-    if (occurrences(kPicaAlphaOnlyDiscardMarker) != 1U || occurrences("discard") != 1U ||
+    if (occurrences(kPicaAlphaOnlyDiscardPrefix) != 1U || occurrences("discard") != 1U ||
         occurrences(kMain) != 1U) {
         return false;
     }
@@ -852,15 +870,29 @@ inline constexpr std::string_view kPicaAlphaOnlyDiscardEpilogue = "    pica_colo
         canonical.find("imageAtomic") != npos || canonical.find("early_fragment_tests") != npos) {
         return false;
     }
-    const size_t marker = canonical.find(kPicaAlphaOnlyDiscardMarker);
-    const size_t conditionBegin = marker + kPicaAlphaOnlyDiscardMarker.size();
+    const size_t marker = canonical.find(kPicaAlphaOnlyDiscardPrefix);
+    const size_t alphaExprBegin = marker + kPicaAlphaOnlyDiscardPrefix.size();
+    const size_t alphaLineEnd = canonical.find('\n', alphaExprBegin);
+    if (alphaLineEnd == npos || alphaLineEnd <= alphaExprBegin + 1U || canonical[alphaLineEnd - 1U] != ';') {
+        return false;
+    }
+    const size_t ifLineBegin = alphaLineEnd + 1U;
+    if (ifLineBegin + kPicaAlphaOnlyDiscardIfPrefix.size() >= canonical.size() ||
+        canonical.substr(ifLineBegin, kPicaAlphaOnlyDiscardIfPrefix.size()) != kPicaAlphaOnlyDiscardIfPrefix) {
+        return false;
+    }
+    const size_t conditionBegin = ifLineBegin + kPicaAlphaOnlyDiscardIfPrefix.size();
     const size_t lineEnd = canonical.find('\n', conditionBegin);
     if (lineEnd == npos) {
         return false;
     }
-    // The only discard closes the marker's own `if (` line.
+    // The only discard closes the marker's own `if (` line (v10 or v11).
     const std::string_view killLine = canonical.substr(conditionBegin, lineEnd + 1U - conditionBegin);
-    if (killLine.size() <= kPicaAlphaOnlyDiscardKill.size() || !killLine.ends_with(kPicaAlphaOnlyDiscardKill)) {
+    const bool validV10Kill =
+        killLine.size() > kPicaAlphaOnlyDiscardKill.size() && killLine.ends_with(kPicaAlphaOnlyDiscardKill);
+    const bool validV11Kill =
+        killLine.size() > kPicaAlphaOnlyDiscardKillV11.size() && killLine.ends_with(kPicaAlphaOnlyDiscardKillV11);
+    if (!validV10Kill && !validV11Kill) {
         return false;
     }
     const size_t mainBegin = canonical.find(kMain);
@@ -891,10 +923,12 @@ inline constexpr std::string_view kPicaAlphaOnlyDiscardEpilogue = "    pica_colo
 
 [[nodiscard]] constexpr uint32_t EncodeShaderStateHeaderDialectFlags(bool fastMath, bool fastMathV8,
                                                                      bool fastMathV9 = false,
-                                                                     bool fastMathV10 = false) noexcept {
+                                                                     bool fastMathV10 = false,
+                                                                     bool fastMathV11 = false) noexcept {
     return (fastMath ? 1U : 0U) | ((fastMath && fastMathV8) ? 2U : 0U) |
            ((fastMath && fastMathV8 && fastMathV9) ? 4U : 0U) |
-           ((fastMath && fastMathV8 && fastMathV9 && fastMathV10) ? 8U : 0U);
+           ((fastMath && fastMathV8 && fastMathV9 && fastMathV10) ? 8U : 0U) |
+           ((fastMath && fastMathV8 && fastMathV9 && fastMathV10 && fastMathV11) ? 16U : 0U);
 }
 
 [[nodiscard]] inline uint64_t HashShaderStateUamIdentity(std::string_view uamIdentity) noexcept {
@@ -1009,7 +1043,7 @@ class ShaderStateMapCache {
 
     [[nodiscard]] std::vector<uint8_t> Serialize(std::string_view uamIdentity, bool fastMath, bool fastMathV8,
                                                  uint32_t packCount, bool fastMathV9 = false,
-                                                 bool fastMathV10 = false) const {
+                                                 bool fastMathV10 = false, bool fastMathV11 = false) const {
         std::vector<ShaderStateMapDiskEntry> rows;
         rows.reserve(mEntries.size());
         for (const auto& [k, v] : mEntries) {
@@ -1029,7 +1063,8 @@ class ShaderStateMapCache {
         ShaderStateMapHeader hdr{};
         hdr.Magic = kShaderStateMapMagic;
         hdr.Version = kShaderStateMapVersion;
-        hdr.DialectHeaderFlags = EncodeShaderStateHeaderDialectFlags(fastMath, fastMathV8, fastMathV9, fastMathV10);
+        hdr.DialectHeaderFlags =
+            EncodeShaderStateHeaderDialectFlags(fastMath, fastMathV8, fastMathV9, fastMathV10, fastMathV11);
         hdr.PackCount = packCount;
         hdr.UamIdentityHash = HashShaderStateUamIdentity(uamIdentity);
         hdr.EntryCount = static_cast<uint32_t>(rows.size());
@@ -1043,7 +1078,7 @@ class ShaderStateMapCache {
     bool Deserialize(std::span<const uint8_t> bytes, std::string_view expectedUamIdentity, bool expectedFastMath,
                      bool expectedFastMathV8, uint32_t expectedPackCount, bool expectedFastMathV9 = false,
                      bool allowPackCountMismatch = false, bool* outPackCountMatched = nullptr,
-                     bool expectedFastMathV10 = false) {
+                     bool expectedFastMathV10 = false, bool expectedFastMathV11 = false) {
         mEntries.clear();
         if (outPackCountMatched != nullptr) {
             *outPackCountMatched = false;
@@ -1056,7 +1091,8 @@ class ShaderStateMapCache {
         const bool packCountMatched = (hdr.PackCount == expectedPackCount);
         if (hdr.Magic != kShaderStateMapMagic || hdr.Version != kShaderStateMapVersion ||
             hdr.DialectHeaderFlags != EncodeShaderStateHeaderDialectFlags(expectedFastMath, expectedFastMathV8,
-                                                                          expectedFastMathV9, expectedFastMathV10) ||
+                                                                          expectedFastMathV9, expectedFastMathV10,
+                                                                          expectedFastMathV11) ||
             (!packCountMatched && !allowPackCountMismatch) ||
             hdr.UamIdentityHash != HashShaderStateUamIdentity(expectedUamIdentity) ||
             hdr.EntryCount > kMaxEntries) {

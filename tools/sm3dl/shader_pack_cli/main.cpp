@@ -236,7 +236,7 @@ int RunExtract(const std::filesystem::path& romfsPath,
     std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> jobs;
     Sm3dlNativeGame::StaticPrecompileExtractionStats stats;
     Sm3dlNativeGame::StaticPrecompileExtractOptions extractOpts;
-    extractOpts.FastMathDialect = fastMath ? Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10
+    extractOpts.FastMathDialect = fastMath ? Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV11
                                            : Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceExact;
     extractOpts.ExtraFragmentStatesPath = extraFragmentStatesPath;
     std::string err;
@@ -306,7 +306,7 @@ int RunBuild(const std::filesystem::path& romfsPath,
     std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> jobs;
     Sm3dlNativeGame::StaticPrecompileExtractionStats stats;
     Sm3dlNativeGame::StaticPrecompileExtractOptions extractOpts;
-    extractOpts.FastMathDialect = fastMath ? Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10
+    extractOpts.FastMathDialect = fastMath ? Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV11
                                            : Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceExact;
     extractOpts.ExtraFragmentStatesPath = extraFragmentStatesPath;
     std::string err;

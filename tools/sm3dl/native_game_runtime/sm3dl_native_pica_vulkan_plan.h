@@ -1152,6 +1152,7 @@ struct Sm3dlPicaVulkanFragmentStructuralStateKey {
     //   bit 26     : FragmentFastMathV9
     //   bit 27     : Deko3dHwFeaturesEnabled
     //   bit 28     : FragmentFastMathV10
+    //   bit 29     : FragmentFastMathV11
     uint32_t StateFlags;
     uint32_t Reg080;
     uint32_t Reg08F;

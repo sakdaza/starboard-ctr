@@ -78,6 +78,7 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
                                              bool parametric = false,
                                              bool fastMath = false,
                                              Sm3dlPicaFragmentLightingLiveness liveness = {},
-                                             bool fastMathV10 = false);
+                                             bool fastMathV10 = false,
+                                             bool fastMathV11 = false);
 
 } // namespace Sm3dlNativeGame

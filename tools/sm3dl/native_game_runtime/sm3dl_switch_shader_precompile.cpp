@@ -2859,6 +2859,7 @@ bool IsFastMathV9ActiveForDialect(Sm3dlPicaFastMathDialect dialect) noexcept {
     switch (dialect) {
     case Sm3dlPicaFastMathDialect::ForceFastV9:
     case Sm3dlPicaFastMathDialect::ForceFastV10:
+    case Sm3dlPicaFastMathDialect::ForceFastV11:
         return true;
     case Sm3dlPicaFastMathDialect::ForceFastV7:
     case Sm3dlPicaFastMathDialect::ForceFastV8:
@@ -2874,6 +2875,7 @@ bool IsDeko3dHwActiveForDialect(Sm3dlPicaFastMathDialect dialect) noexcept {
     switch (dialect) {
     case Sm3dlPicaFastMathDialect::ForceFastV9:
     case Sm3dlPicaFastMathDialect::ForceFastV10:
+    case Sm3dlPicaFastMathDialect::ForceFastV11:
         return true;
     case Sm3dlPicaFastMathDialect::ForceFastV7:
     case Sm3dlPicaFastMathDialect::ForceFastV8:
@@ -4293,13 +4295,17 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
             fastMath, hasValidExistingPack, existingStampRecipe, v8Override);
         const bool useV10 = ResolveFastMathV10Mode(
             fastMath, hasValidExistingPack, existingStampRecipe, v8Override);
+        const bool useV11 = ResolveFastMathV11Mode(
+            fastMath, hasValidExistingPack, existingStampRecipe, v8Override);
         TevExpressions::SetFragmentFastMathV8Enabled(useV8);
         TevExpressions::SetFragmentFastMathV9Enabled(useV9);
         TevExpressions::SetFragmentFastMathV10Enabled(useV10);
+        TevExpressions::SetFragmentFastMathV11Enabled(useV11);
         Fast::Deko3d::SetActiveFragmentFastMathV8(useV8);
         Fast::Deko3d::SetActiveFragmentFastMathV9(useV9);
         Fast::Deko3d::SetActiveFragmentFastMathV10(useV10);
-        return std::tuple<bool, bool, bool>{useV8, useV9, useV10};
+        Fast::Deko3d::SetActiveFragmentFastMathV11(useV11);
+        return std::tuple<bool, bool, bool, bool>{useV8, useV9, useV10, useV11};
     };
 
     if (!Fast::Deko3d::ShaderCompilerOnConsole()) {
@@ -4343,7 +4349,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     if (hasValidExistingPack && !existingStamp.empty()) {
         if (ShaderPrecompileStampIsCompatible(existingStamp, uamIdentity, fastMath, romfsSize, codeSize,
                                               minCompatibleRecipe)) {
-            const auto [useV8, useV9, useV10] = applyExistingPackDialect();
+            const auto [useV8, useV9, useV10, useV11] = applyExistingPackDialect();
             SetActiveShaderPackRecipeVersion(existingStampRecipe);
             // Clean any leftover boot partial logs only when actually present
             // in shadercache/ (avoids 4 unconditional FAT32 unlink IPCs per boot).
@@ -4372,13 +4378,13 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
                              "SM3DL_SHADER_PRECOMPILE armed opt-in background v%u->v%u upgrade "
                              "(instant boot on legacy v%s)\n",
                              existingStampRecipe, kSwitchShaderPrecompileRecipeVersion,
-                             useV9 ? "9" : (useV8 ? "8" : "7"));
+                             useV10 ? "10" : (useV9 ? "9" : (useV8 ? "8" : "7")));
             }
             std::fprintf(stderr,
                          "SM3DL_SHADER_PRECOMPILE up to date (%s, shader_recipe=%u recipe=%u "
-                         "fast_math_v8=%d fast_math_v9=%d fast_math_v10=%d)\n",
+                         "fast_math_v8=%d fast_math_v9=%d fast_math_v10=%d fast_math_v11=%d)\n",
                          packPath.c_str(), existingStampRecipe, existingStampRecipe,
-                         useV8 ? 1 : 0, useV9 ? 1 : 0, useV10 ? 1 : 0);
+                         useV8 ? 1 : 0, useV9 ? 1 : 0, useV10 ? 1 : 0, useV11 ? 1 : 0);
             return true;
         }
         updatingExistingPack = ShaderPrecompileStampMatchesCompiler(existingStamp, uamIdentity, fastMath);
@@ -4388,13 +4394,16 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     const bool compileV8 = fastMath && (v8Override != FastMathV8Override::ForceLegacyV7);
     const bool compileV9 = compileV8;
     const bool compileV10 = compileV8;
+    const bool compileV11 = compileV8;
     const uint32_t targetRecipe = (fastMath && !compileV8) ? 7U : kSwitchShaderPrecompileRecipeVersion;
     TevExpressions::SetFragmentFastMathV8Enabled(compileV8);
     TevExpressions::SetFragmentFastMathV9Enabled(compileV9);
     TevExpressions::SetFragmentFastMathV10Enabled(compileV10);
+    TevExpressions::SetFragmentFastMathV11Enabled(compileV11);
     Fast::Deko3d::SetActiveFragmentFastMathV8(compileV8);
     Fast::Deko3d::SetActiveFragmentFastMathV9(compileV9);
     Fast::Deko3d::SetActiveFragmentFastMathV10(compileV10);
+    Fast::Deko3d::SetActiveFragmentFastMathV11(compileV11);
     const std::string expectedStamp = BuildShaderPrecompileStamp(
         uamIdentity, fastMath, romfsSize, codeSize, targetRecipe);
 
@@ -5333,13 +5342,13 @@ void BackgroundShaderPackUpgrader::WorkerMain() {
         mConfig.OnToast(kShaderUpgradeUpdatingToast);
     }
 
-    // Extract v10 shader set offline with explicit ForceFastV10 dialect so live
-    // gameplay threads stay 100% isolated on legacy v7/v8/v9 without touching globals.
+    // Extract v11 shader set offline with explicit ForceFastV11 dialect so live
+    // gameplay threads stay 100% isolated on legacy v7/v8/v9/v10 without touching globals.
     std::vector<StaticPrecompileShaderJob> jobs;
     StaticPrecompileExtractionStats extractStats{};
     std::string extractErr;
     StaticPrecompileExtractOptions extractOpts{};
-    extractOpts.FastMathDialect = Sm3dlPicaFastMathDialect::ForceFastV10;
+    extractOpts.FastMathDialect = Sm3dlPicaFastMathDialect::ForceFastV11;
     extractOpts.ExtraFragmentStatesPath = mConfig.ExtraFragmentStatesPath;
     extractOpts.SingleThreaded = true;
     extractOpts.CancelRequested = &mCancel;

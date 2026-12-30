@@ -3805,6 +3805,272 @@ int main(int argc, char** argv) {
                 Sm3dlNativeGame::TevExpressions::ResetFragmentDeko3dHwFeaturesOverride();
             }
         }
+
+        // Wave 30A (v11): Maxwell fragment lighting & TEV codegen optimizations
+        // gated strictly behind ForceFastV11 / FragmentFastMathV11 so exact,
+        // parametric, and v7..v10 dialects stay 100% bit-identical.
+        {
+            // (a) Multi-light lit+fogged shader exercising scalar-first FMA
+            //     accumulation, half-vector algebra without h_norm, hoisted
+            //     light-invariant N.V LUT taps, min(floor(scaled), 255.0),
+            //     rational quaternion-to-normal, and live-range sinking.
+            auto v11Pkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>(*pkt);
+            v11Pkt->Registers[0x080U] = 1U;
+            v11Pkt->Registers[0x08FU] = 1U;
+            v11Pkt->Registers[0x0E0U] = 5U; // fog enabled
+            v11Pkt->Registers[0x104U] = 0U; // no alpha test
+            v11Pkt->Registers[0x1C2U] = 2U; // 3 lights
+            v11Pkt->Registers[0x1C3U] = (1U << 27U) | (3U << 2U) | (6U << 4U); // clampHighlights + Fresnel + envCfg=6
+            v11Pkt->Registers[0x1C4U] = 0xFD00FFFFU; // D0, D1, FR, RR, RG, RB + L1 distAtten
+            v11Pkt->Registers[0x1D9U] = 0x76543210U;
+            v11Pkt->Registers[0x1D0U] = 0U; // unsigned LUTs ([0, 1])
+            v11Pkt->Registers[0x1D2U] = 0U; // 1.0x LUT scale
+            // D0=NH(0), D1=VH(1), FR=NV(2), RB=NV(2), RG=NV(2), RR=NV(2)
+            v11Pkt->Registers[0x1D1U] = (0U << 0U) | (1U << 4U) | (2U << 12U) |
+                                        (2U << 16U) | (2U << 20U) | (2U << 24U);
+            v11Pkt->Registers[0x149U] = 1U | 4U | 8U; // L0: dir + geo0 + geo1
+            v11Pkt->Registers[0x159U] = 0U | 4U | 8U; // L1: point + geo0 + geo1
+            v11Pkt->Registers[0x169U] = 1U;           // L2: dir
+            // Stage 0: RGB = tex0 * (1 - const0), Alpha = tex0 * primary
+            v11Pkt->Registers[0x0C0U] = 0x000300E3U;
+            v11Pkt->Registers[0x0C1U] = 0x00000010U;
+            v11Pkt->Registers[0x0C2U] = 0x00010001U;
+            // Stage 1: RGB = mix(prev, frag_pri, 1 - const1.aaa), Alpha = (1 - prev) * const1
+            v11Pkt->Registers[0x0C8U] = 0x00EF0E1FU;
+            v11Pkt->Registers[0x0C9U] = 0x00001300U; // color mod2=3 (1-aaa), alpha mod0=1 (1-a)
+            v11Pkt->Registers[0x0CAU] = 0x00010004U;
+            // Stage 2: RGB = min(prev + frag_sec, 1) * const2, Alpha = mix(prev, const2, 1 - prev)
+            v11Pkt->Registers[0x0D0U] = 0x0FEF0E2FU;
+            v11Pkt->Registers[0x0D1U] = 0x00100000U; // alpha mod2=1 (1-a)
+            v11Pkt->Registers[0x0D2U] = 0x00040009U;
+            for (uint16_t passBase : {uint16_t{0x0D8U}, uint16_t{0x0F0U}, uint16_t{0x0F8U}}) {
+                v11Pkt->Registers[passBase] = 0x000F000FU;
+                v11Pkt->Registers[passBase + 1U] = 0U;
+                v11Pkt->Registers[passBase + 2U] = 0U;
+            }
+            auto v11St = st;
+            v11St.Textures[0].Enabled = true;
+
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsV11;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsV10Ref;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                        *v11Pkt, v11St, fsV11, &err,
+                        Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::OfflineSource,
+                        Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                        Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV11),
+                    err);
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                        *v11Pkt, v11St, fsV10Ref, &err,
+                        Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::OfflineSource,
+                        Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                        Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10),
+                    err);
+
+            // Rational quaternion-to-normal (no pica_normal_quaternion, keeps normal alias).
+            Require(fsV11.Source.find("float pica_qq = dot(pica_normquat, pica_normquat);") != std::string::npos &&
+                        fsV11.Source.find("float pica_q2 = 2.0 / max(pica_qq, 1.0e-30);") != std::string::npos &&
+                        fsV11.Source.find("vec3 normal = pica_lighting_normal;") != std::string::npos &&
+                        fsV11.Source.find("pica_normal_quaternion") == std::string::npos,
+                    "v11 unbumped non-tangent shader must use rational quaternion-to-normal and keep normal alias");
+            // Half-vector algebra without h_norm + safe lut_vh + reused hh for geo.
+            Require(fsV11.Source.find("float hh = dot(h, h);") != std::string::npos &&
+                        fsV11.Source.find("float inv_h = inversesqrt(max(hh, 1.0e-30));") != std::string::npos &&
+                        fsV11.Source.find("float lut_nh = clamp((pica_lut_nv + raw_ndotl) * inv_h, 0.0, 1.0);") !=
+                            std::string::npos &&
+                        fsV11.Source.find("float lut_vh = dot(pica_normalized_view, h) * inv_h;") !=
+                            std::string::npos &&
+                        fsV11.Source.find("float geo = hh == 0.0 ? 0.0 : min(ndotl / hh, 1.0);") !=
+                            std::string::npos &&
+                        fsV11.Source.find("h_norm") == std::string::npos,
+                    "v11 half-vector algebra must eliminate h_norm while keeping safe lut_vh and reused hh");
+            // Hoisted light-invariant N.V LUT taps (table 6 appears ONCE before light loop)
+            // and min(floor(scaled), 255.0) in unsigned LUT helper.
+            const size_t nvTap6 = fsV11.Source.find("pica_lighting_lut_unsigned(6, max(pica_lut_nv, 0.0));");
+            const size_t firstLightOpen = fsV11.Source.find("    {\n        vec3 l =");
+            Require(nvTap6 != std::string::npos && firstLightOpen != std::string::npos &&
+                        nvTap6 < firstLightOpen &&
+                        fsV11.Source.find("pica_lighting_lut_unsigned(6,", nvTap6 + 10U) == std::string::npos &&
+                        fsV11.Source.find("float idx_f = min(floor(scaled), 255.0);") != std::string::npos,
+                    "v11 must hoist light-invariant N.V LUT taps once before light loop and use min(floor(scaled), 255.0)");
+            // Scalar-first specular & diffuse accumulation + float(ndotl > 0.0) without sign().
+            Require(fsV11.Source.find("float(ndotl > 0.0)") != std::string::npos &&
+                        fsV11.Source.find("sign(ndotl)") == std::string::npos &&
+                        fsV11.Source.find("vec3 s0 =") == std::string::npos &&
+                        fsV11.Source.find("vec3 s1 =") == std::string::npos &&
+                        fsV11.Source.find("vec3 specular =") == std::string::npos &&
+                        fsV11.Source.find("vec3 diffuse =") == std::string::npos &&
+                        fsV11.Source.find("pica_specular_sum.rgb = fma(") != std::string::npos &&
+                        fsV11.Source.find("pica_diffuse_sum.rgb = fma(") != std::string::npos &&
+                        fsV11.Source.find("fragment_uniforms.lighting_global_ambient.rgb") != std::string::npos,
+                    "v11 must emit scalar-first FMA diffuse/specular accumulation with float(ndotl > 0.0)");
+            // Operand-aware TEV templates (fma(-a, b, a), mix(a, b, c), clamp(a + b, 0, 1) * c).
+            Require(fsV11.Source.find("fma(-pica_tex_sample0.rgb, fragment_uniforms.tev_constants[0].rgb, pica_tex_sample0.rgb)") !=
+                            std::string::npos &&
+                        fsV11.Source.find("mix(combiner_output.rgb, primary_fragment_color.rgb, fragment_uniforms.tev_constants[1].aaa)") !=
+                            std::string::npos &&
+                        fsV11.Source.find("clamp(combiner_output.rgb + secondary_fragment_color.rgb, vec3(0.0), vec3(1.0)) * fragment_uniforms.tev_constants[2].rgb") !=
+                            std::string::npos &&
+                        fsV11.Source.find("fma(-fragment_uniforms.tev_constants[1].a, combiner_output.a, fragment_uniforms.tev_constants[1].a)") !=
+                            std::string::npos &&
+                        fsV11.Source.find("mix(combiner_output.a, fragment_uniforms.tev_constants[2].a, combiner_output.a)") !=
+                            std::string::npos,
+                    "v11 must emit operand-aware TEV templates for MODULATE, INTERPOLATE, and ADD_MULT");
+            // Live-range sinking: rounded_primary_color and next_combiner_buffer sit
+            // AFTER lighting and BEFORE SM3DL_PICA_LIGHTING_EXTENSION_POINT.
+            const size_t primaryColorDecl = fsV11.Source.find("vec4 rounded_primary_color =");
+            const size_t nextBufDecl = fsV11.Source.find("vec4 next_combiner_buffer =");
+            const size_t lightEndAssign = fsV11.Source.find("secondary_fragment_color = vec4(clamp(");
+            const size_t extPoint = fsV11.Source.find("SM3DL_PICA_LIGHTING_EXTENSION_POINT");
+            Require(primaryColorDecl != std::string::npos && nextBufDecl != std::string::npos &&
+                        lightEndAssign != std::string::npos && extPoint != std::string::npos &&
+                        lightEndAssign < primaryColorDecl && primaryColorDecl < nextBufDecl &&
+                        nextBufDecl < extPoint && fsV11.Hooks.ValidFor(fsV11.Source),
+                    "v11 must sink rounded_primary_color and next_combiner_buffer past lighting before PicaLighting hook");
+            // v10 dialect stays completely untouched (zero v11 constructs leak into v10).
+            Require(fsV10Ref.Source.find("pica_normal_quaternion") != std::string::npos &&
+                        fsV10Ref.Source.find("sign(ndotl)") != std::string::npos &&
+                        fsV10Ref.Source.find("vec3 h_norm = pica_lighting_normalize(h);") != std::string::npos &&
+                        fsV10Ref.Source.find("float idx_f = clamp(floor(scaled), 0.0, 255.0);") != std::string::npos &&
+                        fsV10Ref.Source.find("pica_qq") == std::string::npos,
+                    "ForceFastV10 must remain 100% bit-identical with zero v11 changes");
+
+            // (b) Bump NormalMap + recalcBumpZ keeps pica_normal_quaternion and uses sqrt(clamp(...)).
+            auto bumpV11Pkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>(*v11Pkt);
+            bumpV11Pkt->Registers[0x080U] = 3U;
+            bumpV11Pkt->Registers[0x1C3U] = (1U << 27U) | (3U << 4U) | (1U << 28U) | (1U << 22U);
+            auto bumpV11St = v11St;
+            bumpV11St.Textures[1].Enabled = true;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsBumpV11;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                        *bumpV11Pkt, bumpV11St, fsBumpV11, &err,
+                        Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::OfflineSource,
+                        Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                        Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV11),
+                    err);
+            Require(fsBumpV11.Source.find("pica_normal_quaternion") != std::string::npos &&
+                        fsBumpV11.Source.find("sqrt(clamp(1.0 - dot(pica_surface_normal.xy, pica_surface_normal.xy), 0.0, 1.0))") !=
+                            std::string::npos &&
+                        fsBumpV11.Source.find("pica_qq") == std::string::npos,
+                    "v11 normal-mapped bump shader must keep pica_normal_quaternion and fold recalcBumpZ clamp");
+
+            // (c) Anisotropic envConfig=8 with CP (input 5) keeps h_norm = h * inv_h and pica_normal_quaternion.
+            auto cpV11Pkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>(*v11Pkt);
+            cpV11Pkt->Registers[0x1C3U] = (1U << 27U) | (8U << 4U);
+            cpV11Pkt->Registers[0x1C4U] = 0xFFFCFFFFU;
+            cpV11Pkt->Registers[0x1D1U] = (5U << 0U) | (0U << 4U);
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsCpV11;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                        *cpV11Pkt, v11St, fsCpV11, &err,
+                        Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::OfflineSource,
+                        Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                        Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV11),
+                    err);
+            Require(fsCpV11.Source.find("vec3 h_norm = h * inv_h;") != std::string::npos &&
+                        fsCpV11.Source.find("pica_lighting_tangent") != std::string::npos &&
+                        fsCpV11.Source.find("pica_normal_quaternion") != std::string::npos,
+                    "v11 anisotropic CP shader must keep h_norm = h * inv_h and normalized tangent quaternion");
+
+            // (d) Specular-only without clampHighlights (dead raw_ndotl) uses dot(normal, h) * inv_h.
+            auto deadNdotlPkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>(*pkt);
+            deadNdotlPkt->Registers[0x08FU] = 1U;
+            deadNdotlPkt->Registers[0x1C2U] = 0U;
+            deadNdotlPkt->Registers[0x1C3U] = (3U << 4U); // no clampHighlights
+            deadNdotlPkt->Registers[0x1C4U] = 0xFFFEFFFFU; // D0 (NH)
+            deadNdotlPkt->Registers[0x149U] = 1U;
+            deadNdotlPkt->Registers[0x0C0U] = 0x00000002U; // secondary frag only
+            deadNdotlPkt->Registers[0x0C2U] = 0x00000000U;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsDeadNdotl;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                        *deadNdotlPkt, st, fsDeadNdotl, &err,
+                        Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::OfflineSource,
+                        Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                        Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV11),
+                    err);
+            Require(fsDeadNdotl.Source.find("raw_ndotl") == std::string::npos &&
+                        fsDeadNdotl.Source.find("pica_lut_nv") == std::string::npos &&
+                        fsDeadNdotl.Source.find("dot(pica_lighting_normal, h) * inv_h") != std::string::npos,
+                    "v11 N.H with dead raw_ndotl must use dot(pica_lighting_normal, h) * inv_h without pica_lut_nv");
+
+            // (e) Early alpha-kill under ForceFastV11 emits direct byte compare
+            //     and `{ discard; return; }` before lighting, while parametric stays untouched.
+            auto cutoutV11Pkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>(*pkt);
+            cutoutV11Pkt->Registers[0x080U] = 1U;
+            cutoutV11Pkt->Registers[0x08FU] = 1U;
+            cutoutV11Pkt->Registers[0x0E0U] = 5U;
+            cutoutV11Pkt->Registers[0x104U] = 1U | (6U << 4U) | (0x80U << 8U); // alpha > 128
+            cutoutV11Pkt->Registers[0x1C2U] = 1U;
+            cutoutV11Pkt->Registers[0x1D9U] = 0x00000010U;
+            cutoutV11Pkt->Registers[0x1C4U] = 0xFF00FFFFU;
+            cutoutV11Pkt->Registers[0x149U] = 1U;
+            cutoutV11Pkt->Registers[0x159U] = 1U;
+            cutoutV11Pkt->Registers[0x0C0U] = 0x00030013U;
+            cutoutV11Pkt->Registers[0x0C1U] = 0x00000000U;
+            cutoutV11Pkt->Registers[0x0C2U] = 0x00010001U;
+            cutoutV11Pkt->Registers[0x0C8U] = 0x000F002FU;
+            cutoutV11Pkt->Registers[0x0C9U] = 0x00000000U;
+            cutoutV11Pkt->Registers[0x0CAU] = 0x00000002U;
+            for (uint16_t passBase : {uint16_t{0x0D0U}, uint16_t{0x0D8U},
+                                      uint16_t{0x0F0U}, uint16_t{0x0F8U}}) {
+                cutoutV11Pkt->Registers[passBase] = 0x000F000FU;
+                cutoutV11Pkt->Registers[passBase + 1U] = 0U;
+                cutoutV11Pkt->Registers[passBase + 2U] = 0U;
+            }
+            auto cutoutV11St = st;
+            cutoutV11St.Textures[0].Enabled = true;
+            cutoutV11St.Textures[0].Type = 0U;
+            cutoutV11St.OutputMerger.Depth.WriteEnabled = true;
+
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsCutoutV11;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                        *cutoutV11Pkt, cutoutV11St, fsCutoutV11, &err,
+                        Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
+                        Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                        Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV11),
+                    err);
+            const size_t v11BytePos = fsCutoutV11.Source.find("float pica_early_alpha_byte = floor(fma(");
+            const size_t v11KillPos = fsCutoutV11.Source.find("int alpha_byte = int(pica_early_alpha_byte);\n");
+            const size_t v11RetPos = fsCutoutV11.Source.find(") { discard; return; }\n");
+            const size_t v11LitPos = fsCutoutV11.Source.find("pica_diffuse_sum");
+            Require(v11BytePos != std::string::npos && v11KillPos != std::string::npos &&
+                        v11RetPos != std::string::npos && v11LitPos != std::string::npos &&
+                        v11BytePos < v11KillPos && v11KillPos < v11RetPos && v11RetPos < v11LitPos &&
+                        fsCutoutV11.Source.find("int(pica_early_alpha * 255.0)") == std::string::npos &&
+                        fsCutoutV11.Hooks.ValidFor(fsCutoutV11.Source),
+                    "v11 hoisted lit cutout must compare pica_early_alpha_byte directly and emit { discard; return; } before lighting");
+
+            // Also verify non-hoisted late alpha test under v11 skips the 1/255 * 255 round-trip.
+            auto lateCutoutV11Pkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>(*cutoutV11Pkt);
+            lateCutoutV11Pkt->Registers[0x0C0U] = 0x00010013U; // alpha reads FragmentPrimaryColor -> cannot hoist
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsLateCutoutV11;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                        *lateCutoutV11Pkt, cutoutV11St, fsLateCutoutV11, &err,
+                        Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
+                        Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                        Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV11),
+                    err);
+            Require(fsLateCutoutV11.Source.find("float pica_alpha_byte = floor(fma(") != std::string::npos &&
+                        fsLateCutoutV11.Source.find("int alpha_byte = int(pica_alpha_byte);\n") != std::string::npos &&
+                        fsLateCutoutV11.Source.find(") { discard; return; }\n") != std::string::npos &&
+                        fsLateCutoutV11.Hooks.ValidFor(fsLateCutoutV11.Source),
+                    "v11 non-hoisted alpha test must compare pica_alpha_byte directly and emit { discard; return; }");
+
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsUberV10Check;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsUberV11Check;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                        *v11Pkt, v11St, fsUberV10Check, &err,
+                        Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::OfflineSource,
+                        Sm3dlNativeGame::Sm3dlPicaTevMode::Parametric,
+                        Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10),
+                    err);
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                        *v11Pkt, v11St, fsUberV11Check, &err,
+                        Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::OfflineSource,
+                        Sm3dlNativeGame::Sm3dlPicaTevMode::Parametric,
+                        Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV11),
+                    err);
+            Require(fsUberV10Check.Source == fsUberV11Check.Source,
+                    "parametric uber shader must stay 100% bit-identical between ForceFastV10 and ForceFastV11");
+        }
     }
 
     // Wave 22-PosVS: Position-only vertex shader codegen, static UsedBoolMask

@@ -203,6 +203,7 @@ class ShaderStore {
     bool mFastMathV8Configured = true;
     bool mFastMathV9Configured = true;
     bool mFastMathV10Configured = true;
+    bool mFastMathV11Configured = true;
     size_t mPreloadTargetCount = 0U;
     size_t mPreloadDoneCount = 0U;
     size_t mPreloadDoneBytes = 0U;

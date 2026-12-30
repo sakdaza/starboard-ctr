@@ -398,6 +398,7 @@ bool ShaderStore::Init(Device& device) {
     mFastMathV8Configured = fast && ActiveFragmentFastMathV8();
     mFastMathV9Configured = mFastMathV8Configured && ActiveFragmentFastMathV9();
     mFastMathV10Configured = mFastMathV9Configured && ActiveFragmentFastMathV10();
+    mFastMathV11Configured = mFastMathV10Configured && ActiveFragmentFastMathV11();
     const std::string packPath = fast ? FastPackPath() : ExactPackPath();
     Log("shaders: fragment arithmetic %s, pack %s", fast ? "fast" : "exact", packPath.c_str());
     LoadPack(packPath.c_str(), mPack);
@@ -458,7 +459,7 @@ bool ShaderStore::Init(Device& device) {
             mStateMapCache.Deserialize(stateMapBytes, ShaderCompilerIdentity(), mFastConfigured, mFastMathV8Configured,
                                        static_cast<uint32_t>(mPack.Count()), mFastMathV9Configured,
                                        /*allowPackCountMismatch=*/true, &stateMapPackCountMatched,
-                                       mFastMathV10Configured)) {
+                                       mFastMathV10Configured, mFastMathV11Configured)) {
             if (!stateMapPackCountMatched) {
                 const size_t pruned = mStateMapCache.RetainIf([&](ShaderStage, uint64_t dkshKey) {
                     return !mPack.Find(dkshKey).empty() || !mCompiledPack.Find(dkshKey).empty();
@@ -466,13 +467,13 @@ bool ShaderStore::Init(Device& device) {
                 if (mStateMapCache.Count() != 0U) {
                     mStateMapDirty = true;
                 }
-                Log("shaders: migrated %zu cached state-map entries across pack update (pruned %zu, fast=%d v8=%d v9=%d v10=%d)",
+                Log("shaders: migrated %zu cached state-map entries across pack update (pruned %zu, fast=%d v8=%d v9=%d v10=%d v11=%d)",
                     mStateMapCache.Count(), pruned, mFastConfigured ? 1 : 0, mFastMathV8Configured ? 1 : 0,
-                    mFastMathV9Configured ? 1 : 0, mFastMathV10Configured ? 1 : 0);
+                    mFastMathV9Configured ? 1 : 0, mFastMathV10Configured ? 1 : 0, mFastMathV11Configured ? 1 : 0);
             } else {
-                Log("shaders: loaded %zu cached state-map entries (fast=%d v8=%d v9=%d v10=%d)",
+                Log("shaders: loaded %zu cached state-map entries (fast=%d v8=%d v9=%d v10=%d v11=%d)",
                     mStateMapCache.Count(), mFastConfigured ? 1 : 0, mFastMathV8Configured ? 1 : 0,
-                    mFastMathV9Configured ? 1 : 0, mFastMathV10Configured ? 1 : 0);
+                    mFastMathV9Configured ? 1 : 0, mFastMathV10Configured ? 1 : 0, mFastMathV11Configured ? 1 : 0);
             }
             mStateMapCache.ForEachStageKey(preloadStageKey);
             mWarmStateMapSnapshot = mStateMapCache;
@@ -631,7 +632,7 @@ void ShaderStore::Shutdown() noexcept {
     if (mStateMapDirty && mStateMapCache.Count() != 0U) {
         auto serialized = mStateMapCache.Serialize(ShaderCompilerIdentity(), mFastConfigured, mFastMathV8Configured,
                                                    static_cast<uint32_t>(mPack.Count()), mFastMathV9Configured,
-                                                   mFastMathV10Configured);
+                                                   mFastMathV10Configured, mFastMathV11Configured);
         mStateMapDirty = false;
         mStateMapUnsavedCount = 0U;
         if (mWorkerStarted) {
@@ -941,7 +942,7 @@ void ShaderStore::RecordShaderStateMap(ShaderStage stage, uint64_t stateKey, uin
     if (mWorkerStarted && mStateMapUnsavedCount >= kFlushBatch) {
         auto serialized = mStateMapCache.Serialize(ShaderCompilerIdentity(), mFastConfigured, mFastMathV8Configured,
                                                    static_cast<uint32_t>(mPack.Count()), mFastMathV9Configured,
-                                                   mFastMathV10Configured);
+                                                   mFastMathV10Configured, mFastMathV11Configured);
         mStateMapDirty = false;
         mStateMapUnsavedCount = 0U;
         {
