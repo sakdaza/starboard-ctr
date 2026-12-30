@@ -3566,6 +3566,23 @@ struct PicaLightroomBands {
     return tuning.BloomMix > 0.0F || tuning.GiStrength > 0.0F || tuning.GiContrast > 0.0F;
 }
 
+// True when bloom/GI or post debug visualization actually modifies pixels in
+// the post shader (distinguishing an enabled bloom toggle whose tuning has
+// bloom=0, gi=0, gicontrast=0, debug=0 from an active bloom/GI pass).
+[[nodiscard]] constexpr bool IsEffectivePicaBloomPostActive(bool bloomMode, const PicaPostTuning& tuning) noexcept {
+    return bloomMode && (PicaPostNeedsBloomImage(tuning) || tuning.Debug != 0U);
+}
+
+// True when the full-resolution 3D post fragment shader performs any visible
+// work. When false, 2x+ MSAA targets bypass the post fragment shader and use
+// fixed-function hardware MSAA resolve directly, and 1x targets skip FxaaAlt
+// prewarming / redundant post passes.
+[[nodiscard]] constexpr bool ShouldRunPicaPostShader(bool grade, bool sharpen, bool bloomMode,
+                                                     const PicaPostTuning& tuning, bool wantAo,
+                                                     bool wantEdgeAa) noexcept {
+    return grade || sharpen || IsEffectivePicaBloomPostActive(bloomMode, tuning) || wantAo || wantEdgeAa;
+}
+
 // True when Grade() / Lightroom() in the post shader performs any non-identity
 // color transform for the current tuning and bloom mode. When false (and no
 // CAS/Bloom/AO/EdgeAA is active), 2x+ MSAA targets bypass the post fragment
@@ -4232,7 +4249,7 @@ static_assert(sizeof(PicaBloomPassParams) == 208 && sizeof(PicaBloomPassParams) 
         params.Uv = source;
         params.Uv.Flip = flip ? 1.0F : 0.0F;
         params.Uv.Reserved = 1.0F;
-        if (applyGrade) {
+        if (applyGrade && IsPicaPostGradeNonIdentity(tuning, /*bloomMode=*/true)) {
             const PicaScanoutPostParams grade = BuildPicaScanoutPostParams(source, false, true, true, tuning, false);
             params.Grade = 1.0F;
             params.Exposure = grade.Exposure;

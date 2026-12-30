@@ -8326,9 +8326,11 @@ struct PicaNormquatGsCensus {
     emitReg(0x080U, reg080);
     const bool lit = draw->FragmentLightingEnabled ||
                      draw->FragmentFeatures.FragmentLightingEnabled ||
-                     !draw->LightingLut.PackedEntries.empty() ||
                      canonical.find("pica_primary_fragment") != std::string_view::npos ||
-                     canonical.find("pica_lighting") != std::string_view::npos;
+                     canonical.find("pica_lighting_normal") != std::string_view::npos ||
+                     canonical.find("pica_lighting_lut_lookup") != std::string_view::npos ||
+                     canonical.find("pica_lighting_lut_unsigned") != std::string_view::npos ||
+                     canonical.find("pica_lighting_lut_signed") != std::string_view::npos;
     if (lit) {
         emitReg(0x08FU, 1U);
     }
@@ -8337,8 +8339,12 @@ struct PicaNormquatGsCensus {
                            draw->FragmentFeatures.FogEnabled ||
                            canonical.find("pica_fog") != std::string_view::npos ||
                            canonical.find("fog_index") != std::string_view::npos ||
-                           canonical.find("fog_lut") != std::string_view::npos ||
-                           canonical.find("fog_color") != std::string_view::npos;
+                           canonical.find("fog_entry") != std::string_view::npos ||
+                           canonical.find("fog_factor") != std::string_view::npos ||
+                           canonical.find("fragment_uniforms.fog_lut[") != std::string_view::npos ||
+                           canonical.find("texelFetch(fog_lut") != std::string_view::npos ||
+                           canonical.find("mix(fragment_uniforms.fog_color") != std::string_view::npos ||
+                           canonical.find("mix(fog_color") != std::string_view::npos;
     if (fogActive) {
         reg0E0 |= 5U;
         if (draw->FragmentFeatures.FogFlip ||
@@ -8354,8 +8360,9 @@ struct PicaNormquatGsCensus {
     if (reg100 != 0U) {
         emitReg(0x100U, reg100);
     }
-    if (draw->AlphaTestEnabled) {
-        const uint32_t reg104 = 1U | ((static_cast<uint32_t>(draw->AlphaCompare) & 7U) << 4U) |
+    const uint32_t alphaCompareBits = static_cast<uint32_t>(draw->AlphaCompare) & 7U;
+    if (draw->AlphaTestEnabled || alphaCompareBits != 0U) {
+        const uint32_t reg104 = (draw->AlphaTestEnabled ? 1U : 0U) | (alphaCompareBits << 4U) |
                                 (static_cast<uint32_t>(draw->AlphaReference) << 8U);
         emitReg(0x104U, reg104);
     }

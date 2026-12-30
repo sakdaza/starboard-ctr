@@ -3070,7 +3070,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             if ((needPostPass || needMsaaSplit) &&
                 target.PostSplitGuard.ShouldDeferSplit(explicitUiDomainOrLayer)) {
                 ++mCounters.PicaMsaaPostSplitDeferrals;
-            } else if (needPostPass) {
+            } else if (needPostPass || needMsaaSplit) {
                 target.PostSplitGuard.NoteDrawSplit(explicitUiDomainOrLayer);
                 // The scene's depth: what the last 3D draws into this target bound
                 // (including depth-only/stencil passes where mBoundTarget is nullptr,
@@ -3088,10 +3088,12 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                         ? const_cast<PicaDepthTarget*>(boundDepthPtr)
                         : (depth != nullptr ? depth
                            : (target.LastDepthKey.has_value() ? mTargets.FindDepth(*target.LastDepthKey) : nullptr));
-                ApplyTargetFxaa(target, sceneDepth);
-            } else if (needMsaaSplit) {
-                target.PostSplitGuard.NoteDrawSplit(explicitUiDomainOrLayer);
-                ResolvePicaTargetMsaaIfDirty(target, /*exitMsaa=*/true);
+                if (needPostPass) {
+                    ApplyTargetFxaa(target, sceneDepth);
+                } else {
+                    RecordPicaDepthProbes(target, sceneDepth);
+                    ResolvePicaTargetMsaaIfDirty(target, /*exitMsaa=*/true);
+                }
             }
         }
     }
@@ -4308,6 +4310,9 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     // their very first lower-screen transfer before SecondaryLowerScreen latches).
     const bool promotedToPrimaryTop =
         transfer.PresentationMode == GfxNativePicaPresentationMode::Replace && plan.OutputHeight > 320U;
+    if (promotedToPrimaryTop) {
+        mLastPrimaryTopFlip = plan.Flip;
+    }
     if (promotedToPrimaryTop && key->Width == 256U && key->Height == 416U) {
         const bool hasFloatSource = transfer.ScanoutSourceWidth > 0.0F || transfer.ScanoutSourceHeight > 0.0F;
         const Deko3d::PicaRect readRect = Deko3d::PlanPicaTransferReadRect(
@@ -4347,6 +4352,15 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
                 : (source->LastDepthKey.has_value() ? mTargets.FindDepth(*source->LastDepthKey) : nullptr);
         ApplyTargetFxaa(*source, sceneDepth);
         ++mCounters.PicaNoHudPostPasses;
+    }
+    if (promotedToPrimaryTop && !secondaryLowerNow && source->Saw3dDrawSinceClear &&
+        mDepthProbesRecordedFrame != mDevice.Frame() &&
+        mPendingDepthProbeCountAtomic.load(std::memory_order_acquire) != 0U) {
+        PicaDepthTarget* sceneDepth =
+            (mBoundTarget == source && mBoundDepth != nullptr)
+                ? const_cast<PicaDepthTarget*>(static_cast<const PicaDepthTarget*>(mBoundDepth))
+                : (source->LastDepthKey.has_value() ? mTargets.FindDepth(*source->LastDepthKey) : nullptr);
+        RecordPicaDepthProbes(*source, sceneDepth);
     }
     // Ensure any unresolved hardware MSAA colour writes (e.g. 2D-only frames,
     // HUD-less frames with post_nohud=0, or post-disabled frames) resolve into
@@ -6113,6 +6127,7 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         target.FxaaAppliedSinceClear = true;
         return;
     }
+    RecordPicaDepthProbes(target, sceneDepth);
     const bool bloomMode = mFrameBloomActive && mScanoutPostFragment != nullptr && !skipBlackoutPostFx;
     const bool grade = mScanoutPostFragment != nullptr &&
                        Deko3d::IsEffectivePicaTitleGradeActive(
@@ -6125,7 +6140,8 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     const bool wantEdgeAa =
         Deko3d::ShouldEnablePicaMsaaEdgeAa(target.MsaaSamples, mPostTuning) &&
         mScanoutPostFragment != nullptr;
-    const bool usePostShader = grade || sharpen || bloomMode || wantAo || wantEdgeAa;
+    const bool usePostShader = Deko3d::ShouldRunPicaPostShader(
+        grade, sharpen, bloomMode, mPostTuning, wantAo, wantEdgeAa);
     const bool wantSmaa = Deko3d::ShouldUsePicaSmaa(
         mFrameSmaaActive, target.MsaaSamples, skipBlackoutPostFx,
         usePostShader ? (FusedSmaaPostShadersReady() || SmaaShadersReady()) : SmaaShadersReady());
@@ -6821,8 +6837,8 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     const int8_t displayBrightness = mFrameDisplayBrightnessPercent;
     const uint8_t displayColorProfile = mFrameDisplayColorProfile;
     const uint8_t displayScreenScale = mFrameDisplayScreenScalePercent;
-    const bool scanoutTitleGrade =
-        scanoutRemaster.Grade && displayColorProfile != Deko3d::kDisplayColorProfileOriginal3ds;
+    const bool scanoutTitleGrade = Deko3d::IsEffectivePicaTitleGradeActive(
+        scanoutRemaster.Grade, mPostTuning, scanoutRemaster.Bloom, displayColorProfile);
     if (!overlay && !pip && !centeredOverlay && !roundMask && display.Saw3dDraws && !display.FxaaApplied &&
         !Deko3d::ShouldSkipBlackoutPostEffects(Deko3dOpaqueBlackoutActive()) &&
         mScanoutPostFragment != nullptr && scanoutRemaster.Bloom) {
@@ -6972,7 +6988,8 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
         Deko3d::ShouldEnablePicaMsaaEdgeAa(std::max<uint8_t>(2U, display.MsaaSamples), mPostTuning) &&
         mScanoutPostFragment != nullptr;
     const bool postShaderEnabled =
-        gradeEnabled || displayGradeOverride || sharpenEnabled || bloomEnabled || edgeAaEnabled;
+        displayGradeOverride ||
+        Deko3d::ShouldRunPicaPostShader(gradeEnabled, sharpenEnabled, bloomEnabled, mPostTuning, false, edgeAaEnabled);
     const bool fxaaEnabled = postEligible && mScanoutFxaaFragment != nullptr && fxaaOn;
     if (postShaderEnabled) {
         const bool scanoutBloomPost =
@@ -7323,7 +7340,295 @@ bool GfxRenderingAPIDeko3d::ResetPicaState(std::string*) {
     mBoundDepthIsMsaa = false;
     mDrawState.Reset();
     mZcullTracker.ResetFrame();
+    mDepthProbeRing.Reset();
+    mDepthProbesRecordedFrame = ~uint64_t{0};
+    {
+        const std::lock_guard<std::mutex> lock(mDepthProbeMutex);
+        mReadyDepthProbeCount = 0U;
+        mHasReadyDepthProbesAtomic.store(false, std::memory_order_release);
+    }
     return true;
+}
+
+void GfxRenderingAPIDeko3d::SetPendingPicaDepthProbes(std::span<const PicaDepthProbeRequest> probes) {
+    const uint32_t count = static_cast<uint32_t>(std::min<size_t>(probes.size(), kMaxPicaDepthProbes));
+    const std::lock_guard<std::mutex> lock(mDepthProbeMutex);
+    for (uint32_t i = 0U; i < count; ++i) {
+        mPendingDepthProbes[i] = probes[i];
+    }
+    mPendingDepthProbeCount = count;
+    mPendingDepthProbeCountAtomic.store(count, std::memory_order_release);
+}
+
+size_t GfxRenderingAPIDeko3d::TakeReadyPicaDepthProbes(PicaDepthProbeResult* outResults, size_t capacity) {
+    if (outResults == nullptr || capacity == 0U ||
+        !mHasReadyDepthProbesAtomic.load(std::memory_order_acquire)) {
+        return 0U;
+    }
+    const std::lock_guard<std::mutex> lock(mDepthProbeMutex);
+    const size_t count = std::min<size_t>(mReadyDepthProbeCount, capacity);
+    for (size_t i = 0U; i < count; ++i) {
+        outResults[i] = mReadyDepthProbes[i];
+    }
+    mReadyDepthProbeCount = 0U;
+    mHasReadyDepthProbesAtomic.store(false, std::memory_order_release);
+    return count;
+}
+
+void GfxRenderingAPIDeko3d::DestroyPicaDepthProbes() noexcept {
+    mDepthProbeRing.Reset();
+    mDepthProbesRecordedFrame = ~uint64_t{0};
+    if (mDepthProbeMem != nullptr) {
+        Deko3d::Device::DestroyBlock(mDepthProbeMem);
+        mDepthProbeMem = nullptr;
+    }
+    mDepthProbeCpu = nullptr;
+    mDepthProbeGpu = DK_GPU_ADDR_INVALID;
+    const std::lock_guard<std::mutex> lock(mDepthProbeMutex);
+    mReadyDepthProbeCount = 0U;
+    mHasReadyDepthProbesAtomic.store(false, std::memory_order_release);
+}
+
+void GfxRenderingAPIDeko3d::PollCompletedPicaDepthProbes() {
+    if (!mDeviceReady || mDepthProbeCpu == nullptr || !mDepthProbeRing.HasInFlight()) {
+        return;
+    }
+    const size_t newestSlot = mDepthProbeRing.PollCompleted(
+        mDevice.Frame(), mDevice.Stats().Submits,
+        [this](size_t idx) noexcept -> bool {
+            return dkFenceWait(&mDepthProbeSlots[idx].Fence, 0) == DkResult_Success;
+        });
+    if (newestSlot >= kPicaDepthProbeRingSlots) {
+        return;
+    }
+    const DepthProbeSlotState& slot = mDepthProbeSlots[newestSlot];
+    const uint8_t* const slotCpu = mDepthProbeCpu + newestSlot * kDepthProbeSlotBytes;
+    const auto readReport = [slotCpu](size_t reportIdx) noexcept -> uint64_t {
+        uint64_t value = 0U;
+        std::memcpy(&value, slotCpu + reportIdx * kDepthProbeReportStride, sizeof(value));
+        return value;
+    };
+    const uint64_t calibSamples = readReport(kMaxPicaDepthProbes);
+    const uint32_t samplesPerPixel = InferPicaDepthProbeSamplesPerPixel(
+        calibSamples, slot.CalibPixelCount, slot.TargetMsaaSamples);
+    std::array<PicaDepthProbeResult, kMaxPicaDepthProbes> resolved{};
+    const uint32_t count = std::min<uint32_t>(slot.ProbeCount, static_cast<uint32_t>(kMaxPicaDepthProbes));
+    for (uint32_t i = 0U; i < count; ++i) {
+        const uint64_t passed = slot.Plans[i].InBounds ? readReport(i) : 0ULL;
+        resolved[i] = ResolvePicaDepthProbeResult(
+            slot.Requests[i], slot.Plans[i], passed, samplesPerPixel, slot.DeviceFrame);
+    }
+    const std::lock_guard<std::mutex> lock(mDepthProbeMutex);
+    for (uint32_t i = 0U; i < count; ++i) {
+        mReadyDepthProbes[i] = resolved[i];
+    }
+    mReadyDepthProbeCount = count;
+    mHasReadyDepthProbesAtomic.store(count > 0U, std::memory_order_release);
+}
+
+void GfxRenderingAPIDeko3d::RecordPicaDepthProbes(const PicaTarget& target, PicaDepthTarget* sceneDepth) {
+    if (!mDeviceReady || mPendingDepthProbeCountAtomic.load(std::memory_order_acquire) == 0U) {
+        return;
+    }
+    if (sceneDepth == nullptr || target.SecondaryLowerScreen || target.PostArmedByComposite ||
+        mDepthProbesRecordedFrame == mDevice.Frame() ||
+        mScanoutVertex == nullptr || mDepthOnlyFragment == nullptr) {
+        return;
+    }
+    const uint32_t contentW = PicaPostPassContentWidth(target.Extent);
+    const uint32_t contentH = target.Extent.Height;
+    if (contentW == 0U || contentH == 0U || sceneDepth->Alloc.Width == 0U || sceneDepth->Alloc.Height == 0U ||
+        (!target.Extent.Wide && contentH <= contentW)) {
+        return;
+    }
+    PollCompletedPicaDepthProbes();
+
+    std::array<PicaDepthProbeRequest, kMaxPicaDepthProbes> requests{};
+    uint32_t count = 0U;
+    {
+        const std::lock_guard<std::mutex> lock(mDepthProbeMutex);
+        count = std::min<uint32_t>(mPendingDepthProbeCount, static_cast<uint32_t>(kMaxPicaDepthProbes));
+        for (uint32_t i = 0U; i < count; ++i) {
+            requests[i] = mPendingDepthProbes[i];
+        }
+    }
+    if (count == 0U) {
+        return;
+    }
+
+    const bool useMsaa =
+        sceneDepth->MsaaSamples > 1U && sceneDepth->MsaaMemory != nullptr &&
+        (sceneDepth->MsaaAuthoritative || (target.MsaaActive && target.MsaaSamples > 1U));
+    const bool pendingClear = useMsaa ? sceneDepth->PendingMsaaClear : sceneDepth->Pending1xClear;
+    const float pendingClearDepth = useMsaa ? sceneDepth->PendingMsaaClearDepth : sceneDepth->Pending1xClearDepth;
+
+    const Deko3d::PicaRect activeRect = Deko3d::PlanPicaPostPassScissor(
+        contentW, contentH, target.PrimaryTransferRectValid, target.PrimaryTransferRect);
+    PicaDepthProbeTargetDesc desc{};
+    desc.AllocWidth = sceneDepth->Alloc.Width;
+    desc.AllocHeight = sceneDepth->Alloc.Height;
+    desc.ActiveX = static_cast<uint32_t>(std::max<int32_t>(0, activeRect.X));
+    desc.ActiveY = static_cast<uint32_t>(std::max<int32_t>(0, activeRect.Y));
+    desc.ActiveWidth = static_cast<uint32_t>(std::max<int32_t>(0, activeRect.Width));
+    desc.ActiveHeight = static_cast<uint32_t>(std::max<int32_t>(0, activeRect.Height));
+    desc.WideFactor = target.Extent.WideFactor;
+    desc.FlipU = mLastPrimaryTopFlip;
+    desc.MsaaSamples = useMsaa ? sceneDepth->MsaaSamples : uint8_t{1U};
+
+    std::array<PicaDepthProbeScissorPlan, kMaxPicaDepthProbes> plans{};
+    uint32_t firstInBounds = count;
+    for (uint32_t i = 0U; i < count; ++i) {
+        plans[i] = PlanPicaDepthProbeScissor(requests[i], desc);
+        if (plans[i].InBounds && firstInBounds == count) {
+            firstInBounds = i;
+        }
+    }
+
+    if (firstInBounds == count || pendingClear) {
+        std::array<PicaDepthProbeResult, kMaxPicaDepthProbes> resolved{};
+        for (uint32_t i = 0U; i < count; ++i) {
+            resolved[i] = ResolvePicaDepthProbeFromClearDepth(
+                requests[i], plans[i], pendingClearDepth, mDevice.Frame());
+        }
+        {
+            const std::lock_guard<std::mutex> lock(mDepthProbeMutex);
+            for (uint32_t i = 0U; i < count; ++i) {
+                mReadyDepthProbes[i] = resolved[i];
+            }
+            mReadyDepthProbeCount = count;
+            mHasReadyDepthProbesAtomic.store(true, std::memory_order_release);
+        }
+        mDepthProbesRecordedFrame = mDevice.Frame();
+        ++mCounters.PicaDepthProbeFrames;
+        return;
+    }
+
+    if (mDevice.CheckQueueError("depth_probes")) {
+        return;
+    }
+    if (mDepthProbeMem == nullptr) {
+        mDepthProbeMem = mDevice.MakeBlock(
+            DK_MEMBLOCK_ALIGNMENT, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
+            "pica depth probes");
+        if (mDepthProbeMem == nullptr) {
+            return;
+        }
+        mDepthProbeCpu = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(mDepthProbeMem));
+        mDepthProbeGpu = dkMemBlockGetGpuAddr(mDepthProbeMem);
+        if (mDepthProbeCpu == nullptr || mDepthProbeGpu == DK_GPU_ADDR_INVALID) {
+            DestroyPicaDepthProbes();
+            return;
+        }
+        std::memset(mDepthProbeCpu, 0, DK_MEMBLOCK_ALIGNMENT);
+    }
+
+    const size_t slotIdx = mDepthProbeRing.AcquireWriteSlot(mDevice.Frame(), mDevice.Stats().Submits);
+    if (slotIdx >= kPicaDepthProbeRingSlots) {
+        return;
+    }
+    DepthProbeSlotState& slot = mDepthProbeSlots[slotIdx];
+    slot.DeviceFrame = mDevice.Frame();
+    slot.ProbeCount = static_cast<uint8_t>(count);
+    slot.TargetMsaaSamples = desc.MsaaSamples;
+    slot.CalibPixelCount = plans[firstInBounds].PixelCount;
+    for (uint32_t i = 0U; i < count; ++i) {
+        slot.Requests[i] = requests[i];
+        slot.Plans[i] = plans[i];
+    }
+
+    BindPicaDepthOnly(*sceneDepth, useMsaa);
+    DkCmdBuf cmd = mDevice.Cmd();
+    Deko3d::PicaZcullDrawInfo zcullInfo{};
+    zcullInfo.ZcullEnabled = mDevice.ZcullEnabled();
+    zcullInfo.HasBoundDepth = true;
+    zcullInfo.DepthImageId = sceneDepth->ImageId;
+    zcullInfo.DepthIsMsaa = useMsaa;
+    zcullInfo.DepthTestEnabled = true;
+    zcullInfo.DepthWriteEnabled = false;
+    zcullInfo.DkDepthCompareOp = static_cast<uint8_t>(DkCompareOp_LessEqual);
+    zcullInfo.AllowReadOnlyFlipSkip = mZcullFlipRoSkip;
+    const Deko3d::PicaZcullDrawActions zcullActions = mZcullTracker.PrepareDraw(zcullInfo);
+    mCounters.PicaZcull.NoteDraw(zcullActions);
+    // Drain prior 3D scene fragments so no earlier scene pixels leak into the
+    // first hardware SamplesPassed counter reset (folding ZCULL invalidation
+    // when the bound depth target or hazard state requires it).
+    dkCmdBufBarrier(cmd, DkBarrier_Fragments,
+                    zcullActions.InvalidateBefore ? DkInvalidateFlags_Zcull : 0U);
+
+    DkRasterizerState rasterizer;
+    dkRasterizerStateDefaults(&rasterizer);
+    rasterizer.cullMode = DkFace_None;
+    rasterizer.depthClampEnable = 0;
+    rasterizer.depthBiasEnableMask = 0U;
+    dkCmdBufBindRasterizerState(cmd, &rasterizer);
+    DkColorState colorState;
+    dkColorStateDefaults(&colorState);
+    dkCmdBufBindColorState(cmd, &colorState);
+    DkColorWriteState writeState;
+    dkColorWriteStateDefaults(&writeState);
+    dkColorWriteStateSetMask(&writeState, 0U, 0U);
+    dkCmdBufBindColorWriteState(cmd, &writeState);
+    dkCmdBufBindVtxAttribState(cmd, nullptr, 0U);
+    dkCmdBufBindVtxBufferState(cmd, nullptr, 0U);
+    UnbindPicaGeometryShaderIfActive(cmd);
+    const DkShader* shaders[2] = {mScanoutVertex, mDepthOnlyFragment};
+    dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2U);
+
+    DkDepthStencilState probeDs;
+    dkDepthStencilStateDefaults(&probeDs);
+    probeDs.depthTestEnable = true;
+    probeDs.depthWriteEnable = false;
+    probeDs.depthCompareOp = DkCompareOp_LessEqual;
+    probeDs.stencilTestEnable = false;
+    dkCmdBufBindDepthStencilState(cmd, &probeDs);
+
+    const float depthW = static_cast<float>(sceneDepth->Alloc.Width);
+    const float depthH = static_cast<float>(sceneDepth->Alloc.Height);
+    const DkGpuAddr slotGpu = mDepthProbeGpu + static_cast<DkGpuAddr>(slotIdx) * kDepthProbeSlotBytes;
+
+    for (uint32_t i = 0U; i < count; ++i) {
+        if (!plans[i].InBounds) {
+            continue;
+        }
+        const DkScissor sc = {plans[i].ScissorX, plans[i].ScissorY, plans[i].ScissorWidth, plans[i].ScissorHeight};
+        dkCmdBufResetCounter(cmd, DkCounter_SamplesPassed);
+        dkCmdBufSetScissors(cmd, 0U, &sc, 1U);
+        ApplyDkViewport(cmd, 0.0F, 0.0F, depthW, depthH, plans[i].ProbeZ, plans[i].ProbeZ);
+        dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3U, 1U, 0U, 0U);
+        dkCmdBufBarrier(cmd, DkBarrier_Fragments, 0U);
+        dkCmdBufReportCounter(cmd, DkCounter_SamplesPassed,
+                              slotGpu + static_cast<DkGpuAddr>(i) * kDepthProbeReportStride);
+        ++mCounters.PicaDepthProbeDraws;
+    }
+
+    // Per-frame calibration draw (DkCompareOp_Always on the first in-bounds
+    // scissor rect) measures exact hardware samples-per-pixel on both Tegra X1
+    // (1x/2x/4x/8x MSAA) and desktop Vulkan emulators without hardcoding.
+    DkDepthStencilState calibDs = probeDs;
+    calibDs.depthCompareOp = DkCompareOp_Always;
+    dkCmdBufBindDepthStencilState(cmd, &calibDs);
+    const auto& calibPlan = plans[firstInBounds];
+    const DkScissor calibSc = {calibPlan.ScissorX, calibPlan.ScissorY, calibPlan.ScissorWidth, calibPlan.ScissorHeight};
+    dkCmdBufResetCounter(cmd, DkCounter_SamplesPassed);
+    dkCmdBufSetScissors(cmd, 0U, &calibSc, 1U);
+    ApplyDkViewport(cmd, 0.0F, 0.0F, depthW, depthH, 0.5F, 0.5F);
+    dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3U, 1U, 0U, 0U);
+    dkCmdBufBarrier(cmd, DkBarrier_Fragments, 0U);
+    dkCmdBufReportCounter(cmd, DkCounter_SamplesPassed,
+                          slotGpu + static_cast<DkGpuAddr>(kMaxPicaDepthProbes) * kDepthProbeReportStride);
+
+    slot.Fence = {};
+    dkCmdBufSignalFence(cmd, &slot.Fence, true);
+    mDepthProbesRecordedFrame = mDevice.Frame();
+    ++mCounters.PicaDepthProbeFrames;
+
+    const bool swizzleSet = mDrawState.ViewportSwizzleSet;
+    mBoundTarget = nullptr;
+    mBoundDepth = nullptr;
+    mBoundTargetIsMsaa = false;
+    mBoundDepthIsMsaa = false;
+    mDrawState.Reset();
+    mDrawState.ViewportSwizzleSet = swizzleSet;
 }
 
 float GfxRenderingAPIDeko3d::PicaNamespaceResolutionScale(uint64_t targetNamespace) const noexcept {

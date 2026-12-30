@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string_view>
 #include <unordered_map>
@@ -132,6 +133,8 @@ struct Deko3dBackendCounters {
     uint64_t PicaScaleForcePasses = 0; // GPU single-pass xBRZ Freescale texture upscale passes
     uint64_t PicaNoHudPostPasses = 0; // remaster passes run at a HUD-less frame's display transfer
     uint64_t PicaPostCompositeArms = 0; // post passes armed by a fullscreen scene composite
+    uint64_t PicaDepthProbeFrames = 0; // top-screen 3D frames that recorded async GPU depth probes
+    uint64_t PicaDepthProbeDraws = 0;  // total hardware SamplesPassed probe draws recorded
     uint64_t PicaFills = 0;
     uint64_t PicaClears = 0;
     uint64_t UiDraws = 0;           // TopScreen UI triangles lists drawn
@@ -241,6 +244,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     bool ReadFramebufferRgb8ToCPU(uint32_t width, uint32_t height, uint8_t* rgb) override;
     bool BeginAsyncThumbnailCapture() override;
     bool TryConsumeAsyncThumbnail(std::vector<uint8_t>& outRgba, uint32_t& outWidth, uint32_t& outHeight) override;
+    void SetPendingPicaDepthProbes(std::span<const PicaDepthProbeRequest> probes) override;
+    size_t TakeReadyPicaDepthProbes(PicaDepthProbeResult* outResults, size_t capacity) override;
     void ResolveMSAAColorBuffer(int fbIdTarger, int fbIdSrc) override;
     std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff>
     GetPixelDepth(int fb_id, const std::set<std::pair<float, float>>& coordinates) override;
@@ -375,9 +380,11 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // world textures queued during PicaResources::Prepare().
     void ExecutePendingScaleForcePasses();
     [[nodiscard]] bool FrameAnyPostEffectActive() const noexcept {
-        return (mFrameGradeActive && mFrameDisplayColorProfile != Deko3d::kDisplayColorProfileOriginal3ds) ||
+        const bool bloomMode = mFrameBloomActive && mScanoutPostFragment != nullptr;
+        return Deko3d::IsEffectivePicaTitleGradeActive(
+                   mFrameGradeActive, mPostTuning, bloomMode, mFrameDisplayColorProfile) ||
                (mFrameSharpenActive && mPostTuning.SharpenStrength > 0.0F) ||
-               mFrameBloomActive ||
+               Deko3d::IsEffectivePicaBloomPostActive(mFrameBloomActive, mPostTuning) ||
                (mFrameAoActive && (mPostTuning.Ao > 0.0F || mPostTuning.AoShine > 0.0F));
     }
     [[nodiscard]] bool SmaaShadersReady() const noexcept {
@@ -406,6 +413,9 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     void DrawTargetBottomScrim(Deko3d::PicaTarget& target, float alpha, float heightFrac);
     void DrawPicaScanout(const GfxNativePicaDisplayTransferView& transfer, const Deko3d::PicaDisplay& display,
                          const Deko3d::PicaTransferPlan& plan, float allocScale);
+    void PollCompletedPicaDepthProbes();
+    void RecordPicaDepthProbes(const Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* sceneDepth);
+    void DestroyPicaDepthProbes() noexcept;
     // Opens the device frame (if needed) and starts the resources' frame
     // once per device frame.
     void EnsureFrame();
@@ -914,6 +924,36 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     Deko3dBackendCounters mCounters{};
     Deko3dPicaCalls mCalls{};
     std::string mDrawPrepareError;
+
+    // 1-frame-lagged async GPU depth-probe readback (hardware SamplesPassed
+    // occlusion queries into a 3-slot CpuUncached ring; 0 GPU stalls, compatible
+    // with 1x & 2x MSAA and CBC-compressed Z24S8 depth targets).
+    static constexpr uint32_t kDepthProbeReportStride = 16U;
+    static constexpr uint32_t kDepthProbeReportsPerSlot = static_cast<uint32_t>(kMaxPicaDepthProbes + 1U);
+    static constexpr uint32_t kDepthProbeSlotBytes = kDepthProbeReportsPerSlot * kDepthProbeReportStride;
+    struct DepthProbeSlotState {
+        DkFence Fence{};
+        uint64_t DeviceFrame = 0U;
+        uint8_t ProbeCount = 0U;
+        uint8_t TargetMsaaSamples = 1U;
+        uint32_t CalibPixelCount = 0U;
+        std::array<PicaDepthProbeRequest, kMaxPicaDepthProbes> Requests{};
+        std::array<PicaDepthProbeScissorPlan, kMaxPicaDepthProbes> Plans{};
+    };
+    std::mutex mDepthProbeMutex;
+    std::atomic<uint32_t> mPendingDepthProbeCountAtomic{0U};
+    std::array<PicaDepthProbeRequest, kMaxPicaDepthProbes> mPendingDepthProbes{};
+    uint32_t mPendingDepthProbeCount = 0U;
+    std::atomic<bool> mHasReadyDepthProbesAtomic{false};
+    std::array<PicaDepthProbeResult, kMaxPicaDepthProbes> mReadyDepthProbes{};
+    uint32_t mReadyDepthProbeCount = 0U;
+    PicaDepthProbeRingTracker mDepthProbeRing{};
+    std::array<DepthProbeSlotState, kPicaDepthProbeRingSlots> mDepthProbeSlots{};
+    DkMemBlock mDepthProbeMem = nullptr;
+    uint8_t* mDepthProbeCpu = nullptr;
+    DkGpuAddr mDepthProbeGpu = DK_GPU_ADDR_INVALID;
+    uint64_t mDepthProbesRecordedFrame = ~uint64_t{0};
+    bool mLastPrimaryTopFlip = true;
 };
 
 namespace Deko3d {

@@ -9,6 +9,7 @@
 #include <set>
 #include <vector>
 #include "imconfig.h"
+#include "fast/backends/pica_depth_probe.h"
 #include "fast/renderer3ds/pica_render_backend.h"
 
 namespace Fast {
@@ -323,6 +324,18 @@ class GfxRenderingAPI : public ::Fast::Renderer3ds::PicaRenderBackend {
         outWidth = 0U;
         outHeight = 0U;
         return false;
+    }
+    // Non-blocking 1-frame-lagged async GPU depth-probe service (<= 8 probes).
+    // SetPendingPicaDepthProbes updates the active screen-space probes for the
+    // next rendered top-screen 3D frame; TakeReadyPicaDepthProbes drains the
+    // newest completed GPU probe batch without stalling the pipeline.
+    virtual void SetPendingPicaDepthProbes(std::span<const PicaDepthProbeRequest> probes) {
+        (void)probes;
+    }
+    virtual size_t TakeReadyPicaDepthProbes(PicaDepthProbeResult* outResults, size_t capacity) {
+        (void)outResults;
+        (void)capacity;
+        return 0U;
     }
     virtual void ResolveMSAAColorBuffer(int fbIdTarger, int fbIdSrc) = 0;
     virtual std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff>

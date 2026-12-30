@@ -642,7 +642,7 @@ void TestSbtFormatAndDiskCache() {
     // 3b. Legacy on-Switch BC1/BC3 .sbt (without kSbtFlagAutoCodecBc7) is automatically rejected
     //     for refresh while new on-Switch BC7 .sbt hits cleanly.
     {
-        const uint64_t upgradeHash = SbtCanonicalPathHash("world/clocktown_brick.png");
+        const uint64_t upgradeHash = SbtCanonicalPathHash("world/stone_brick.png");
         const uint32_t legacyFlags = MakeSbtEncodeFlags(true, 0U, 1024U, /*pcPrebaked=*/false, /*autoCodecBc7=*/false);
         const uint32_t bc7AutoFlags = MakeSbtEncodeFlags(true, 0U, 1024U);
         Require((legacyFlags & kSbtFlagAutoCodecBc7) == 0U && (bc7AutoFlags & kSbtFlagAutoCodecBc7) != 0U,

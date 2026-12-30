@@ -6,6 +6,7 @@
 #include "fast/backends/gfx_deko3d_pica_pipeline.h"
 #include "fast/backends/gfx_deko3d_pica_plan.h"
 #include "fast/backends/pica_ab_cycle.h"
+#include "fast/backends/pica_depth_probe.h"
 #include "fast/sm3dl/pica_etc1_transcode.h"
 #include "fast/sm3dl/pica_ui_upscale.h"
 #include "fast/sm3dl/scene_presentation_policy.h"
@@ -17851,6 +17852,343 @@ int main() {
               "Wave 40C negative: textureless TEV alpha reports false");
     }
     std::puts("sm3dl_deko3d_backend_tests: Wave 40 unaligned probe + AO pre-barrier + TEV-alpha opaque telemetry: ok");
+  }
+  // Wave 41: Universal 1-frame-lagged async GPU depth-probe math/ring tracker,
+  // FormatFragmentPackMissRegs 3-quirk accuracy fixes, and docked 4.5x post-FX
+  // neutral-grade / zero-effect shader bypass checks.
+  {
+    using namespace Fast;
+    using namespace Fast::Deko3d;
+
+    // 41A-1: 24-bit depth conversion boundaries [0.0..1.0] <-> [0..0x00FFFFFF].
+    {
+      Require(PicaDepth24ToNormalizedFloat(0U) == 0.0F &&
+                  PicaDepth24ToNormalizedFloat(kPicaDepthProbeMaxZ24) == 1.0F &&
+                  PicaDepth24ToNormalizedFloat(0xFFFFFFFFU) == 1.0F,
+              "Wave 41A: PicaDepth24ToNormalizedFloat must clamp and preserve endpoints");
+      Require(QuantizeNormalizedDepthToZ24(0.0F) == 0U &&
+                  QuantizeNormalizedDepthToZ24(-0.5F) == 0U &&
+                  QuantizeNormalizedDepthToZ24(std::numeric_limits<float>::quiet_NaN()) == 0U &&
+                  QuantizeNormalizedDepthToZ24(std::numeric_limits<float>::infinity()) == 0U &&
+                  QuantizeNormalizedDepthToZ24(1.0F) == kPicaDepthProbeMaxZ24 &&
+                  QuantizeNormalizedDepthToZ24(2.0F) == kPicaDepthProbeMaxZ24,
+              "Wave 41A: QuantizeNormalizedDepthToZ24 must handle endpoints, negative, >1, and non-finite inputs");
+      for (const uint32_t sampleZ : {0U, 1U, 0x00100000U, 0x00800000U, 0x00FFFFFEU, kPicaDepthProbeMaxZ24}) {
+        const uint32_t rt = QuantizeNormalizedDepthToZ24(PicaDepth24ToNormalizedFloat(sampleZ));
+        const uint32_t diff = rt > sampleZ ? (rt - sampleZ) : (sampleZ - rt);
+        Require(diff <= 1U, "Wave 41A: Z24 <-> float round-trip must stay within 1 ULP");
+      }
+    }
+
+    // 41A-2: Landscape (U, V) -> Deko3D portrait (px, py) mapping across corners,
+    //        FlipU=true/false, 3.0x handheld, 4.5x docked widescreen, padded 256x416,
+    //        and out-of-bounds / NaN rejection.
+    {
+      PicaDepthProbeTargetDesc target3x{};
+      target3x.AllocWidth = 720U;
+      target3x.AllocHeight = 1200U;
+      target3x.ActiveWidth = 720U;
+      target3x.ActiveHeight = 1200U;
+      target3x.WideFactor = 1.0F;
+      target3x.FlipU = true;
+      target3x.MsaaSamples = 2U;
+
+      // Top-left quadrant (screenX=40, screenY=20) on 400x240 @ 3.0x with FlipU=true:
+      // portrait X = (1 - V) * 720 -> [654, 663) (width 9), portrait Y = (1 - U) * 1200 -> [1074, 1083) (height 9).
+      PicaDepthProbeRequest req{};
+      req.Tag = 7U;
+      req.U = 40.5F / 400.0F;
+      req.V = 20.5F / 240.0F;
+      req.RefDepth24 = 0x00F00000U;
+      const auto pFlip = PlanPicaDepthProbeScissor(req, target3x);
+      Require(pFlip.InBounds && pFlip.ValidTapCount == 9U &&
+                  pFlip.ScissorX == 654U && pFlip.ScissorWidth == 9U &&
+                  pFlip.ScissorY == 1074U && pFlip.ScissorHeight == 9U &&
+                  pFlip.PixelCount == 81U,
+              "Wave 41A: top-left 3x3 probe @ 3.0x FlipU=true must map to [654..663) x [1074..1083)");
+
+      // FlipU=false mirrors portrait Y only: U=40.5/400 -> [117, 126).
+      auto targetNoFlip = target3x;
+      targetNoFlip.FlipU = false;
+      const auto pNoFlip = PlanPicaDepthProbeScissor(req, targetNoFlip);
+      Require(pNoFlip.InBounds && pNoFlip.ValidTapCount == 9U &&
+                  pNoFlip.ScissorX == 654U && pNoFlip.ScissorWidth == 9U &&
+                  pNoFlip.ScissorY == 117U && pNoFlip.ScissorHeight == 9U,
+              "Wave 41A: FlipU=false must map left edge to low portrait Y [117..126)");
+
+      // Bottom-right corner probe clips to 4 in-bounds taps (2x2) inside target bounds.
+      PicaDepthProbeRequest cornerReq{};
+      cornerReq.U = 399.5F / 400.0F;
+      cornerReq.V = 239.5F / 240.0F;
+      const auto pCorner = PlanPicaDepthProbeScissor(cornerReq, target3x);
+      Require(pCorner.InBounds && pCorner.ValidTapCount == 4U &&
+                  pCorner.ScissorX == 0U && pCorner.ScissorWidth == 6U &&
+                  pCorner.ScissorY == 0U && pCorner.ScissorHeight == 6U,
+              "Wave 41A: bottom-right corner 3x3 probe must clip to 4 taps at portrait origin [0..6)x[0..6)");
+
+      // Point probe (Neighborhood3x3 = false) has ValidTapCount == 1 and 3x3 host pixels at 3.0x scale.
+      PicaDepthProbeRequest ptReq = req;
+      ptReq.Neighborhood3x3 = false;
+      const auto pPoint = PlanPicaDepthProbeScissor(ptReq, target3x);
+      Require(pPoint.InBounds && pPoint.ValidTapCount == 1U &&
+                  pPoint.ScissorWidth == 3U && pPoint.ScissorHeight == 3U && pPoint.PixelCount == 9U,
+              "Wave 41A: 1x1 point probe @ 3.0x must produce 1 tap and 3x3 host pixels");
+
+      // Docked 4.5x widescreen (1080x1920, WideFactor=16/15): guest native-aspect UV shifts
+      // left-side U toward center (GuestNativeAspectUv=true) vs raw full-width UV (false).
+      PicaDepthProbeTargetDesc target45x{};
+      target45x.AllocWidth = 1080U;
+      target45x.AllocHeight = 1920U;
+      target45x.ActiveWidth = 1080U;
+      target45x.ActiveHeight = 1920U;
+      target45x.WideFactor = 16.0F / 15.0F;
+      target45x.FlipU = true;
+      target45x.MsaaSamples = 2U;
+      PicaDepthProbeRequest wideGuest = req;
+      wideGuest.GuestNativeAspectUv = true;
+      PicaDepthProbeRequest wideRaw = req;
+      wideRaw.GuestNativeAspectUv = false;
+      const auto pWideGuest = PlanPicaDepthProbeScissor(wideGuest, target45x);
+      const auto pWideRaw = PlanPicaDepthProbeScissor(wideRaw, target45x);
+      Require(pWideGuest.InBounds && pWideRaw.InBounds &&
+                  pWideGuest.ScissorX == pWideRaw.ScissorX &&
+                  pWideGuest.ScissorY < pWideRaw.ScissorY &&
+                  pWideGuest.ScissorWidth >= 13U && pWideGuest.ScissorWidth <= 15U &&
+                  pWideGuest.ScissorHeight >= 13U && pWideGuest.ScissorHeight <= 15U,
+              "Wave 41A: docked 4.5x widescreen GuestNativeAspectUv must shift U inward and preserve ~13.5px 3x3 box");
+
+      // Padded 256x416 target with ActiveX/ActiveY offset keeps scissor strictly inside Active rect.
+      PicaDepthProbeTargetDesc padded{};
+      padded.AllocWidth = 768U;
+      padded.AllocHeight = 1248U;
+      padded.ActiveX = 0U;
+      padded.ActiveY = 48U;
+      padded.ActiveWidth = 720U;
+      padded.ActiveHeight = 1200U;
+      padded.FlipU = true;
+      const auto pPadded = PlanPicaDepthProbeScissor(cornerReq, padded);
+      Require(pPadded.InBounds &&
+                  pPadded.ScissorX >= padded.ActiveX &&
+                  pPadded.ScissorY >= padded.ActiveY &&
+                  pPadded.ScissorX + pPadded.ScissorWidth <= padded.ActiveX + padded.ActiveWidth &&
+                  pPadded.ScissorY + pPadded.ScissorHeight <= padded.ActiveY + padded.ActiveHeight,
+              "Wave 41A: padded 256x416 target must clamp probe scissor inside Active rect");
+
+      // Negative cases: out-of-bounds, NaN, Inf, zero target dimensions.
+      PicaDepthProbeRequest oobReq{};
+      oobReq.U = -0.25F;
+      oobReq.V = 0.5F;
+      PicaDepthProbeRequest nanReq{};
+      nanReq.U = std::numeric_limits<float>::quiet_NaN();
+      nanReq.V = 0.5F;
+      PicaDepthProbeTargetDesc zeroTarget{};
+      Require(!PlanPicaDepthProbeScissor(oobReq, target3x).InBounds &&
+                  !PlanPicaDepthProbeScissor(nanReq, target3x).InBounds &&
+                  !PlanPicaDepthProbeScissor(req, zeroTarget).InBounds,
+              "Wave 41A negative: out-of-bounds, NaN, and zero-extent targets must return InBounds=false");
+    }
+
+    // 41A-3: Sample-per-pixel auto-calibration, majority vote boundary, Depth24 synthesis,
+    //        and clear-depth CPU shortcut.
+    {
+      Require(InferPicaDepthProbeSamplesPerPixel(0ULL, 81U, 2U) == 0U &&
+                  InferPicaDepthProbeSamplesPerPixel(81ULL, 0U, 2U) == 0U &&
+                  InferPicaDepthProbeSamplesPerPixel(81ULL, 81U, 1U) == 1U &&
+                  InferPicaDepthProbeSamplesPerPixel(162ULL, 81U, 2U) == 2U &&
+                  InferPicaDepthProbeSamplesPerPixel(81ULL, 81U, 2U) == 1U &&
+                  InferPicaDepthProbeSamplesPerPixel(999ULL, 81U, 2U) == 2U,
+              "Wave 41A: InferPicaDepthProbeSamplesPerPixel must calibrate Switch 2x MSAA, Vulkan 1x counts, and 0-fail-safe");
+
+      PicaDepthProbeRequest req{};
+      req.Tag = 3U;
+      req.U = 0.5F;
+      req.V = 0.5F;
+      req.RefDepth24 = 0x00F80000U;
+      PicaDepthProbeScissorPlan plan{};
+      plan.InBounds = true;
+      plan.PixelCount = 81U;
+      plan.ValidTapCount = 9U;
+      plan.ProbeZ = PicaDepth24ToNormalizedFloat(req.RefDepth24);
+
+      const auto evalMajority = [](uint32_t refZ, const std::array<uint32_t, kPicaDepthProbeGridTaps>& z) {
+        uint32_t valid = 0U;
+        uint32_t vis = 0U;
+        for (uint32_t v : z) {
+          if (v == 0U) continue;
+          ++valid;
+          if (v >= refZ) ++vis;
+        }
+        return valid > 0U && (vis * 2U > valid);
+      };
+
+      // Fail-safe when calibration reports 0 samples/pixel.
+      const auto invalidRes = ResolvePicaDepthProbeResult(req, plan, 0ULL, 0U, 42ULL);
+      Require(!invalidRes.Valid && !invalidRes.Visible,
+              "Wave 41A negative: samplesPerPixel == 0 must fail safe with Valid=false");
+
+      // Exact 50% tie (81 / 162 under 2x MSAA) -> NOT visible (strict >50% majority).
+      const auto tieRes = ResolvePicaDepthProbeResult(req, plan, 81ULL, 2U, 42ULL);
+      Require(tieRes.Valid && !tieRes.Visible && tieRes.PassedSamples == 81U &&
+                  tieRes.TotalSamples == 162U && !evalMajority(req.RefDepth24, tieRes.Depth24),
+              "Wave 41A: exact 50% sample tie must evaluate occluded in both Visible and synthesized Depth24");
+
+      // Strictly >50% (82 / 162 under 2x MSAA) -> visible in both Visible and synthesized Depth24!
+      const auto passRes = ResolvePicaDepthProbeResult(req, plan, 82ULL, 2U, 43ULL);
+      Require(passRes.Valid && passRes.Visible && passRes.PassedSamples == 82U &&
+                  passRes.TotalSamples == 162U && evalMajority(req.RefDepth24, passRes.Depth24),
+              "Wave 41A: >50% passed samples must evaluate visible in both Visible and synthesized Depth24");
+
+      // Pending clear shortcut: clear=1.0 passes; clear=0.5 occludes probe at 0x00F80000.
+      const auto clearPass = ResolvePicaDepthProbeFromClearDepth(req, plan, 1.0F, 50ULL);
+      const auto clearOcc = ResolvePicaDepthProbeFromClearDepth(req, plan, 0.5F, 51ULL);
+      Require(clearPass.Valid && clearPass.Visible && evalMajority(req.RefDepth24, clearPass.Depth24) &&
+                  clearOcc.Valid && !clearOcc.Visible && !evalMajority(req.RefDepth24, clearOcc.Depth24),
+              "Wave 41A: ResolvePicaDepthProbeFromClearDepth must match ProbeZ <= clearDepth");
+    }
+
+    // 41A-4: PicaDepthProbeRingTracker 3-slot wraparound, backpressure, unsubmitted fence guard,
+    //        and multi-completion newest-slot selection.
+    {
+      PicaDepthProbeRingTracker ring{};
+      Require(!ring.HasInFlight(), "Wave 41A: fresh ring must have no in-flight slots");
+      const size_t s0 = ring.AcquireWriteSlot(/*deviceFrame=*/10ULL, /*submitCount=*/100ULL);
+      const size_t s1 = ring.AcquireWriteSlot(/*deviceFrame=*/11ULL, /*submitCount=*/102ULL);
+      const size_t s2 = ring.AcquireWriteSlot(/*deviceFrame=*/12ULL, /*submitCount=*/104ULL);
+      Require(s0 == 0U && s1 == 1U && s2 == 2U && ring.HasInFlight(),
+              "Wave 41A: ring must allocate slots 0, 1, 2 sequentially");
+      // Backpressure: 4th acquire while all 3 slots in flight returns sentinel without clobbering.
+      Require(ring.AcquireWriteSlot(13ULL, 106ULL) == kPicaDepthProbeRingSlots,
+              "Wave 41A negative: full ring must never overwrite an in-flight slot");
+      // Unsubmitted slot 2 (frame 12, submit 104) must NOT be polled at frame 12, submit 104.
+      Require(!ring.CanPollSlot(s2, 12ULL, 104ULL) && ring.CanPollSlot(s0, 12ULL, 104ULL) &&
+                  ring.CanPollSlot(s1, 12ULL, 104ULL),
+              "Wave 41A negative: CanPollSlot must block polling an unsubmitted fence");
+      // When both s0 and s1 complete together, PollCompleted frees both and selects newest (s1).
+      bool polledS2 = false;
+      const size_t newest = ring.PollCompleted(12ULL, 104ULL, [&](size_t idx) noexcept {
+        if (idx == s2) polledS2 = true;
+        return idx == s0 || idx == s1;
+      });
+      Require(!polledS2 && newest == s1 && !ring.Slots[s0].InFlight && !ring.Slots[s1].InFlight &&
+                  ring.Slots[s2].InFlight,
+              "Wave 41A: PollCompleted must skip unsubmitted slots, free all ready slots, and pick newest");
+      // Wraparound reuses freed slot 0 cleanly.
+      const size_t s3 = ring.AcquireWriteSlot(13ULL, 106ULL);
+      Require(s3 == 0U, "Wave 41A: ring wraparound must reuse freed slot 0");
+      ring.Reset();
+      Require(!ring.HasInFlight(), "Wave 41A: Reset must clear all in-flight ring state");
+    }
+
+    // 41B: FormatFragmentPackMissRegs 3-quirk accuracy fixes.
+    {
+      Fast::Renderer3ds::PicaDrawView d{};
+      d.ColorWriteMask = 0x0FU;
+      d.DepthWriteEnabled = true;
+
+      // Quirk 1: AlphaCompare != Never must emit 104=<val> even when AlphaTestEnabled == false;
+      //          AlphaCompare == Never with AlphaTestEnabled == false omits 104=.
+      d.AlphaTestEnabled = false;
+      d.AlphaCompare = Fast::Renderer3ds::PicaCompareFunction::Never;
+      const std::string noAlphaStr = FormatFragmentPackMissRegs(&d, "void main(){}", false);
+      d.AlphaCompare = Fast::Renderer3ds::PicaCompareFunction::Greater;
+      d.AlphaReference = 0x80U;
+      const std::string disabledCompareStr = FormatFragmentPackMissRegs(&d, "void main(){}", false);
+      d.AlphaTestEnabled = true;
+      d.AlphaCompare = Fast::Renderer3ds::PicaCompareFunction::Never;
+      d.AlphaReference = 0U;
+      const std::string enabledNeverStr = FormatFragmentPackMissRegs(&d, "void main(){}", false);
+      Require(noAlphaStr.find("104=") == std::string::npos &&
+                  disabledCompareStr.find("104=8060") != std::string::npos &&
+                  enabledNeverStr.find("104=1") != std::string::npos,
+              "Wave 41B: FormatFragmentPackMissRegs must emit 104=<val> whenever AlphaTestEnabled or AlphaCompare != Never");
+
+      // Quirk 2 + 3 negative: bare UBO declarations (vec4 fog_color; vec4 fog_lut[64];) and
+      // non-empty LightingLut.PackedEntries on an UNLIT UNFOGGED draw must emit NEITHER 0e0=5 NOR 08f=1!
+      Fast::Renderer3ds::PicaDrawView plainUbo{};
+      plainUbo.ColorWriteMask = 0x0FU;
+      plainUbo.DepthWriteEnabled = true;
+      plainUbo.AlphaTestEnabled = false;
+      plainUbo.AlphaCompare = Fast::Renderer3ds::PicaCompareFunction::Never;
+      plainUbo.FragmentLightingEnabled = false;
+      plainUbo.FogEnabled = false;
+      const uint32_t dummyLutWord = 0x00123456U;
+      plainUbo.LightingLut.PackedEntries = std::span<const uint32_t>(&dummyLutWord, 1U);
+      const std::string_view unfoggedUboGlsl =
+          "layout(std140) uniform PicaFragmentUniforms {\n"
+          "    vec4 fog_color;\n"
+          "    vec4 fog_lut[64];\n"
+          "} fragment_uniforms;\n"
+          "void main() { pica_color = vec4(1.0); }\n";
+      const std::string plainUboStr = FormatFragmentPackMissRegs(&plainUbo, unfoggedUboGlsl, false);
+      Require(plainUboStr.find("0e0=") == std::string::npos &&
+                  plainUboStr.find("08f=") == std::string::npos,
+              "Wave 41B negative: UBO fog_color/fog_lut declarations and retained LightingLut must not falsely log 0e0=5 or 08f=1");
+
+      // Quirk 2 + 3 combined: unlit v10 fogged shader declaring sampler2D pica_lighting_lut
+      // for row 24 fog MUST log 0e0=5 and MUST NOT falsely log 08f=1!
+      const std::string_view unlitV10FogGlsl =
+          "layout(set=0,binding=13) uniform sampler2D pica_lighting_lut;\n"
+          "void main() {\n"
+          "    vec2 fog_entry = texelFetch(pica_lighting_lut, ivec2(fog_entry_index, 24), 0).rg;\n"
+          "    combiner_output.rgb = mix(fragment_uniforms.fog_color.rgb, combiner_output.rgb, fog_factor);\n"
+          "}\n";
+      const std::string unlitFogStr = FormatFragmentPackMissRegs(&plainUbo, unlitV10FogGlsl, false);
+      Require(unlitFogStr.find("0e0=5") != std::string::npos &&
+                  unlitFogStr.find("08f=") == std::string::npos,
+              "Wave 41B: unlit v10 fogged shader with pica_lighting_lut must emit 0e0=5 without false 08f=1");
+
+      // Quirk 3 positive: genuine fragment lighting (flag or pica_lighting_normal) emits 08f=1.
+      auto litDraw = plainUbo;
+      litDraw.FragmentLightingEnabled = true;
+      const std::string litFlagStr = FormatFragmentPackMissRegs(&litDraw, "void main(){}", false);
+      const std::string litGlslStr =
+          FormatFragmentPackMissRegs(&plainUbo, "void main() { vec3 n = pica_lighting_normal; }", false);
+      Require(litFlagStr.find("08f=1") != std::string::npos &&
+                  litGlslStr.find("08f=1") != std::string::npos,
+              "Wave 41B positive: enabled fragment lighting or pica_lighting_normal must emit 08f=1");
+    }
+
+    // 41C: Docked 4.5x post-FX zero-effect shader bypass & neutral bloom grade skip.
+    {
+      PicaPostTuning neutral{};
+      neutral.Exposure = 1.0F;
+      neutral.Gamma = 1.0F;
+      neutral.Saturation = 0.0F;
+      neutral.Vibrance = 0.0F;
+      neutral.Lift = 1.0F;
+      neutral.LightroomStrength = 0.0F;
+      neutral.BloomMix = 0.0F;
+      neutral.GiStrength = 0.0F;
+      neutral.GiContrast = 0.0F;
+      neutral.Debug = 0U;
+
+      Require(!IsEffectivePicaBloomPostActive(/*bloomMode=*/true, neutral) &&
+                  !ShouldRunPicaPostShader(/*grade=*/false, /*sharpen=*/false, /*bloomMode=*/true,
+                                           neutral, /*wantAo=*/false, /*wantEdgeAa=*/false),
+              "Wave 41C: bloomMode=true with bloom=0/gi=0/debug=0 must not force full-res post shader");
+
+      auto withBloom = neutral;
+      withBloom.BloomMix = 0.12F;
+      auto withDebug = neutral;
+      withDebug.Debug = 1U;
+      Require(IsEffectivePicaBloomPostActive(true, withBloom) &&
+                  ShouldRunPicaPostShader(false, false, true, withBloom, false, false) &&
+                  IsEffectivePicaBloomPostActive(true, withDebug) &&
+                  ShouldRunPicaPostShader(false, false, true, withDebug, false, false),
+              "Wave 41C positive: non-zero BloomMix or Debug must keep post shader active");
+
+      PicaScanoutUvParams uv{};
+      const PicaBloomPlan bloomPlan = PlanPicaBloom(1080U, 1920U, 1080U, 1920U);
+      const PicaBloomPassParams neutralPass0 =
+          BuildPicaBloomPassParams(uv, true, bloomPlan, 0, neutral, /*applyGrade=*/true);
+      auto warm = neutral;
+      warm.Vibrance = 0.12F;
+      const PicaBloomPassParams warmPass0 =
+          BuildPicaBloomPassParams(uv, true, bloomPlan, 0, warm, /*applyGrade=*/true);
+      Require(neutralPass0.Grade == 0.0F && warmPass0.Grade == 1.0F,
+              "Wave 41C: BuildPicaBloomPassParams must set Grade=0 for identity neutral tuning and Grade=1 when non-identity");
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Wave 41 depth probes + miss-regs + post-FX headroom: ok");
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;

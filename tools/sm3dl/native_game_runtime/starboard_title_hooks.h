@@ -7,6 +7,7 @@
 // while preserving zero hot-path overhead and 100% ABI compatibility
 // (SM3DL_TITLE_WHOLE_AOT_ABI_VERSION = 2, WriteObservationAbiVersion = 3).
 
+#include "fast/backends/pica_depth_probe.h"
 #include "starboard_cutscene_skip.h"
 #include "starboard_hd_rumble.h"
 #include "starboard_title_identity.h"
@@ -296,6 +297,27 @@ struct TitleCheatsProvider {
     float (*GuestFadeAlpha)() noexcept = nullptr;
 };
 
+// Optional 1-frame-lagged asynchronous GPU depth-probe callbacks for titles
+// whose CPU code tests 3D depth occlusion (e.g. lens flare / corona probes)
+// against the top-screen 3D depth buffer. Invoked on the Game thread with
+// zero GPU pipeline stalls:
+//  - OnResultsReady: delivers the latest completed GPU probe batch into guest
+//    memory before guest simulation runs.
+//  - CollectProbes: gathers up to Fast::kMaxPicaDepthProbes (8) screen-space
+//    depth probes for the next rendered top-screen 3D frame.
+struct TitleDepthProbeHooks {
+    size_t (*CollectProbes)(const TitleCheatMemory& memory,
+                            Fast::PicaDepthProbeRequest* outRequests,
+                            size_t capacity) noexcept = nullptr;
+    void (*OnResultsReady)(const TitleCheatMemory& memory,
+                           const Fast::PicaDepthProbeResult* results,
+                           size_t count) noexcept = nullptr;
+
+    [[nodiscard]] constexpr bool Enabled() const noexcept {
+        return CollectProbes != nullptr && OnResultsReady != nullptr;
+    }
+};
+
 // Optional save-file layout for titles that embed 3DS CFSD Mii structs inside
 // their save archive so Starboard's Mii bridge can prewarm real 3D portraits.
 struct MiiSaveSlotLayout {
@@ -543,6 +565,9 @@ struct TitleHooks {
     // allocator-lock hitches; titles or users can opt in via
     // EnableRuntimeVertexBoolSpec = true or config/vs_bool_spec=1.
     bool EnableRuntimeVertexBoolSpec = false;
+    // Optional 1-frame-lagged async GPU depth-probe readback (<= 8 probes,
+    // 0 GPU stalls, supports 1x & 2x MSAA + CBC-compressed depth on deko3d).
+    TitleDepthProbeHooks DepthProbes{};
 };
 
 namespace detail {

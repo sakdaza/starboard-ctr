@@ -221,6 +221,7 @@ void GfxRenderingAPIDeko3d::Shutdown() {
         mResourcesFrame = ~0ULL;
         mPicaNormquatAlignGeometry = nullptr;
         mGeometryShaderBound = false;
+        DestroyPicaDepthProbes();
         mShaders.Shutdown();
         mDevice.Destroy();
         mDeviceReady = false;
@@ -463,6 +464,7 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         });
         CollectUiRetired();
         StepCustomImGuiTextureUploads();
+        PollCompletedPicaDepthProbes();
         DrainCompletedPendingStages();
         // A new command list: nothing is known to be bound.
         mBoundTarget = nullptr;
@@ -1609,6 +1611,11 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
         Deko3d::Log("pica msaa (%s): reenters=%llu deferrals=%llu", when,
                     static_cast<unsigned long long>(mCounters.PicaMsaaReenters),
                     static_cast<unsigned long long>(mCounters.PicaMsaaPostSplitDeferrals));
+    }
+    if (mCounters.PicaDepthProbeFrames != 0U) {
+        Deko3d::Log("pica depth probes (%s): frames=%llu draws=%llu", when,
+                    static_cast<unsigned long long>(mCounters.PicaDepthProbeFrames),
+                    static_cast<unsigned long long>(mCounters.PicaDepthProbeDraws));
     }
     const uint64_t smaaFastPasses = mCounters.PicaFusedSmaaPostFastGi1Passes +
                                     mCounters.PicaFusedSmaaPostFastGi2Passes +

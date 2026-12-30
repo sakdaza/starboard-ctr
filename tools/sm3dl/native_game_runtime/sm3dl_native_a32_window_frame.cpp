@@ -3364,6 +3364,16 @@ bool NativeA32WindowSession::RunFrame() {
     Sm3dlNativeGame::SharedHidEdgeCaptureRuntime().Reset(0U);
   }
   bool committedEdgeStepThisPass = false;
+  if (const auto &depthProbeHooks = StarboardCtr::GetTitleHooks().DepthProbes;
+      depthProbeHooks.Enabled()) {
+    std::array<Fast::PicaDepthProbeResult, Fast::kMaxPicaDepthProbes> readyProbes{};
+    const size_t readyCount =
+        api.TakeReadyPicaDepthProbes(readyProbes.data(), readyProbes.size());
+    if (readyCount > 0U) {
+      depthProbeHooks.OnResultsReady(
+          MakeTitleCheatMemory(process.Memory()), readyProbes.data(), readyCount);
+    }
+  }
   if (continuedGuestRefresh) {
     ++guestRefreshesRunThisPass;
     const uint64_t completionBefore = currentTopTransferCompletionId();
@@ -3556,6 +3566,19 @@ bool NativeA32WindowSession::RunFrame() {
     // minimap/overlay ScreenRegions match this exact frame with zero 1-frame lag.
     if (advanceGuest && !refreshPaused) {
       UpdateTitleCheats(process.Memory());
+    }
+    if (presentHostFrame && !refreshPaused) {
+      if (const auto &depthProbeHooks = StarboardCtr::GetTitleHooks().DepthProbes;
+          depthProbeHooks.Enabled()) {
+        std::array<Fast::PicaDepthProbeRequest, Fast::kMaxPicaDepthProbes> pendingProbes{};
+        const size_t probeCount = depthProbeHooks.CollectProbes(
+            MakeTitleCheatMemory(process.Memory()), pendingProbes.data(),
+            pendingProbes.size());
+        const size_t clampedCount = std::min(probeCount, pendingProbes.size());
+        api.SetPendingPicaDepthProbes(
+            std::span<const Fast::PicaDepthProbeRequest>(pendingProbes.data(),
+                                                         clampedCount));
+      }
     }
     if (presentHostFrame) {
       drawTitleOverlay();
