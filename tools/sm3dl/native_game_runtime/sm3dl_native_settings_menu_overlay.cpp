@@ -690,6 +690,10 @@ class ImGuiTitleOverlayCanvas final : public StarboardCtr::TitleOverlayCanvas {
                         ImVec2(rect.X + rect.W, rect.Y + rect.H), ImVec2(u0, v0), ImVec2(u1, v1), tint);
     }
 
+    [[nodiscard]] bool IsTextureReady(uint32_t texture) const noexcept override {
+        return StarboardCtr::IsTitleOverlayTextureReady(texture);
+    }
+
     void ButtonGlyph(uint32_t button, float cx, float cy, float size, float alpha) override {
         namespace B = StarboardCtr::TitleOverlayButton;
         const ImU32 bg = Detail::ScaleOverlayAlpha(IM_COL32(255, 255, 255, 255), alpha);

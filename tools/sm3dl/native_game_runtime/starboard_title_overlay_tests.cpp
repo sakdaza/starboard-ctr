@@ -162,11 +162,58 @@ void TestTitleFontGlyphUpscale() {
     Require(defaultOverlay.OpaqueFullscreen, "OpaqueFullscreen can be toggled true");
 }
 
+void TestTextureReadinessInterface() {
+#if !defined(STARBOARD_CTR_HAS_TITLE_OVERLAY_TEXTURE_READY)
+#error "STARBOARD_CTR_HAS_TITLE_OVERLAY_TEXTURE_READY must be defined"
+#endif
+    struct DefaultCanvas final : TitleOverlayCanvas {
+        float Width() const noexcept override { return 1280.0F; }
+        float Height() const noexcept override { return 720.0F; }
+        void FillRect(const TitleOverlayRect&, uint32_t, float) override {}
+        void StrokeRect(const TitleOverlayRect&, uint32_t, float, float) override {}
+        void FillCircle(float, float, float, uint32_t) override {}
+        void StrokeCircle(float, float, float, uint32_t, float) override {}
+        void FillTriangle(float, float, float, float, float, float, uint32_t) override {}
+        TitleOverlaySize MeasureText(TitleOverlayFont, float, std::string_view) override { return {}; }
+        void Text(TitleOverlayFont, float, float, float, uint32_t, std::string_view, float) override {}
+        void Image(uint32_t, const TitleOverlayRect&, float, float, float, float, uint32_t) override {}
+        void ButtonGlyph(uint32_t, float, float, float, float) override {}
+        void ScreenRegion(const TitleOverlayScreenRegion&) override {}
+    };
+    struct StreamingMockCanvas final : TitleOverlayCanvas {
+        uint32_t ReadyKey = 0U;
+        float Width() const noexcept override { return 1280.0F; }
+        float Height() const noexcept override { return 720.0F; }
+        void FillRect(const TitleOverlayRect&, uint32_t, float) override {}
+        void StrokeRect(const TitleOverlayRect&, uint32_t, float, float) override {}
+        void FillCircle(float, float, float, uint32_t) override {}
+        void StrokeCircle(float, float, float, uint32_t, float) override {}
+        void FillTriangle(float, float, float, float, float, float, uint32_t) override {}
+        TitleOverlaySize MeasureText(TitleOverlayFont, float, std::string_view) override { return {}; }
+        void Text(TitleOverlayFont, float, float, float, uint32_t, std::string_view, float) override {}
+        void Image(uint32_t, const TitleOverlayRect&, float, float, float, float, uint32_t) override {}
+        bool IsTextureReady(uint32_t texture) const noexcept override {
+            return texture != 0U && texture == ReadyKey;
+        }
+        void ButtonGlyph(uint32_t, float, float, float, float) override {}
+        void ScreenRegion(const TitleOverlayScreenRegion&) override {}
+    };
+    DefaultCanvas def;
+    Require(!def.IsTextureReady(0U) && def.IsTextureReady(0x40000001U),
+            "TitleOverlayCanvas::IsTextureReady defaults to texture != 0 without linking runtime");
+    StreamingMockCanvas streaming;
+    streaming.ReadyKey = 0x40000002U;
+    Require(!streaming.IsTextureReady(0U) && !streaming.IsTextureReady(0x40000001U) &&
+                streaming.IsTextureReady(0x40000002U),
+            "TitleOverlayCanvas::IsTextureReady can distinguish streaming vs ready textures");
+}
+
 } // namespace
 
 int main() {
     TestStickAndGuestTouch();
     TestTitleFontGlyphUpscale();
+    TestTextureReadinessInterface();
     TestHostPad();
     TestRepeat();
     TestSwallowLatch();

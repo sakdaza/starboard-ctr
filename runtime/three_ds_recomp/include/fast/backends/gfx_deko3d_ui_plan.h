@@ -9,8 +9,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
+#include <span>
+#include <unordered_set>
 
 namespace Fast::Deko3d {
 
@@ -221,7 +225,9 @@ inline constexpr uint32_t kUiCustomImmediateMaxBytes = 256U << 10;
 inline constexpr uint32_t kUiCustomImmediateFrameBudgetBytes = 512U << 10;
 inline constexpr uint32_t kUiCustomStripTargetBytes = 512U << 10;
 inline constexpr uint32_t kUiCustomStripFallbackMaxBytes = 256U << 10;
-inline constexpr uint32_t kUiCustomStripFrameBudgetBytes = 1U << 20;
+// Matches the 2 MiB per-slot shared strip staging ring while remaining strictly
+// bounded by kUiCustomStripFrameBudgetNs (1.2 ms) on the render thread.
+inline constexpr uint32_t kUiCustomStripFrameBudgetBytes = 2U << 20;
 inline constexpr uint64_t kUiCustomStripFrameBudgetNs = 1'200'000ULL;
 inline constexpr uint32_t kUiCustomMipGenRowBandPixels = 131072U;
 
@@ -307,6 +313,27 @@ struct UiCustomMipStripPlan {
         return CopyLevel >= Layout.MipLevels;
     }
 
+    // Mip0 pixels are already resident at registration time, so Mip0 strip
+    // copies can overlap with background or incremental Mip1..Mip(N-1) mipgen.
+    // Higher mip levels wait until that level has finished generating.
+    [[nodiscard]] constexpr bool CanCopyCurrentLevel() const noexcept {
+        if (IsCopyDone()) {
+            return false;
+        }
+        return CopyLevel == 0U || MipGenLevel > CopyLevel;
+    }
+
+    // Mip0 is safe to release once Mip0 strip copies have finished AND Mip1
+    // generation (the only mipgen stage reading Mip0) has completed.
+    [[nodiscard]] constexpr bool CanReleaseMip0() const noexcept {
+        return CopyLevel >= 1U && (Layout.MipLevels <= 1U || MipGenLevel >= 2U);
+    }
+
+    constexpr void MarkMipGenDone() noexcept {
+        MipGenLevel = Layout.MipLevels;
+        MipGenY = 0U;
+    }
+
     // Returns the next horizontal output band for mip generation (dstLevel in
     // 1..MipLevels-1). Each output row y depends strictly on source rows 2*y
     // and 2*y+1 (clamped when srcH == 1), matching full-image downscale bit-for-bit.
@@ -387,6 +414,147 @@ struct UiCustomMipStripPlan {
             CopyY += rows;
         }
     }
+};
+
+// Shortest-job-first scheduler for queued custom ImGui RGBA8 uploads so small
+// UI plates and backdrops (e.g. 256 KiB..2 MiB) become GPU-ready in 1-2 frames
+// instead of waiting behind multi-MiB 2048x2048 atlases.
+inline constexpr size_t kNoCustomUiUpload = ~size_t{0};
+
+struct UiCustomUploadCandidate {
+    uint32_t TotalStagingBytes = 0U;
+    bool HasAllocation = false;
+    bool MipGenDone = false;
+    bool MipGenNeedsCpu = false;
+    bool CanCopyNow = false;
+    bool CopyDone = false;
+    bool InProgress = false;
+};
+
+// Returns the index of the highest-priority actionable upload, or
+// kNoCustomUiUpload if every pending entry is currently waiting on async block
+// allocation or off-thread mipgen.
+// Priority tiers:
+//   0: Ready to finalize immediately (HasAllocation && MipGenDone && CopyDone).
+//   1: Ready to stream strips (HasAllocation && CanCopyNow && !CopyDone),
+//      ordered by smallest TotalStagingBytes first, then InProgress, then FIFO.
+//   2: Needs fallback CPU mipgen (!MipGenDone && MipGenNeedsCpu), ordered by
+//      smallest TotalStagingBytes first, then InProgress, then FIFO.
+[[nodiscard]] constexpr size_t SelectNextCustomUiUploadIndex(
+    std::span<const UiCustomUploadCandidate> candidates,
+    bool allowCopy = true,
+    bool allowCpuMipGen = true) noexcept {
+    size_t bestIdx = kNoCustomUiUpload;
+    uint8_t bestTier = 255U;
+    uint32_t bestBytes = ~uint32_t{0};
+    bool bestInProgress = false;
+    for (size_t i = 0U; i < candidates.size(); ++i) {
+        const UiCustomUploadCandidate& c = candidates[i];
+        uint8_t tier = 255U;
+        if (c.HasAllocation && c.MipGenDone && c.CopyDone) {
+            tier = 0U;
+        } else if (allowCopy && c.HasAllocation && c.CanCopyNow && !c.CopyDone) {
+            tier = 1U;
+        } else if (allowCpuMipGen && !c.MipGenDone && c.MipGenNeedsCpu) {
+            tier = 2U;
+        } else {
+            continue;
+        }
+        const bool better =
+            (bestIdx == kNoCustomUiUpload) ||
+            (tier < bestTier) ||
+            (tier == bestTier && c.TotalStagingBytes < bestBytes) ||
+            (tier == bestTier && c.TotalStagingBytes == bestBytes && c.InProgress && !bestInProgress);
+        if (better) {
+            bestIdx = i;
+            bestTier = tier;
+            bestBytes = c.TotalStagingBytes;
+            bestInProgress = c.InProgress;
+        }
+    }
+    return bestIdx;
+}
+
+// Lock-free GPU readiness tracker for custom ImGui texture keys (0x40000001..).
+// The first 1,024 keys resolve with a single acquire atomic load; any key
+// outside that range falls back to a mutex-guarded overflow set.
+class CustomUiTextureReadyTracker {
+  public:
+    static constexpr uint32_t kKeyBase = 0x40000001U;
+    static constexpr size_t kFastWords = 16U;
+    static constexpr uint32_t kFastKeyCount = static_cast<uint32_t>(kFastWords * 64U);
+
+    CustomUiTextureReadyTracker() noexcept {
+        for (auto& word : mFastBits) {
+            word.store(0ULL, std::memory_order_relaxed);
+        }
+    }
+
+    void MarkReady(uint32_t key) {
+        if (key == 0U) {
+            return;
+        }
+        if (key >= kKeyBase && key - kKeyBase < kFastKeyCount) {
+            const uint32_t idx = key - kKeyBase;
+            mFastBits[idx >> 6U].fetch_or(uint64_t{1} << (idx & 63U), std::memory_order_release);
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mOverflowMutex);
+        mOverflowReady.insert(key);
+        mHasOverflow.store(true, std::memory_order_release);
+    }
+
+    void MarkNotReady(uint32_t key) {
+        if (key == 0U) {
+            return;
+        }
+        if (key >= kKeyBase && key - kKeyBase < kFastKeyCount) {
+            const uint32_t idx = key - kKeyBase;
+            mFastBits[idx >> 6U].fetch_and(~(uint64_t{1} << (idx & 63U)), std::memory_order_release);
+            return;
+        }
+        if (!mHasOverflow.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mOverflowMutex);
+        mOverflowReady.erase(key);
+        if (mOverflowReady.empty()) {
+            mHasOverflow.store(false, std::memory_order_release);
+        }
+    }
+
+    void ClearAll() {
+        for (auto& word : mFastBits) {
+            word.store(0ULL, std::memory_order_release);
+        }
+        if (mHasOverflow.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(mOverflowMutex);
+            mOverflowReady.clear();
+            mHasOverflow.store(false, std::memory_order_release);
+        }
+    }
+
+    [[nodiscard]] bool IsReady(uint32_t key) const noexcept {
+        if (key == 0U) {
+            return false;
+        }
+        if (key >= kKeyBase && key - kKeyBase < kFastKeyCount) {
+            const uint32_t idx = key - kKeyBase;
+            return (mFastBits[idx >> 6U].load(std::memory_order_acquire) &
+                    (uint64_t{1} << (idx & 63U))) != 0ULL;
+        }
+        if (!mHasOverflow.load(std::memory_order_acquire)) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(mOverflowMutex);
+        return mOverflowReady.find(key) != mOverflowReady.end();
+    }
+
+  private:
+    std::array<std::atomic<uint64_t>, kFastWords> mFastBits{};
+    mutable std::mutex mOverflowMutex;
+    std::unordered_set<uint32_t> mOverflowReady;
+    std::atomic<bool> mHasOverflow{false};
 };
 
 } // namespace Fast::Deko3d

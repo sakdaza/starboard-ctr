@@ -504,7 +504,10 @@ struct PicaPrimaryColorAlphaProvenance {
     uint8_t Term1Uniform2Comp = 0U;
     uint8_t FloorUniformRow = 0U;
     uint8_t FloorUniformComp = 0U;
+    uint8_t CeilUniformRow = 0U;
+    uint8_t CeilUniformComp = 0U;
     bool HasFloorUniform = false;
+    bool HasCeilUniform = false;
     bool RequirePositive = false;
     PicaPrimaryColorAlphaUnknownWhy UnknownWhy = PicaPrimaryColorAlphaUnknownWhy::None;
 

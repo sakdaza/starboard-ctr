@@ -34,8 +34,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace Sm3dlNativeGame {
@@ -113,7 +115,10 @@ struct PicaOutputComponentProvenance {
     uint8_t Term1Uniform2Comp = 0U;
     uint8_t FloorUniformRow = 0U;
     uint8_t FloorUniformComp = 0U;
+    uint8_t CeilUniformRow = 0U;
+    uint8_t CeilUniformComp = 0U;
     bool HasFloorUniform = false;
+    bool HasCeilUniform = false;
     bool RequirePositive = false;
     PicaOutputComponentUnknownWhy UnknownWhy = PicaOutputComponentUnknownWhy::None;
 
@@ -272,6 +277,7 @@ class RingStack {
     [[nodiscard]] bool Empty() const noexcept { return mCount == 0U; }
     [[nodiscard]] size_t Size() const noexcept { return mCount; }
     [[nodiscard]] Entry& Top() noexcept { return mEntries[mCount - 1U]; }
+    [[nodiscard]] const Entry& Top() const noexcept { return mEntries[mCount - 1U]; }
     [[nodiscard]] const Entry& At(size_t index) const noexcept { return mEntries[index]; }
 
   private:
@@ -282,11 +288,13 @@ class RingStack {
 struct CallEntry {
     uint32_t EndAddress = 0;
     uint32_t ReturnAddress = 0;
+    [[nodiscard]] constexpr bool operator==(const CallEntry&) const noexcept = default;
 };
 
 struct IfEntry {
     uint32_t ElseAddress = 0;
     uint32_t EndAddress = 0;
+    [[nodiscard]] constexpr bool operator==(const IfEntry&) const noexcept = default;
 };
 
 struct LoopEntry {
@@ -295,6 +303,7 @@ struct LoopEntry {
     uint8_t Remaining = 0;
     uint8_t Increment = 0;
     uint8_t PreviousCounter = 0;
+    [[nodiscard]] constexpr bool operator==(const LoopEntry&) const noexcept = default;
 };
 
 enum class DecodedOp : uint8_t {
@@ -3231,91 +3240,680 @@ inline void BuildStaticTaint(FlatVariant& variant) {
     variant.StaticTaintReady = true;
 }
 
+namespace AlphaProvOps {
+
+using Kind = PicaOutputComponentProvenanceKind;
+using Why = PicaOutputComponentUnknownWhy;
+
+[[nodiscard]] constexpr PicaOutputComponentProvenance MakeUnknown(Why why) noexcept {
+    PicaOutputComponentProvenance p{};
+    p.Kind = Kind::Unknown;
+    p.UnknownWhy = why;
+    return p;
+}
+
+[[nodiscard]] constexpr bool IsSimpleProduct(const PicaOutputComponentProvenance& p) noexcept {
+    return p.Kind == Kind::Uniform || p.Kind == Kind::Input ||
+           p.Kind == Kind::InputTimesUniform || p.Kind == Kind::UniformTimesUniform ||
+           p.Kind == Kind::InputTimesTwoUniforms;
+}
+
+[[nodiscard]] constexpr Why CombineUnknownWhy(const PicaOutputComponentProvenance& a,
+                                              const PicaOutputComponentProvenance& b) noexcept {
+    if ((a.Kind == Kind::Unknown && a.UnknownWhy == Why::Branch) ||
+        (b.Kind == Kind::Unknown && b.UnknownWhy == Why::Branch)) {
+        return Why::Branch;
+    }
+    return Why::Op;
+}
+
+[[nodiscard]] constexpr PicaOutputComponentProvenance ExtractTerm0(
+    const PicaOutputComponentProvenance& src) noexcept {
+    PicaOutputComponentProvenance t{};
+    t.Kind = src.Term0Kind;
+    t.InputReg = src.InputReg;
+    t.InputComp = src.InputComp;
+    t.UniformRow = src.UniformRow;
+    t.UniformComp = src.UniformComp;
+    t.Uniform2Row = src.Uniform2Row;
+    t.Uniform2Comp = src.Uniform2Comp;
+    return t;
+}
+
+[[nodiscard]] constexpr PicaOutputComponentProvenance ExtractTerm1(
+    const PicaOutputComponentProvenance& src) noexcept {
+    PicaOutputComponentProvenance t{};
+    t.Kind = src.Term1Kind;
+    t.InputReg = src.Term1InputReg;
+    t.InputComp = src.Term1InputComp;
+    t.UniformRow = src.Term1UniformRow;
+    t.UniformComp = src.Term1UniformComp;
+    t.Uniform2Row = src.Term1Uniform2Row;
+    t.Uniform2Comp = src.Term1Uniform2Comp;
+    return t;
+}
+
+[[nodiscard]] constexpr PicaOutputComponentProvenance StripBounds(
+    const PicaOutputComponentProvenance& src) noexcept {
+    PicaOutputComponentProvenance t = src;
+    t.FloorUniformRow = 0U;
+    t.FloorUniformComp = 0U;
+    t.CeilUniformRow = 0U;
+    t.CeilUniformComp = 0U;
+    t.HasFloorUniform = false;
+    t.HasCeilUniform = false;
+    t.RequirePositive = false;
+    return t;
+}
+
+[[nodiscard]] constexpr bool SameBaseSimple(const PicaOutputComponentProvenance& a,
+                                            const PicaOutputComponentProvenance& b) noexcept {
+    return IsSimpleProduct(a) && IsSimpleProduct(b) && StripBounds(a) == StripBounds(b);
+}
+
+[[nodiscard]] constexpr bool SameBinaryTerms(const PicaOutputComponentProvenance& a,
+                                             const PicaOutputComponentProvenance& b) noexcept {
+    const auto a0 = ExtractTerm0(a);
+    const auto a1 = ExtractTerm1(a);
+    const auto b0 = ExtractTerm0(b);
+    const auto b1 = ExtractTerm1(b);
+    return (a0 == b0 && a1 == b1) || (a0 == b1 && a1 == b0);
+}
+
+[[nodiscard]] constexpr bool MergeBounds(const PicaOutputComponentProvenance& a,
+                                         const PicaOutputComponentProvenance& b,
+                                         bool& hasFloorOut, uint8_t& fRowOut, uint8_t& fCompOut,
+                                         bool& hasCeilOut, uint8_t& cRowOut, uint8_t& cCompOut) noexcept {
+    if (a.HasFloorUniform && b.HasFloorUniform) {
+        if (a.FloorUniformRow != b.FloorUniformRow || a.FloorUniformComp != b.FloorUniformComp) {
+            return false;
+        }
+        hasFloorOut = true;
+        fRowOut = a.FloorUniformRow;
+        fCompOut = a.FloorUniformComp;
+    } else if (a.HasFloorUniform) {
+        hasFloorOut = true;
+        fRowOut = a.FloorUniformRow;
+        fCompOut = a.FloorUniformComp;
+    } else if (b.HasFloorUniform) {
+        hasFloorOut = true;
+        fRowOut = b.FloorUniformRow;
+        fCompOut = b.FloorUniformComp;
+    } else {
+        hasFloorOut = false;
+        fRowOut = 0U;
+        fCompOut = 0U;
+    }
+    if (a.HasCeilUniform && b.HasCeilUniform) {
+        if (a.CeilUniformRow != b.CeilUniformRow || a.CeilUniformComp != b.CeilUniformComp) {
+            return false;
+        }
+        hasCeilOut = true;
+        cRowOut = a.CeilUniformRow;
+        cCompOut = a.CeilUniformComp;
+    } else if (a.HasCeilUniform) {
+        hasCeilOut = true;
+        cRowOut = a.CeilUniformRow;
+        cCompOut = a.CeilUniformComp;
+    } else if (b.HasCeilUniform) {
+        hasCeilOut = true;
+        cRowOut = b.CeilUniformRow;
+        cCompOut = b.CeilUniformComp;
+    } else {
+        hasCeilOut = false;
+        cRowOut = 0U;
+        cCompOut = 0U;
+    }
+    return true;
+}
+
+[[nodiscard]] constexpr PicaOutputComponentProvenance MakeMinOrMax(
+    Kind opKind, const PicaOutputComponentProvenance& a, const PicaOutputComponentProvenance& b,
+    bool hasFloor = false, uint8_t floorRow = 0U, uint8_t floorComp = 0U,
+    bool hasCeil = false, uint8_t ceilRow = 0U, uint8_t ceilComp = 0U) noexcept {
+    PicaOutputComponentProvenance p{};
+    p.Kind = opKind;
+    p.Term0Kind = a.Kind;
+    p.InputReg = a.InputReg;
+    p.InputComp = a.InputComp;
+    p.UniformRow = a.UniformRow;
+    p.UniformComp = a.UniformComp;
+    p.Uniform2Row = a.Uniform2Row;
+    p.Uniform2Comp = a.Uniform2Comp;
+    p.Term1Kind = b.Kind;
+    p.Term1InputReg = b.InputReg;
+    p.Term1InputComp = b.InputComp;
+    p.Term1UniformRow = b.UniformRow;
+    p.Term1UniformComp = b.UniformComp;
+    p.Term1Uniform2Row = b.Uniform2Row;
+    p.Term1Uniform2Comp = b.Uniform2Comp;
+    p.FloorUniformRow = floorRow;
+    p.FloorUniformComp = floorComp;
+    p.CeilUniformRow = ceilRow;
+    p.CeilUniformComp = ceilComp;
+    p.HasFloorUniform = hasFloor;
+    p.HasCeilUniform = hasCeil;
+    p.RequirePositive = true;
+    return p;
+}
+
+[[nodiscard]] constexpr PicaOutputComponentProvenance MulSimple(
+    const PicaOutputComponentProvenance& a, const PicaOutputComponentProvenance& b) noexcept {
+    if (a.HasFloorUniform || a.HasCeilUniform || b.HasFloorUniform || b.HasCeilUniform) {
+        return MakeUnknown(CombineUnknownWhy(a, b));
+    }
+    if (a.Kind == Kind::Input && b.Kind == Kind::Uniform) {
+        PicaOutputComponentProvenance p{};
+        p.Kind = Kind::InputTimesUniform;
+        p.InputReg = a.InputReg;
+        p.InputComp = a.InputComp;
+        p.UniformRow = b.UniformRow;
+        p.UniformComp = b.UniformComp;
+        return p;
+    }
+    if (a.Kind == Kind::Uniform && b.Kind == Kind::Input) {
+        PicaOutputComponentProvenance p{};
+        p.Kind = Kind::InputTimesUniform;
+        p.InputReg = b.InputReg;
+        p.InputComp = b.InputComp;
+        p.UniformRow = a.UniformRow;
+        p.UniformComp = a.UniformComp;
+        return p;
+    }
+    if (a.Kind == Kind::Uniform && b.Kind == Kind::Uniform) {
+        PicaOutputComponentProvenance p{};
+        p.Kind = Kind::UniformTimesUniform;
+        p.UniformRow = a.UniformRow;
+        p.UniformComp = a.UniformComp;
+        p.Uniform2Row = b.UniformRow;
+        p.Uniform2Comp = b.UniformComp;
+        return p;
+    }
+    if (a.Kind == Kind::InputTimesUniform && b.Kind == Kind::Uniform) {
+        PicaOutputComponentProvenance p{};
+        p.Kind = Kind::InputTimesTwoUniforms;
+        p.InputReg = a.InputReg;
+        p.InputComp = a.InputComp;
+        p.UniformRow = a.UniformRow;
+        p.UniformComp = a.UniformComp;
+        p.Uniform2Row = b.UniformRow;
+        p.Uniform2Comp = b.UniformComp;
+        return p;
+    }
+    if (a.Kind == Kind::Uniform && b.Kind == Kind::InputTimesUniform) {
+        PicaOutputComponentProvenance p{};
+        p.Kind = Kind::InputTimesTwoUniforms;
+        p.InputReg = b.InputReg;
+        p.InputComp = b.InputComp;
+        p.UniformRow = b.UniformRow;
+        p.UniformComp = b.UniformComp;
+        p.Uniform2Row = a.UniformRow;
+        p.Uniform2Comp = a.UniformComp;
+        return p;
+    }
+    if (a.Kind == Kind::Input && b.Kind == Kind::UniformTimesUniform) {
+        PicaOutputComponentProvenance p{};
+        p.Kind = Kind::InputTimesTwoUniforms;
+        p.InputReg = a.InputReg;
+        p.InputComp = a.InputComp;
+        p.UniformRow = b.UniformRow;
+        p.UniformComp = b.UniformComp;
+        p.Uniform2Row = b.Uniform2Row;
+        p.Uniform2Comp = b.Uniform2Comp;
+        return p;
+    }
+    if (a.Kind == Kind::UniformTimesUniform && b.Kind == Kind::Input) {
+        PicaOutputComponentProvenance p{};
+        p.Kind = Kind::InputTimesTwoUniforms;
+        p.InputReg = b.InputReg;
+        p.InputComp = b.InputComp;
+        p.UniformRow = a.UniformRow;
+        p.UniformComp = a.UniformComp;
+        p.Uniform2Row = a.Uniform2Row;
+        p.Uniform2Comp = a.Uniform2Comp;
+        return p;
+    }
+    return MakeUnknown(CombineUnknownWhy(a, b));
+}
+
+[[nodiscard]] constexpr PicaOutputComponentProvenance ApplyMul(
+    const PicaOutputComponentProvenance& a, const PicaOutputComponentProvenance& b) noexcept {
+    if (IsSimpleProduct(a) && IsSimpleProduct(b)) {
+        return MulSimple(a, b);
+    }
+    // Positive-factor distribution over MinOfTwo: for s > 0 and t0, t1 >= 0,
+    // min(t0, t1) * s == min(t0 * s, t1 * s) (MinOfTwo enforces RequirePositive).
+    if (a.Kind == Kind::MinOfTwo && !a.HasFloorUniform && !a.HasCeilUniform &&
+        IsSimpleProduct(b) && !b.HasFloorUniform && !b.HasCeilUniform) {
+        const auto m0 = MulSimple(ExtractTerm0(a), b);
+        const auto m1 = MulSimple(ExtractTerm1(a), b);
+        if (IsSimpleProduct(m0) && IsSimpleProduct(m1)) {
+            return MakeMinOrMax(Kind::MinOfTwo, m0, m1);
+        }
+    }
+    if (b.Kind == Kind::MinOfTwo && !b.HasFloorUniform && !b.HasCeilUniform &&
+        IsSimpleProduct(a) && !a.HasFloorUniform && !a.HasCeilUniform) {
+        const auto m0 = MulSimple(a, ExtractTerm0(b));
+        const auto m1 = MulSimple(a, ExtractTerm1(b));
+        if (IsSimpleProduct(m0) && IsSimpleProduct(m1)) {
+            return MakeMinOrMax(Kind::MinOfTwo, m0, m1);
+        }
+    }
+    return MakeUnknown(CombineUnknownWhy(a, b));
+}
+
+[[nodiscard]] constexpr PicaOutputComponentProvenance ApplyMin(
+    const PicaOutputComponentProvenance& a, const PicaOutputComponentProvenance& b) noexcept {
+    if (IsSimpleProduct(a) && IsSimpleProduct(b)) {
+        bool hasF = false;
+        uint8_t fR = 0U;
+        uint8_t fC = 0U;
+        bool hasC = false;
+        uint8_t cR = 0U;
+        uint8_t cC = 0U;
+        if (MergeBounds(a, b, hasF, fR, fC, hasC, cR, cC)) {
+            if (SameBaseSimple(a, b)) {
+                auto out = a;
+                out.HasFloorUniform = hasF;
+                out.FloorUniformRow = fR;
+                out.FloorUniformComp = fC;
+                out.HasCeilUniform = hasC;
+                out.CeilUniformRow = cR;
+                out.CeilUniformComp = cC;
+                out.RequirePositive = a.RequirePositive || b.RequirePositive || hasF || hasC;
+                return out;
+            }
+            return MakeMinOrMax(Kind::MinOfTwo, a, b, hasF, fR, fC, hasC, cR, cC);
+        }
+    }
+    if (a.Kind == Kind::MaxOfTwo && !a.HasFloorUniform &&
+        IsSimpleProduct(b) && !b.HasFloorUniform) {
+        bool hasF = false;
+        uint8_t fR = 0U;
+        uint8_t fC = 0U;
+        bool hasC = false;
+        uint8_t cR = 0U;
+        uint8_t cC = 0U;
+        if (MergeBounds(a, b, hasF, fR, fC, hasC, cR, cC)) {
+            if (a.Term1Kind == Kind::Uniform) {
+                return MakeMinOrMax(Kind::MinOfTwo, ExtractTerm0(a), b,
+                                    true, a.Term1UniformRow, a.Term1UniformComp,
+                                    hasC, cR, cC);
+            }
+            if (a.Term0Kind == Kind::Uniform) {
+                return MakeMinOrMax(Kind::MinOfTwo, ExtractTerm1(a), b,
+                                    true, a.UniformRow, a.UniformComp,
+                                    hasC, cR, cC);
+            }
+        }
+    }
+    if (b.Kind == Kind::MaxOfTwo && !b.HasFloorUniform &&
+        IsSimpleProduct(a) && !a.HasFloorUniform) {
+        bool hasF = false;
+        uint8_t fR = 0U;
+        uint8_t fC = 0U;
+        bool hasC = false;
+        uint8_t cR = 0U;
+        uint8_t cC = 0U;
+        if (MergeBounds(a, b, hasF, fR, fC, hasC, cR, cC)) {
+            if (b.Term1Kind == Kind::Uniform) {
+                return MakeMinOrMax(Kind::MinOfTwo, ExtractTerm0(b), a,
+                                    true, b.Term1UniformRow, b.Term1UniformComp,
+                                    hasC, cR, cC);
+            }
+            if (b.Term0Kind == Kind::Uniform) {
+                return MakeMinOrMax(Kind::MinOfTwo, ExtractTerm1(b), a,
+                                    true, b.UniformRow, b.UniformComp,
+                                    hasC, cR, cC);
+            }
+        }
+    }
+    if (a.Kind == Kind::MinOfTwo && IsSimpleProduct(b)) {
+        bool hasF = false;
+        uint8_t fR = 0U;
+        uint8_t fC = 0U;
+        bool hasC = false;
+        uint8_t cR = 0U;
+        uint8_t cC = 0U;
+        if ((SameBaseSimple(b, ExtractTerm0(a)) || SameBaseSimple(b, ExtractTerm1(a))) &&
+            MergeBounds(a, b, hasF, fR, fC, hasC, cR, cC)) {
+            auto out = a;
+            out.HasFloorUniform = hasF;
+            out.FloorUniformRow = fR;
+            out.FloorUniformComp = fC;
+            out.HasCeilUniform = hasC;
+            out.CeilUniformRow = cR;
+            out.CeilUniformComp = cC;
+            out.RequirePositive = true;
+            return out;
+        }
+        if (b.Kind == Kind::Uniform && !b.HasFloorUniform && !b.HasCeilUniform) {
+            if (!a.HasCeilUniform ||
+                (a.CeilUniformRow == b.UniformRow && a.CeilUniformComp == b.UniformComp)) {
+                auto out = a;
+                out.HasCeilUniform = true;
+                out.CeilUniformRow = b.UniformRow;
+                out.CeilUniformComp = b.UniformComp;
+                out.RequirePositive = true;
+                return out;
+            }
+        }
+    }
+    if (b.Kind == Kind::MinOfTwo && IsSimpleProduct(a)) {
+        bool hasF = false;
+        uint8_t fR = 0U;
+        uint8_t fC = 0U;
+        bool hasC = false;
+        uint8_t cR = 0U;
+        uint8_t cC = 0U;
+        if ((SameBaseSimple(a, ExtractTerm0(b)) || SameBaseSimple(a, ExtractTerm1(b))) &&
+            MergeBounds(a, b, hasF, fR, fC, hasC, cR, cC)) {
+            auto out = b;
+            out.HasFloorUniform = hasF;
+            out.FloorUniformRow = fR;
+            out.FloorUniformComp = fC;
+            out.HasCeilUniform = hasC;
+            out.CeilUniformRow = cR;
+            out.CeilUniformComp = cC;
+            out.RequirePositive = true;
+            return out;
+        }
+        if (a.Kind == Kind::Uniform && !a.HasFloorUniform && !a.HasCeilUniform) {
+            if (!b.HasCeilUniform ||
+                (b.CeilUniformRow == a.UniformRow && b.CeilUniformComp == a.UniformComp)) {
+                auto out = b;
+                out.HasCeilUniform = true;
+                out.CeilUniformRow = a.UniformRow;
+                out.CeilUniformComp = a.UniformComp;
+                out.RequirePositive = true;
+                return out;
+            }
+        }
+    }
+    if (a.Kind == Kind::MaxOfTwo && b.Kind == Kind::Uniform && !b.HasFloorUniform && !b.HasCeilUniform) {
+        if (!a.HasCeilUniform || (a.CeilUniformRow == b.UniformRow && a.CeilUniformComp == b.UniformComp)) {
+            auto out = a;
+            out.HasCeilUniform = true;
+            out.CeilUniformRow = b.UniformRow;
+            out.CeilUniformComp = b.UniformComp;
+            out.RequirePositive = true;
+            return out;
+        }
+    }
+    if (b.Kind == Kind::MaxOfTwo && a.Kind == Kind::Uniform && !a.HasFloorUniform && !a.HasCeilUniform) {
+        if (!b.HasCeilUniform || (b.CeilUniformRow == a.UniformRow && b.CeilUniformComp == a.UniformComp)) {
+            auto out = b;
+            out.HasCeilUniform = true;
+            out.CeilUniformRow = a.UniformRow;
+            out.CeilUniformComp = a.UniformComp;
+            out.RequirePositive = true;
+            return out;
+        }
+    }
+    return MakeUnknown(CombineUnknownWhy(a, b));
+}
+
+[[nodiscard]] constexpr PicaOutputComponentProvenance ApplyMax(
+    const PicaOutputComponentProvenance& a, const PicaOutputComponentProvenance& b) noexcept {
+    if (a.Kind == Kind::MinOfTwo && b.Kind == Kind::Uniform && !b.HasFloorUniform && !b.HasCeilUniform) {
+        if (!a.HasFloorUniform ||
+            (a.FloorUniformRow == b.UniformRow && a.FloorUniformComp == b.UniformComp)) {
+            auto out = a;
+            out.HasFloorUniform = true;
+            out.FloorUniformRow = b.UniformRow;
+            out.FloorUniformComp = b.UniformComp;
+            out.RequirePositive = true;
+            return out;
+        }
+    }
+    if (b.Kind == Kind::MinOfTwo && a.Kind == Kind::Uniform && !a.HasFloorUniform && !a.HasCeilUniform) {
+        if (!b.HasFloorUniform ||
+            (b.FloorUniformRow == a.UniformRow && b.FloorUniformComp == a.UniformComp)) {
+            auto out = b;
+            out.HasFloorUniform = true;
+            out.FloorUniformRow = a.UniformRow;
+            out.FloorUniformComp = a.UniformComp;
+            out.RequirePositive = true;
+            return out;
+        }
+    }
+    if (IsSimpleProduct(a) && IsSimpleProduct(b)) {
+        if (SameBaseSimple(a, b)) {
+            bool hasF = false;
+            uint8_t fR = 0U;
+            uint8_t fC = 0U;
+            bool hasC = false;
+            uint8_t cR = 0U;
+            uint8_t cC = 0U;
+            if (MergeBounds(a, b, hasF, fR, fC, hasC, cR, cC)) {
+                auto out = a;
+                out.HasFloorUniform = hasF;
+                out.FloorUniformRow = fR;
+                out.FloorUniformComp = fC;
+                out.HasCeilUniform = hasC;
+                out.CeilUniformRow = cR;
+                out.CeilUniformComp = cC;
+                out.RequirePositive = a.RequirePositive || b.RequirePositive || hasF || hasC;
+                return out;
+            }
+        }
+        if (!a.HasFloorUniform && !a.HasCeilUniform && !b.HasFloorUniform && !b.HasCeilUniform) {
+            return MakeMinOrMax(Kind::MaxOfTwo, a, b);
+        }
+        if (a.HasCeilUniform && !a.HasFloorUniform &&
+            b.Kind == Kind::Uniform && !b.HasFloorUniform && !b.HasCeilUniform) {
+            auto out = a;
+            out.HasFloorUniform = true;
+            out.FloorUniformRow = b.UniformRow;
+            out.FloorUniformComp = b.UniformComp;
+            out.RequirePositive = true;
+            return out;
+        }
+        if (b.HasCeilUniform && !b.HasFloorUniform &&
+            a.Kind == Kind::Uniform && !a.HasFloorUniform && !a.HasCeilUniform) {
+            auto out = b;
+            out.HasFloorUniform = true;
+            out.FloorUniformRow = a.UniformRow;
+            out.FloorUniformComp = a.UniformComp;
+            out.RequirePositive = true;
+            return out;
+        }
+    }
+    if (a.Kind == Kind::MaxOfTwo && !a.HasFloorUniform &&
+        IsSimpleProduct(b) && !b.HasFloorUniform) {
+        bool hasF = false;
+        uint8_t fR = 0U;
+        uint8_t fC = 0U;
+        bool hasC = false;
+        uint8_t cR = 0U;
+        uint8_t cC = 0U;
+        if ((SameBaseSimple(b, ExtractTerm0(a)) || SameBaseSimple(b, ExtractTerm1(a))) &&
+            MergeBounds(a, b, hasF, fR, fC, hasC, cR, cC)) {
+            auto out = a;
+            out.HasCeilUniform = hasC;
+            out.CeilUniformRow = cR;
+            out.CeilUniformComp = cC;
+            out.RequirePositive = true;
+            return out;
+        }
+    }
+    if (b.Kind == Kind::MaxOfTwo && !b.HasFloorUniform &&
+        IsSimpleProduct(a) && !a.HasFloorUniform) {
+        bool hasF = false;
+        uint8_t fR = 0U;
+        uint8_t fC = 0U;
+        bool hasC = false;
+        uint8_t cR = 0U;
+        uint8_t cC = 0U;
+        if ((SameBaseSimple(a, ExtractTerm0(b)) || SameBaseSimple(a, ExtractTerm1(b))) &&
+            MergeBounds(a, b, hasF, fR, fC, hasC, cR, cC)) {
+            auto out = b;
+            out.HasCeilUniform = hasC;
+            out.CeilUniformRow = cR;
+            out.CeilUniformComp = cC;
+            out.RequirePositive = true;
+            return out;
+        }
+    }
+    return MakeUnknown(CombineUnknownWhy(a, b));
+}
+
+// Monotone, commutative, idempotent finite-height Meet operator for CFG joins.
+// Guarantees that if Meet(a, b) proves opaque at draw time, BOTH a and b
+// independently evaluate to >= 1.0 (finite, non-negative).
+[[nodiscard]] constexpr PicaOutputComponentProvenance Meet(
+    const PicaOutputComponentProvenance& a, const PicaOutputComponentProvenance& b) noexcept {
+    if (a == b) {
+        return a;
+    }
+    if (a.Kind == Kind::Unknown || b.Kind == Kind::Unknown) {
+        return MakeUnknown(Why::Branch);
+    }
+    bool hasF = false;
+    uint8_t fR = 0U;
+    uint8_t fC = 0U;
+    bool hasC = false;
+    uint8_t cR = 0U;
+    uint8_t cC = 0U;
+    if (IsSimpleProduct(a) && IsSimpleProduct(b)) {
+        if (!MergeBounds(a, b, hasF, fR, fC, hasC, cR, cC)) {
+            return MakeUnknown(Why::Branch);
+        }
+        if (SameBaseSimple(a, b)) {
+            auto out = a;
+            out.HasFloorUniform = hasF;
+            out.FloorUniformRow = fR;
+            out.FloorUniformComp = fC;
+            out.HasCeilUniform = hasC;
+            out.CeilUniformRow = cR;
+            out.CeilUniformComp = cC;
+            out.RequirePositive = a.RequirePositive || b.RequirePositive || hasF || hasC;
+            return out;
+        }
+        return MakeMinOrMax(Kind::MinOfTwo, a, b, hasF, fR, fC, hasC, cR, cC);
+    }
+    if (a.Kind == Kind::MinOfTwo && b.Kind == Kind::MinOfTwo) {
+        if (SameBinaryTerms(a, b) && MergeBounds(a, b, hasF, fR, fC, hasC, cR, cC)) {
+            auto out = a;
+            out.HasFloorUniform = hasF;
+            out.FloorUniformRow = fR;
+            out.FloorUniformComp = fC;
+            out.HasCeilUniform = hasC;
+            out.CeilUniformRow = cR;
+            out.CeilUniformComp = cC;
+            out.RequirePositive = true;
+            return out;
+        }
+        return MakeUnknown(Why::Branch);
+    }
+    if (a.Kind == Kind::MaxOfTwo && b.Kind == Kind::MaxOfTwo) {
+        if (SameBinaryTerms(a, b) && MergeBounds(a, b, hasF, fR, fC, hasC, cR, cC)) {
+            auto out = a;
+            out.HasFloorUniform = hasF;
+            out.FloorUniformRow = fR;
+            out.FloorUniformComp = fC;
+            out.HasCeilUniform = hasC;
+            out.CeilUniformRow = cR;
+            out.CeilUniformComp = cC;
+            out.RequirePositive = true;
+            return out;
+        }
+        return MakeUnknown(Why::Branch);
+    }
+    if (a.Kind == Kind::MinOfTwo && IsSimpleProduct(b)) {
+        if ((SameBaseSimple(b, ExtractTerm0(a)) || SameBaseSimple(b, ExtractTerm1(a))) &&
+            MergeBounds(a, b, hasF, fR, fC, hasC, cR, cC)) {
+            auto out = a;
+            out.HasFloorUniform = hasF;
+            out.FloorUniformRow = fR;
+            out.FloorUniformComp = fC;
+            out.HasCeilUniform = hasC;
+            out.CeilUniformRow = cR;
+            out.CeilUniformComp = cC;
+            out.RequirePositive = true;
+            return out;
+        }
+        return MakeUnknown(Why::Branch);
+    }
+    if (b.Kind == Kind::MinOfTwo && IsSimpleProduct(a)) {
+        if ((SameBaseSimple(a, ExtractTerm0(b)) || SameBaseSimple(a, ExtractTerm1(b))) &&
+            MergeBounds(a, b, hasF, fR, fC, hasC, cR, cC)) {
+            auto out = b;
+            out.HasFloorUniform = hasF;
+            out.FloorUniformRow = fR;
+            out.FloorUniformComp = fC;
+            out.HasCeilUniform = hasC;
+            out.CeilUniformRow = cR;
+            out.CeilUniformComp = cC;
+            out.RequirePositive = true;
+            return out;
+        }
+        return MakeUnknown(Why::Branch);
+    }
+    // Joining MaxOfTwo(x, uFloor) with x: min(max(x, uFloor), x) is >= 1.0
+    // whenever x >= 1.0 (positive, finite) and uFloor is finite.
+    const auto meetMaxWithSimple = [&](const PicaOutputComponentProvenance& mx,
+                                       const PicaOutputComponentProvenance& sm) noexcept
+        -> PicaOutputComponentProvenance {
+        if (mx.HasFloorUniform) {
+            return MakeUnknown(Why::Branch);
+        }
+        uint8_t floorR = 0U;
+        uint8_t floorC = 0U;
+        if (SameBaseSimple(sm, ExtractTerm0(mx)) && mx.Term1Kind == Kind::Uniform) {
+            floorR = mx.Term1UniformRow;
+            floorC = mx.Term1UniformComp;
+        } else if (SameBaseSimple(sm, ExtractTerm1(mx)) && mx.Term0Kind == Kind::Uniform) {
+            floorR = mx.UniformRow;
+            floorC = mx.UniformComp;
+        } else {
+            return MakeUnknown(Why::Branch);
+        }
+        if (sm.HasFloorUniform && (sm.FloorUniformRow != floorR || sm.FloorUniformComp != floorC)) {
+            return MakeUnknown(Why::Branch);
+        }
+        bool dummyF = false;
+        uint8_t dummyFR = 0U;
+        uint8_t dummyFC = 0U;
+        if (!MergeBounds(mx, sm, dummyF, dummyFR, dummyFC, hasC, cR, cC)) {
+            return MakeUnknown(Why::Branch);
+        }
+        auto out = sm;
+        out.HasFloorUniform = true;
+        out.FloorUniformRow = floorR;
+        out.FloorUniformComp = floorC;
+        out.HasCeilUniform = hasC;
+        out.CeilUniformRow = cR;
+        out.CeilUniformComp = cC;
+        out.RequirePositive = true;
+        return out;
+    };
+    if (a.Kind == Kind::MaxOfTwo && IsSimpleProduct(b)) {
+        return meetMaxWithSimple(a, b);
+    }
+    if (b.Kind == Kind::MaxOfTwo && IsSimpleProduct(a)) {
+        return meetMaxWithSimple(b, a);
+    }
+    return MakeUnknown(Why::Branch);
+}
+
+} // namespace AlphaProvOps
+
 inline void AnalyzeStaticOutputProvenanceInsts(
     std::span<const DecodedInst> insts,
     FlatVariant::OutputProvenanceTable& outTable) {
     using Kind = PicaOutputComponentProvenanceKind;
     using Why = PicaOutputComponentUnknownWhy;
 
-    const auto makeUnknown = [](Why why) noexcept -> PicaOutputComponentProvenance {
-        PicaOutputComponentProvenance p{};
-        p.Kind = Kind::Unknown;
-        p.UnknownWhy = why;
-        return p;
-    };
-    const auto isSimpleProduct = [](const PicaOutputComponentProvenance& p) noexcept -> bool {
-        return p.Kind == Kind::Uniform || p.Kind == Kind::Input ||
-               p.Kind == Kind::InputTimesUniform || p.Kind == Kind::UniformTimesUniform ||
-               p.Kind == Kind::InputTimesTwoUniforms;
-    };
-    const auto combineUnknownWhy = [](const PicaOutputComponentProvenance& a,
-                                      const PicaOutputComponentProvenance& b) noexcept -> Why {
-        if ((a.Kind == Kind::Unknown && a.UnknownWhy == Why::Branch) ||
-            (b.Kind == Kind::Unknown && b.UnknownWhy == Why::Branch)) {
-            return Why::Branch;
-        }
-        return Why::Op;
-    };
-    const auto makeMinOrMax = [](Kind opKind, const PicaOutputComponentProvenance& a,
-                                 const PicaOutputComponentProvenance& b,
-                                 bool hasFloor, uint8_t floorRow, uint8_t floorComp) noexcept
-        -> PicaOutputComponentProvenance {
-        PicaOutputComponentProvenance p{};
-        p.Kind = opKind;
-        p.Term0Kind = a.Kind;
-        p.InputReg = a.InputReg;
-        p.InputComp = a.InputComp;
-        p.UniformRow = a.UniformRow;
-        p.UniformComp = a.UniformComp;
-        p.Uniform2Row = a.Uniform2Row;
-        p.Uniform2Comp = a.Uniform2Comp;
-        p.Term1Kind = b.Kind;
-        p.Term1InputReg = b.InputReg;
-        p.Term1InputComp = b.InputComp;
-        p.Term1UniformRow = b.UniformRow;
-        p.Term1UniformComp = b.UniformComp;
-        p.Term1Uniform2Row = b.Uniform2Row;
-        p.Term1Uniform2Comp = b.Uniform2Comp;
-        p.FloorUniformRow = floorRow;
-        p.FloorUniformComp = floorComp;
-        p.HasFloorUniform = hasFloor;
-        p.RequirePositive = true;
-        return p;
-    };
-    const auto extractTerm0 = [](const PicaOutputComponentProvenance& src) noexcept
-        -> PicaOutputComponentProvenance {
-        PicaOutputComponentProvenance t{};
-        t.Kind = src.Term0Kind;
-        t.InputReg = src.InputReg;
-        t.InputComp = src.InputComp;
-        t.UniformRow = src.UniformRow;
-        t.UniformComp = src.UniformComp;
-        t.Uniform2Row = src.Uniform2Row;
-        t.Uniform2Comp = src.Uniform2Comp;
-        return t;
-    };
-    const auto extractTerm1 = [](const PicaOutputComponentProvenance& src) noexcept
-        -> PicaOutputComponentProvenance {
-        PicaOutputComponentProvenance t{};
-        t.Kind = src.Term1Kind;
-        t.InputReg = src.Term1InputReg;
-        t.InputComp = src.Term1InputComp;
-        t.UniformRow = src.Term1UniformRow;
-        t.UniformComp = src.Term1UniformComp;
-        t.Uniform2Row = src.Term1Uniform2Row;
-        t.Uniform2Comp = src.Term1Uniform2Comp;
-        return t;
-    };
-
     for (auto& reg : outTable) {
         for (auto& lane : reg) {
-            lane = makeUnknown(Why::Out);
+            lane = AlphaProvOps::MakeUnknown(Why::Out);
         }
     }
     FlatVariant::OutputProvenanceTable tempTable{};
     for (auto& reg : tempTable) {
         for (auto& lane : reg) {
-            lane = makeUnknown(Why::Op);
+            lane = AlphaProvOps::MakeUnknown(Why::Op);
         }
     }
 
@@ -3324,7 +3922,7 @@ inline void AnalyzeStaticOutputProvenanceInsts(
         // Reject operand negation so a positive value cannot flip negative
         // and clamp to 0 inside Min/Max or UNORM conversion.
         if (op.Negate != 0U) {
-            return makeUnknown(Why::Op);
+            return AlphaProvOps::MakeUnknown(Why::Op);
         }
         const uint8_t sc = op.Swz[lane];
         if (op.Reg < 0x10U) {
@@ -3338,7 +3936,7 @@ inline void AnalyzeStaticOutputProvenanceInsts(
             return tempTable[op.Reg - 0x10U][sc];
         }
         if (op.AddrReg != 0U) {
-            return makeUnknown(Why::Op);
+            return AlphaProvOps::MakeUnknown(Why::Op);
         }
         const uint8_t row = static_cast<uint8_t>(op.Reg - 0x20U);
         if (row < 96U) {
@@ -3348,7 +3946,7 @@ inline void AnalyzeStaticOutputProvenanceInsts(
             p.UniformComp = sc;
             return p;
         }
-        return makeUnknown(Why::Op);
+        return AlphaProvOps::MakeUnknown(Why::Op);
     };
 
     const auto storeLane = [&](uint8_t dst, uint8_t mask,
@@ -3384,7 +3982,7 @@ inline void AnalyzeStaticOutputProvenanceInsts(
         if (inst.Op == DecodedOp::Ifc || inst.Op == DecodedOp::Jmpc) {
             const size_t bodyEnd = std::min<size_t>(n, idx + 1U + static_cast<size_t>(inst.Target));
             std::array<PicaOutputComponentProvenance, 4> poisoned;
-            poisoned.fill(makeUnknown(Why::Branch));
+            poisoned.fill(AlphaProvOps::MakeUnknown(Why::Branch));
             for (size_t j = idx + 1U; j < bodyEnd; ++j) {
                 const DecodedInst& bi = insts[j];
                 if (bi.Op <= DecodedOp::Nop && bi.Op != DecodedOp::Nop &&
@@ -3398,178 +3996,35 @@ inline void AnalyzeStaticOutputProvenanceInsts(
         if (inst.Op > DecodedOp::Nop) {
             for (auto& reg : outTable) {
                 for (auto& lane : reg) {
-                    lane = makeUnknown(Why::Branch);
+                    lane = AlphaProvOps::MakeUnknown(Why::Branch);
                 }
             }
             break;
         }
         std::array<PicaOutputComponentProvenance, 4> computed;
-        computed.fill(makeUnknown(Why::Op));
+        computed.fill(AlphaProvOps::MakeUnknown(Why::Op));
         if (inst.Op == DecodedOp::Mov || inst.Op == DecodedOp::MovFast) {
             for (unsigned c = 0U; c < 4U; ++c) {
-                if ((inst.WriteMask & (0x8U >> c)) == 0U) {
-                    continue;
+                if ((inst.WriteMask & (0x8U >> c)) != 0U) {
+                    computed[c] = readLane(inst.Src[0], c);
                 }
-                computed[c] = readLane(inst.Src[0], c);
             }
         } else if (inst.Op == DecodedOp::Mul) {
             for (unsigned c = 0U; c < 4U; ++c) {
-                if ((inst.WriteMask & (0x8U >> c)) == 0U) {
-                    continue;
+                if ((inst.WriteMask & (0x8U >> c)) != 0U) {
+                    computed[c] = AlphaProvOps::ApplyMul(readLane(inst.Src[0], c), readLane(inst.Src[1], c));
                 }
-                const auto a = readLane(inst.Src[0], c);
-                const auto b = readLane(inst.Src[1], c);
-                if (!a.HasFloorUniform && !b.HasFloorUniform) {
-                    if (a.Kind == Kind::Input && b.Kind == Kind::Uniform) {
-                        PicaOutputComponentProvenance p{};
-                        p.Kind = Kind::InputTimesUniform;
-                        p.InputReg = a.InputReg;
-                        p.InputComp = a.InputComp;
-                        p.UniformRow = b.UniformRow;
-                        p.UniformComp = b.UniformComp;
-                        computed[c] = p;
-                        continue;
-                    }
-                    if (a.Kind == Kind::Uniform && b.Kind == Kind::Input) {
-                        PicaOutputComponentProvenance p{};
-                        p.Kind = Kind::InputTimesUniform;
-                        p.InputReg = b.InputReg;
-                        p.InputComp = b.InputComp;
-                        p.UniformRow = a.UniformRow;
-                        p.UniformComp = a.UniformComp;
-                        computed[c] = p;
-                        continue;
-                    }
-                    if (a.Kind == Kind::Uniform && b.Kind == Kind::Uniform) {
-                        PicaOutputComponentProvenance p{};
-                        p.Kind = Kind::UniformTimesUniform;
-                        p.UniformRow = a.UniformRow;
-                        p.UniformComp = a.UniformComp;
-                        p.Uniform2Row = b.UniformRow;
-                        p.Uniform2Comp = b.UniformComp;
-                        computed[c] = p;
-                        continue;
-                    }
-                    if (a.Kind == Kind::InputTimesUniform && b.Kind == Kind::Uniform) {
-                        PicaOutputComponentProvenance p{};
-                        p.Kind = Kind::InputTimesTwoUniforms;
-                        p.InputReg = a.InputReg;
-                        p.InputComp = a.InputComp;
-                        p.UniformRow = a.UniformRow;
-                        p.UniformComp = a.UniformComp;
-                        p.Uniform2Row = b.UniformRow;
-                        p.Uniform2Comp = b.UniformComp;
-                        computed[c] = p;
-                        continue;
-                    }
-                    if (a.Kind == Kind::Uniform && b.Kind == Kind::InputTimesUniform) {
-                        PicaOutputComponentProvenance p{};
-                        p.Kind = Kind::InputTimesTwoUniforms;
-                        p.InputReg = b.InputReg;
-                        p.InputComp = b.InputComp;
-                        p.UniformRow = b.UniformRow;
-                        p.UniformComp = b.UniformComp;
-                        p.Uniform2Row = a.UniformRow;
-                        p.Uniform2Comp = a.UniformComp;
-                        computed[c] = p;
-                        continue;
-                    }
-                    if (a.Kind == Kind::Input && b.Kind == Kind::UniformTimesUniform) {
-                        PicaOutputComponentProvenance p{};
-                        p.Kind = Kind::InputTimesTwoUniforms;
-                        p.InputReg = a.InputReg;
-                        p.InputComp = a.InputComp;
-                        p.UniformRow = b.UniformRow;
-                        p.UniformComp = b.UniformComp;
-                        p.Uniform2Row = b.Uniform2Row;
-                        p.Uniform2Comp = b.Uniform2Comp;
-                        computed[c] = p;
-                        continue;
-                    }
-                    if (a.Kind == Kind::UniformTimesUniform && b.Kind == Kind::Input) {
-                        PicaOutputComponentProvenance p{};
-                        p.Kind = Kind::InputTimesTwoUniforms;
-                        p.InputReg = b.InputReg;
-                        p.InputComp = b.InputComp;
-                        p.UniformRow = a.UniformRow;
-                        p.UniformComp = a.UniformComp;
-                        p.Uniform2Row = a.Uniform2Row;
-                        p.Uniform2Comp = a.Uniform2Comp;
-                        computed[c] = p;
-                        continue;
-                    }
-                }
-                computed[c] = makeUnknown(combineUnknownWhy(a, b));
             }
         } else if (inst.Op == DecodedOp::Min) {
             for (unsigned c = 0U; c < 4U; ++c) {
-                if ((inst.WriteMask & (0x8U >> c)) == 0U) {
-                    continue;
-                }
-                const auto a = readLane(inst.Src[0], c);
-                const auto b = readLane(inst.Src[1], c);
-                if (isSimpleProduct(a) && isSimpleProduct(b) &&
-                    (!a.HasFloorUniform || !b.HasFloorUniform)) {
-                    const bool hasFloor = a.HasFloorUniform || b.HasFloorUniform;
-                    const uint8_t fRow = a.HasFloorUniform ? a.FloorUniformRow : b.FloorUniformRow;
-                    const uint8_t fComp = a.HasFloorUniform ? a.FloorUniformComp : b.FloorUniformComp;
-                    computed[c] = makeMinOrMax(Kind::MinOfTwo, a, b, hasFloor, fRow, fComp);
-                } else if (a.Kind == Kind::MaxOfTwo && !a.HasFloorUniform &&
-                           isSimpleProduct(b) && !b.HasFloorUniform) {
-                    // MIN(MAX(expr, c_floor), c_ceil) saturate idiom.
-                    if (a.Term1Kind == Kind::Uniform) {
-                        computed[c] = makeMinOrMax(Kind::MinOfTwo, extractTerm0(a), b,
-                                                   true, a.Term1UniformRow, a.Term1UniformComp);
-                    } else if (a.Term0Kind == Kind::Uniform) {
-                        computed[c] = makeMinOrMax(Kind::MinOfTwo, extractTerm1(a), b,
-                                                   true, a.UniformRow, a.UniformComp);
-                    } else {
-                        computed[c] = makeUnknown(combineUnknownWhy(a, b));
-                    }
-                } else if (b.Kind == Kind::MaxOfTwo && !b.HasFloorUniform &&
-                           isSimpleProduct(a) && !a.HasFloorUniform) {
-                    if (b.Term1Kind == Kind::Uniform) {
-                        computed[c] = makeMinOrMax(Kind::MinOfTwo, extractTerm0(b), a,
-                                                   true, b.Term1UniformRow, b.Term1UniformComp);
-                    } else if (b.Term0Kind == Kind::Uniform) {
-                        computed[c] = makeMinOrMax(Kind::MinOfTwo, extractTerm1(b), a,
-                                                   true, b.UniformRow, b.UniformComp);
-                    } else {
-                        computed[c] = makeUnknown(combineUnknownWhy(a, b));
-                    }
-                } else {
-                    computed[c] = makeUnknown(combineUnknownWhy(a, b));
+                if ((inst.WriteMask & (0x8U >> c)) != 0U) {
+                    computed[c] = AlphaProvOps::ApplyMin(readLane(inst.Src[0], c), readLane(inst.Src[1], c));
                 }
             }
         } else if (inst.Op == DecodedOp::Max) {
             for (unsigned c = 0U; c < 4U; ++c) {
-                if ((inst.WriteMask & (0x8U >> c)) == 0U) {
-                    continue;
-                }
-                const auto a = readLane(inst.Src[0], c);
-                const auto b = readLane(inst.Src[1], c);
-                if (a.Kind == Kind::MinOfTwo && !a.HasFloorUniform &&
-                    b.Kind == Kind::Uniform && !b.HasFloorUniform) {
-                    // MAX(MIN(expr, c_ceil), c_floor) saturate idiom.
-                    auto out = a;
-                    out.HasFloorUniform = true;
-                    out.FloorUniformRow = b.UniformRow;
-                    out.FloorUniformComp = b.UniformComp;
-                    out.RequirePositive = true;
-                    computed[c] = out;
-                } else if (b.Kind == Kind::MinOfTwo && !b.HasFloorUniform &&
-                           a.Kind == Kind::Uniform && !a.HasFloorUniform) {
-                    auto out = b;
-                    out.HasFloorUniform = true;
-                    out.FloorUniformRow = a.UniformRow;
-                    out.FloorUniformComp = a.UniformComp;
-                    out.RequirePositive = true;
-                    computed[c] = out;
-                } else if (isSimpleProduct(a) && isSimpleProduct(b) &&
-                           !a.HasFloorUniform && !b.HasFloorUniform) {
-                    computed[c] = makeMinOrMax(Kind::MaxOfTwo, a, b, false, 0U, 0U);
-                } else {
-                    computed[c] = makeUnknown(combineUnknownWhy(a, b));
+                if ((inst.WriteMask & (0x8U >> c)) != 0U) {
+                    computed[c] = AlphaProvOps::ApplyMax(readLane(inst.Src[0], c), readLane(inst.Src[1], c));
                 }
             }
         }
@@ -3586,162 +4041,120 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
     variant.StaticOutputProvenanceReady = true;
 }
 
-// 100% sound path-conservative static CFG abstract interpreter for a single
+// 100% sound monotone worklist fixpoint CFG abstract interpreter for a single
 // output component (targetOutReg, targetOutComp) over DecodedProgram.
 // - Resolves IFU / CALLU / JMPU / CALL / END / BREAK exactly via boolMask.
 // - Unrolls executed LOOPs exactly via intUniforms (or returns Unknown(Loop)
 //   if a LOOP is reached without intUniforms).
-// - Joins dynamic branches (IFC / CALLC / JMPC / BREAKC) via a sound Meet
-//   lattice: identical provenance is preserved across unrelated branches (e.g.
-//   per-vertex RGB lighting writing o1.xyz while o1.w is untouched); two
-//   distinct simple products join to MinOfTwo (RequirePositive=true), which
-//   only promotes to opaque when BOTH paths independently prove >= 1.0; any
-//   path that leaves the lane unknown or unwritten conservatively yields
-//   Unknown(Branch).
+// - Joins dynamic branches (IFC / CALLC / JMPC / BREAKC, including deep
+//   multi-branch chains, scope-boundary branches, loop breaks, and backward
+//   JMPC cycles) via the finite-height monotone Meet lattice with O(codeSize)
+//   worklist convergence and zero exponential path-forking.
+// - Recognizes 1-instruction software CMP + IFC/JMPC min/max clamps soundly.
 [[nodiscard]] inline PicaOutputComponentProvenance AnalyzePrimaryColorAlphaCfg(
     const DecodedProgram& prog, uint32_t entryPoint, uint16_t boolMask,
     const std::array<std::array<uint8_t, 4>, 4>* intUniforms,
-    uint8_t targetOutReg, uint8_t targetOutComp, bool& loopIntDependentOut) noexcept {
+    uint8_t targetOutReg, uint8_t targetOutComp, bool& loopIntDependentOut) {
     using Kind = PicaOutputComponentProvenanceKind;
     using Why = PicaOutputComponentUnknownWhy;
     loopIntDependentOut = false;
 
-    const auto makeUnknown = [](Why why) noexcept -> PicaOutputComponentProvenance {
-        PicaOutputComponentProvenance p{};
-        p.Kind = Kind::Unknown;
-        p.UnknownWhy = why;
-        return p;
-    };
-    const auto isSimpleProduct = [](const PicaOutputComponentProvenance& p) noexcept -> bool {
-        return p.Kind == Kind::Uniform || p.Kind == Kind::Input ||
-               p.Kind == Kind::InputTimesUniform || p.Kind == Kind::UniformTimesUniform ||
-               p.Kind == Kind::InputTimesTwoUniforms;
-    };
-    const auto combineUnknownWhy = [](const PicaOutputComponentProvenance& a,
-                                      const PicaOutputComponentProvenance& b) noexcept -> Why {
-        if ((a.Kind == Kind::Unknown && a.UnknownWhy == Why::Branch) ||
-            (b.Kind == Kind::Unknown && b.UnknownWhy == Why::Branch)) {
-            return Why::Branch;
-        }
-        return Why::Op;
-    };
-    const auto makeMinOrMax = [](Kind opKind, const PicaOutputComponentProvenance& a,
-                                 const PicaOutputComponentProvenance& b,
-                                 bool hasFloor, uint8_t floorRow, uint8_t floorComp) noexcept
-        -> PicaOutputComponentProvenance {
-        PicaOutputComponentProvenance p{};
-        p.Kind = opKind;
-        p.Term0Kind = a.Kind;
-        p.InputReg = a.InputReg;
-        p.InputComp = a.InputComp;
-        p.UniformRow = a.UniformRow;
-        p.UniformComp = a.UniformComp;
-        p.Uniform2Row = a.Uniform2Row;
-        p.Uniform2Comp = a.Uniform2Comp;
-        p.Term1Kind = b.Kind;
-        p.Term1InputReg = b.InputReg;
-        p.Term1InputComp = b.InputComp;
-        p.Term1UniformRow = b.UniformRow;
-        p.Term1UniformComp = b.UniformComp;
-        p.Term1Uniform2Row = b.Uniform2Row;
-        p.Term1Uniform2Comp = b.Uniform2Comp;
-        p.FloorUniformRow = floorRow;
-        p.FloorUniformComp = floorComp;
-        p.HasFloorUniform = hasFloor;
-        p.RequirePositive = true;
-        return p;
-    };
-    const auto extractTerm0 = [](const PicaOutputComponentProvenance& src) noexcept
-        -> PicaOutputComponentProvenance {
-        PicaOutputComponentProvenance t{};
-        t.Kind = src.Term0Kind;
-        t.InputReg = src.InputReg;
-        t.InputComp = src.InputComp;
-        t.UniformRow = src.UniformRow;
-        t.UniformComp = src.UniformComp;
-        t.Uniform2Row = src.Uniform2Row;
-        t.Uniform2Comp = src.Uniform2Comp;
-        return t;
-    };
-    const auto extractTerm1 = [](const PicaOutputComponentProvenance& src) noexcept
-        -> PicaOutputComponentProvenance {
-        PicaOutputComponentProvenance t{};
-        t.Kind = src.Term1Kind;
-        t.InputReg = src.Term1InputReg;
-        t.InputComp = src.Term1InputComp;
-        t.UniformRow = src.Term1UniformRow;
-        t.UniformComp = src.Term1UniformComp;
-        t.Uniform2Row = src.Term1Uniform2Row;
-        t.Uniform2Comp = src.Term1Uniform2Comp;
-        return t;
-    };
-    const auto meetProvenance = [&](const PicaOutputComponentProvenance& a,
-                                    const PicaOutputComponentProvenance& b) noexcept
-        -> PicaOutputComponentProvenance {
-        if (a == b) {
-            return a;
-        }
-        if (a.Kind == Kind::Unknown || b.Kind == Kind::Unknown) {
-            return makeUnknown(Why::Branch);
-        }
-        if (isSimpleProduct(a) && isSimpleProduct(b) &&
-            !a.HasFloorUniform && !b.HasFloorUniform) {
-            return makeMinOrMax(Kind::MinOfTwo, a, b, false, 0U, 0U);
-        }
-        if (a.Kind == Kind::MinOfTwo && !a.HasFloorUniform &&
-            isSimpleProduct(b) && !b.HasFloorUniform &&
-            (b == extractTerm0(a) || b == extractTerm1(a))) {
-            return a;
-        }
-        if (b.Kind == Kind::MinOfTwo && !b.HasFloorUniform &&
-            isSimpleProduct(a) && !a.HasFloorUniform &&
-            (a == extractTerm0(b) || a == extractTerm1(b))) {
-            return b;
-        }
-        return makeUnknown(Why::Branch);
-    };
-
     const DecodedInst* const base = prog.Insts.data();
     const uint32_t codeSize = static_cast<uint32_t>(prog.Insts.size());
     if (entryPoint >= codeSize || targetOutReg >= 16U || targetOutComp >= 4U) {
-        return makeUnknown(Why::NoFlat);
+        return AlphaProvOps::MakeUnknown(Why::NoFlat);
     }
+
+    struct CmpPredicate {
+        bool Valid = false;
+        uint8_t OpX = 0U;
+        uint8_t OpY = 0U;
+        uint8_t LhsReg = 0U;
+        uint8_t RhsReg = 0U;
+        std::array<uint8_t, 2> LhsSwz{};
+        std::array<uint8_t, 2> RhsSwz{};
+        [[nodiscard]] constexpr bool operator==(const CmpPredicate&) const noexcept = default;
+    };
 
     struct CfgState {
         std::array<std::array<PicaOutputComponentProvenance, 4>, 16> Temp{};
         PicaOutputComponentProvenance TargetOut{};
         int32_t ALValue = 0;
         bool ALKnown = true;
+        uint8_t PrevALKnownMask = 0U;
+        CmpPredicate LastCmp{};
+        [[nodiscard]] constexpr bool operator==(const CfgState&) const noexcept = default;
     };
+
     const auto makeInitialState = [&]() noexcept -> CfgState {
         CfgState st{};
         for (auto& reg : st.Temp) {
             for (auto& lane : reg) {
-                lane = makeUnknown(Why::Op);
+                lane = AlphaProvOps::MakeUnknown(Why::Op);
             }
         }
-        st.TargetOut = makeUnknown(Why::Out);
+        st.TargetOut = AlphaProvOps::MakeUnknown(Why::Out);
         st.ALValue = 0;
         st.ALKnown = true;
+        st.PrevALKnownMask = 0U;
+        st.LastCmp = {};
         return st;
     };
+
     const auto meetState = [&](const CfgState& a, const CfgState& b) noexcept -> CfgState {
         CfgState out{};
         for (size_t r = 0U; r < 16U; ++r) {
             for (size_t c = 0U; c < 4U; ++c) {
-                out.Temp[r][c] = meetProvenance(a.Temp[r][c], b.Temp[r][c]);
+                out.Temp[r][c] = AlphaProvOps::Meet(a.Temp[r][c], b.Temp[r][c]);
             }
         }
-        out.TargetOut = meetProvenance(a.TargetOut, b.TargetOut);
+        out.TargetOut = AlphaProvOps::Meet(a.TargetOut, b.TargetOut);
         out.ALKnown = a.ALKnown && b.ALKnown && (a.ALValue == b.ALValue);
         out.ALValue = out.ALKnown ? a.ALValue : 0;
+        out.PrevALKnownMask = static_cast<uint8_t>(a.PrevALKnownMask & b.PrevALKnownMask);
+        out.LastCmp = (a.LastCmp.Valid && a.LastCmp == b.LastCmp) ? a.LastCmp : CmpPredicate{};
         return out;
     };
 
     const auto applyPureInst = [&](const DecodedInst& rawInst, CfgState& st) noexcept {
-        if (rawInst.Op == DecodedOp::Nop || rawInst.Op == DecodedOp::Cmp ||
-            rawInst.Op == DecodedOp::Mova || rawInst.WriteMask == 0U) {
+        if (rawInst.Op == DecodedOp::Nop || rawInst.Op == DecodedOp::Mova) {
             return;
+        }
+        if (rawInst.Op == DecodedOp::Cmp) {
+            DecodedInst inst = rawInst;
+            bool alResolved = true;
+            for (unsigned s = 0U; s < 2U; ++s) {
+                if (inst.Src[s].AddrReg == 3U && !st.ALKnown) {
+                    alResolved = false;
+                    break;
+                }
+            }
+            if (alResolved) {
+                alResolved = ResolveAlOperands(inst, st.ALValue);
+            }
+            if (alResolved && inst.Src[0].Negate == 0U && inst.Src[1].Negate == 0U &&
+                inst.Src[0].AddrReg == 0U && inst.Src[1].AddrReg == 0U) {
+                st.LastCmp = {
+                    true,
+                    inst.Dst,
+                    inst.WriteMask,
+                    inst.Src[0].Reg,
+                    inst.Src[1].Reg,
+                    {inst.Src[0].Swz[0], inst.Src[0].Swz[1]},
+                    {inst.Src[1].Swz[0], inst.Src[1].Swz[1]},
+                };
+            } else {
+                st.LastCmp = {};
+            }
+            return;
+        }
+        if (rawInst.WriteMask == 0U) {
+            return;
+        }
+        // Invalidate LastCmp whenever a register referenced by the comparison is overwritten.
+        if (st.LastCmp.Valid && rawInst.Dst >= 0x10U && rawInst.Dst < 0x20U &&
+            (rawInst.Dst == st.LastCmp.LhsReg || rawInst.Dst == st.LastCmp.RhsReg)) {
+            st.LastCmp = {};
         }
         // Fast skip for writes to unrelated output registers or unrelated output lanes.
         if (rawInst.Dst < 0x10U) {
@@ -3766,7 +4179,7 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
         const auto readLane = [&](const DecodedOperand& op,
                                   unsigned lane) noexcept -> PicaOutputComponentProvenance {
             if (!alResolved || op.Negate != 0U) {
-                return makeUnknown(Why::Op);
+                return AlphaProvOps::MakeUnknown(Why::Op);
             }
             const uint8_t sc = op.Swz[lane];
             if (op.Reg < 0x10U) {
@@ -3780,7 +4193,7 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
                 return st.Temp[op.Reg - 0x10U][sc];
             }
             if (op.AddrReg != 0U) {
-                return makeUnknown(Why::Op);
+                return AlphaProvOps::MakeUnknown(Why::Op);
             }
             const uint8_t row = static_cast<uint8_t>(op.Reg - 0x20U);
             if (row < 96U) {
@@ -3790,11 +4203,11 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
                 p.UniformComp = sc;
                 return p;
             }
-            return makeUnknown(Why::Op);
+            return AlphaProvOps::MakeUnknown(Why::Op);
         };
 
         std::array<PicaOutputComponentProvenance, 4> computed;
-        computed.fill(makeUnknown(Why::Op));
+        computed.fill(AlphaProvOps::MakeUnknown(Why::Op));
         if (alResolved) {
             if (inst.Op == DecodedOp::Mov || inst.Op == DecodedOp::MovFast) {
                 for (unsigned c = 0U; c < 4U; ++c) {
@@ -3804,170 +4217,20 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
                 }
             } else if (inst.Op == DecodedOp::Mul) {
                 for (unsigned c = 0U; c < 4U; ++c) {
-                    if ((inst.WriteMask & (0x8U >> c)) == 0U) continue;
-                    const auto a = readLane(inst.Src[0], c);
-                    const auto b = readLane(inst.Src[1], c);
-                    if (!a.HasFloorUniform && !b.HasFloorUniform) {
-                        if (a.Kind == Kind::Input && b.Kind == Kind::Uniform) {
-                            PicaOutputComponentProvenance p{};
-                            p.Kind = Kind::InputTimesUniform;
-                            p.InputReg = a.InputReg;
-                            p.InputComp = a.InputComp;
-                            p.UniformRow = b.UniformRow;
-                            p.UniformComp = b.UniformComp;
-                            computed[c] = p;
-                            continue;
-                        }
-                        if (a.Kind == Kind::Uniform && b.Kind == Kind::Input) {
-                            PicaOutputComponentProvenance p{};
-                            p.Kind = Kind::InputTimesUniform;
-                            p.InputReg = b.InputReg;
-                            p.InputComp = b.InputComp;
-                            p.UniformRow = a.UniformRow;
-                            p.UniformComp = a.UniformComp;
-                            computed[c] = p;
-                            continue;
-                        }
-                        if (a.Kind == Kind::Uniform && b.Kind == Kind::Uniform) {
-                            PicaOutputComponentProvenance p{};
-                            p.Kind = Kind::UniformTimesUniform;
-                            p.UniformRow = a.UniformRow;
-                            p.UniformComp = a.UniformComp;
-                            p.Uniform2Row = b.UniformRow;
-                            p.Uniform2Comp = b.UniformComp;
-                            computed[c] = p;
-                            continue;
-                        }
-                        if (a.Kind == Kind::InputTimesUniform && b.Kind == Kind::Uniform) {
-                            PicaOutputComponentProvenance p{};
-                            p.Kind = Kind::InputTimesTwoUniforms;
-                            p.InputReg = a.InputReg;
-                            p.InputComp = a.InputComp;
-                            p.UniformRow = a.UniformRow;
-                            p.UniformComp = a.UniformComp;
-                            p.Uniform2Row = b.UniformRow;
-                            p.Uniform2Comp = b.UniformComp;
-                            computed[c] = p;
-                            continue;
-                        }
-                        if (a.Kind == Kind::Uniform && b.Kind == Kind::InputTimesUniform) {
-                            PicaOutputComponentProvenance p{};
-                            p.Kind = Kind::InputTimesTwoUniforms;
-                            p.InputReg = b.InputReg;
-                            p.InputComp = b.InputComp;
-                            p.UniformRow = b.UniformRow;
-                            p.UniformComp = b.UniformComp;
-                            p.Uniform2Row = a.UniformRow;
-                            p.Uniform2Comp = a.UniformComp;
-                            computed[c] = p;
-                            continue;
-                        }
-                        if (a.Kind == Kind::Input && b.Kind == Kind::UniformTimesUniform) {
-                            PicaOutputComponentProvenance p{};
-                            p.Kind = Kind::InputTimesTwoUniforms;
-                            p.InputReg = a.InputReg;
-                            p.InputComp = a.InputComp;
-                            p.UniformRow = b.UniformRow;
-                            p.UniformComp = b.UniformComp;
-                            p.Uniform2Row = b.Uniform2Row;
-                            p.Uniform2Comp = b.Uniform2Comp;
-                            computed[c] = p;
-                            continue;
-                        }
-                        if (a.Kind == Kind::UniformTimesUniform && b.Kind == Kind::Input) {
-                            PicaOutputComponentProvenance p{};
-                            p.Kind = Kind::InputTimesTwoUniforms;
-                            p.InputReg = b.InputReg;
-                            p.InputComp = b.InputComp;
-                            p.UniformRow = a.UniformRow;
-                            p.UniformComp = a.UniformComp;
-                            p.Uniform2Row = a.Uniform2Row;
-                            p.Uniform2Comp = a.Uniform2Comp;
-                            computed[c] = p;
-                            continue;
-                        }
+                    if ((inst.WriteMask & (0x8U >> c)) != 0U) {
+                        computed[c] = AlphaProvOps::ApplyMul(readLane(inst.Src[0], c), readLane(inst.Src[1], c));
                     }
-                    computed[c] = makeUnknown(combineUnknownWhy(a, b));
                 }
             } else if (inst.Op == DecodedOp::Min) {
                 for (unsigned c = 0U; c < 4U; ++c) {
-                    if ((inst.WriteMask & (0x8U >> c)) == 0U) continue;
-                    const auto a = readLane(inst.Src[0], c);
-                    const auto b = readLane(inst.Src[1], c);
-                    if (isSimpleProduct(a) && isSimpleProduct(b) &&
-                        (!a.HasFloorUniform || !b.HasFloorUniform)) {
-                        const bool hasFloor = a.HasFloorUniform || b.HasFloorUniform;
-                        const uint8_t fRow = a.HasFloorUniform ? a.FloorUniformRow : b.FloorUniformRow;
-                        const uint8_t fComp = a.HasFloorUniform ? a.FloorUniformComp : b.FloorUniformComp;
-                        computed[c] = makeMinOrMax(Kind::MinOfTwo, a, b, hasFloor, fRow, fComp);
-                    } else if (a.Kind == Kind::MaxOfTwo && !a.HasFloorUniform &&
-                               isSimpleProduct(b) && !b.HasFloorUniform) {
-                        if (a.Term1Kind == Kind::Uniform) {
-                            computed[c] = makeMinOrMax(Kind::MinOfTwo, extractTerm0(a), b,
-                                                       true, a.Term1UniformRow, a.Term1UniformComp);
-                        } else if (a.Term0Kind == Kind::Uniform) {
-                            computed[c] = makeMinOrMax(Kind::MinOfTwo, extractTerm1(a), b,
-                                                       true, a.UniformRow, a.UniformComp);
-                        } else {
-                            computed[c] = makeUnknown(combineUnknownWhy(a, b));
-                        }
-                    } else if (b.Kind == Kind::MaxOfTwo && !b.HasFloorUniform &&
-                               isSimpleProduct(a) && !a.HasFloorUniform) {
-                        if (b.Term1Kind == Kind::Uniform) {
-                            computed[c] = makeMinOrMax(Kind::MinOfTwo, extractTerm0(b), a,
-                                                       true, b.Term1UniformRow, b.Term1UniformComp);
-                        } else if (b.Term0Kind == Kind::Uniform) {
-                            computed[c] = makeMinOrMax(Kind::MinOfTwo, extractTerm1(b), a,
-                                                       true, b.UniformRow, b.UniformComp);
-                        } else {
-                            computed[c] = makeUnknown(combineUnknownWhy(a, b));
-                        }
-                    } else if (a.Kind == Kind::MinOfTwo && !a.HasFloorUniform &&
-                               isSimpleProduct(b) && !b.HasFloorUniform &&
-                               (b == extractTerm0(a) || b == extractTerm1(a))) {
-                        computed[c] = a;
-                    } else if (b.Kind == Kind::MinOfTwo && !b.HasFloorUniform &&
-                               isSimpleProduct(a) && !a.HasFloorUniform &&
-                               (a == extractTerm0(b) || a == extractTerm1(b))) {
-                        computed[c] = b;
-                    } else {
-                        computed[c] = makeUnknown(combineUnknownWhy(a, b));
+                    if ((inst.WriteMask & (0x8U >> c)) != 0U) {
+                        computed[c] = AlphaProvOps::ApplyMin(readLane(inst.Src[0], c), readLane(inst.Src[1], c));
                     }
                 }
             } else if (inst.Op == DecodedOp::Max) {
                 for (unsigned c = 0U; c < 4U; ++c) {
-                    if ((inst.WriteMask & (0x8U >> c)) == 0U) continue;
-                    const auto a = readLane(inst.Src[0], c);
-                    const auto b = readLane(inst.Src[1], c);
-                    if (a.Kind == Kind::MinOfTwo && !a.HasFloorUniform &&
-                        b.Kind == Kind::Uniform && !b.HasFloorUniform) {
-                        auto out = a;
-                        out.HasFloorUniform = true;
-                        out.FloorUniformRow = b.UniformRow;
-                        out.FloorUniformComp = b.UniformComp;
-                        out.RequirePositive = true;
-                        computed[c] = out;
-                    } else if (b.Kind == Kind::MinOfTwo && !b.HasFloorUniform &&
-                               a.Kind == Kind::Uniform && !a.HasFloorUniform) {
-                        auto out = b;
-                        out.HasFloorUniform = true;
-                        out.FloorUniformRow = a.UniformRow;
-                        out.FloorUniformComp = a.UniformComp;
-                        out.RequirePositive = true;
-                        computed[c] = out;
-                    } else if (isSimpleProduct(a) && isSimpleProduct(b) &&
-                               !a.HasFloorUniform && !b.HasFloorUniform) {
-                        computed[c] = makeMinOrMax(Kind::MaxOfTwo, a, b, false, 0U, 0U);
-                    } else if (a.Kind == Kind::MaxOfTwo && !a.HasFloorUniform &&
-                               isSimpleProduct(b) && !b.HasFloorUniform &&
-                               (b == extractTerm0(a) || b == extractTerm1(a))) {
-                        computed[c] = a;
-                    } else if (b.Kind == Kind::MaxOfTwo && !b.HasFloorUniform &&
-                               isSimpleProduct(a) && !a.HasFloorUniform &&
-                               (a == extractTerm0(b) || a == extractTerm1(b))) {
-                        computed[c] = b;
-                    } else {
-                        computed[c] = makeUnknown(combineUnknownWhy(a, b));
+                    if ((inst.WriteMask & (0x8U >> c)) != 0U) {
+                        computed[c] = AlphaProvOps::ApplyMax(readLane(inst.Src[0], c), readLane(inst.Src[1], c));
                     }
                 }
             }
@@ -4019,10 +4282,13 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
                     pc = loop.EntryAddress;
                 } else {
                     pc = loop.EndAddress;
+                    const size_t poppedIdx = loops.Size() - 1U;
                     if (loops.Size() > 1U) {
-                        st.ALValue = loop.PreviousCounter;
-                        st.ALKnown = true;
+                        const bool prevKnown = ((st.PrevALKnownMask >> poppedIdx) & 1U) != 0U;
+                        st.ALValue = prevKnown ? loop.PreviousCounter : 0;
+                        st.ALKnown = prevKnown;
                     }
+                    st.PrevALKnownMask &= static_cast<uint8_t>(~(1U << poppedIdx));
                     loops.Pop();
                     if (loops.Empty()) activeScopes &= ~4U;
                 }
@@ -4031,481 +4297,489 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
         return true;
     };
 
-    struct SegmentResult {
-        enum class ResKind : uint8_t {
-            ReachedStop = 0,
-            Ended = 1,
-            JumpedPast = 2,
-            BrokeOuterLoop = 3,
-            Bailout = 4,
-        } Result = ResKind::Bailout;
-        Why BailWhy = Why::Branch;
-        uint32_t JumpedTarget = 0U;
-        CfgState OutState{};
+    const auto hasScopePopAt = [](uint32_t next, const RingStack<CallEntry, 4>& calls,
+                                  const RingStack<IfEntry, 8>& ifs,
+                                  const RingStack<LoopEntry, 4>& loops,
+                                  uint8_t activeScopes) noexcept -> bool {
+        if (activeScopes == 0U) {
+            return false;
+        }
+        if ((activeScopes & 1U) != 0U && calls.Top().EndAddress == next) {
+            return true;
+        }
+        if ((activeScopes & 2U) != 0U && ifs.Top().ElseAddress == next) {
+            return true;
+        }
+        if ((activeScopes & 4U) != 0U && loops.Top().EndAddress == next) {
+            return true;
+        }
+        return false;
     };
 
-    constexpr uint32_t kNoStop = 0xFFFFFFFFU;
-    constexpr uint32_t kMaxBranchDepth = 8U;
-    uint32_t stepsRemaining = 4096U;
+    // Attempt to fold a 1-instruction software clamp:
+    //   CMP r.c, LT/LE/GT/GE, u  ->  IFC/JMPC { MOV r.c, u }
+    // into exact ApplyMax(r.c, u) or ApplyMin(r.c, u) when no enclosing scope
+    // ends inside [pc + 1, pc + 2].
+    const auto tryFoldSingleInstClamp = [&](uint32_t pc, const DecodedInst& branchInst,
+                                            bool execWhenCondTrue,
+                                            const RingStack<CallEntry, 4>& calls,
+                                            const RingStack<IfEntry, 8>& ifs,
+                                            const RingStack<LoopEntry, 4>& loops,
+                                            uint8_t activeScopes, CfgState& st) noexcept -> bool {
+        if (!st.LastCmp.Valid || pc + 2U > codeSize) {
+            return false;
+        }
+        if (OuterScopeEndsInRange(calls, ifs, loops, activeScopes, pc + 1U, pc + 2U)) {
+            return false;
+        }
+        const uint8_t condSel = branchInst.WriteMask & 3U;
+        if (condSel != 2U && condSel != 3U) {
+            return false;
+        }
+        const unsigned cmpLane = (condSel == 2U) ? 0U : 1U;
+        const uint8_t rawCmpOp = (condSel == 2U) ? st.LastCmp.OpX : st.LastCmp.OpY;
+        if (rawCmpOp < 2U || rawCmpOp > 5U) {
+            return false;
+        }
+        const bool refBit = ((branchInst.WriteMask >> (condSel == 2U ? 2U : 3U)) & 1U) != 0U;
+        const bool execWhenRawCmpTrue = execWhenCondTrue ? refBit : !refBit;
+
+        const DecodedInst& body = base[pc + 1U];
+        if ((body.Op != DecodedOp::Mov && body.Op != DecodedOp::MovFast) ||
+            body.Dst < 0x10U || body.Dst >= 0x20U || body.WriteMask == 0U) {
+            return false;
+        }
+        DecodedInst resolvedBody = body;
+        if (resolvedBody.Src[0].AddrReg == 3U && !st.ALKnown) {
+            return false;
+        }
+        if (!ResolveAlOperands(resolvedBody, st.ALValue)) {
+            return false;
+        }
+        if (resolvedBody.Src[0].Negate != 0U || resolvedBody.Src[0].AddrReg != 0U ||
+            resolvedBody.Src[0].Reg < 0x20U) {
+            return false;
+        }
+        const uint8_t srcRow = static_cast<uint8_t>(resolvedBody.Src[0].Reg - 0x20U);
+        if (srcRow >= 96U) {
+            return false;
+        }
+
+        // Find whether one lane written by `body` matches the compared (temp, uniform) pair.
+        int matchedComp = -1;
+        bool swapped = false;
+        const uint8_t lhsReg = st.LastCmp.LhsReg;
+        const uint8_t lhsComp = st.LastCmp.LhsSwz[cmpLane];
+        const uint8_t rhsReg = st.LastCmp.RhsReg;
+        const uint8_t rhsComp = st.LastCmp.RhsSwz[cmpLane];
+        for (unsigned c = 0U; c < 4U; ++c) {
+            if ((resolvedBody.WriteMask & (0x8U >> c)) == 0U) {
+                continue;
+            }
+            const uint8_t uComp = resolvedBody.Src[0].Swz[c];
+            if (lhsReg == resolvedBody.Dst && lhsComp == c &&
+                rhsReg == resolvedBody.Src[0].Reg && rhsComp == uComp) {
+                matchedComp = static_cast<int>(c);
+                swapped = false;
+                break;
+            }
+            if (rhsReg == resolvedBody.Dst && rhsComp == c &&
+                lhsReg == resolvedBody.Src[0].Reg && lhsComp == uComp) {
+                matchedComp = static_cast<int>(c);
+                swapped = true;
+                break;
+            }
+        }
+        if (matchedComp < 0) {
+            return false;
+        }
+
+        // Normalize comparison to (dst <effOp> uniform) when `body` executes.
+        uint8_t effOp = rawCmpOp;
+        if (swapped) {
+            switch (effOp) {
+            case 2U: effOp = 4U; break; // u < d  <=> d > u
+            case 3U: effOp = 5U; break; // u <= d <=> d >= u
+            case 4U: effOp = 2U; break; // u > d  <=> d < u
+            case 5U: effOp = 3U; break; // u >= d <=> d <= u
+            default: return false;
+            }
+        }
+        if (!execWhenRawCmpTrue) {
+            switch (effOp) {
+            case 2U: effOp = 5U; break; // !(d < u)  <=> d >= u
+            case 3U: effOp = 4U; break; // !(d <= u) <=> d > u
+            case 4U: effOp = 3U; break; // !(d > u)  <=> d <= u
+            case 5U: effOp = 2U; break; // !(d >= u) <=> d < u
+            default: return false;
+            }
+        }
+        const bool isMaxClamp = (effOp == 2U || effOp == 3U);
+        const unsigned tIdx = static_cast<unsigned>(resolvedBody.Dst - 0x10U);
+        for (unsigned c = 0U; c < 4U; ++c) {
+            if ((resolvedBody.WriteMask & (0x8U >> c)) == 0U) {
+                continue;
+            }
+            PicaOutputComponentProvenance uProv{};
+            uProv.Kind = Kind::Uniform;
+            uProv.UniformRow = srcRow;
+            uProv.UniformComp = resolvedBody.Src[0].Swz[c];
+            if (static_cast<int>(c) == matchedComp) {
+                st.Temp[tIdx][c] = isMaxClamp ? AlphaProvOps::ApplyMax(st.Temp[tIdx][c], uProv)
+                                              : AlphaProvOps::ApplyMin(st.Temp[tIdx][c], uProv);
+            } else {
+                st.Temp[tIdx][c] = AlphaProvOps::Meet(st.Temp[tIdx][c], uProv);
+            }
+        }
+        st.LastCmp = {};
+        return true;
+    };
+
+    struct CfgNodeKey {
+        uint32_t Pc = 0U;
+        uint8_t CallCount = 0U;
+        uint8_t IfCount = 0U;
+        uint8_t LoopCount = 0U;
+        std::array<CallEntry, 4> Calls{};
+        std::array<IfEntry, 8> Ifs{};
+        std::array<LoopEntry, 4> Loops{};
+        [[nodiscard]] bool operator==(const CfgNodeKey&) const noexcept = default;
+    };
+
+    struct CfgNodeKeyHash {
+        [[nodiscard]] size_t operator()(const CfgNodeKey& k) const noexcept {
+            uint64_t h = static_cast<uint64_t>(k.Pc) * 0x9E3779B97F4A7C15ULL;
+            auto mix = [&](uint64_t v) noexcept {
+                h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6U) + (h >> 2U);
+            };
+            mix((static_cast<uint64_t>(k.CallCount) << 16U) |
+                (static_cast<uint64_t>(k.IfCount) << 8U) |
+                static_cast<uint64_t>(k.LoopCount));
+            for (uint8_t i = 0U; i < k.CallCount; ++i) {
+                mix((static_cast<uint64_t>(k.Calls[i].EndAddress) << 32U) | k.Calls[i].ReturnAddress);
+            }
+            for (uint8_t i = 0U; i < k.IfCount; ++i) {
+                mix((static_cast<uint64_t>(k.Ifs[i].ElseAddress) << 32U) | k.Ifs[i].EndAddress);
+            }
+            for (uint8_t i = 0U; i < k.LoopCount; ++i) {
+                mix((static_cast<uint64_t>(k.Loops[i].EntryAddress) << 32U) |
+                    (static_cast<uint64_t>(k.Loops[i].EndAddress) << 16U) |
+                    (static_cast<uint64_t>(k.Loops[i].Remaining) << 8U) |
+                    static_cast<uint64_t>(k.Loops[i].PreviousCounter));
+            }
+            return static_cast<size_t>(h);
+        }
+    };
+
+    const auto makeNodeKey = [](uint32_t pc, const RingStack<CallEntry, 4>& calls,
+                                const RingStack<IfEntry, 8>& ifs,
+                                const RingStack<LoopEntry, 4>& loops) noexcept -> CfgNodeKey {
+        CfgNodeKey key{};
+        key.Pc = pc;
+        key.CallCount = static_cast<uint8_t>(calls.Size());
+        key.IfCount = static_cast<uint8_t>(ifs.Size());
+        key.LoopCount = static_cast<uint8_t>(loops.Size());
+        for (size_t i = 0U; i < calls.Size(); ++i) key.Calls[i] = calls.At(i);
+        for (size_t i = 0U; i < ifs.Size(); ++i) key.Ifs[i] = ifs.At(i);
+        for (size_t i = 0U; i < loops.Size(); ++i) key.Loops[i] = loops.At(i);
+        return key;
+    };
+
+    struct CfgNode {
+        CfgNodeKey Key{};
+        uint8_t ActiveScopes = 0U;
+        CfgState State{};
+        bool InQueue = false;
+    };
+
+    // Precompute CFG merge/entry points so straight-line pure blocks run in a
+    // tight inner loop without allocating per-instruction map nodes.
+    std::vector<uint8_t> isMergePoint(codeSize, 0U);
+    isMergePoint[entryPoint] = 1U;
+    for (uint32_t i = 0U; i < codeSize; ++i) {
+        const DecodedInst& di = base[i];
+        if (di.Op > DecodedOp::Nop) {
+            if (i + 1U < codeSize) isMergePoint[i + 1U] = 1U;
+            if (di.Target < codeSize) isMergePoint[di.Target] = 1U;
+            if (di.EndOrCount < codeSize) isMergePoint[di.EndOrCount] = 1U;
+        }
+    }
+
+    constexpr size_t kMaxCfgNodes = 2048U;
+    constexpr uint32_t kMaxCfgSteps = 32768U;
+
+    std::vector<CfgNode> nodes;
+    nodes.reserve(64U);
+    std::unordered_map<CfgNodeKey, uint32_t, CfgNodeKeyHash> nodeIndex;
+    nodeIndex.reserve(64U);
+    std::deque<uint32_t> worklist;
+
     bool hasExit = false;
     PicaOutputComponentProvenance exitProv{};
     bool executedLoop = false;
     bool hitUnunrolledLoop = false;
     bool hitDynamicBranch = false;
+    bool bailed = false;
+    Why bailWhy = Why::None;
+    uint32_t stepsUsed = 0U;
+
+    const auto noteBailout = [&](Why why) noexcept {
+        if (!bailed) {
+            bailed = true;
+            bailWhy = why;
+        } else if (why == Why::Loop) {
+            bailWhy = Why::Loop;
+        }
+    };
 
     const auto recordExit = [&](const PicaOutputComponentProvenance& prov) noexcept {
         if (!hasExit) {
             hasExit = true;
             exitProv = prov;
         } else {
-            exitProv = meetProvenance(exitProv, prov);
+            exitProv = AlphaProvOps::Meet(exitProv, prov);
         }
     };
 
-    auto runSegment = [&](auto&& self, uint32_t pc, uint32_t stopPc,
-                          size_t baseCallDepth, size_t baseIfDepth, size_t baseLoopDepth,
-                          RingStack<CallEntry, 4> calls, RingStack<IfEntry, 8> ifs,
-                          RingStack<LoopEntry, 4> loops, uint8_t activeScopes,
-                          CfgState st, uint32_t branchDepth) noexcept -> SegmentResult {
-        const auto joinTwo = [&](const SegmentResult& a, const SegmentResult& b) noexcept -> SegmentResult {
-            if (a.Result == SegmentResult::ResKind::Bailout) return a;
-            if (b.Result == SegmentResult::ResKind::Bailout) return b;
-            if (a.Result == SegmentResult::ResKind::Ended && b.Result == SegmentResult::ResKind::Ended) {
-                return {SegmentResult::ResKind::Ended, Why::None, 0U, {}};
+    const auto enqueueState = [&](uint32_t targetPc, const RingStack<CallEntry, 4>& calls,
+                                  const RingStack<IfEntry, 8>& ifs,
+                                  const RingStack<LoopEntry, 4>& loops,
+                                  uint8_t activeScopes, const CfgState& st) {
+        if (bailed) {
+            return;
+        }
+        if (targetPc >= codeSize) {
+            noteBailout(Why::NoFlat);
+            return;
+        }
+        const CfgNodeKey key = makeNodeKey(targetPc, calls, ifs, loops);
+        const auto it = nodeIndex.find(key);
+        if (it == nodeIndex.end()) {
+            if (nodes.size() >= kMaxCfgNodes) {
+                noteBailout(hitDynamicBranch ? Why::Branch : Why::NoFlat);
+                return;
             }
-            if (a.Result == SegmentResult::ResKind::Ended) return b;
-            if (b.Result == SegmentResult::ResKind::Ended) return a;
-            if (a.Result == SegmentResult::ResKind::ReachedStop &&
-                b.Result == SegmentResult::ResKind::ReachedStop) {
-                return {SegmentResult::ResKind::ReachedStop, Why::None, 0U,
-                        meetState(a.OutState, b.OutState)};
+            const uint32_t idx = static_cast<uint32_t>(nodes.size());
+            nodes.push_back({key, activeScopes, st, true});
+            nodeIndex.emplace(key, idx);
+            worklist.push_back(idx);
+            return;
+        }
+        CfgNode& existing = nodes[it->second];
+        const CfgState joined = meetState(existing.State, st);
+        if (!(joined == existing.State)) {
+            existing.State = joined;
+            if (!existing.InQueue) {
+                existing.InQueue = true;
+                worklist.push_back(it->second);
             }
-            if (a.Result == SegmentResult::ResKind::JumpedPast &&
-                b.Result == SegmentResult::ResKind::JumpedPast &&
-                a.JumpedTarget == b.JumpedTarget) {
-                return {SegmentResult::ResKind::JumpedPast, Why::None, a.JumpedTarget,
-                        meetState(a.OutState, b.OutState)};
-            }
-            return {SegmentResult::ResKind::Bailout, Why::Branch, 0U, {}};
-        };
+        }
+    };
+
+    const auto enqueueAfterScopePops = [&](uint32_t nextAfterInst, bool breakLoop, uint32_t targetPc,
+                                           RingStack<CallEntry, 4> calls, RingStack<IfEntry, 8> ifs,
+                                           RingStack<LoopEntry, 4> loops, uint8_t activeScopes,
+                                           CfgState st) {
+        if (bailed) {
+            return;
+        }
+        if (!applyScopePops(nextAfterInst, breakLoop, targetPc, calls, ifs, loops, activeScopes, st)) {
+            noteBailout(Why::NoFlat);
+            return;
+        }
+        enqueueState(targetPc, calls, ifs, loops, activeScopes, st);
+    };
+
+    {
+        RingStack<CallEntry, 4> initCalls;
+        RingStack<IfEntry, 8> initIfs;
+        RingStack<LoopEntry, 4> initLoops;
+        enqueueState(entryPoint, initCalls, initIfs, initLoops, uint8_t{0U}, makeInitialState());
+    }
+
+    while (!worklist.empty() && !bailed) {
+        const uint32_t nodeIdx = worklist.front();
+        worklist.pop_front();
+        nodes[nodeIdx].InQueue = false;
+
+        uint32_t pc = nodes[nodeIdx].Key.Pc;
+        uint8_t activeScopes = nodes[nodeIdx].ActiveScopes;
+        CfgState st = nodes[nodeIdx].State;
+        RingStack<CallEntry, 4> calls;
+        for (uint8_t i = 0U; i < nodes[nodeIdx].Key.CallCount; ++i) {
+            calls.Push(nodes[nodeIdx].Key.Calls[i]);
+        }
+        RingStack<IfEntry, 8> ifs;
+        for (uint8_t i = 0U; i < nodes[nodeIdx].Key.IfCount; ++i) {
+            ifs.Push(nodes[nodeIdx].Key.Ifs[i]);
+        }
+        RingStack<LoopEntry, 4> loops;
+        for (uint8_t i = 0U; i < nodes[nodeIdx].Key.LoopCount; ++i) {
+            loops.Push(nodes[nodeIdx].Key.Loops[i]);
+        }
 
         for (;;) {
-            if (stopPc != kNoStop && pc == stopPc &&
-                calls.Size() == baseCallDepth && ifs.Size() == baseIfDepth &&
-                loops.Size() == baseLoopDepth) {
-                return {SegmentResult::ResKind::ReachedStop, Why::None, 0U, st};
-            }
             if (pc >= codeSize) {
-                return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
+                noteBailout(Why::NoFlat);
+                break;
             }
-            if (stepsRemaining == 0U) {
-                return {SegmentResult::ResKind::Bailout,
-                        hitDynamicBranch ? Why::Branch : Why::NoFlat, 0U, {}};
+            if (++stepsUsed > kMaxCfgSteps) {
+                noteBailout(hitDynamicBranch ? Why::Branch : Why::NoFlat);
+                break;
             }
-            --stepsRemaining;
-
             const DecodedInst& inst = base[pc];
             const uint32_t next = pc + 1U;
             if (inst.Op == DecodedOp::End) {
                 recordExit(st.TargetOut);
-                return {SegmentResult::ResKind::Ended, Why::None, 0U, {}};
+                break;
             }
             if (inst.Op <= DecodedOp::Nop) {
                 applyPureInst(inst, st);
+                if (hasScopePopAt(next, calls, ifs, loops, activeScopes)) {
+                    enqueueAfterScopePops(next, false, next, calls, ifs, loops, activeScopes, st);
+                    break;
+                }
                 pc = next;
-                if (!applyScopePops(next, false, pc, calls, ifs, loops, activeScopes, st)) {
-                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
+                if (pc >= codeSize || isMergePoint[pc] != 0U) {
+                    enqueueState(pc, calls, ifs, loops, activeScopes, st);
+                    break;
                 }
                 continue;
             }
 
-            uint32_t target = next;
-            bool breakLoop = false;
             switch (inst.Op) {
             case DecodedOp::Break:
                 if ((activeScopes & 4U) == 0U) {
-                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
+                    noteBailout(Why::NoFlat);
+                    break;
                 }
-                if (stopPc != kNoStop && loops.Size() <= baseLoopDepth) {
-                    return {SegmentResult::ResKind::BrokeOuterLoop, Why::Branch, 0U, st};
-                }
-                breakLoop = true;
+                enqueueAfterScopePops(next, true, next, calls, ifs, loops, activeScopes, st);
                 break;
             case DecodedOp::Call:
                 calls.Push({inst.EndOrCount, next});
                 activeScopes |= 1U;
-                target = inst.Target;
+                enqueueAfterScopePops(next, false, inst.Target, calls, ifs, loops, activeScopes, st);
                 break;
-            case DecodedOp::Callu:
+            case DecodedOp::Callu: {
+                uint32_t target = next;
                 if (((boolMask >> inst.UniformId) & 1U) != 0U) {
                     calls.Push({inst.EndOrCount, next});
                     activeScopes |= 1U;
                     target = inst.Target;
                 }
+                enqueueAfterScopePops(next, false, target, calls, ifs, loops, activeScopes, st);
                 break;
-            case DecodedOp::Ifu:
+            }
+            case DecodedOp::Ifu: {
+                uint32_t target = next;
                 if (((boolMask >> inst.UniformId) & 1U) != 0U) {
                     ifs.Push({inst.Target, inst.EndOrCount});
                     activeScopes |= 2U;
                 } else {
                     target = inst.Target;
                 }
+                enqueueAfterScopePops(next, false, target, calls, ifs, loops, activeScopes, st);
                 break;
+            }
             case DecodedOp::Loop: {
                 executedLoop = true;
                 if (intUniforms == nullptr) {
                     hitUnunrolledLoop = true;
-                    return {SegmentResult::ResKind::Bailout, Why::Loop, 0U, {}};
+                    noteBailout(Why::Loop);
+                    break;
                 }
                 const auto& parameters = (*intUniforms)[inst.UniformId];
-                loops.Push({next, inst.EndOrCount, parameters[0], parameters[2],
-                            static_cast<uint8_t>(st.ALKnown ? st.ALValue : 0)});
+                const bool prevKnown = st.ALKnown;
+                const uint8_t prevCounter = static_cast<uint8_t>(prevKnown ? st.ALValue : 0);
+                if (loops.Size() == 4U) {
+                    st.PrevALKnownMask = static_cast<uint8_t>((st.PrevALKnownMask >> 1U) & 0x7U);
+                }
+                loops.Push({next, inst.EndOrCount, parameters[0], parameters[2], prevCounter});
+                const size_t topIdx = loops.Size() - 1U;
+                if (prevKnown) {
+                    st.PrevALKnownMask |= static_cast<uint8_t>(1U << topIdx);
+                } else {
+                    st.PrevALKnownMask &= static_cast<uint8_t>(~(1U << topIdx));
+                }
                 activeScopes |= 4U;
                 st.ALValue = parameters[1];
                 st.ALKnown = true;
+                enqueueAfterScopePops(next, false, next, calls, ifs, loops, activeScopes, st);
                 break;
             }
-            case DecodedOp::Jmpu:
+            case DecodedOp::Jmpu: {
+                uint32_t target = next;
                 if ((((boolMask >> inst.UniformId) & 1U) != 0U) == (inst.WriteMask != 0U)) {
                     target = inst.Target;
-                    if (stopPc != kNoStop && target > stopPc &&
-                        calls.Size() == baseCallDepth && ifs.Size() == baseIfDepth &&
-                        loops.Size() == baseLoopDepth &&
-                        !OuterScopeEndsInRange(calls, ifs, loops, activeScopes, next, target)) {
-                        return {SegmentResult::ResKind::JumpedPast, Why::None, target, st};
-                    }
                 }
+                enqueueAfterScopePops(next, false, target, calls, ifs, loops, activeScopes, st);
                 break;
+            }
             case DecodedOp::Ifc: {
                 hitDynamicBranch = true;
-                if (branchDepth >= kMaxBranchDepth) {
-                    return {SegmentResult::ResKind::Bailout, Why::Branch, 0U, {}};
+                if (inst.Target == pc + 2U && inst.EndOrCount == inst.Target &&
+                    tryFoldSingleInstClamp(pc, inst, /*execWhenCondTrue=*/true,
+                                           calls, ifs, loops, activeScopes, st)) {
+                    enqueueState(pc + 2U, calls, ifs, loops, activeScopes, st);
+                    break;
                 }
-                const bool structuredOk =
-                    inst.Target >= next && inst.EndOrCount >= inst.Target &&
-                    inst.EndOrCount <= codeSize && ifs.Size() < 8U &&
-                    !OuterScopeEndsInRange(calls, ifs, loops, activeScopes, next, inst.EndOrCount);
-                if (structuredOk) {
-                    const uint32_t savedSteps = stepsRemaining;
-                    const bool savedHasExit = hasExit;
-                    const auto savedExitProv = exitProv;
-                    auto thenCalls = calls;
-                    auto thenIfs = ifs;
-                    auto thenLoops = loops;
-                    uint8_t thenScopes = static_cast<uint8_t>(activeScopes | 2U);
-                    CfgState thenInitSt = st;
-                    thenIfs.Push({inst.Target, inst.EndOrCount});
-                    uint32_t thenStartPc = next;
-                    if (!applyScopePops(next, false, thenStartPc, thenCalls, thenIfs, thenLoops,
-                                        thenScopes, thenInitSt)) {
-                        return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
-                    }
-                    const SegmentResult thenRes = self(
-                        self, thenStartPc, inst.EndOrCount, calls.Size(), ifs.Size(), loops.Size(),
-                        thenCalls, thenIfs, thenLoops, thenScopes, thenInitSt, branchDepth + 1U);
-                    const bool thenReachedJoin =
-                        thenRes.Result == SegmentResult::ResKind::ReachedStop;
-                    if (thenReachedJoin || thenRes.Result == SegmentResult::ResKind::Ended) {
-                        const SegmentResult elseRes =
-                            (inst.Target == inst.EndOrCount)
-                                ? SegmentResult{SegmentResult::ResKind::ReachedStop, Why::None, 0U, st}
-                                : self(self, inst.Target, inst.EndOrCount,
-                                       calls.Size(), ifs.Size(), loops.Size(),
-                                       calls, ifs, loops, activeScopes, st, branchDepth + 1U);
-                        const bool elseReachedJoin =
-                            elseRes.Result == SegmentResult::ResKind::ReachedStop;
-                        if (elseReachedJoin || elseRes.Result == SegmentResult::ResKind::Ended) {
-                            if (thenReachedJoin && elseReachedJoin) {
-                                st = meetState(thenRes.OutState, elseRes.OutState);
-                                pc = inst.EndOrCount;
-                                continue;
-                            }
-                            if (thenReachedJoin) {
-                                st = thenRes.OutState;
-                                pc = inst.EndOrCount;
-                                continue;
-                            }
-                            if (elseReachedJoin) {
-                                st = elseRes.OutState;
-                                pc = inst.EndOrCount;
-                                continue;
-                            }
-                            return {SegmentResult::ResKind::Ended, Why::None, 0U, {}};
-                        }
-                        if (elseRes.Result == SegmentResult::ResKind::Bailout &&
-                            elseRes.BailWhy == Why::Loop) {
-                            return elseRes;
-                        }
-                    }
-                    if (thenRes.Result == SegmentResult::ResKind::Bailout &&
-                        thenRes.BailWhy == Why::Loop) {
-                        return thenRes;
-                    }
-                    if (stepsRemaining == 0U) {
-                        return {SegmentResult::ResKind::Bailout, Why::Branch, 0U, {}};
-                    }
-                    // Restore exit accumulator before running exact hardware path fork.
-                    stepsRemaining = savedSteps;
-                    hasExit = savedHasExit;
-                    exitProv = savedExitProv;
-                }
-                // General exact hardware fork (handles scope-boundary IFC / inner BREAK).
-                auto callsTrue = calls;
                 auto ifsTrue = ifs;
-                auto loopsTrue = loops;
-                uint8_t scopesTrue = activeScopes;
-                CfgState stTrue = st;
                 ifsTrue.Push({inst.Target, inst.EndOrCount});
-                scopesTrue |= 2U;
-                uint32_t pcTrue = next;
-                if (!applyScopePops(next, false, pcTrue, callsTrue, ifsTrue, loopsTrue, scopesTrue, stTrue)) {
-                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
-                }
-                const SegmentResult resTrue = self(
-                    self, pcTrue, stopPc, baseCallDepth, baseIfDepth, baseLoopDepth,
-                    callsTrue, ifsTrue, loopsTrue, scopesTrue, stTrue, branchDepth + 1U);
-                if (resTrue.Result == SegmentResult::ResKind::Bailout) {
-                    return resTrue;
-                }
-                auto callsFalse = calls;
-                auto ifsFalse = ifs;
-                auto loopsFalse = loops;
-                uint8_t scopesFalse = activeScopes;
-                CfgState stFalse = st;
-                uint32_t pcFalse = inst.Target;
-                if (!applyScopePops(next, false, pcFalse, callsFalse, ifsFalse, loopsFalse, scopesFalse, stFalse)) {
-                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
-                }
-                const SegmentResult resFalse = self(
-                    self, pcFalse, stopPc, baseCallDepth, baseIfDepth, baseLoopDepth,
-                    callsFalse, ifsFalse, loopsFalse, scopesFalse, stFalse, branchDepth + 1U);
-                return joinTwo(resTrue, resFalse);
+                enqueueAfterScopePops(next, false, next, calls, ifsTrue, loops,
+                                      static_cast<uint8_t>(activeScopes | 2U), st);
+                enqueueAfterScopePops(next, false, inst.Target, calls, ifs, loops, activeScopes, st);
+                break;
             }
             case DecodedOp::Callc: {
                 hitDynamicBranch = true;
-                if (branchDepth >= kMaxBranchDepth) {
-                    return {SegmentResult::ResKind::Bailout, Why::Branch, 0U, {}};
-                }
-                const bool structuredOk =
-                    calls.Size() < 4U && inst.Target < codeSize &&
-                    inst.EndOrCount <= codeSize && inst.EndOrCount > inst.Target &&
-                    !OuterScopeEndsInRange(calls, ifs, loops, activeScopes, next, next);
-                if (structuredOk) {
-                    const uint32_t savedSteps = stepsRemaining;
-                    const bool savedHasExit = hasExit;
-                    const auto savedExitProv = exitProv;
-                    auto calleeCalls = calls;
-                    calleeCalls.Push({inst.EndOrCount, next});
-                    const uint8_t calleeScopes = static_cast<uint8_t>(activeScopes | 1U);
-                    const SegmentResult calleeRes = self(
-                        self, inst.Target, next, calls.Size(), ifs.Size(), loops.Size(),
-                        calleeCalls, ifs, loops, calleeScopes, st, branchDepth + 1U);
-                    if (calleeRes.Result == SegmentResult::ResKind::ReachedStop) {
-                        st = meetState(st, calleeRes.OutState);
-                        pc = next;
-                        continue;
-                    }
-                    if (calleeRes.Result == SegmentResult::ResKind::Ended) {
-                        pc = next;
-                        continue;
-                    }
-                    if (calleeRes.Result == SegmentResult::ResKind::Bailout &&
-                        calleeRes.BailWhy == Why::Loop) {
-                        return calleeRes;
-                    }
-                    if (stepsRemaining == 0U) {
-                        return {SegmentResult::ResKind::Bailout, Why::Branch, 0U, {}};
-                    }
-                    stepsRemaining = savedSteps;
-                    hasExit = savedHasExit;
-                    exitProv = savedExitProv;
-                }
                 auto callsTaken = calls;
-                auto ifsTaken = ifs;
-                auto loopsTaken = loops;
-                uint8_t scopesTaken = activeScopes;
-                CfgState stTaken = st;
                 callsTaken.Push({inst.EndOrCount, next});
-                scopesTaken |= 1U;
-                uint32_t pcTaken = inst.Target;
-                if (!applyScopePops(next, false, pcTaken, callsTaken, ifsTaken, loopsTaken, scopesTaken, stTaken)) {
-                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
-                }
-                const SegmentResult resTaken = self(
-                    self, pcTaken, stopPc, baseCallDepth, baseIfDepth, baseLoopDepth,
-                    callsTaken, ifsTaken, loopsTaken, scopesTaken, stTaken, branchDepth + 1U);
-                if (resTaken.Result == SegmentResult::ResKind::Bailout) {
-                    return resTaken;
-                }
-                auto callsSkip = calls;
-                auto ifsSkip = ifs;
-                auto loopsSkip = loops;
-                uint8_t scopesSkip = activeScopes;
-                CfgState stSkip = st;
-                uint32_t pcSkip = next;
-                if (!applyScopePops(next, false, pcSkip, callsSkip, ifsSkip, loopsSkip, scopesSkip, stSkip)) {
-                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
-                }
-                const SegmentResult resSkip = self(
-                    self, pcSkip, stopPc, baseCallDepth, baseIfDepth, baseLoopDepth,
-                    callsSkip, ifsSkip, loopsSkip, scopesSkip, stSkip, branchDepth + 1U);
-                return joinTwo(resTaken, resSkip);
+                enqueueAfterScopePops(next, false, inst.Target, callsTaken, ifs, loops,
+                                      static_cast<uint8_t>(activeScopes | 1U), st);
+                enqueueAfterScopePops(next, false, next, calls, ifs, loops, activeScopes, st);
+                break;
             }
             case DecodedOp::Jmpc: {
                 hitDynamicBranch = true;
-                if (branchDepth >= kMaxBranchDepth || inst.Target <= pc || inst.Target > codeSize) {
-                    return {SegmentResult::ResKind::Bailout, Why::Branch, 0U, {}};
+                if (inst.Target == pc + 2U &&
+                    tryFoldSingleInstClamp(pc, inst, /*execWhenCondTrue=*/false,
+                                           calls, ifs, loops, activeScopes, st)) {
+                    enqueueState(pc + 2U, calls, ifs, loops, activeScopes, st);
+                    break;
                 }
-                const bool structuredOk =
-                    inst.Target > next &&
-                    !OuterScopeEndsInRange(calls, ifs, loops, activeScopes, next, inst.Target);
-                if (structuredOk) {
-                    const uint32_t savedSteps = stepsRemaining;
-                    const bool savedHasExit = hasExit;
-                    const auto savedExitProv = exitProv;
-                    const SegmentResult fallRes = self(
-                        self, next, inst.Target, calls.Size(), ifs.Size(), loops.Size(),
-                        calls, ifs, loops, activeScopes, st, branchDepth + 1U);
-                    if (fallRes.Result == SegmentResult::ResKind::ReachedStop) {
-                        st = meetState(st, fallRes.OutState);
-                        pc = inst.Target;
-                        continue;
-                    }
-                    if (fallRes.Result == SegmentResult::ResKind::Ended) {
-                        pc = inst.Target;
-                        continue;
-                    }
-                    if (fallRes.Result == SegmentResult::ResKind::JumpedPast &&
-                        fallRes.JumpedTarget > inst.Target && fallRes.JumpedTarget <= codeSize &&
-                        !OuterScopeEndsInRange(calls, ifs, loops, activeScopes, inst.Target,
-                                               fallRes.JumpedTarget)) {
-                        const SegmentResult elseRes = self(
-                            self, inst.Target, fallRes.JumpedTarget,
-                            calls.Size(), ifs.Size(), loops.Size(),
-                            calls, ifs, loops, activeScopes, st, branchDepth + 1U);
-                        if (elseRes.Result == SegmentResult::ResKind::ReachedStop) {
-                            st = meetState(fallRes.OutState, elseRes.OutState);
-                            pc = fallRes.JumpedTarget;
-                            continue;
-                        }
-                        if (elseRes.Result == SegmentResult::ResKind::Ended) {
-                            st = fallRes.OutState;
-                            pc = fallRes.JumpedTarget;
-                            continue;
-                        }
-                        if (elseRes.Result == SegmentResult::ResKind::Bailout &&
-                            elseRes.BailWhy == Why::Loop) {
-                            return elseRes;
-                        }
-                    }
-                    if (fallRes.Result == SegmentResult::ResKind::Bailout &&
-                        fallRes.BailWhy == Why::Loop) {
-                        return fallRes;
-                    }
-                    if (stepsRemaining == 0U) {
-                        return {SegmentResult::ResKind::Bailout, Why::Branch, 0U, {}};
-                    }
-                    stepsRemaining = savedSteps;
-                    hasExit = savedHasExit;
-                    exitProv = savedExitProv;
-                }
-                auto callsTaken = calls;
-                auto ifsTaken = ifs;
-                auto loopsTaken = loops;
-                uint8_t scopesTaken = activeScopes;
-                CfgState stTaken = st;
-                uint32_t pcTaken = inst.Target;
-                if (!applyScopePops(next, false, pcTaken, callsTaken, ifsTaken, loopsTaken, scopesTaken, stTaken)) {
-                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
-                }
-                const SegmentResult resTaken = self(
-                    self, pcTaken, stopPc, baseCallDepth, baseIfDepth, baseLoopDepth,
-                    callsTaken, ifsTaken, loopsTaken, scopesTaken, stTaken, branchDepth + 1U);
-                if (resTaken.Result == SegmentResult::ResKind::Bailout) {
-                    return resTaken;
-                }
-                auto callsFall = calls;
-                auto ifsFall = ifs;
-                auto loopsFall = loops;
-                uint8_t scopesFall = activeScopes;
-                CfgState stFall = st;
-                uint32_t pcFall = next;
-                if (!applyScopePops(next, false, pcFall, callsFall, ifsFall, loopsFall, scopesFall, stFall)) {
-                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
-                }
-                const SegmentResult resFall = self(
-                    self, pcFall, stopPc, baseCallDepth, baseIfDepth, baseLoopDepth,
-                    callsFall, ifsFall, loopsFall, scopesFall, stFall, branchDepth + 1U);
-                return joinTwo(resTaken, resFall);
+                enqueueAfterScopePops(next, false, inst.Target, calls, ifs, loops, activeScopes, st);
+                enqueueAfterScopePops(next, false, next, calls, ifs, loops, activeScopes, st);
+                break;
             }
             case DecodedOp::Breakc: {
                 hitDynamicBranch = true;
                 if ((activeScopes & 4U) == 0U) {
-                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
+                    noteBailout(Why::NoFlat);
+                    break;
                 }
-                if (branchDepth >= kMaxBranchDepth) {
-                    return {SegmentResult::ResKind::Bailout, Why::Branch, 0U, {}};
-                }
-                if (stopPc != kNoStop && loops.Size() <= baseLoopDepth) {
-                    return {SegmentResult::ResKind::BrokeOuterLoop, Why::Branch, 0U, st};
-                }
-                auto callsBreak = calls;
-                auto ifsBreak = ifs;
-                auto loopsBreak = loops;
-                uint8_t scopesBreak = activeScopes;
-                CfgState stBreak = st;
-                uint32_t pcBreak = next;
-                if (!applyScopePops(next, true, pcBreak, callsBreak, ifsBreak, loopsBreak, scopesBreak, stBreak)) {
-                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
-                }
-                const SegmentResult resBreak = self(
-                    self, pcBreak, stopPc, baseCallDepth, baseIfDepth, baseLoopDepth,
-                    callsBreak, ifsBreak, loopsBreak, scopesBreak, stBreak, branchDepth + 1U);
-                if (resBreak.Result == SegmentResult::ResKind::Bailout) {
-                    return resBreak;
-                }
-                auto callsCont = calls;
-                auto ifsCont = ifs;
-                auto loopsCont = loops;
-                uint8_t scopesCont = activeScopes;
-                CfgState stCont = st;
-                uint32_t pcCont = next;
-                if (!applyScopePops(next, false, pcCont, callsCont, ifsCont, loopsCont, scopesCont, stCont)) {
-                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
-                }
-                const SegmentResult resCont = self(
-                    self, pcCont, stopPc, baseCallDepth, baseIfDepth, baseLoopDepth,
-                    callsCont, ifsCont, loopsCont, scopesCont, stCont, branchDepth + 1U);
-                return joinTwo(resBreak, resCont);
+                enqueueAfterScopePops(next, true, next, calls, ifs, loops, activeScopes, st);
+                enqueueAfterScopePops(next, false, next, calls, ifs, loops, activeScopes, st);
+                break;
             }
             default:
-                return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
+                noteBailout(Why::NoFlat);
+                break;
             }
-
-            pc = target;
-            if (!applyScopePops(next, breakLoop, pc, calls, ifs, loops, activeScopes, st)) {
-                return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
-            }
+            break;
         }
-    };
+    }
 
-    RingStack<CallEntry, 4> calls;
-    RingStack<IfEntry, 8> ifs;
-    RingStack<LoopEntry, 4> loops;
-    const SegmentResult topRes = runSegment(
-        runSegment, entryPoint, kNoStop, 0U, 0U, 0U,
-        calls, ifs, loops, uint8_t{0U}, makeInitialState(), 0U);
     loopIntDependentOut = executedLoop || hitUnunrolledLoop;
-    if (topRes.Result == SegmentResult::ResKind::Ended && hasExit) {
+    if (!bailed && hasExit) {
         return exitProv;
     }
-    if (hitUnunrolledLoop || topRes.BailWhy == Why::Loop) {
-        return makeUnknown(Why::Loop);
+    if (hitUnunrolledLoop || bailWhy == Why::Loop) {
+        return AlphaProvOps::MakeUnknown(Why::Loop);
     }
-    if (hitDynamicBranch || topRes.BailWhy == Why::Branch) {
-        return makeUnknown(Why::Branch);
+    if (hitDynamicBranch || bailWhy == Why::Branch) {
+        return AlphaProvOps::MakeUnknown(Why::Branch);
     }
-    return makeUnknown(Why::NoFlat);
+    return AlphaProvOps::MakeUnknown(Why::NoFlat);
 }
 
 template <bool TrackComponents>

@@ -1246,7 +1246,8 @@ void GfxRenderingAPIDeko3d::MaybeSubmitScenePart(bool depthOnly) {
     const uint32_t evalSince = commandPressureHigh ? mDrawsSincePart : mShadedDrawsSincePart;
     const uint32_t evalPrev = commandPressureHigh ? mDrawsPreviousFrame : mShadedDrawsPreviousFrame;
     if (!Deko3d::ShouldSubmitEarlyScenePart(effectivePerPart, evalDraws, evalSince, mPartsSubmittedThisFrame, evalPrev,
-                                            commandPressureHigh, mFrameEarlySubmitParts.PostDrawMaxParts)) {
+                                            commandPressureHigh, mFrameEarlySubmitParts.PostDrawMaxParts,
+                                            mFrameEarlySubmitParts.BalancedSecondPart)) {
         return;
     }
     // The run of draws goes on after the part: its kind is kept.
@@ -1282,7 +1283,7 @@ void GfxRenderingAPIDeko3d::MaybeSubmitAlignedScenePart(bool depthOnly) {
                                                                    mDevice.CompressedTargetDirty());
     const Deko3d::EarlySubmitAlignedStep step = Deko3d::PlanAlignedSecondScenePart(
         perPart, mShadedDrawsThisFrame, mShadedDrawsSincePart, mPartsSubmittedThisFrame, mShadedDrawsPreviousFrame,
-        drained);
+        drained, mFrameEarlySubmitParts.BalancedSecondPart);
     if (step == Deko3d::EarlySubmitAlignedStep::Expired) {
         mAlignedPartSettled = true;
         mDevice.NoteAlignedScenePart(false);
@@ -2109,20 +2110,25 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     const bool canEvalAlphaTest =
         !draw.DepthOnly && draw.AlphaTestEnabled && draw.FragmentOperationMode == 0U &&
         draw.GlyphOutline <= 0.0F;
+    const bool fragLightingActive =
+        draw.FragmentLightingEnabled || draw.FragmentFeatures.FragmentLightingEnabled;
+    const uint8_t fragFresnelSelector =
+        draw.FragmentLightingEnabled
+            ? draw.FragmentLightingFresnelSelector
+            : (draw.FragmentFeatures.FragmentLighting.Available()
+                   ? draw.FragmentFeatures.FragmentLighting.FresnelSelector
+                   : uint8_t{3U});
     const Deko3d::PicaAlphaByteRange fragPrimaryAlphaRange =
-        Deko3d::ComputePicaFragmentPrimaryAlphaRange(
-            draw.FragmentLightingEnabled || draw.FragmentFeatures.FragmentLightingEnabled,
-            draw.FragmentLightingEnabled
-                ? draw.FragmentLightingFresnelSelector
-                : (draw.FragmentFeatures.FragmentLighting.Available()
-                       ? draw.FragmentFeatures.FragmentLighting.FresnelSelector
-                       : uint8_t{3U}));
+        Deko3d::ComputePicaFragmentPrimaryAlphaRange(fragLightingActive, fragFresnelSelector);
+    const Deko3d::PicaAlphaByteRange fragSecondaryAlphaRange =
+        Deko3d::ComputePicaFragmentSecondaryAlphaRange(fragLightingActive, fragFresnelSelector);
     if (canEvalAlphaTest) {
         static constexpr std::array<bool, 3> kNoOpaqueTextures{false, false, false};
         alphaEval = Deko3d::EvaluatePicaAlphaTestOutcome(
             draw.AlphaTestEnabled, draw.AlphaCompare, draw.AlphaReference,
             draw.TevProgram, draw.FragmentUniformBytes, draw.FragmentUniformBytesCompact,
-            kNoOpaqueTextures, Deko3d::PicaAlphaByteRange{0, 255}, fragPrimaryAlphaRange);
+            kNoOpaqueTextures, Deko3d::PicaAlphaByteRange{0, 255}, fragPrimaryAlphaRange,
+            fragSecondaryAlphaRange);
         if (alphaEval.Outcome == Deko3d::PicaAlphaTestOutcome::AlwaysFail) {
             ++mCounters.PicaAlphaTestAlwaysFailSkippedDraws;
             mCounters.PicaAlphaTestAlwaysFailSkippedVertices += draw.VertexCount;
@@ -2469,7 +2475,8 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
             alphaEval = Deko3d::EvaluatePicaAlphaTestOutcome(
                 draw.AlphaTestEnabled, draw.AlphaCompare, draw.AlphaReference,
                 draw.TevProgram, draw.FragmentUniformBytes, draw.FragmentUniformBytesCompact,
-                mDrawResources.TextureOpaqueAlpha, primaryAlphaRange, fragPrimaryAlphaRange);
+                mDrawResources.TextureOpaqueAlpha, primaryAlphaRange, fragPrimaryAlphaRange,
+                fragSecondaryAlphaRange);
             if (alphaEval.Outcome == Deko3d::PicaAlphaTestOutcome::AlwaysFail) {
                 if (mResources.HasPendingScaleForceJobs()) [[unlikely]] {
                     mResources.DiscardPendingScaleForceJobs();

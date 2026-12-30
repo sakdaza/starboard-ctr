@@ -2880,8 +2880,8 @@ void TestEarlySubmitAlignedAndAdaptive() {
     Require(PlanEarlySubmitFrameParts(kAuto, 1U) == EarlySubmitFrameParts{1U, false} &&
                 PlanEarlySubmitFrameParts(kAuto, 0U) == EarlySubmitFrameParts{1U, false},
             "frame parts: auto at cap 1 is exactly the single kickoff schedule");
-    Require(PlanEarlySubmitFrameParts(kAuto, 2U) == EarlySubmitFrameParts{1U, true},
-            "frame parts: auto at cap 2 keeps one part after a draw and aligns part 2");
+    Require(PlanEarlySubmitFrameParts(kAuto, 2U) == EarlySubmitFrameParts{1U, true, true},
+            "frame parts: auto at cap 2 keeps one part after a draw, aligns part 2, and balances floor");
     Require(PlanEarlySubmitFrameParts(kAligned, 1U) == EarlySubmitFrameParts{1U, true} &&
                 PlanEarlySubmitFrameParts(kAligned, 2U) == EarlySubmitFrameParts{1U, true},
             "frame parts: aligned always aligns part 2, whatever the controller says");
@@ -3406,13 +3406,13 @@ void TestEarlySubmitAlignedAndAdaptive() {
       const EarlySubmitPartsPolicy autoPol = ParseEarlySubmitPartsPolicy(true, "64 auto");
       const EarlySubmitPartsPolicy alignedPol = ParseEarlySubmitPartsPolicy(true, "64 aligned");
       const EarlySubmitPartsPolicy fixedPol = ParseEarlySubmitPartsPolicy(true, "64 1");
-      Require(PlanEarlySubmitFrameParts(autoPol, 2U, false) == (EarlySubmitFrameParts{1U, true}),
-              "wave 28P: auto cap 2 without fallback uses aligned part 2");
-      Require(PlanEarlySubmitFrameParts(autoPol, 2U, true) == (EarlySubmitFrameParts{2U, false}),
-              "wave 28P: auto cap 2 with unaligned fallback enables post-draw part 2");
-      Require(PlanEarlySubmitFrameParts(alignedPol, 2U, true) == (EarlySubmitFrameParts{1U, true}),
-              "wave 28P: explicit aligned mode never falls back to unaligned part 2");
-      Require(PlanEarlySubmitFrameParts(fixedPol, 2U, true) == (EarlySubmitFrameParts{1U, false}),
+      Require(PlanEarlySubmitFrameParts(autoPol, 2U, false) == (EarlySubmitFrameParts{1U, true, true}),
+              "wave 28P: auto cap 2 without fallback uses aligned balanced part 2");
+      Require(PlanEarlySubmitFrameParts(autoPol, 2U, true) == (EarlySubmitFrameParts{2U, false, true}),
+              "wave 28P: auto cap 2 with unaligned fallback enables balanced post-draw part 2");
+      Require(PlanEarlySubmitFrameParts(alignedPol, 2U, true) == (EarlySubmitFrameParts{1U, true, false}),
+              "wave 28P: explicit aligned mode never falls back to unaligned or balanced part 2");
+      Require(PlanEarlySubmitFrameParts(fixedPol, 2U, true) == (EarlySubmitFrameParts{1U, false, false}),
               "wave 28P: fixed mode ignores adaptive fallback");
     }
     // Wave 28P: single-RT scenes where aligned part 2 misses every frame while idle >= 1 ms fall back
@@ -16800,6 +16800,336 @@ int main() {
               "Wave 34B: opaque world textures under AlphaTest get Primary 4x/8x aniso + world LOD bias while true cutouts stay 2x/4x + 0 bias");
     }
     std::puts("sm3dl_deko3d_backend_tests: Wave 34 MSAA depth coherence + opaque aniso: ok");
+  }
+  // Wave 35: Async custom UI texture readiness + shortest-job-first scheduling + Mip0/mipgen overlap,
+  //          PrimaryColor HasCeilUniform + FragmentSecondaryColor TEV alpha, and balanced Auto Part-2 split.
+  {
+    using Fast::Deko3d::ComputePicaFragmentSecondaryAlphaRange;
+    using Fast::Deko3d::CustomUiTextureReadyTracker;
+    using Fast::Deko3d::EarlySubmitAlignedStep;
+    using Fast::Deko3d::EarlySubmitFrameParts;
+    using Fast::Deko3d::EarlySubmitPartsPolicy;
+    using Fast::Deko3d::EvaluatePicaAlphaTestOutcome;
+    using Fast::Deko3d::EvaluatePicaPrimaryColorAlphaRange;
+    using Fast::Deko3d::kEarlySubmitSecondPartBalancedMinFrameDraws;
+    using Fast::Deko3d::kEarlySubmitSecondPartMinFrameDraws;
+    using Fast::Deko3d::kNoCustomUiUpload;
+    using Fast::Deko3d::kUiCustomStripFrameBudgetBytes;
+    using Fast::Deko3d::kUiCustomStripTargetBytes;
+    using Fast::Deko3d::ParseEarlySubmitPartsPolicy;
+    using Fast::Deko3d::PicaAlphaByteRange;
+    using Fast::Deko3d::PicaAlphaTestOutcome;
+    using Fast::Deko3d::PlanAlignedSecondScenePart;
+    using Fast::Deko3d::PlanEarlySubmitFrameParts;
+    using Fast::Deko3d::PlanEarlySubmitSecondPartDraw;
+    using Fast::Deko3d::SelectNextCustomUiUploadIndex;
+    using Fast::Deko3d::ShouldSubmitEarlyScenePart;
+    using Fast::Deko3d::ShouldSubmitSecondScenePart;
+    using Fast::Deko3d::UiCustomMipStripPlan;
+    using Fast::Deko3d::UiCustomUploadCandidate;
+    using Fast::Renderer3ds::PicaCompareFunction;
+    using Fast::Renderer3ds::PicaPrimaryColorAlphaKind;
+    using Fast::Renderer3ds::PicaPrimaryColorAlphaProvenance;
+    using Fast::Renderer3ds::PicaTevProgram;
+
+    // 35A: Strip budget, overlapped Mip0 copy vs background mipgen, and CanReleaseMip0 lifecycle.
+    {
+      Require(kUiCustomStripFrameBudgetBytes == (2U << 20),
+              "Wave 35A: custom UI frame strip budget matches 2 MiB staging slot");
+
+      UiCustomMipStripPlan plan{};
+      Require(plan.Init(1024U, 1024U, 3U), "Wave 35A: 1024x1024 3-mip plan initializes cleanly");
+      Require(plan.CanCopyCurrentLevel() && !plan.CanReleaseMip0() && !plan.IsMipGenDone(),
+              "Wave 35A: Mip0 is copy-ready immediately before mipgen starts and Mip0 cannot be released yet");
+
+      // Stream all Mip0 strips BEFORE mipgen starts.
+      while (plan.CopyLevel == 0U) {
+        uint8_t lvl = 0U;
+        uint32_t y = 0U;
+        uint32_t rows = 0U;
+        uint32_t bytes = 0U;
+        Require(plan.CanCopyCurrentLevel() &&
+                    plan.PeekNextCopyStrip(kUiCustomStripTargetBytes, lvl, y, rows, bytes) && lvl == 0U,
+                "Wave 35A: every Mip0 strip copies while Mip1..2 mipgen is still pending");
+        plan.AdvanceCopyStrip(rows);
+      }
+      Require(plan.CopyLevel == 1U && !plan.CanCopyCurrentLevel() && !plan.CanReleaseMip0(),
+              "Wave 35A: once Mip0 finishes copying, CopyLevel=1 waits for Mip1 generation and Mip0 stays live");
+
+      // Generate Mip1 completely (MipGenLevel advances from 1 -> 2).
+      while (plan.MipGenLevel == 1U) {
+        uint8_t dstLvl = 0U;
+        uint32_t dstY = 0U;
+        uint32_t dstRows = 0U;
+        uint32_t srcY = 0U;
+        uint32_t srcRows = 0U;
+        Require(plan.PeekNextMipGenBand(128U, dstLvl, dstY, dstRows, srcY, srcRows) && dstLvl == 1U,
+                "Wave 35A: Mip1 generates in row bands from Mip0");
+        plan.AdvanceMipGenBand(dstRows);
+      }
+      Require(plan.MipGenLevel == 2U && plan.CanCopyCurrentLevel() && plan.CanReleaseMip0(),
+              "Wave 35A: once Mip0 copied and Mip1 generated, CopyLevel=1 is unblocked and Mip0 can be released");
+
+      // Background thread finishing all mips at once via MarkMipGenDone().
+      UiCustomMipStripPlan bgPlan{};
+      Require(bgPlan.Init(2048U, 2048U, 3U), "Wave 35A: 2048x2048 3-mip bgPlan initializes cleanly");
+      bgPlan.MarkMipGenDone();
+      Require(bgPlan.IsMipGenDone() && bgPlan.CanCopyCurrentLevel() && !bgPlan.CanReleaseMip0(),
+              "Wave 35A: MarkMipGenDone keeps Mip0 live while CopyLevel==0");
+      while (bgPlan.CopyLevel == 0U) {
+        uint8_t lvl = 0U;
+        uint32_t y = 0U;
+        uint32_t rows = 0U;
+        uint32_t bytes = 0U;
+        Require(bgPlan.PeekNextCopyStrip(kUiCustomStripTargetBytes, lvl, y, rows, bytes),
+                "Wave 35A: bgPlan copies Mip0 strips cleanly");
+        bgPlan.AdvanceCopyStrip(rows);
+      }
+      Require(bgPlan.CanReleaseMip0() && bgPlan.CanCopyCurrentLevel(),
+              "Wave 35A: bgPlan releases Mip0 as soon as CopyLevel reaches 1 after MarkMipGenDone");
+
+      // Single-mip texture releases Mip0 as soon as Mip0 copy finishes.
+      UiCustomMipStripPlan singleMip{};
+      Require(singleMip.Init(240U, 135U, 1U) && singleMip.IsMipGenDone() && !singleMip.CanReleaseMip0(),
+              "Wave 35A: single-mip plan holds Mip0 until copied");
+      uint8_t lvl = 0U;
+      uint32_t y = 0U;
+      uint32_t rows = 0U;
+      uint32_t bytes = 0U;
+      while (singleMip.PeekNextCopyStrip(kUiCustomStripTargetBytes, lvl, y, rows, bytes)) {
+        singleMip.AdvanceCopyStrip(rows);
+      }
+      Require(singleMip.IsCopyDone() && singleMip.CanReleaseMip0(),
+              "Wave 35A: single-mip plan releases Mip0 after CopyDone");
+    }
+
+    // 35B: Shortest-job-first scheduler SelectNextCustomUiUploadIndex.
+    {
+      // Giant 21 MiB atlas queued first (index 0), small 512 KiB backdrop plate queued second (index 1).
+      const std::array<UiCustomUploadCandidate, 3> cands{{
+          {21U << 20, /*HasAllocation=*/true, /*MipGenDone=*/false, /*MipGenNeedsCpu=*/false,
+           /*CanCopyNow=*/true, /*CopyDone=*/false, /*InProgress=*/false},
+          {512U << 10, true, false, false, true, false, false},
+          {2U << 20, true, false, false, true, false, true},
+      }};
+      Require(SelectNextCustomUiUploadIndex(cands, true, true) == 1U,
+              "Wave 35B: smaller copy-ready UI backdrop plate preempts giant 21 MiB atlas");
+
+      // Tier-0 finalize-ready (HasAllocation && MipGenDone && CopyDone) beats every copy/mipgen job!
+      auto candsFin = cands;
+      candsFin[0].MipGenDone = true;
+      candsFin[0].CopyDone = true;
+      Require(SelectNextCustomUiUploadIndex(candsFin, true, true) == 0U &&
+                  SelectNextCustomUiUploadIndex(candsFin, false, false) == 0U,
+              "Wave 35B: Tier-0 finalize-ready always wins even when copy/mipgen budgets are exhausted");
+
+      // Equal-size tie-break prefers InProgress before FIFO.
+      const std::array<UiCustomUploadCandidate, 2> tied{{
+          {1U << 20, true, false, false, true, false, false},
+          {1U << 20, true, false, false, true, false, true},
+      }};
+      Require(SelectNextCustomUiUploadIndex(tied, true, true) == 1U,
+              "Wave 35B: equal-size copy-ready candidates prefer InProgress to finish in-flight textures");
+
+      // Tier-2 fallback CPU mipgen runs only when no copy-ready candidate exists and allowCpuMipGen is true.
+      const std::array<UiCustomUploadCandidate, 2> mipOnly{{
+          {21U << 20, true, false, true, false, false, false},
+          {1U << 20, true, false, true, false, false, false},
+      }};
+      Require(SelectNextCustomUiUploadIndex(mipOnly, true, true) == 1U &&
+                  SelectNextCustomUiUploadIndex(mipOnly, true, false) == kNoCustomUiUpload,
+              "Wave 35B: Tier-2 fallback CPU mipgen picks smallest texture and respects allowCpuMipGen=false");
+
+      // All waiting on async block alloc or off-thread mipgen -> kNoCustomUiUpload.
+      const std::array<UiCustomUploadCandidate, 2> blocked{{
+          {21U << 20, false, false, false, true, false, true},
+          {1U << 20, true, false, false, false, false, false},
+      }};
+      Require(SelectNextCustomUiUploadIndex(blocked, true, true) == kNoCustomUiUpload &&
+                  SelectNextCustomUiUploadIndex(std::span<const UiCustomUploadCandidate>{}, true, true) ==
+                      kNoCustomUiUpload,
+              "Wave 35B negative: returns kNoCustomUiUpload when empty or every job is blocked");
+    }
+
+    // 35C: Lock-free CustomUiTextureReadyTracker (fast bitset + overflow set + concurrent sanity).
+    {
+      CustomUiTextureReadyTracker tracker;
+      constexpr uint32_t kFirst = CustomUiTextureReadyTracker::kKeyBase;
+      constexpr uint32_t kLastFast = CustomUiTextureReadyTracker::kKeyBase +
+                                     CustomUiTextureReadyTracker::kFastKeyCount - 1U;
+      constexpr uint32_t kOverflow1 = kLastFast + 1U;
+      constexpr uint32_t kOverflow2 = 0x1234U;
+      constexpr uint32_t kOverflowMax = 0xFFFFFFFFU;
+
+      Require(!tracker.IsReady(0U) && !tracker.IsReady(kFirst) && !tracker.IsReady(kOverflow1),
+              "Wave 35C: fresh tracker reports false for key 0, fast keys, and overflow keys");
+      tracker.MarkReady(0U);
+      Require(!tracker.IsReady(0U), "Wave 35C negative: key 0 can never become ready");
+
+      tracker.MarkReady(kFirst);
+      tracker.MarkReady(kLastFast);
+      tracker.MarkReady(kOverflow1);
+      tracker.MarkReady(kOverflow2);
+      tracker.MarkReady(kOverflowMax);
+      Require(tracker.IsReady(kFirst) && tracker.IsReady(kLastFast) && !tracker.IsReady(kFirst + 1U) &&
+                  tracker.IsReady(kOverflow1) && tracker.IsReady(kOverflow2) && tracker.IsReady(kOverflowMax),
+              "Wave 35C: fast bitset boundaries and overflow keys track readiness independently");
+
+      tracker.MarkNotReady(kFirst);
+      tracker.MarkNotReady(kOverflow1);
+      Require(!tracker.IsReady(kFirst) && tracker.IsReady(kLastFast) &&
+                  !tracker.IsReady(kOverflow1) && tracker.IsReady(kOverflow2) && tracker.IsReady(kOverflowMax),
+              "Wave 35C: MarkNotReady clears only the targeted key in fast and overflow storage");
+
+      // Concurrent writer/reader exercise under ASan+UBSan (exercises lock-free fast path + overflow mutex).
+      std::atomic<bool> stop{false};
+      std::thread writer([&]() {
+        for (uint32_t iter = 0U; iter < 500U; ++iter) {
+          const uint32_t fk = kFirst + (iter & 127U);
+          const uint32_t ok = kOverflow1 + (iter & 15U);
+          tracker.MarkReady(fk);
+          tracker.MarkReady(ok);
+          tracker.MarkNotReady(fk);
+          tracker.MarkNotReady(ok);
+        }
+        stop.store(true, std::memory_order_release);
+      });
+      uint64_t reads = 0U;
+      while (!stop.load(std::memory_order_acquire)) {
+        reads += tracker.IsReady(kFirst + (static_cast<uint32_t>(reads) & 127U)) ? 1U : 0U;
+        reads += tracker.IsReady(kOverflow1 + (static_cast<uint32_t>(reads) & 15U)) ? 1U : 0U;
+      }
+      writer.join();
+      tracker.ClearAll();
+      Require(!tracker.IsReady(kLastFast) && !tracker.IsReady(kOverflow2) && !tracker.IsReady(kOverflowMax),
+              "Wave 35C: ClearAll resets both fast bitset and overflow set cleanly");
+    }
+
+    // 35D: PrimaryColor HasCeilUniform enforcement + FragmentSecondaryColor (TEV src 2) alpha range.
+    {
+      std::vector<uint8_t> vtxUbo(Fast::Sm3dl::kPicaPackedVertexUniformSize, 0U);
+      const auto setVtxUniform = [&](uint8_t row, uint8_t comp, float val) {
+        const size_t off = Fast::Sm3dl::kPicaPackedVertexFloatOffset +
+                           static_cast<size_t>(row) * Fast::Sm3dl::kPicaPackedVec4Bytes +
+                           static_cast<size_t>(comp) * sizeof(float);
+        std::memcpy(vtxUbo.data() + off, &val, sizeof(float));
+      };
+      setVtxUniform(5U, 3U, 1.0F);
+      setVtxUniform(6U, 3U, 1.0F);
+      setVtxUniform(95U, 0U, 0.0F);
+      setVtxUniform(95U, 1U, 1.0F);
+
+      PicaPrimaryColorAlphaProvenance prov{};
+      prov.Kind = PicaPrimaryColorAlphaKind::MinOfTwo;
+      prov.Term0Kind = PicaPrimaryColorAlphaKind::Uniform;
+      prov.UniformRow = 5U;
+      prov.UniformComp = 3U;
+      prov.Term1Kind = PicaPrimaryColorAlphaKind::Uniform;
+      prov.Term1UniformRow = 6U;
+      prov.Term1UniformComp = 3U;
+      prov.HasFloorUniform = true;
+      prov.FloorUniformRow = 95U;
+      prov.FloorUniformComp = 0U;
+      prov.HasCeilUniform = true;
+      prov.CeilUniformRow = 95U;
+      prov.CeilUniformComp = 1U;
+      prov.RequirePositive = true;
+
+      Require(EvaluatePicaPrimaryColorAlphaRange(prov, vtxUbo, false, 0.0F).MinByte == 254,
+              "Wave 35D: MinOfTwo + Floor(0.0) + Ceil(1.0) proves opaque {254, 255}");
+
+      // Negative: ceil < 0.999, negative, NaN, or Inf must fail-closed to {0, 255}!
+      setVtxUniform(95U, 1U, 0.5F);
+      Require(EvaluatePicaPrimaryColorAlphaRange(prov, vtxUbo, false, 0.0F).MinByte == 0,
+              "Wave 35D negative: HasCeilUniform < 0.999 must fail-closed");
+      setVtxUniform(95U, 1U, -1.0F);
+      Require(EvaluatePicaPrimaryColorAlphaRange(prov, vtxUbo, false, 0.0F).MinByte == 0,
+              "Wave 35D negative: negative HasCeilUniform must fail-closed");
+      setVtxUniform(95U, 1U, std::numeric_limits<float>::quiet_NaN());
+      Require(EvaluatePicaPrimaryColorAlphaRange(prov, vtxUbo, false, 0.0F).MinByte == 0,
+              "Wave 35D negative: NaN HasCeilUniform must fail-closed");
+      setVtxUniform(95U, 1U, std::numeric_limits<float>::infinity());
+      Require(EvaluatePicaPrimaryColorAlphaRange(prov, vtxUbo, false, 0.0F).MinByte == 0,
+              "Wave 35D negative: Inf HasCeilUniform must fail-closed");
+
+      // FragmentSecondaryColor (TEV src == 2) alpha range & TEV alpha test outcome.
+      Require(ComputePicaFragmentSecondaryAlphaRange(false, 0U).MinByte == 0 &&
+                  ComputePicaFragmentSecondaryAlphaRange(false, 0U).MaxByte == 0 &&
+                  ComputePicaFragmentSecondaryAlphaRange(true, 0U).MinByte == 254 &&
+                  ComputePicaFragmentSecondaryAlphaRange(true, 0U).MaxByte == 255 &&
+                  ComputePicaFragmentSecondaryAlphaRange(true, 1U).MinByte == 254 &&
+                  ComputePicaFragmentSecondaryAlphaRange(true, 2U).MinByte == 0 &&
+                  ComputePicaFragmentSecondaryAlphaRange(true, 2U).MaxByte == 255 &&
+                  ComputePicaFragmentSecondaryAlphaRange(true, 3U).MinByte == 0 &&
+                  ComputePicaFragmentSecondaryAlphaRange(true, 3U).MaxByte == 255,
+              "Wave 35D: ComputePicaFragmentSecondaryAlphaRange lighting and Fresnel bit-1 rules");
+
+      const auto makeStage = [](uint32_t aSrc0, uint32_t aSrc1, uint32_t aSrc2,
+                                uint32_t alphaCombineOp) noexcept -> std::array<uint32_t, 4> {
+        const uint32_t src = 0xFFFU | ((aSrc0 & 0xFU) << 16U) | ((aSrc1 & 0xFU) << 20U) | ((aSrc2 & 0xFU) << 24U);
+        const uint32_t comb = (alphaCombineOp & 0xFU) << 16U;
+        return {src, 0U, comb, 0U};
+      };
+      PicaTevProgram secAlphaProg{};
+      secAlphaProg.Stages[0] = makeStage(2U, 14U, 14U, 0U); // Replace(FragmentSecondaryColor.a)
+      for (size_t s = 1U; s < secAlphaProg.Stages.size(); ++s) {
+        secAlphaProg.Stages[s] = makeStage(15U, 15U, 15U, 0U); // Replace(Previous)
+      }
+      const std::array<std::array<float, 4>, 6> zeroConsts{};
+      const std::array<float, 4> zeroBuf{0.0F, 0.0F, 0.0F, 0.0F};
+      Require(EvaluatePicaAlphaTestOutcome(
+                  true, PicaCompareFunction::Greater, 0U, &secAlphaProg, &zeroConsts, &zeroBuf, {false, false, false},
+                  PicaAlphaByteRange{0, 255}, PicaAlphaByteRange{0, 255},
+                  ComputePicaFragmentSecondaryAlphaRange(false, 0U))
+                      .Outcome == PicaAlphaTestOutcome::AlwaysFail,
+              "Wave 35D: TEV src 2 with lighting off proves AlwaysFail for Greater(0)");
+      Require(EvaluatePicaAlphaTestOutcome(
+                  true, PicaCompareFunction::Greater, 0U, &secAlphaProg, &zeroConsts, &zeroBuf, {false, false, false},
+                  PicaAlphaByteRange{0, 255}, PicaAlphaByteRange{0, 255},
+                  ComputePicaFragmentSecondaryAlphaRange(true, 0U))
+                      .Outcome == PicaAlphaTestOutcome::AlwaysPass,
+              "Wave 35D: TEV src 2 with lighting on and (fresnel & 2)==0 proves AlwaysPass");
+      Require(EvaluatePicaAlphaTestOutcome(
+                  true, PicaCompareFunction::Greater, 0U, &secAlphaProg, &zeroConsts, &zeroBuf, {false, false, false},
+                  PicaAlphaByteRange{0, 255}, PicaAlphaByteRange{0, 255},
+                  ComputePicaFragmentSecondaryAlphaRange(true, 2U))
+                      .Outcome == PicaAlphaTestOutcome::Dynamic,
+              "Wave 35D negative: TEV src 2 with secondary Fresnel stays Dynamic");
+    }
+
+    // 35E: Balanced Part-2 floor (120 draws = 40 + 80) gated strictly on Auto mode raised to 2 parts.
+    {
+      Require(kEarlySubmitSecondPartBalancedMinFrameDraws == 120U &&
+                  kEarlySubmitSecondPartMinFrameDraws == 160U,
+              "Wave 35E: balanced floor is 120 while legacy floor remains 160");
+      // Heavy ~205-draw outdoor frame with 40-draw kickoff:
+      // legacy floor waits until draw 160 (40 | 120 | 45);
+      // balanced floor splits evenly at draw 122 (40 | 82 | 83)!
+      Require(PlanEarlySubmitSecondPartDraw(40U, 205U, false) == 160U &&
+                  PlanEarlySubmitSecondPartDraw(40U, 205U, true) == 122U &&
+                  !ShouldSubmitSecondScenePart(121U, 81U, 205U, true) &&
+                  ShouldSubmitSecondScenePart(122U, 82U, 205U, true) &&
+                  !ShouldSubmitSecondScenePart(122U, 82U, 205U, false),
+              "Wave 35E: balanced floor splits 205-draw frame at draw 122 (40|82|83) while legacy waits for 160");
+      Require(ShouldSubmitEarlyScenePart(40U, 122U, 82U, 1U, 205U, false, 2U, true) &&
+                  !ShouldSubmitEarlyScenePart(40U, 122U, 82U, 1U, 205U, false, 2U, false) &&
+                  PlanAlignedSecondScenePart(40U, 122U, 82U, 1U, 205U, true, true) ==
+                      EarlySubmitAlignedStep::Submit &&
+                  PlanAlignedSecondScenePart(40U, 122U, 82U, 1U, 205U, true, false) ==
+                      EarlySubmitAlignedStep::Early,
+              "Wave 35E: ShouldSubmitEarlyScenePart and PlanAlignedSecondScenePart honor balancedFloor");
+      // Negative: non-heavy previous frames (< 180 draws), stride < 80, and Fixed/Aligned modes stay at legacy floor.
+      Require(PlanEarlySubmitSecondPartDraw(40U, 179U, true) == 160U &&
+                  !ShouldSubmitSecondScenePart(119U, 79U, 205U, true) &&
+                  PlanEarlySubmitFrameParts(ParseEarlySubmitPartsPolicy(true, "40 auto"), 1U, false) ==
+                      (EarlySubmitFrameParts{1U, false, false}) &&
+                  PlanEarlySubmitFrameParts(ParseEarlySubmitPartsPolicy(true, "40 auto"), 2U, true) ==
+                      (EarlySubmitFrameParts{2U, false, true}) &&
+                  PlanEarlySubmitFrameParts(ParseEarlySubmitPartsPolicy(true, "40 2"), 2U, true) ==
+                      (EarlySubmitFrameParts{2U, false, false}),
+              "Wave 35E negative: non-heavy frames, short strides, Auto cap 1, and Fixed mode stay on legacy floor");
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Wave 35 async UI + alpha ceil/sec + balanced Part-2: ok");
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;

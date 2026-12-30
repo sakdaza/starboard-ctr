@@ -3325,19 +3325,46 @@ void TestPrimaryColorAlphaProvenance() {
                     "Wave 33 negative: CALLC conditionally negating r0.w must return Unknown(Branch)");
         }
 
-        // 11m. Negative: Backward JMPC (dynamic loop) -> Unknown(Branch).
+        // 11m. Backward JMPC (dynamic loop): fixpoint proves loop-invariant o1.w,
+        // while mutating r0.w or conditionally skipping o1.w stays Unknown.
         {
-            Shader s;
-            const uint32_t d = s.Desc("xyzw");
-            s.Code = {
+            Shader sInv;
+            const uint32_t d = sInv.Desc("xyzw");
+            sInv.Code = {
                 F1(MOV, O(1), C(5), 0, d),
                 Cmp(C(0), V(0), EQ, EQ, d),
                 F2(JMPC, /*dest=*/1U, /*num=*/0U, CondX, /*refX=*/true, /*refY=*/false),
                 F2(END, 0, 0),
             };
-            const auto p = ClassifyPicaPrimaryColorAlphaProvenance(s.Code, s.Descriptors, 0U, 0U, false, true, 1U, 3U);
-            Require(p.Kind == Kind::Unknown && p.UnknownWhy == Why::Branch,
-                    "Wave 33 negative: backward JMPC must conservatively bail to Unknown(Branch)");
+            const auto pInv = ClassifyPicaPrimaryColorAlphaProvenance(sInv.Code, sInv.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(pInv.Kind == Kind::Uniform && pInv.UniformRow == 5U && pInv.UniformComp == 3U,
+                    "Wave 35: backward JMPC with loop-invariant o1.w must soundly prove Uniform");
+
+            Shader sMut;
+            const uint32_t dMut = sMut.Desc("xyzw");
+            sMut.Code = {
+                F1(MOV, R(0), C(5), 0, dMut),
+                F1(ADD, R(0), C(1), R(0), dMut),
+                Cmp(C(0), V(0), EQ, EQ, dMut),
+                F2(JMPC, /*dest=*/1U, /*num=*/0U, CondX, /*refX=*/true, /*refY=*/false),
+                F1(MOV, O(1), R(0), 0, dMut),
+                F2(END, 0, 0),
+            };
+            const auto pMut = ClassifyPicaPrimaryColorAlphaProvenance(sMut.Code, sMut.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(pMut.Kind == Kind::Unknown,
+                    "Wave 35 negative: backward JMPC mutating r0.w via ADD must stay Unknown");
+
+            Shader sSkip;
+            const uint32_t dSkip = sSkip.Desc("xyzw");
+            sSkip.Code = {
+                Cmp(C(0), V(0), EQ, EQ, dSkip),
+                F2(JMPC, /*dest=*/3U, /*num=*/0U, CondX, /*refX=*/true, /*refY=*/false),
+                F1(MOV, O(1), C(5), 0, dSkip),
+                F2(END, 0, 0),
+            };
+            const auto pSkip = ClassifyPicaPrimaryColorAlphaProvenance(sSkip.Code, sSkip.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(pSkip.Kind == Kind::Unknown && pSkip.UnknownWhy == Why::Branch,
+                    "Wave 35 negative: JMPC skipping o1.w write must stay Unknown(Branch)");
         }
 
         // 11n. Negative: BREAKC inside LOOP skips MOV o1.w, c5.w at end of loop body -> Unknown(Branch).
@@ -3431,6 +3458,304 @@ void TestPrimaryColorAlphaProvenance() {
                 s.Code, s.Descriptors, 0U, /*boolMask=*/1U, false, true, 1U, 3U);
             Require(p.Kind == Kind::Unknown,
                     "Wave 33 negative: JMPU to IFC else from inside then runs else on hardware and must stay Unknown");
+        }
+    }
+
+    // 12. Wave 35: Worklist fixpoint CFG alpha provenance (deep branches, scope-tail IFC,
+    //     unrolled LOOP + dynamic IFCs, MinOfTwo*Simple distribution, HasCeilUniform,
+    //     commutative/bounds-aware Meet, CMP+IFC/JMPC software clamps) + negative guards.
+    {
+        using Why = Sm3dlNativeGame::PicaOutputComponentUnknownWhy;
+
+        // 12a. Deep sequential dynamic branches (12 IFCs, > legacy kMaxBranchDepth=8)
+        // touching RGB/unrelated temps -> proves InputTimesUniform cleanly in O(N) nodes.
+        {
+            Shader s;
+            const uint32_t dAll = s.Desc("xyzw");
+            const uint32_t dRgb = s.Desc("xyz");
+            s.Code.push_back(F1(MUL, R(0), C(5), V(3), dAll));
+            for (uint32_t k = 0U; k < 12U; ++k) {
+                const uint32_t ifPc = static_cast<uint32_t>(s.Code.size());
+                s.Code.push_back(Cmp(C(0), V(0), EQ, EQ, dAll));
+                s.Code.push_back(F2(IFC, /*dest=*/ifPc + 3U, /*num=*/1U, CondX, /*refX=*/true, /*refY=*/false));
+                s.Code.push_back(F1(ADD, R(0), C(1), R(0), dRgb));
+                s.Code.push_back(F1(MUL, R(0), C(2), R(0), dRgb));
+            }
+            s.Code.push_back(F1(MOV, O(1), R(0), 0, dAll));
+            s.Code.push_back(F2(END, 0, 0));
+            const auto p = ClassifyPicaPrimaryColorAlphaProvenance(s.Code, s.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(p.Kind == Kind::InputTimesUniform && p.InputReg == 3U && p.InputComp == 3U &&
+                        p.UniformRow == 5U && p.UniformComp == 3U,
+                    "Wave 35: 12 sequential dynamic IFCs touching RGB only must prove InputTimesUniform");
+        }
+
+        // 12b. Dynamic IFC + inner JMPC jumping to outer IFC ElseAddress inside a CALL scope
+        // (former OuterScopeEndsInRange exponential-split/bailout boundary).
+        {
+            Shader s;
+            const uint32_t dAll = s.Desc("xyzw");
+            const uint32_t dRgb = s.Desc("xyz");
+            // 0: MOV r0, c5
+            // 1: CALL 4, num=5 (EndAddress=9, ReturnAddress=2)
+            // 2: MOV o1, r0
+            // 3: END
+            // 4: CMP c0, v0
+            // 5: IFC dest=8, num=0 (ElseAddress=8, EndAddress=8)
+            // 6: JMPC dest=8 (jumps to IFC ElseAddress == last inst 8:NOP of CALL)
+            // 7: ADD r0.xyz, c1, r0
+            // 8: NOP (next=9 == CALL.EndAddress -> returns to 2)
+            s.Code = {
+                F1(MOV, R(0), C(5), 0, dAll),
+                F2(CALL, /*dest=*/4U, /*num=*/5U),
+                F1(MOV, O(1), R(0), 0, dAll),
+                F2(END, 0, 0),
+                Cmp(C(0), V(0), EQ, EQ, dAll),
+                F2(IFC, /*dest=*/8U, /*num=*/0U, CondX, /*refX=*/true, /*refY=*/false),
+                F2(JMPC, /*dest=*/8U, /*num=*/0U, CondX, /*refX=*/false, /*refY=*/false),
+                F1(ADD, R(0), C(1), R(0), dRgb),
+                F2(NOP, 0, 0),
+            };
+            const auto p = ClassifyPicaPrimaryColorAlphaProvenance(s.Code, s.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(p.Kind == Kind::Uniform && p.UniformRow == 5U && p.UniformComp == 3U,
+                    "Wave 35: IFC + inner JMPC at CALL tail scope boundary must prove Uniform");
+        }
+
+        // 12c. Unrolled LOOP (4 iterations) containing 3 dynamic IFCs per iteration (12 dynamic branches).
+        {
+            Shader s;
+            const uint32_t dAll = s.Desc("xyzw");
+            const uint32_t dRgb = s.Desc("xyz");
+            s.Code.push_back(F1(MUL, R(0), C(5), V(3), dAll));
+            const uint32_t loopPc = static_cast<uint32_t>(s.Code.size());
+            s.Code.push_back(0U); // placeholder for LOOP
+            for (uint32_t k = 0U; k < 3U; ++k) {
+                const uint32_t basePc = static_cast<uint32_t>(s.Code.size());
+                s.Code.push_back(Cmp(C(0), V(0), EQ, EQ, dAll));
+                s.Code.push_back(F2(IFC, /*dest=*/basePc + 3U, /*num=*/0U, CondX, /*refX=*/true, /*refY=*/false));
+                s.Code.push_back(F1(ADD, R(0), C(1), R(0), dRgb, AL));
+            }
+            const uint32_t lastBodyInst = static_cast<uint32_t>(s.Code.size() - 1U);
+            s.Code[loopPc] = F3(LOOP, /*endInst=*/lastBodyInst, /*num=*/0U, /*uniformId=*/0U);
+            s.Code.push_back(F1(MOV, O(1), R(0), 0, dAll));
+            s.Code.push_back(F2(END, 0, 0));
+
+            std::array<std::array<uint8_t, 4>, 4> ints{};
+            ints[0] = {3U, 0U, 1U, 0U}; // 4 iterations
+            bool loopDep = false;
+            const auto p = ClassifyPicaPrimaryColorAlphaProvenance(
+                s.Code, s.Descriptors, 0U, 0U, false, true, 1U, 3U, 0U, 0U, nullptr, &ints, &loopDep);
+            Require(p.Kind == Kind::InputTimesUniform && p.InputReg == 3U && p.InputComp == 3U &&
+                        p.UniformRow == 5U && p.UniformComp == 3U && loopDep,
+                    "Wave 35: 4-iteration LOOP with 3 dynamic IFCs per iter must prove InputTimesUniform");
+        }
+
+        // 12d. MUL distributing over MinOfTwo produced by an IFC join.
+        {
+            Shader s;
+            const uint32_t d = s.Desc("xyzw");
+            s.Code = {
+                Cmp(C(0), V(0), EQ, EQ, d),
+                F2(IFC, /*dest=*/3U, /*num=*/1U, CondX, /*refX=*/true, /*refY=*/false),
+                F1(MOV, R(0), C(5), 0, d),
+                F1(MOV, R(0), V(3), 0, d),
+                F1(MUL, O(1), C(7), R(0), d),
+                F2(END, 0, 0),
+            };
+            const auto p = ClassifyPicaPrimaryColorAlphaProvenance(s.Code, s.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(p.Kind == Kind::MinOfTwo && p.RequirePositive && !p.HasFloorUniform && !p.HasCeilUniform &&
+                        ((p.Term0Kind == Kind::UniformTimesUniform && p.Term1Kind == Kind::InputTimesUniform) ||
+                         (p.Term0Kind == Kind::InputTimesUniform && p.Term1Kind == Kind::UniformTimesUniform)),
+                    "Wave 35: MUL of MinOfTwo(c5, v3) by c7 must distribute into MinOfTwo(c5*c7, v3*c7)");
+        }
+
+        // 12e. Saturate clamp AFTER an IFC join (MAX floor + MIN ceil -> MinOfTwo + HasFloorUniform + HasCeilUniform).
+        {
+            Shader s;
+            const uint32_t d = s.Desc("xyzw");
+            const uint32_t dFloor = s.Desc("xyzw", "xxxx", "wwww");
+            const uint32_t dCeil = s.Desc("xyzw", "yyyy", "wwww");
+            s.Code = {
+                Cmp(C(0), V(0), EQ, EQ, d),
+                F2(IFC, /*dest=*/3U, /*num=*/1U, CondX, /*refX=*/true, /*refY=*/false),
+                F1(MUL, R(0), C(5), V(3), d),
+                F1(MOV, R(0), C(6), 0, d),
+                F1(MAX, R(0), C(95), R(0), dFloor),
+                F1(MIN, O(1), C(95), R(0), dCeil),
+                F2(END, 0, 0),
+            };
+            const auto p = ClassifyPicaPrimaryColorAlphaProvenance(s.Code, s.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(p.Kind == Kind::MinOfTwo && p.RequirePositive &&
+                        p.HasFloorUniform && p.FloorUniformRow == 95U && p.FloorUniformComp == 0U &&
+                        p.HasCeilUniform && p.CeilUniformRow == 95U && p.CeilUniformComp == 1U,
+                    "Wave 35: MAX+MIN saturate after IFC join must preserve MinOfTwo + HasFloorUniform + HasCeilUniform");
+        }
+
+        // 12f. Commutative Meet(MinOfTwo(v3, c5), MinOfTwo(c5, v3)) and bounds-aware Meet(MaxOfTwo(v3, c95.x), v3).
+        {
+            Shader sComm;
+            const uint32_t d = sComm.Desc("xyzw");
+            sComm.Code = {
+                Cmp(C(0), V(0), EQ, EQ, d),
+                F2(IFC, /*dest=*/4U, /*num=*/2U, CondX, /*refX=*/true, /*refY=*/false),
+                F1(MOV, R(1), V(3), 0, d),
+                F1(MIN, O(1), C(5), R(1), d),
+                F1(MOV, R(1), C(5), 0, d),
+                F1(MIN, O(1), V(3), R(1), d),
+                F2(END, 0, 0),
+            };
+            const auto pComm = ClassifyPicaPrimaryColorAlphaProvenance(sComm.Code, sComm.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(pComm.Kind == Kind::MinOfTwo && pComm.RequirePositive,
+                    "Wave 35: Meet of swapped MinOfTwo(c5, v3) and MinOfTwo(v3, c5) must stay MinOfTwo");
+
+            Shader sFloorJoin;
+            const uint32_t dJ = sFloorJoin.Desc("xyzw");
+            const uint32_t dFloor = sFloorJoin.Desc("xyzw", "xxxx", "wwww");
+            sFloorJoin.Code = {
+                F1(MOV, R(0), V(3), 0, dJ),
+                Cmp(C(0), V(0), EQ, EQ, dJ),
+                F2(IFC, /*dest=*/4U, /*num=*/0U, CondX, /*refX=*/true, /*refY=*/false),
+                F1(MAX, R(0), C(95), R(0), dFloor),
+                F1(MOV, O(1), R(0), 0, dJ),
+                F2(END, 0, 0),
+            };
+            const auto pFJ = ClassifyPicaPrimaryColorAlphaProvenance(sFloorJoin.Code, sFloorJoin.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(pFJ.Kind == Kind::Input && pFJ.InputReg == 3U && pFJ.InputComp == 3U &&
+                        pFJ.HasFloorUniform && pFJ.FloorUniformRow == 95U && pFJ.FloorUniformComp == 0U &&
+                        pFJ.RequirePositive,
+                    "Wave 35: Meet(MaxOfTwo(v3, c95.x), v3) must produce Input(v3) + HasFloorUniform(c95.x)");
+        }
+
+        // 12g. Software CMP + IFC and CMP + JMPC min/max clamps (using real PICA200 src1=C(95), src2=R(0)).
+        {
+            // Clamp [c95.x, c95.y] via two CMP+IFC pairs:
+            //   if (c95.x > r0.w) r0.w = c95.x;  // max(r0.w, c95.x)
+            //   if (c95.y < r0.w) r0.w = c95.y;  // min(r0.w, c95.y)
+            Shader sIfcClamp;
+            const uint32_t dAll = sIfcClamp.Desc("xyzw");
+            const uint32_t dCmpFloor = sIfcClamp.Desc("xyzw", "xxxx", "wwww");
+            const uint32_t dMovFloor = sIfcClamp.Desc("w", "xxxx");
+            const uint32_t dCmpCeil = sIfcClamp.Desc("xyzw", "yyyy", "wwww");
+            const uint32_t dMovCeil = sIfcClamp.Desc("w", "yyyy");
+            sIfcClamp.Code = {
+                F1(MOV, R(0), V(3), 0, dAll),
+                Cmp(C(95), R(0), GT, GT, dCmpFloor),
+                F2(IFC, /*dest=*/4U, /*num=*/0U, CondX, /*refX=*/true, /*refY=*/false),
+                F1(MOV, R(0), C(95), 0, dMovFloor),
+                Cmp(C(95), R(0), LT, LT, dCmpCeil),
+                F2(IFC, /*dest=*/7U, /*num=*/0U, CondX, /*refX=*/true, /*refY=*/false),
+                F1(MOV, R(0), C(95), 0, dMovCeil),
+                F1(MOV, O(1), R(0), 0, dAll),
+                F2(END, 0, 0),
+            };
+            const auto pIfc = ClassifyPicaPrimaryColorAlphaProvenance(
+                sIfcClamp.Code, sIfcClamp.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(pIfc.Kind == Kind::MinOfTwo && pIfc.RequirePositive &&
+                        pIfc.HasFloorUniform && pIfc.FloorUniformRow == 95U && pIfc.FloorUniformComp == 0U &&
+                        ((pIfc.Term0Kind == Kind::Input && pIfc.Term1Kind == Kind::Uniform &&
+                          pIfc.Term1UniformRow == 95U && pIfc.Term1UniformComp == 1U) ||
+                         (pIfc.Term1Kind == Kind::Input && pIfc.Term0Kind == Kind::Uniform &&
+                          pIfc.UniformRow == 95U && pIfc.UniformComp == 1U)),
+                    "Wave 35: CMP+IFC floor+ceil clamp must fold into MinOfTwo(v3, c95.y) + Floor(c95.x)");
+
+            // Software floor clamp via CMP + JMPC skipping MOV:
+            //   if (c95.x <= r0.w) goto skip;
+            //   r0.w = c95.x;
+            // skip: o1 = r0;
+            Shader sJmpcClamp;
+            const uint32_t dJAll = sJmpcClamp.Desc("xyzw");
+            const uint32_t dJCmp = sJmpcClamp.Desc("xyzw", "xxxx", "wwww");
+            const uint32_t dJMov = sJmpcClamp.Desc("w", "xxxx");
+            sJmpcClamp.Code = {
+                F1(MOV, R(0), V(3), 0, dJAll),
+                Cmp(C(95), R(0), LE, LE, dJCmp),
+                F2(JMPC, /*dest=*/4U, /*num=*/0U, CondX, /*refX=*/true, /*refY=*/false),
+                F1(MOV, R(0), C(95), 0, dJMov),
+                F1(MOV, O(1), R(0), 0, dJAll),
+                F2(END, 0, 0),
+            };
+            const auto pJmpc = ClassifyPicaPrimaryColorAlphaProvenance(
+                sJmpcClamp.Code, sJmpcClamp.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(pJmpc.Kind == Kind::MaxOfTwo && pJmpc.RequirePositive &&
+                        pJmpc.Term0Kind == Kind::Input && pJmpc.InputReg == 3U && pJmpc.InputComp == 3U &&
+                        pJmpc.Term1Kind == Kind::Uniform && pJmpc.Term1UniformRow == 95U && pJmpc.Term1UniformComp == 0U,
+                    "Wave 35: CMP+JMPC floor clamp must fold into MaxOfTwo(v3, c95.x)");
+        }
+
+        // 12h. Negative: CMP invalidated by intervening overwrite of r0 before IFC -> must NOT fold!
+        {
+            Shader s;
+            const uint32_t dAll = s.Desc("xyzw");
+            const uint32_t dCmp = s.Desc("xyzw", "xxxx", "wwww");
+            const uint32_t dMov = s.Desc("w", "xxxx");
+            s.Code = {
+                F1(MOV, R(0), V(3), 0, dAll),
+                Cmp(C(95), R(0), GT, GT, dCmp),
+                F1(ADD, R(0), C(1), R(0), dAll), // invalidates LastCmp AND poisons r0.w!
+                F2(IFC, /*dest=*/5U, /*num=*/0U, CondX, /*refX=*/true, /*refY=*/false),
+                F1(MOV, R(0), C(95), 0, dMov),
+                F1(MOV, O(1), R(0), 0, dAll),
+                F2(END, 0, 0),
+            };
+            const auto p = ClassifyPicaPrimaryColorAlphaProvenance(s.Code, s.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(p.Kind == Kind::Unknown,
+                    "Wave 35 negative: CMP invalidated by intervening write to r0 must not fold");
+        }
+
+        // 12i. Negative: Inverted inequality (c95.x < r0.w => r0.w = c95.x) is MIN (clamps DOWN to c95.x),
+        // NOT MAX! Must classify as MinOfTwo(v3, c95.x) so draw-time fails when c95.x == 0.
+        {
+            Shader s;
+            const uint32_t dAll = s.Desc("xyzw");
+            const uint32_t dCmp = s.Desc("xyzw", "xxxx", "wwww");
+            const uint32_t dMov = s.Desc("w", "xxxx");
+            s.Code = {
+                F1(MOV, R(0), V(3), 0, dAll),
+                Cmp(C(95), R(0), LT, LT, dCmp), // if (c95.x < r0.w) r0.w = c95.x  => min(r0.w, c95.x)!
+                F2(IFC, /*dest=*/4U, /*num=*/0U, CondX, /*refX=*/true, /*refY=*/false),
+                F1(MOV, R(0), C(95), 0, dMov),
+                F1(MOV, O(1), R(0), 0, dAll),
+                F2(END, 0, 0),
+            };
+            const auto p = ClassifyPicaPrimaryColorAlphaProvenance(s.Code, s.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(p.Kind == Kind::MinOfTwo && p.RequirePositive &&
+                        p.Term0Kind == Kind::Input && p.Term1Kind == Kind::Uniform &&
+                        p.Term1UniformRow == 95U && p.Term1UniformComp == 0U,
+                    "Wave 35 negative: inverted CMP+IFC clamp must classify as MinOfTwo (never MaxOfTwo)");
+        }
+
+        // 12j. Negative: conflicting HasCeilUniform across branches -> Unknown(Branch);
+        // MUL past a clamped MinOfTwo -> Unknown(Op).
+        {
+            Shader sCeilMismatch;
+            const uint32_t d = sCeilMismatch.Desc("xyzw");
+            const uint32_t dC0 = sCeilMismatch.Desc("xyzw", "xxxx", "wwww");
+            const uint32_t dC1 = sCeilMismatch.Desc("xyzw", "yyyy", "wwww");
+            sCeilMismatch.Code = {
+                F1(MIN, R(0), C(5), V(3), d),
+                Cmp(C(0), V(0), EQ, EQ, d),
+                F2(IFC, /*dest=*/4U, /*num=*/1U, CondX, /*refX=*/true, /*refY=*/false),
+                F1(MIN, O(1), C(95), R(0), dC0),
+                F1(MIN, O(1), C(95), R(0), dC1),
+                F2(END, 0, 0),
+            };
+            const auto pCM = ClassifyPicaPrimaryColorAlphaProvenance(
+                sCeilMismatch.Code, sCeilMismatch.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(pCM.Kind == Kind::Unknown && pCM.UnknownWhy == Why::Branch,
+                    "Wave 35 negative: conflicting HasCeilUniform across branches must stay Unknown(Branch)");
+
+            Shader sMulClamped;
+            const uint32_t dM = sMulClamped.Desc("xyzw");
+            const uint32_t dF = sMulClamped.Desc("xyzw", "xxxx", "wwww");
+            sMulClamped.Code = {
+                F1(MIN, R(0), C(5), V(3), dM),
+                F1(MAX, R(0), C(95), R(0), dF), // sets HasFloorUniform on MinOfTwo
+                F1(MUL, O(1), C(7), R(0), dM),  // must NOT distribute past floor clamp
+                F2(END, 0, 0),
+            };
+            const auto pMC = ClassifyPicaPrimaryColorAlphaProvenance(
+                sMulClamped.Code, sMulClamped.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(pMC.Kind == Kind::Unknown && pMC.UnknownWhy == Why::Op,
+                    "Wave 35 negative: MUL past clamped MinOfTwo must stay Unknown(Op)");
         }
     }
 }

@@ -604,6 +604,21 @@ struct PicaAlphaByteRange {
     return PicaAlphaByteRange{0, 255};
 }
 
+// Conservative alpha byte range of FragmentSecondaryColor.a (TEV src 2):
+//  - lighting disabled -> secondary_fragment_color == vec4(0.0) -> {0, 0}
+//  - lighting enabled && (fresnelSel & 2) == 0 -> pica_specular_sum.a stays 1.0 -> {254, 255}
+//  - otherwise -> unknown {0, 255}
+[[nodiscard]] constexpr PicaAlphaByteRange ComputePicaFragmentSecondaryAlphaRange(
+    bool fragmentLightingEnabled, uint8_t fresnelSelector) noexcept {
+    if (!fragmentLightingEnabled) {
+        return PicaAlphaByteRange{0, 0};
+    }
+    if ((fresnelSelector & 2U) == 0U) {
+        return PicaAlphaByteRange{254, 255};
+    }
+    return PicaAlphaByteRange{0, 255};
+}
+
 // Reads a single float uniform c[row][comp] directly from the draw's packed
 // std140 PicaVertexUniforms buffer. Returns false if out of bounds or non-finite.
 [[nodiscard]] inline bool ReadPicaVertexUniformFloat(
@@ -879,7 +894,16 @@ struct PicaAlphaByteRange {
             return kUnknown;
         }
     }
-    const bool reqPos = provenance.RequirePositive || provenance.HasFloorUniform;
+    if (provenance.HasCeilUniform) {
+        float uCeil = 0.0F;
+        if (!ReadPicaVertexUniformFloat(vertexUniformBytes, provenance.CeilUniformRow,
+                                        provenance.CeilUniformComp, uCeil) ||
+            uCeil < 0.999F) {
+            return kUnknown;
+        }
+    }
+    const bool reqPos =
+        provenance.RequirePositive || provenance.HasFloorUniform || provenance.HasCeilUniform;
     if (provenance.Kind == Kind::MinOfTwo) {
         const TermEval t0 = evalSimpleTerm(
             provenance.Term0Kind, provenance.UniformRow, provenance.UniformComp,
@@ -919,7 +943,8 @@ struct PicaAlphaByteRange {
     const std::array<float, 4>& combinerBufferColor,
     const std::array<bool, 3>& texOpaqueAlpha,
     PicaAlphaByteRange primaryAlphaRange = PicaAlphaByteRange{0, 255},
-    PicaAlphaByteRange fragmentPrimaryAlphaRange = PicaAlphaByteRange{0, 255}) noexcept {
+    PicaAlphaByteRange fragmentPrimaryAlphaRange = PicaAlphaByteRange{0, 255},
+    PicaAlphaByteRange fragmentSecondaryAlphaRange = PicaAlphaByteRange{0, 255}) noexcept {
     static constexpr PicaAlphaByteRange kUnknown{0, 255};
     static constexpr PicaAlphaByteRange kZero{0, 0};
     static constexpr PicaAlphaByteRange kOpaque{255, 255};
@@ -1042,6 +1067,8 @@ struct PicaAlphaByteRange {
                         base = primaryAlphaRange;
                     } else if (src == 1U && channel == 3U) {
                         base = fragmentPrimaryAlphaRange;
+                    } else if (src == 2U && channel == 3U) {
+                        base = fragmentSecondaryAlphaRange;
                     }
                     a[input] = ((operand & 1U) != 0U) ? invertRange(base) : base;
                 }
@@ -1090,7 +1117,8 @@ struct PicaAlphaByteRange {
     const std::array<float, 4>* combinerBufferColor,
     const std::array<bool, 3>& texOpaqueAlpha = {false, false, false},
     PicaAlphaByteRange primaryAlphaRange = PicaAlphaByteRange{0, 255},
-    PicaAlphaByteRange fragmentPrimaryAlphaRange = PicaAlphaByteRange{0, 255}) noexcept {
+    PicaAlphaByteRange fragmentPrimaryAlphaRange = PicaAlphaByteRange{0, 255},
+    PicaAlphaByteRange fragmentSecondaryAlphaRange = PicaAlphaByteRange{0, 255}) noexcept {
     if (!alphaTestEnabled) {
         return {PicaAlphaTestOutcome::AlwaysPass, PicaAlphaTestProofKind::Trivial, false};
     }
@@ -1104,7 +1132,7 @@ struct PicaAlphaByteRange {
     }
     const PicaAlphaByteRange range = EvaluatePicaTevAlphaRange(
         *program, *tevConstants, *combinerBufferColor, texOpaqueAlpha,
-        primaryAlphaRange, fragmentPrimaryAlphaRange);
+        primaryAlphaRange, fragmentPrimaryAlphaRange, fragmentSecondaryAlphaRange);
     const PicaAlphaTestOutcome outcome = ClassifyPicaAlphaRangeCompare(alphaCompare, alphaReference, range);
     if (outcome == PicaAlphaTestOutcome::Dynamic) {
         return {};
@@ -1114,7 +1142,7 @@ struct PicaAlphaByteRange {
     if (anyOpaqueTex) {
         const PicaAlphaByteRange noTexRange = EvaluatePicaTevAlphaRange(
             *program, *tevConstants, *combinerBufferColor, {false, false, false},
-            primaryAlphaRange, fragmentPrimaryAlphaRange);
+            primaryAlphaRange, fragmentPrimaryAlphaRange, fragmentSecondaryAlphaRange);
         usedTex = (ClassifyPicaAlphaRangeCompare(alphaCompare, alphaReference, noTexRange) != outcome);
     }
     return {outcome,
@@ -1128,7 +1156,8 @@ struct PicaAlphaByteRange {
     bool fragmentUniformBytesCompact = false,
     const std::array<bool, 3>& texOpaqueAlpha = {false, false, false},
     PicaAlphaByteRange primaryAlphaRange = PicaAlphaByteRange{0, 255},
-    PicaAlphaByteRange fragmentPrimaryAlphaRange = PicaAlphaByteRange{0, 255}) noexcept {
+    PicaAlphaByteRange fragmentPrimaryAlphaRange = PicaAlphaByteRange{0, 255},
+    PicaAlphaByteRange fragmentSecondaryAlphaRange = PicaAlphaByteRange{0, 255}) noexcept {
     if (!alphaTestEnabled) {
         return {PicaAlphaTestOutcome::AlwaysPass, PicaAlphaTestProofKind::Trivial, false};
     }
@@ -1166,7 +1195,7 @@ struct PicaAlphaByteRange {
                 sizeof(combinerBufferColor));
     return EvaluatePicaAlphaTestOutcome(
         alphaTestEnabled, alphaCompare, alphaReference, effectiveProgram, &tevConstants, &combinerBufferColor,
-        texOpaqueAlpha, primaryAlphaRange, fragmentPrimaryAlphaRange);
+        texOpaqueAlpha, primaryAlphaRange, fragmentPrimaryAlphaRange, fragmentSecondaryAlphaRange);
 }
 
 // ---- provably constant-blend no-op skip & constant-identity ROP fold -------

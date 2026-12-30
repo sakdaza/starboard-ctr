@@ -40,6 +40,10 @@ void UnregisterTitleOverlayTexture(uint32_t key) {
     }
 }
 
+bool IsTitleOverlayTextureReady(uint32_t key) noexcept {
+    return key != 0U && Fast::Deko3dIsImGuiTextureReady(key);
+}
+
 std::optional<std::vector<uint8_t>> ReadTitleGameFile(std::string_view path) {
     std::filesystem::path image;
     uint64_t offset = 0U;

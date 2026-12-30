@@ -534,6 +534,14 @@ class TitleOverlayCanvas {
     virtual void Image(uint32_t texture, const TitleOverlayRect& rect, float u0, float v0, float u1, float v1,
                        uint32_t tint = 0xFFFFFFFFU) = 0;
 
+    // Returns true iff `texture` is GPU-resident and will draw on this frame
+    // without being skipped while streaming asynchronously. Default assumes
+    // synchronous host/mock canvases where any non-zero handle is ready; the
+    // runtime ImGui canvas overrides this via IsTitleOverlayTextureReady().
+    [[nodiscard]] virtual bool IsTextureReady(uint32_t texture) const noexcept {
+        return texture != 0U;
+    }
+
     // The host pad's glyph for one TitleOverlayButton bit, centred at (cx, cy).
     virtual void ButtonGlyph(uint32_t button, float cx, float cy, float size, float alpha = 1.0F) = 0;
 
@@ -686,6 +694,12 @@ inline constexpr uint16_t Minus = 1U << 9U;
 [[nodiscard]] uint32_t RegisterTitleOverlayTextureMove(uint32_t existingKey, std::vector<uint8_t>&& rgba8,
                                                        uint32_t width, uint32_t height);
 void UnregisterTitleOverlayTexture(uint32_t key);
+// Lock-free GPU readiness query for a key returned by
+// RegisterTitleOverlayTexture[Move]. Returns true iff the texture has finished
+// uploading and has a live GPU handle (false while streaming asynchronously or
+// after UnregisterTitleOverlayTexture).
+#define STARBOARD_CTR_HAS_TITLE_OVERLAY_TEXTURE_READY 1
+[[nodiscard]] bool IsTitleOverlayTextureReady(uint32_t key) noexcept;
 
 // A file of the running title's own game data ("Dir/name.ext"), read from
 // the user's installed copy. Empty when there is none.

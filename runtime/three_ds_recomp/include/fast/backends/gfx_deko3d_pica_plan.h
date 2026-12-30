@@ -3081,7 +3081,11 @@ constexpr uint32_t kEarlySubmitDefaultMaxPartsPerFrame = 1U;
 // room loads. Emergency flushes count as parts, so a frame that took one before
 // part 1 gets at most one more steady-state part.
 constexpr uint32_t kEarlySubmitSecondPartHeavyPreviousDraws = 180U; // prev that predicts a heavy frame
-constexpr uint32_t kEarlySubmitSecondPartMinFrameDraws = 160U;      // no part 2 below this draw
+constexpr uint32_t kEarlySubmitSecondPartMinFrameDraws = 160U;      // legacy floor (64-draw kickoff)
+// Balanced floor when Auto raises a >= 192-draw heavy scene to 2 parts with the
+// 40-draw kickoff (40 + 80 = 120): splits ~205-draw outdoor frames evenly
+// (~40 | 82 | 83 instead of 40 | 120 | 45), closing mid-frame GPU idle holes.
+constexpr uint32_t kEarlySubmitSecondPartBalancedMinFrameDraws = 120U;
 constexpr uint32_t kEarlySubmitSecondPartMinStrideDraws = 80U;      // draws since the last flush
 constexpr uint32_t kEarlySubmitSecondPartMinTailDraws = 32U;        // predicted draws left after part 2
 constexpr uint32_t kEarlySubmitSafetyMaxPartsPerFrame = 12U;
@@ -3143,13 +3147,18 @@ constexpr uint32_t kEarlySubmitPrepassMinShadedDraws = 12U;
 // heavy (prev >= 180), never closer than 80 draws to the last flush and never
 // before draw 160. Monotonic in both arguments; saturates instead of wrapping.
 [[nodiscard]] constexpr uint32_t PlanEarlySubmitSecondPartDraw(uint32_t lastPartDraw,
-                                                               uint32_t previousFrameDraws) noexcept {
+                                                               uint32_t previousFrameDraws,
+                                                               bool balancedFloor = false) noexcept {
     uint64_t stride = kEarlySubmitSecondPartMinStrideDraws;
     if (previousFrameDraws >= kEarlySubmitSecondPartHeavyPreviousDraws && previousFrameDraws > lastPartDraw) {
         stride = std::max<uint64_t>(stride, (previousFrameDraws - lastPartDraw) / 2U);
     }
+    const uint32_t minFrameDraws =
+        (balancedFloor && previousFrameDraws >= kEarlySubmitSecondPartHeavyPreviousDraws)
+            ? kEarlySubmitSecondPartBalancedMinFrameDraws
+            : kEarlySubmitSecondPartMinFrameDraws;
     const uint64_t at =
-        std::max<uint64_t>(kEarlySubmitSecondPartMinFrameDraws, static_cast<uint64_t>(lastPartDraw) + stride);
+        std::max<uint64_t>(minFrameDraws, static_cast<uint64_t>(lastPartDraw) + stride);
     return static_cast<uint32_t>(std::min<uint64_t>(at, ~uint32_t{0}));
 }
 
@@ -3170,15 +3179,21 @@ constexpr uint32_t kEarlySubmitPrepassMinShadedDraws = 12U;
 // Part 2 and later steady-state parts (only part 2 exists while
 // kEarlySubmitMaxPartsPerFrame == 2): heavy frames only.
 [[nodiscard]] constexpr bool ShouldSubmitSecondScenePart(uint32_t drawsThisFrame, uint32_t drawsSincePart,
-                                                         uint32_t previousFrameDraws) noexcept {
+                                                         uint32_t previousFrameDraws,
+                                                         bool balancedFloor = false) noexcept {
     if (drawsSincePart == 0U || drawsSincePart > drawsThisFrame) {
         return false; // nothing recorded since the last flush / inconsistent counters
     }
-    if (drawsThisFrame < kEarlySubmitSecondPartMinFrameDraws ||
+    const uint32_t minFrameDraws =
+        (balancedFloor && previousFrameDraws >= kEarlySubmitSecondPartHeavyPreviousDraws)
+            ? kEarlySubmitSecondPartBalancedMinFrameDraws
+            : kEarlySubmitSecondPartMinFrameDraws;
+    if (drawsThisFrame < minFrameDraws ||
         drawsSincePart < kEarlySubmitSecondPartMinStrideDraws) {
         return false;
     }
-    if (drawsThisFrame < PlanEarlySubmitSecondPartDraw(drawsThisFrame - drawsSincePart, previousFrameDraws)) {
+    if (drawsThisFrame < PlanEarlySubmitSecondPartDraw(drawsThisFrame - drawsSincePart, previousFrameDraws,
+                                                       balancedFloor)) {
         return false;
     }
     return !IsEarlySubmitSecondPartTailShort(drawsThisFrame, previousFrameDraws);
@@ -3197,7 +3212,8 @@ constexpr uint32_t kEarlySubmitPrepassMinShadedDraws = 12U;
 [[nodiscard]] constexpr bool ShouldSubmitEarlyScenePart(
     uint32_t perPart, uint32_t drawsThisFrame, uint32_t drawsSincePart, uint32_t partsSubmittedThisFrame,
     uint32_t previousFrameDraws, bool commandPressureHigh = false,
-    uint32_t maxParts = kEarlySubmitDefaultMaxPartsPerFrame) noexcept {
+    uint32_t maxParts = kEarlySubmitDefaultMaxPartsPerFrame,
+    bool balancedSecondPart = false) noexcept {
     if (commandPressureHigh) {
         return partsSubmittedThisFrame < kEarlySubmitSafetyMaxPartsPerFrame && drawsSincePart > 0U;
     }
@@ -3209,7 +3225,7 @@ constexpr uint32_t kEarlySubmitPrepassMinShadedDraws = 12U;
         return false;
     }
     if (partsSubmittedThisFrame != 0U) {
-        return ShouldSubmitSecondScenePart(drawsThisFrame, drawsSincePart, previousFrameDraws);
+        return ShouldSubmitSecondScenePart(drawsThisFrame, drawsSincePart, previousFrameDraws, balancedSecondPart);
     }
     if (drawsSincePart < perPart) {
         return false;
@@ -3346,6 +3362,7 @@ struct EarlySubmitPartsPolicy {
 struct EarlySubmitFrameParts {
     uint32_t PostDrawMaxParts = kEarlySubmitDefaultMaxPartsPerFrame;
     bool AlignedSecondPart = false;
+    bool BalancedSecondPart = false;
     [[nodiscard]] constexpr bool operator==(const EarlySubmitFrameParts&) const noexcept = default;
 };
 [[nodiscard]] constexpr EarlySubmitFrameParts PlanEarlySubmitFrameParts(const EarlySubmitPartsPolicy& policy,
@@ -3353,15 +3370,16 @@ struct EarlySubmitFrameParts {
                                                                         bool unalignedFallback = false) noexcept {
     switch (policy.Mode) {
         case EarlySubmitPartsMode::Fixed:
-            return {policy.FixedParts, false};
+            return {policy.FixedParts, false, false};
         case EarlySubmitPartsMode::Aligned:
-            return {std::min(policy.FixedParts, 1U), policy.FixedParts != 0U};
+            return {std::min(policy.FixedParts, 1U), policy.FixedParts != 0U, false};
         case EarlySubmitPartsMode::Auto:
         default:
             if (policy.FixedParts != 0U && adaptiveMaxParts >= 2U && unalignedFallback) {
-                return {kEarlySubmitMaxPartsPerFrame, false};
+                return {kEarlySubmitMaxPartsPerFrame, false, true};
             }
-            return {std::min(policy.FixedParts, 1U), policy.FixedParts != 0U && adaptiveMaxParts >= 2U};
+            return {std::min(policy.FixedParts, 1U), policy.FixedParts != 0U && adaptiveMaxParts >= 2U,
+                    policy.FixedParts != 0U && adaptiveMaxParts >= 2U};
     }
 }
 
@@ -3385,18 +3403,23 @@ enum class EarlySubmitAlignedStep : uint8_t {
 
 [[nodiscard]] constexpr EarlySubmitAlignedStep PlanAlignedSecondScenePart(
     uint32_t perPart, uint32_t drawsRecorded, uint32_t drawsSincePart, uint32_t partsSubmittedThisFrame,
-    uint32_t previousFrameDraws, bool boundaryDrained) noexcept {
+    uint32_t previousFrameDraws, bool boundaryDrained, bool balancedFloor = false) noexcept {
     if (perPart == 0U || partsSubmittedThisFrame == 0U || partsSubmittedThisFrame >= kEarlySubmitMaxPartsPerFrame) {
         return EarlySubmitAlignedStep::NotArmed;
     }
     if (drawsSincePart == 0U || drawsSincePart > drawsRecorded) {
         return EarlySubmitAlignedStep::NotArmed; // nothing since the last flush / inconsistent counters
     }
-    if (drawsRecorded < kEarlySubmitSecondPartMinFrameDraws ||
+    const uint32_t minFrameDraws =
+        (balancedFloor && previousFrameDraws >= kEarlySubmitSecondPartHeavyPreviousDraws)
+            ? kEarlySubmitSecondPartBalancedMinFrameDraws
+            : kEarlySubmitSecondPartMinFrameDraws;
+    if (drawsRecorded < minFrameDraws ||
         drawsSincePart < kEarlySubmitSecondPartMinStrideDraws) {
         return EarlySubmitAlignedStep::Early;
     }
-    const uint32_t planned = PlanEarlySubmitSecondPartDraw(drawsRecorded - drawsSincePart, previousFrameDraws);
+    const uint32_t planned =
+        PlanEarlySubmitSecondPartDraw(drawsRecorded - drawsSincePart, previousFrameDraws, balancedFloor);
     if (drawsRecorded < planned) {
         return EarlySubmitAlignedStep::Early;
     }

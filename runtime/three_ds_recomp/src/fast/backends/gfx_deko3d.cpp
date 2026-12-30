@@ -1778,6 +1778,9 @@ uint32_t Deko3dRegisterImGuiRgba8TextureMove(uint32_t, std::vector<uint8_t>&&, u
 }
 void Deko3dUnregisterImGuiTexture(uint32_t) {
 }
+bool Deko3dIsImGuiTextureReady(uint32_t) noexcept {
+    return false;
+}
 bool Deko3dWindowDimensions(uint32_t*, uint32_t*) noexcept {
     return false;
 }

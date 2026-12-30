@@ -1608,7 +1608,10 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 rawProv.Term1Uniform2Comp,
                 rawProv.FloorUniformRow,
                 rawProv.FloorUniformComp,
+                rawProv.CeilUniformRow,
+                rawProv.CeilUniformComp,
                 rawProv.HasFloorUniform,
+                rawProv.HasCeilUniform,
                 rawProv.RequirePositive,
                 static_cast<Fast::Renderer3ds::PicaPrimaryColorAlphaUnknownWhy>(
                     static_cast<uint8_t>(rawProv.UnknownWhy)),

@@ -874,6 +874,10 @@ uint32_t Deko3dRegisterImGuiRgba8TextureMove(uint32_t existingKey,
                                              uint32_t width,
                                              uint32_t height);
 void Deko3dUnregisterImGuiTexture(uint32_t key);
+// Lock-free GPU readiness query for a key returned by
+// Deko3dRegisterImGuiRgba8Texture[Move]. Returns true iff the texture has
+// finished uploading and has a live GPU descriptor handle for this frame.
+[[nodiscard]] bool Deko3dIsImGuiTextureReady(uint32_t key) noexcept;
 
 // Live deko3d swapchain dimensions (updated on Init and docked/handheld
 // OnResize). Lock-free so the game thread's window/ImGui queries stay in sync

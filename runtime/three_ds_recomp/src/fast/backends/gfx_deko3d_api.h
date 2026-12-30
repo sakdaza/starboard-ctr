@@ -880,8 +880,10 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         uint32_t Height = 0U;
         uint8_t MipLevels = 1U;
         Deko3d::UiCustomMipStripPlan Plan{};
-        std::vector<uint8_t> Mip0;
+        std::shared_ptr<const std::vector<uint8_t>> Mip0;
         std::array<std::vector<uint8_t>, 2> GeneratedMips{};
+        uint64_t MipGenToken = 0U;
+        bool MipGenQueued = false;
         DkImageLayout Layout{};
         uint32_t ImageBytes = 0U;
         uint32_t ImageAlignment = 256U;
