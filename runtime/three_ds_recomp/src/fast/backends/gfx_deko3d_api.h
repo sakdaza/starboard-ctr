@@ -844,6 +844,9 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         const DkShader* AlphaOnly = nullptr;
         size_t AlphaOnlyUsedBytes = static_cast<size_t>(-1);
         uint8_t AlphaOnlyStageFlags = 0U;
+        const DkShader* ColorNoDiscard = nullptr;
+        size_t ColorNoDiscardUsedBytes = static_cast<size_t>(-1);
+        uint8_t ColorNoDiscardStageFlags = 0U;
     };
     std::unordered_map<Renderer3ds::PicaShaderSourceIdentity, CutoutStageCacheEntry,
                        Deko3d::PicaShaderIdentityHash>

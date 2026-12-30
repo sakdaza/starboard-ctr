@@ -6175,6 +6175,15 @@ struct ScaleForceFrameBudgetPlan {
     [[nodiscard]] constexpr bool operator==(const ScaleForceFrameBudgetPlan&) const noexcept = default;
 };
 
+// True only when the display is genuinely hidden behind a solid opaque
+// blackout or active transition curtain drain -- never from a generic
+// SceneTransitionUploadBoost() hint alone, so visible 3D gameplay cannot
+// bypass GPU-busy ScaleForce pacing/cooldown or double progressive band sizes.
+[[nodiscard]] constexpr bool ShouldUseScaleForceBlackoutBudget(
+    bool opaqueBlackoutActive, bool transitionCurtainDrainActive) noexcept {
+    return opaqueBlackoutActive || transitionCurtainDrainActive;
+}
+
 [[nodiscard]] constexpr ScaleForceFrameBudgetPlan PlanScaleForceFrameBudget(
     bool docked, bool opaqueBlackout, uint64_t recentGpuBusyNs = 0U,
     bool prevFrameUsedScaleForce = false) noexcept {

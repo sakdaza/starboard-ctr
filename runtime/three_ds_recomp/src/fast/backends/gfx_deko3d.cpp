@@ -193,6 +193,7 @@ void GfxRenderingAPIDeko3d::Init() {
 }
 
 void GfxRenderingAPIDeko3d::Shutdown() {
+    SetDeko3dCutoutPrepassActive(false);
     if (mDeviceReady) {
         LogPicaProgramCounters("shutdown");
         mDevice.WaitIdle();
@@ -1268,7 +1269,36 @@ void GfxRenderingAPIDeko3d::ResolvePicaCutoutStages(const GfxNativePicaDrawView&
         return usedBytes == kAllBytes ? program.FragmentUsedBytes == kAllBytes : usedBytes <= preparedBytes;
     };
     PicaProgram color = program;
-    if (!TryResolveNoDiscardFragment(draw, color) || color.Fragment == nullptr ||
+    bool colorReady = TryResolveNoDiscardFragment(draw, color);
+    if (!colorReady && !draw.NoDiscardFragmentShaderSource.empty()) {
+        if (entry.ColorNoDiscard == nullptr) {
+            const Renderer3ds::PicaShaderSourceIdentity noDiscardIdentity =
+                Renderer3ds::IdentifyPicaShaderSource(draw.NoDiscardFragmentShaderSource);
+            if (noDiscardIdentity.Available()) {
+                const Deko3d::PicaStageEntry<DkShader> colorStage = ResolvePicaStage(
+                    Deko3d::ShaderStage::Fragment, draw.NoDiscardFragmentShaderSource,
+                    noDiscardIdentity, /*block=*/false);
+                if (colorStage.Pending) {
+                    return;
+                }
+                if (colorStage.Shader == nullptr) {
+                    entry.Unavailable = true;
+                    return;
+                }
+                entry.ColorNoDiscard = colorStage.Shader;
+                entry.ColorNoDiscardUsedBytes = colorStage.UsedUniformBytes;
+                entry.ColorNoDiscardStageFlags = Deko3d::ComputeCanonicalShaderStageFlags(
+                    Deko3d::ShaderStage::Fragment, draw.NoDiscardFragmentShaderSource);
+            }
+        }
+        if (entry.ColorNoDiscard != nullptr) {
+            color.Fragment = entry.ColorNoDiscard;
+            color.FragmentUsedBytes = entry.ColorNoDiscardUsedBytes;
+            color.FragmentStageFlags = entry.ColorNoDiscardStageFlags;
+            colorReady = true;
+        }
+    }
+    if (!colorReady || color.Fragment == nullptr ||
         color.Fragment == program.Fragment ||
         (color.FragmentStageFlags & Deko3d::kShaderStageFlagPlainNoSideEffect) !=
             Deko3d::kShaderStageFlagPlainNoSideEffect ||

@@ -1,6 +1,7 @@
 #include "sm3dl_native_pica_vulkan_plan.h"
 #include "starboard_title_hooks.h"
 #include "starboard_title_identity.h"
+#include "fast/backends/gfx_deko3d.h"
 #include "fast/backends/pica_ab_cycle.h"
 #include "sm3dl_cpu_phase_probe.h"
 #include "sm3dl_native_pica_geometry_shader.h"
@@ -1905,6 +1906,22 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                (om.ColorWriteMask & 0xFU) != 0U;
     };
 
+    const auto isCutoutPrepassSourceCandidate = [&]() noexcept -> bool {
+        if (!Fast::Deko3dCutoutPrepassActive()) {
+            return false;
+        }
+        const uint32_t reg104 = packet.Registers[0x104U];
+        const bool hasAlphaTest = (reg104 & 1U) != 0U;
+        const uint8_t alphaFn = static_cast<uint8_t>((reg104 >> 4U) & 7U);
+        const auto& om = submission.State.OutputMerger;
+        return om.Depth.TestEnabled && om.Depth.WriteEnabled &&
+               !om.Stencil.Enabled && !om.Blend.Enabled &&
+               om.FragmentOperationMode == 0U &&
+               submission.State.Viewport.GlyphOutline <= 0.0F &&
+               hasAlphaTest && alphaFn >= 4U && alphaFn <= 7U &&
+               Fast::Sm3dl::IsPicaFragmentLightingEnabled(packet.Registers);
+    };
+
     bool fragmentStructuralHit = false;
     Sm3dlPicaVulkanFragmentStructuralStateKey fragStructuralKey(
         kSm3dlPicaUninitialized);
@@ -1972,6 +1989,11 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             if (deko3dHw) flags |= 1U << 27U;
             if (fastMathV10) flags |= 1U << 28U;
             if (fastMathV11) flags |= 1U << 29U;
+            if (isCutoutPrepassSourceCandidate() &&
+                tevMode == Sm3dlPicaTevMode::Specialized &&
+                !Sm3dlPicaCanUseRopAlphaTest(packet, state, tevMode)) {
+                flags |= 1U << 30U;
+            }
 
             Sm3dlPicaVulkanShaderSourceCache::FragmentStructuralMap::value_type*
                 fNode = nullptr;
@@ -2189,13 +2211,21 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             (fragFastMathV9 ? 0x94D049BB133111EBULL : 0ULL) ^
             (fragFastMathV10 ? 0xBF58476D1CE4E5B9ULL : 0ULL) ^
             (fragFastMathV11 ? 0x2545F4914F6CDD1DULL : 0ULL);
+        const bool needsCutoutSources =
+            isCutoutPrepassSourceCandidate() &&
+            activeTevMode == Sm3dlPicaTevMode::Specialized &&
+            !Sm3dlPicaCanUseRopAlphaTest(submission.Packet, submission.State,
+                                         activeTevMode);
         const auto cachedFragment =
             shaderCache != nullptr
                 ? shaderCache->FragmentSources.find(fragmentCacheKey)
                 : decltype(shaderCache->FragmentSources.find(fragmentCacheKey)){};
-        if (shaderCache != nullptr &&
+        const bool hasCachedFragment =
+            shaderCache != nullptr &&
             cachedFragment != shaderCache->FragmentSources.end() &&
-            cachedFragment->second.DialectFlags == fragDialectFlags) {
+            cachedFragment->second.DialectFlags == fragDialectFlags;
+        if (hasCachedFragment &&
+            (!needsCutoutSources || cachedFragment->second.Source != nullptr)) {
             plan.FragmentShader.StateKey = fragmentShaderKey;
             plan.FragmentShader.PrewarmedDkshKey =
                 cachedFragment->second.PrewarmedDkshKey;
@@ -2228,15 +2258,25 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             ++shaderCache->FragmentHits;
         } else {
             Sm3dlPicaVulkanShaderSourceCache::WarmDkshLookupResult warmFrag{};
-            const bool warmFragHit =
-                shaderCache != nullptr && minimalPlan &&
-                submission.State.OutputMerger.FragmentOperationMode != 3U &&
-                shaderCache->WarmDkshLookup != nullptr &&
-                shaderCache->WarmDkshLookup(
-                    Fast::Deko3d::ShaderStage::Fragment, fragmentShaderKey,
-                    fragDialectFlags, warmFrag,
-                    shaderCache->WarmDkshLookupUserData) &&
-                warmFrag.DkshKey != 0U;
+            bool warmFragHit = false;
+            if (hasCachedFragment && cachedFragment->second.PrewarmedDkshKey != 0U) {
+                warmFrag.DkshKey = cachedFragment->second.PrewarmedDkshKey;
+                warmFrag.UsedUniformBytes =
+                    cachedFragment->second.PrewarmedUsedUniformBytes;
+                warmFrag.StageFlags =
+                    cachedFragment->second.PrewarmedStageFlags;
+                warmFragHit = true;
+            } else {
+                warmFragHit =
+                    shaderCache != nullptr && minimalPlan &&
+                    submission.State.OutputMerger.FragmentOperationMode != 3U &&
+                    shaderCache->WarmDkshLookup != nullptr &&
+                    shaderCache->WarmDkshLookup(
+                        Fast::Deko3d::ShaderStage::Fragment, fragmentShaderKey,
+                        fragDialectFlags, warmFrag,
+                        shaderCache->WarmDkshLookupUserData) &&
+                    warmFrag.DkshKey != 0U;
+            }
             if (warmFragHit) {
                 plan.FragmentShader.StateKey = fragmentShaderKey;
                 plan.FragmentShader.PrewarmedDkshKey = warmFrag.DkshKey;
@@ -2251,7 +2291,25 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 if (!plan.FragmentShader.Source.empty()) {
                     plan.FragmentShader.Source.clear();
                 }
-                if (plan.SharedFragmentShaderSource != nullptr) {
+                if (needsCutoutSources) {
+                    auto cutoutFrag =
+                        std::make_unique<Sm3dlPicaGeneratedFragmentShader>(
+                            kSm3dlPicaUninitialized);
+                    const auto cutoutGenStarted =
+                        std::chrono::steady_clock::now();
+                    const bool cutoutOk = GenerateSm3dlPicaFragmentShader(
+                        submission.Packet, submission.State, *cutoutFrag,
+                        nullptr, Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
+                        activeTevMode);
+                    RecordShaderGenElapsed(cutoutGenStarted);
+                    if (cutoutOk) {
+                        plan.SharedFragmentShaderSource =
+                            std::make_shared<const std::string>(
+                                std::move(cutoutFrag->Source));
+                    } else if (plan.SharedFragmentShaderSource != nullptr) {
+                        plan.SharedFragmentShaderSource.reset();
+                    }
+                } else if (plan.SharedFragmentShaderSource != nullptr) {
                     plan.SharedFragmentShaderSource.reset();
                 }
                 if (plan.HasUninitializedLightBinding()) {
@@ -2266,7 +2324,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 shaderCache->FragmentSources.insert_or_assign(
                     fragmentCacheKey,
                     Sm3dlPicaVulkanCachedShaderSource{
-                        nullptr,
+                        plan.SharedFragmentShaderSource,
                         plan.FragmentShader.SourceIdentity,
                         nullptr,
                         warmFrag.DkshKey,
@@ -2414,11 +2472,13 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                             cachedNoDiscard->second.PrewarmedUsedUniformBytes;
                         noDiscardPrewarmedStageFlags =
                             cachedNoDiscard->second.PrewarmedStageFlags;
-                        resolvedNoDiscard = true;
+                        resolvedNoDiscard =
+                            !needsCutoutSources || noDiscardSource != nullptr;
                     }
                 }
-                if (!resolvedNoDiscard && shaderCache != nullptr &&
-                    minimalPlan && shaderCache->WarmDkshLookup != nullptr) {
+                if (!resolvedNoDiscard && noDiscardPrewarmedDkshKey == 0U &&
+                    shaderCache != nullptr && minimalPlan &&
+                    shaderCache->WarmDkshLookup != nullptr) {
                     Sm3dlPicaVulkanShaderSourceCache::WarmDkshLookupResult
                         warmAlt{};
                     if (shaderCache->WarmDkshLookup(
@@ -2434,17 +2494,19 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                             Fast::Deko3d::ShaderStage::Fragment,
                             noDiscardStateKey, fragDialectFlags,
                             warmAlt.DkshKey);
-                        shaderCache->FragmentSources.insert_or_assign(
-                            noDiscardCacheKey,
-                            Sm3dlPicaVulkanCachedShaderSource{
-                                nullptr,
-                                noDiscardIdentity,
-                                nullptr,
-                                warmAlt.DkshKey,
-                                warmAlt.UsedUniformBytes,
-                                fragDialectFlags,
-                                warmAlt.StageFlags});
-                        resolvedNoDiscard = true;
+                        if (!needsCutoutSources) {
+                            shaderCache->FragmentSources.insert_or_assign(
+                                noDiscardCacheKey,
+                                Sm3dlPicaVulkanCachedShaderSource{
+                                    nullptr,
+                                    noDiscardIdentity,
+                                    nullptr,
+                                    warmAlt.DkshKey,
+                                    warmAlt.UsedUniformBytes,
+                                    fragDialectFlags,
+                                    warmAlt.StageFlags});
+                            resolvedNoDiscard = true;
+                        }
                     }
                 }
                 if (!resolvedNoDiscard) {
@@ -2457,11 +2519,13 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                         Sm3dlPicaShaderBuildPurpose::RuntimeDraw, activeTevMode);
                     RecordShaderGenElapsed(altGenStarted);
                     if (altOk) {
-                        noDiscardPrewarmedStageFlags =
-                            Fast::Deko3d::ComputeCanonicalShaderStageFlags(
-                                Fast::Deko3d::ShaderStage::Fragment,
-                                altFrag->Source);
-                        noDiscardIdentity = altFrag->SourceIdentity;
+                        if (noDiscardPrewarmedDkshKey == 0U) {
+                            noDiscardPrewarmedStageFlags =
+                                Fast::Deko3d::ComputeCanonicalShaderStageFlags(
+                                    Fast::Deko3d::ShaderStage::Fragment,
+                                    altFrag->Source);
+                            noDiscardIdentity = altFrag->SourceIdentity;
+                        }
                         noDiscardSource = std::make_shared<const std::string>(
                             std::move(altFrag->Source));
                         if (shaderCache != nullptr) {
@@ -2471,13 +2535,15 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                                     noDiscardSource,
                                     noDiscardIdentity,
                                     nullptr,
-                                    0U,
-                                    0U,
+                                    noDiscardPrewarmedDkshKey,
+                                    noDiscardPrewarmedUsedUniformBytes,
                                     fragDialectFlags,
                                     noDiscardPrewarmedStageFlags});
                             shaderCache->FragmentHooks.insert_or_assign(
                                 noDiscardCacheKey, altFrag->Hooks);
                         }
+                        resolvedNoDiscard = true;
+                    } else if (noDiscardPrewarmedDkshKey != 0U) {
                         resolvedNoDiscard = true;
                     }
                 }
@@ -2575,7 +2641,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             if (noProcTex) {
                 fragStructuralKey.ProcTexLutIdentities = {};
             }
-            auto [inserted, _] = shaderCache->FragmentStructuralStates.emplace(
+            auto [inserted, _] = shaderCache->FragmentStructuralStates.insert_or_assign(
                 std::move(fragStructuralKey), std::move(entry));
             auto* insertedNode = &*inserted;
             l1->FragmentStructuralL1[fL1Slot] = insertedNode;

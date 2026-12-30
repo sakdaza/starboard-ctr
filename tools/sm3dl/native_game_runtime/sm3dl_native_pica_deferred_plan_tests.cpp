@@ -1,8 +1,11 @@
 // Deferred PICA planning must produce exactly the plans of the serial build,
 // whoever builds them (plan worker, render thread, dependency flush).
 #include "sm3dl_native_pica_deferred_plan.h"
+#include "sm3dl_native_pica_tev_expressions.h"
 #include "ctr_widescreen_measure.h"
 #include "fast/backends/gfx_deko3d.h"
+#include "fast/backends/gfx_deko3d_pica_plan.h"
+#include "fast/backends/gfx_deko3d_shader_pack.h"
 #include "fast/backends/pica_ab_cycle.h"
 #include "fast/sm3dl/pica_etc1_transcode.h"
 #include "fast/sm3dl/pica_texture_predecode.h"
@@ -2255,6 +2258,151 @@ void TestWave40OutOfLineShaderSourceCacheLifecycle() {
             "Wave 40: moved cache continues serving hits cleanly");
 }
 
+void TestWave47CutoutPrepassWarmPackSources() {
+    TevExpressions::ScopedThreadLocalFastMathDialect dialectGuard(true, true, true, true, true);
+    struct ScopedState {
+        bool PrevDeko3dHw;
+        bool PrevCutout;
+        ScopedState()
+            : PrevDeko3dHw(TevExpressions::FragmentDeko3dHwFeaturesEnabled()),
+              PrevCutout(Fast::Deko3dCutoutPrepassActive()) {
+            TevExpressions::SetFragmentDeko3dHwFeaturesEnabled(true);
+        }
+        ~ScopedState() {
+            TevExpressions::SetFragmentDeko3dHwFeaturesEnabled(PrevDeko3dHw);
+            Fast::SetDeko3dCutoutPrepassActive(PrevCutout);
+        }
+    } guard;
+
+    // Cutout-eligible lit draw: fragment lighting enabled (reg 0x08F=1, 0x1C6=0, 1 light in 0x1C2/0x1D9),
+    // alpha test GreaterThan (fn=6, ref=0x80), depth test+write on, blend off, stencil off,
+    // sampling texture 0 in TEV stage 0 (RGB uses FragPrimary + Tex0, Alpha uses Tex0 only)
+    // so early alpha kill is hoisted ahead of lighting.
+    Sm3dlPicaDrawSubmission cutoutSub = MakeSubmission(710U, 0U, 0x18000000U, true);
+    cutoutSub.Packet.Registers[0x080U] = 1U;         // texture 0 enabled
+    cutoutSub.Packet.Registers[0x08FU] = 1U;         // fragment lighting enabled
+    cutoutSub.Packet.Registers[0x1C6U] = 0U;         // lighting disable bit = 0
+    cutoutSub.Packet.Registers[0x1C2U] = 0U;         // 1 light (num_lights = reg + 1)
+    cutoutSub.Packet.Registers[0x1C3U] = 0U;         // config0
+    cutoutSub.Packet.Registers[0x1D9U] = 0U;         // light permutation index 0
+    auto luts = std::make_shared<Sm3dlPicaLightingLutState>();
+    luts->ContentHashAvailable = true;
+    luts->ContentHash = 0x123456789ABCDEF0ULL;
+    cutoutSub.Packet.LightingLuts = std::move(luts);
+    cutoutSub.Packet.Registers[0x0C0U] = 0x00030013U; // Stage 0 RGB: src0=Tex0(3), src1=FragPrimary(1); Alpha: src0=Tex0(3)
+    cutoutSub.Packet.Registers[0x0C1U] = 0x00000000U;
+    cutoutSub.Packet.Registers[0x0C2U] = 0x00000001U; // Stage 0 RGB=Modulate(1), Alpha=Replace(0)
+    for (uint32_t stageReg : {0x0C8U, 0x0D0U, 0x0D8U, 0x0F0U, 0x0F8U}) {
+        cutoutSub.Packet.Registers[stageReg] = 0x000F000FU; // Pass-through Previous(0xF)
+    }
+    cutoutSub.Packet.Registers[0x104U] = 0x00008061U; // enable=1, func=6 (GreaterThan), ref=0x80
+    cutoutSub.Packet.Registers[0x107U] = 0x00001F21U; // depth test+write, Less (2), RGBA write
+    cutoutSub.State.Viewport.DepthRange = -1.0F;
+    cutoutSub.State.Viewport.NearPlane = 0.0F;
+    cutoutSub.State.Viewport.ZBuffering = true;
+    cutoutSub.State.OutputMerger.ColorWriteMask = 0xFU;
+    cutoutSub.State.OutputMerger.Depth.TestEnabled = true;
+    cutoutSub.State.OutputMerger.Depth.WriteEnabled = true;
+    cutoutSub.State.OutputMerger.Depth.Compare = Sm3dlPicaCompareFunction::Less;
+    cutoutSub.State.OutputMerger.Blend.Enabled = false;
+    cutoutSub.State.OutputMerger.Stencil.Enabled = false;
+    cutoutSub.State.OutputMerger.FragmentOperationMode = 0U;
+
+    auto warmLookup = [](Fast::Deko3d::ShaderStage stage, uint64_t stateKey, uint16_t /*dialectFlags*/,
+                         Sm3dlPicaVulkanShaderSourceCache::WarmDkshLookupResult& out,
+                         void* /*userData*/) noexcept -> bool {
+        if (stage != Fast::Deko3d::ShaderStage::Fragment || stateKey == 0U) {
+            return false;
+        }
+        out.DkshKey = stateKey ^ 0x55AA123456789ABFULL;
+        out.UsedUniformBytes = 512U;
+        out.StageFlags = Fast::Deko3d::kShaderStageFlagNoFragDepth |
+                         Fast::Deko3d::kShaderStageFlagNoImageStore;
+        return true;
+    };
+
+    Sm3dlPicaVulkanShaderSourceCache cache;
+    cache.MinimalPlan = true;
+    cache.SkipTemporalProgram = true;
+    cache.WarmDkshLookup = warmLookup;
+
+    std::string err;
+
+    // 1. cutout_prepass=off: warm pack hit keeps BOTH canonical sources empty (zero overhead).
+    Fast::SetDeko3dCutoutPrepassActive(false);
+    {
+        Sm3dlPicaVulkanDrawPlan plan;
+        Require(BuildSm3dlPicaVulkanDrawPlan(cutoutSub, plan, &err, &cache), err);
+        Require(plan.FragmentShader.PrewarmedDkshKey != 0U &&
+                    plan.NoDiscardFragmentShader.PrewarmedDkshKey != 0U,
+                "Wave 47: cutout_prepass=off must still hit warm DKSH keys");
+        Require(plan.ResolvedFragmentShaderSource().empty() &&
+                    plan.ResolvedNoDiscardFragmentShaderSource().empty(),
+                "Wave 47: cutout_prepass=off must keep warm pack sources empty");
+    }
+
+    // 2. cutout_prepass=on (same cache): upgrades warm pack hit once to retain BOTH
+    // canonical sources alongside the PrewarmedDkshKeys so ResolvePicaCutoutStages can
+    // derive AlphaOnlyDiscard and verify NoDiscard alpha preservation.
+    Fast::SetDeko3dCutoutPrepassActive(true);
+    {
+        Sm3dlPicaVulkanDrawPlan plan;
+        Require(BuildSm3dlPicaVulkanDrawPlan(cutoutSub, plan, &err, &cache), err);
+        Require(plan.FragmentShader.PrewarmedDkshKey != 0U &&
+                    plan.NoDiscardFragmentShader.PrewarmedDkshKey != 0U,
+                "Wave 47: cutout_prepass=on must preserve warm DKSH keys");
+        const std::string_view fragSrc = plan.ResolvedFragmentShaderSource();
+        const std::string_view noDiscardSrc = plan.ResolvedNoDiscardFragmentShaderSource();
+        Require(!fragSrc.empty() && !noDiscardSrc.empty(),
+                "Wave 47: cutout_prepass=on must populate both fragment and no-discard canonical sources on warm pack hits");
+        std::string alphaOnly;
+        Require(Fast::Deko3d::BuildPicaAlphaOnlyDiscardFragmentSource(fragSrc, alphaOnly) &&
+                    !alphaOnly.empty(),
+                "Wave 47: retained cutout fragment source must derive valid AlphaOnlyDiscard stage");
+        Require(Fast::Deko3d::PicaNoDiscardFragmentKeepsTestAlpha(noDiscardSrc),
+                "Wave 47: retained no-discard companion source must pass PicaNoDiscardFragmentKeepsTestAlpha");
+
+        // Second draw hits structural cache and still exposes both PrewarmedDkshKey + canonical sources.
+        Sm3dlPicaVulkanDrawPlan planHit;
+        Require(BuildSm3dlPicaVulkanDrawPlan(cutoutSub, planHit, &err, &cache), err);
+        Require(planHit.FragmentShader.PrewarmedDkshKey == plan.FragmentShader.PrewarmedDkshKey &&
+                    planHit.NoDiscardFragmentShader.PrewarmedDkshKey ==
+                        plan.NoDiscardFragmentShader.PrewarmedDkshKey &&
+                    !planHit.ResolvedFragmentShaderSource().empty() &&
+                    !planHit.ResolvedNoDiscardFragmentShaderSource().empty(),
+                "Wave 47: structural cache hit must keep warm DKSH keys and canonical sources for cutout draws");
+    }
+
+    // 3. Negative: non-cutout draw (blended or unlit) while cutout_prepass=on
+    // must NOT generate GLSL source on warm pack hits.
+    {
+        Sm3dlPicaDrawSubmission blendedSub = cutoutSub;
+        blendedSub.Packet.Registers[0x101U] = 0x00000100U; // enable blend
+        blendedSub.Packet.Registers[0x107U] = 0x00000F21U; // depth write off
+        blendedSub.State.OutputMerger.Blend.Enabled = true;
+        blendedSub.State.OutputMerger.Depth.WriteEnabled = false;
+        Sm3dlPicaVulkanShaderSourceCache freshCache;
+        freshCache.MinimalPlan = true;
+        freshCache.SkipTemporalProgram = true;
+        freshCache.WarmDkshLookup = warmLookup;
+        Sm3dlPicaVulkanDrawPlan plan;
+        Require(BuildSm3dlPicaVulkanDrawPlan(blendedSub, plan, &err, &freshCache), err);
+        Require(plan.FragmentShader.PrewarmedDkshKey != 0U &&
+                    plan.ResolvedFragmentShaderSource().empty(),
+                "Wave 47 negative: non-cutout blended draw must stay source-free on warm pack hit");
+
+        Sm3dlPicaDrawSubmission unlitSub = cutoutSub;
+        unlitSub.Packet.Registers[0x08FU] = 0U; // fragment lighting disabled
+        unlitSub.Packet.Registers[0x0C0U] = 0x00030003U;
+        unlitSub.Packet.Registers[0x0C2U] = 0x00000000U;
+        Sm3dlPicaVulkanDrawPlan unlitPlan;
+        Require(BuildSm3dlPicaVulkanDrawPlan(unlitSub, unlitPlan, &err, &freshCache), err);
+        Require(unlitPlan.FragmentShader.PrewarmedDkshKey != 0U &&
+                    unlitPlan.ResolvedFragmentShaderSource().empty(),
+                "Wave 47 negative: unlit cutout draw must stay source-free on warm pack hit");
+    }
+}
+
 int main() {
     TestPlanBuildAllocations();
     TestResolvedFrameOutlivesItsBatch(true);
@@ -2274,6 +2422,7 @@ int main() {
     TestWave37PrimaryAlphaCacheClearQuadAndEarlyConstWProbe();
     TestWave38GuardedPrimaryAlphaCache();
     TestWave40OutOfLineShaderSourceCacheLifecycle();
+    TestWave47CutoutPrepassWarmPackSources();
     std::cout << "sm3dl_native_pica_deferred_plan_tests: ok\n";
     return 0;
 }

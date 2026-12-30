@@ -12923,6 +12923,55 @@ int main() {
                                 std::fabs(wf.UpperFadeAlpha() - 1.0F) < 0.001F,
                             "Wave 43A: post-3D opaque bright fade must remain UpperOpaqueFullscreenFadeActive");
                     finishLowerPass();
+
+                    // Wave 47: Mid-scene depthless fullscreen sky/backdrop quad drawn AFTER
+                    // initial 3D geometry and BEFORE subsequent 3D world geometry MUST clear
+                    // opaque-fade/dim-scrim state once subsequent depth-tested 3D draws run
+                    // (otherwise DRS, depth_prepass=auto, and ScaleForce pacing stall on
+                    // mid-scene sky-quad zones).
+                    (void)q.TakePendingDraws();
+                    Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(wf.SubmitDrawPacket(brightSkyQuad, &err), err);
+                    Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(!wf.UpperOpaqueFullscreenFadeActive() &&
+                                !wf.UpperFullscreenFadeActive() &&
+                                !wf.UpperDimScrimActive() &&
+                                wf.UpperFadeAlpha() == 0.0F,
+                            "Wave 47: mid-scene opaque sky/backdrop quad followed by 3D draws must clear fade/dim state");
+                    finishLowerPass();
+
+                    // Wave 47: Same for a mid-scene high-opacity (220/255 >= 0.85) blended haze quad
+                    // followed by depth-tested 3D world draws.
+                    (void)q.TakePendingDraws();
+                    auto midHazeQuad = makePerspUpperFullQuad(true, 220U);
+                    setTevConstantOnly(midHazeQuad, 0xDCE0B090U, true);
+                    Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(wf.SubmitDrawPacket(midHazeQuad, &err), err);
+                    Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(!wf.UpperOpaqueFullscreenFadeActive() &&
+                                !wf.UpperFullscreenFadeActive() &&
+                                !wf.UpperDimScrimActive() &&
+                                wf.UpperFadeAlpha() == 0.0F,
+                            "Wave 47: mid-scene >=0.85 alpha haze quad followed by 3D draws must clear fade/dim state");
+                    finishLowerPass();
+
+                    // Wave 47 negative: genuine end-of-frame post-3D opaque fade followed ONLY by
+                    // a depthless 2D HUD/icon draw (no subsequent depth-tested 3D draws) MUST stay active.
+                    (void)q.TakePendingDraws();
+                    auto small2dHud = makeUpperFullQuad(false, 255U);
+                    small2dHud.Registers[0x080U] = 0x01U;
+                    // Shrink small2dHud to a small top-left icon quad.
+                    small2dHud.VertexShader.FloatUniforms[0] = {0.0F, 0.0F, 0.0F, 0.0F};
+                    Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(wf.SubmitDrawPacket(brightSkyQuad, &err), err);
+                    Require(wf.SubmitDrawPacket(small2dHud, &err), err);
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(wf.UpperOpaqueFullscreenFadeActive() &&
+                                std::fabs(wf.UpperFadeAlpha() - 1.0F) < 0.001F,
+                            "Wave 47 negative: post-3D opaque fade followed only by depthless 2D UI must stay active");
+                    finishLowerPass();
                 }
 
                 // Dynamic LowerMenuLifts: transparent 2D menu draw lifting (drops

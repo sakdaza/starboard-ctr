@@ -102,7 +102,6 @@ void CtrWidescreenFilter::Reset() noexcept {
     mUpperOpaqueFullscreenFadeSeenThisPass = false;
     mUpperSolidBlackoutSeenThisPass = false;
     mUpperBlackoutPre3dThisPass = false;
-    mUpperFadePre3dThisPass = false;
     mUpperFadeAlphaThisPass = 0.0F;
     mPrevUpperFadeAlpha = 0.0F;
     mUpperFadeCurtainArmed = false;
@@ -878,7 +877,6 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         mUpperOpaqueFullscreenFadeSeenThisPass = false;
         mUpperSolidBlackoutSeenThisPass = false;
         mUpperBlackoutPre3dThisPass = false;
-        mUpperFadePre3dThisPass = false;
         mUpper3dSceneSeenThisPass = false;
         mOffscreenRttAddrCount = 0U;
         mUpper3dSceneActive.store(
@@ -978,7 +976,6 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         mUpperOpaqueFullscreenFadeSeenThisPass = false;
         mUpperSolidBlackoutSeenThisPass = false;
         mUpperBlackoutPre3dThisPass = false;
-        mUpperFadePre3dThisPass = false;
         mUpperFadeAlphaThisPass = 0.0F;
         mUpperPauseMenuSeenThisPass = false;
         mUpperCenterModalSeenThisPass = false;
@@ -2677,17 +2674,22 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
         mUpperSolidBlackoutSeenThisPass = false;
         if (mUpperBlackoutPre3dThisPass) {
             mUpperBlackoutPre3dThisPass = false;
-            mUpperFadePre3dThisPass = false;
             mUpperFullscreenFadeCoverSeenThisPass = false;
             mUpperOpaqueFullscreenFadeSeenThisPass = false;
             mUpperFadeAlphaThisPass = 0.0F;
         }
     };
-    const auto clearPre3dFadeOn3dDraw = [&]() {
-        if (!mUpperFadePre3dThisPass || !isVisibleUpperRgbDraw()) {
+    // Any visible depth-tested 3D scene draw rendered after a fullscreen
+    // fade/dim quad proves that quad was a pre-3D or mid-scene backdrop/sky
+    // layer rather than an end-of-frame transition fade over the scene.
+    const auto clearFadeOn3dDraw = [&]() {
+        if ((!mUpperFullscreenFadeCoverSeenThisPass &&
+             !mUpperOpaqueFullscreenFadeSeenThisPass &&
+             !mUpperDimScrimSeenThisPass &&
+             mUpperFadeAlphaThisPass <= 0.0F) ||
+            !isVisibleUpperRgbDraw()) {
             return;
         }
-        mUpperFadePre3dThisPass = false;
         mUpperFullscreenFadeCoverSeenThisPass = false;
         mUpperOpaqueFullscreenFadeSeenThisPass = false;
         mUpperDimScrimSeenThisPass = false;
@@ -2844,7 +2846,6 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                                 mUpperFullscreenFadeCoverSeenThisPass = true;
                                 mUpperOpaqueFullscreenFadeSeenThisPass = true;
                                 mUpperFadeAlphaThisPass = 1.0F;
-                                mUpperFadePre3dThisPass = !mUpper3dSceneSeenThisPass;
                             } else if (isAlphaFadeQuad && fadeOpacity > kUpperFadeCoverMinAlpha) {
                                 mUpperFadeAlphaThisPass = std::max(mUpperFadeAlphaThisPass, fadeOpacity);
                                 if (fadeOpacity >= kUpperOpaqueFadeMinAlpha) {
@@ -2852,7 +2853,6 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                                     if (!texEnabled || isDarkAlphaSolidBlackout) {
                                         mUpperFullscreenFadeCoverSeenThisPass = true;
                                     }
-                                    mUpperFadePre3dThisPass = !mUpper3dSceneSeenThisPass;
                                 }
                             }
                             if (setsSolidBlackout) {
@@ -2898,9 +2898,6 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                             mUpperDimScrimSeenThisPass = true;
                             mUpperDimScrimIsStageFadeCurtainThisPass =
                                 descendingStageFade && !hadNonCurtainScrim;
-                            if (!mUpper3dSceneSeenThisPass) {
-                                mUpperFadePre3dThisPass = true;
-                            }
                             if (postDialog) {
                                 mUpperPostDialogDimScrimSeenThisPass = true;
                             }
@@ -3101,7 +3098,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
         }
         clearBlackoutOnVisibleDraw();
         if (!isDepthlessColorOverlay) {
-            clearPre3dFadeOn3dDraw();
+            clearFadeOn3dDraw();
             mSawUpper3dSceneDraw.store(true, std::memory_order_relaxed);
             mCurrentUpper3dSceneSeen = true;
             mUpper3dSceneSeenThisPass = true;
@@ -3117,7 +3114,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
     // proportions without stretching or clipping at the 5:3 edges.
     if (hasProjectionRows && mWidenDepthTestedOrthoDraws && !isDepthlessColorOverlay) {
         clearBlackoutOnVisibleDraw();
-        clearPre3dFadeOn3dDraw();
+        clearFadeOn3dDraw();
         if (mWideFactor > 1.0F) {
             mQueue.SetNextDrawWidescreen(1U, 0.0F);
             mQueue.ScaleNextDrawVertexUniformRow(static_cast<uint8_t>(rows.FirstRow + 1U),
@@ -3233,7 +3230,6 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                         (isAlphaFadeForAlphaPublish && !isCaptureFadeQuad &&
                          fadeOpacity >= kUpperOpaqueFadeMinAlpha)) {
                         mUpperOpaqueFullscreenFadeSeenThisPass = true;
-                        mUpperFadePre3dThisPass = !mUpper3dSceneSeenThisPass;
                     }
                     if (setsSolidBlackout) {
                         mUpperBlackoutPre3dThisPass =
@@ -3278,9 +3274,6 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     mUpperDimScrimSeenThisPass = true;
                     mUpperDimScrimIsStageFadeCurtainThisPass =
                         descendingStageFade && !hadNonCurtainScrim;
-                    if (!mUpper3dSceneSeenThisPass) {
-                        mUpperFadePre3dThisPass = true;
-                    }
                     if (postDialog) {
                         mUpperPostDialogDimScrimSeenThisPass = true;
                     }

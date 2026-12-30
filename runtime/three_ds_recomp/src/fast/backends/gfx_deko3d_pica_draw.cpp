@@ -487,6 +487,7 @@ void GfxRenderingAPIDeko3d::InitPica() {
         mCutoutPrepass = Deko3d::ResolveDeko3dCutoutPrepass(
             cutoutPresent, cutoutLine.has_value() ? std::string_view(*cutoutLine) : std::string_view{});
     }
+    SetDeko3dCutoutPrepassActive(mCutoutPrepass);
     Deko3d::Log("pica: cutout_prepass=%s", mCutoutPrepass ? "on" : "off");
     {
         const bool indexReusePresent = ConfigFilePresent("deko3d_index_base_reuse") &&

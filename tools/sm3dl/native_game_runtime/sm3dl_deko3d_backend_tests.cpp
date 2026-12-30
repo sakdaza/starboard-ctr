@@ -18725,6 +18725,53 @@ int main() {
     }
     std::puts("sm3dl_deko3d_backend_tests: Wave 45 EarlySubmitAdaptive Bugs A+B + ScaleForce GPU pacing: ok");
   }
+
+  // ---- Wave 47: ScaleForce blackout budget gate & cutout_prepass active flag ----
+  {
+    using namespace Fast::Deko3d;
+    static_assert(!ShouldUseScaleForceBlackoutBudget(false, false));
+    static_assert(ShouldUseScaleForceBlackoutBudget(true, false));
+    static_assert(ShouldUseScaleForceBlackoutBudget(false, true));
+    static_assert(ShouldUseScaleForceBlackoutBudget(true, true));
+
+    // Visible 3D scene without solid blackout or curtain drain must keep GPU-busy
+    // pacing, 1-frame cooldown at >= 14.5 ms, and tight progressive atlas bands
+    // (128 bands for 1024x1024->4096x4096 handheld, never 64 blackout bands).
+    PicaScaleForceFrameBudget budget;
+    const bool blackoutVisible = ShouldUseScaleForceBlackoutBudget(false, false);
+    budget.BeginFrame(false, blackoutVisible, 14'800'000ULL);
+    Require(!budget.HiddenTransition() && budget.MaxPasses() == 1U &&
+                budget.MaxPixels() == kPicaScaleForceHeavyMaxPixelsHandheld,
+            "Wave 47: visible 3D scene must keep heavy GPU-busy ScaleForce budget");
+    const uint32_t paced4kBands = ComputeProgressiveAtlasBandCount(
+        1024U, 1024U, 4U, false, budget.HiddenTransition(),
+        budget.HiddenTransition() ? 0U : budget.MaxPixels());
+    const uint32_t blackout4kBands = ComputeProgressiveAtlasBandCount(
+        1024U, 1024U, 4U, false, true, 0U);
+    Require(paced4kBands == 128U && blackout4kBands == 64U,
+            "Wave 47: visible paced 4K dynamic atlas must use 128 tight bands (not 64 blackout bands)");
+    budget.RecordProgressiveDynamicPixels(32ULL * 1024ULL);
+    budget.BeginFrame(false, blackoutVisible, 14'800'000ULL);
+    Require(budget.PausedForCooldown() && budget.MaxPasses() == 0U,
+            "Wave 47: visible 3D scene at >= 14.5 ms must engage 1-frame ScaleForce cooldown");
+
+    // Solid blackout / active curtain drain still unlocks full blackout budget.
+    budget.BeginFrame(false, ShouldUseScaleForceBlackoutBudget(false, true), 15'500'000ULL);
+    Require(budget.HiddenTransition() && !budget.PausedForCooldown() &&
+                budget.MaxPasses() == kPicaScaleForceMaxPassesBlackout,
+            "Wave 47: active transition curtain drain unlocks full blackout ScaleForce speed");
+
+    // Deko3dCutoutPrepassActive flag round-trip.
+    Require(!Fast::Deko3dCutoutPrepassActive(),
+            "Wave 47: Deko3dCutoutPrepassActive must default to false");
+    Fast::SetDeko3dCutoutPrepassActive(true);
+    Require(Fast::Deko3dCutoutPrepassActive(),
+            "Wave 47: SetDeko3dCutoutPrepassActive(true) must publish true");
+    Fast::SetDeko3dCutoutPrepassActive(false);
+    Require(!Fast::Deko3dCutoutPrepassActive(),
+            "Wave 47: SetDeko3dCutoutPrepassActive(false) must restore false");
+    std::puts("sm3dl_deko3d_backend_tests: Wave 47 ScaleForce blackout gate + cutout_prepass flag: ok");
+  }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;
 }

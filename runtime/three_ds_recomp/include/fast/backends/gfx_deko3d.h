@@ -142,6 +142,10 @@ inline std::atomic<bool>& OpaqueBlackoutActiveFlag() noexcept {
     static std::atomic<bool> active{false};
     return active;
 }
+inline std::atomic<bool>& CutoutPrepassActiveFlag() noexcept {
+    static std::atomic<bool> active{false};
+    return active;
+}
 inline std::atomic<bool>& CurtainHdDrainActiveFlag() noexcept {
     static std::atomic<bool> active{false};
     return active;
@@ -960,6 +964,17 @@ inline void SetDeko3dOpaqueBlackoutActive(bool active) noexcept {
 }
 [[nodiscard]] inline bool Deko3dOpaqueBlackoutActive() noexcept {
     return Deko3d::detail::OpaqueBlackoutActiveFlag().load(std::memory_order_relaxed);
+}
+
+// config/deko3d_cutout_prepass active flag. When enabled, the draw planner
+// retains canonical fragment GLSL sources for alpha-tested depth-writing
+// cutout candidates even on warm DKSH pack hits so deko3d can derive and
+// cache the AlphaOnlyDiscard pass-1 stage.
+inline void SetDeko3dCutoutPrepassActive(bool active) noexcept {
+    Deko3d::detail::CutoutPrepassActiveFlag().store(active, std::memory_order_release);
+}
+[[nodiscard]] inline bool Deko3dCutoutPrepassActive() noexcept {
+    return Deko3d::detail::CutoutPrepassActiveFlag().load(std::memory_order_acquire);
 }
 
 // config/grass (mod, off without the file): grass sources and placements on

@@ -2176,7 +2176,9 @@ void PicaResources::BeginFrame(uint64_t frame, uint64_t recentGpuBusyNs) {
     auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
     const bool hiddenTransitionSync = ShouldResetPackMissQuarantineForTransition(
         packRuntime.SceneTransitionUploadBoost(), packRuntime.TransitionCurtainDrainActive());
-    mScaleForceBudget.BeginFrame(mDocked, Deko3dOpaqueBlackoutActive() || hiddenTransitionSync, recentGpuBusyNs);
+    const bool scaleForceBlackoutBudget = ShouldUseScaleForceBlackoutBudget(
+        Deko3dOpaqueBlackoutActive(), packRuntime.TransitionCurtainDrainActive());
+    mScaleForceBudget.BeginFrame(mDocked, scaleForceBlackoutBudget, recentGpuBusyNs);
     SetGpuScaleForceDynamicDirtyActive(mFrameGpuScaleForceActive);
     mFrameWorldUpscaleActive =
         mFrameUiUpscaleActive && UpscaleUnmipmappedWorldTextures() && !mFrameGpuScaleForceActive;
