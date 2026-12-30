@@ -177,6 +177,7 @@ struct PicaColorAttribAlphaMemo {
     uint8_t ComponentIndex = 0U;
     uint16_t ByteOffset = 0U;
     bool PerInstance = false;
+    bool AllNonNegative = false;
     float MinAbs = 0.0F;
 };
 
@@ -884,7 +885,7 @@ class PicaResources {
     std::vector<DkMemBlock> mHugeImageSlabs;
     std::vector<uint64_t> mHugeImageSlabEmptySince;
     SlabPool mHugeImageSlabPool{kHugeImageSlabBytes};
-    static constexpr size_t kWarmHugeImageSlabs = 0U;
+    size_t mWarmHugeImageSlabs = 0U;
     static void PreSubmitFlushCallback(void* user) noexcept;
     struct GeometrySlabInfo {
         DkMemBlock Block = nullptr;
@@ -943,12 +944,16 @@ class PicaResources {
     void NotifySlabPrewarmer() noexcept;
     void PollAsyncSlabPrewarms() noexcept;
     DkMemBlock TryTakePrewarmedImageSlab(uint8_t tier) noexcept;
+    DkMemBlock TryTakePrewarmedGeometrySlab() noexcept;
     std::vector<DkMemBlock> mReadySmallImageSlabs;
     std::vector<DkMemBlock> mReadyHugeImageSlabs;
+    std::vector<DkMemBlock> mReadyGeometrySlabs;
     uint64_t mSmallSlabPrewarmToken = 0U;
     uint64_t mHugeSlabPrewarmToken = 0U;
+    uint64_t mGeomSlabPrewarmToken = 0U;
     size_t mTargetReadySmallSlabs = 0U;
     size_t mTargetReadyHugeSlabs = 0U;
+    size_t mTargetReadyGeomSlabs = 0U;
     bool mSlabPrewarmFailed = false;
     std::vector<PicaLargeStagingSlotMeta> mLargeStagingMetaScratch;
     std::array<std::vector<uint8_t>, kMaxPicaMipLevels> mEtc2Scratch;

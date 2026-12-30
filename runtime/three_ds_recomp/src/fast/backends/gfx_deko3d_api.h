@@ -95,6 +95,12 @@ struct Deko3dBackendCounters {
     uint64_t PicaAlphaPromoWhyUniformLt1 = 0;      // tex_op_no_ez: uniform factor(s) < 1.0
     uint64_t PicaAlphaPromoWhyInputNoAttr = 0;     // tex_op_no_ez: vertex attribute missing/unscanned
     uint64_t PicaAlphaPromoWhyInputLt1 = 0;        // tex_op_no_ez: vertex attribute min |a| < 1.0
+    uint64_t PicaAlphaPromoUnkGs = 0;              // unknown sub-reason: geometry shader active
+    uint64_t PicaAlphaPromoUnkLoop = 0;            // unknown sub-reason: ununrolled LOOP
+    uint64_t PicaAlphaPromoUnkBranch = 0;          // unknown sub-reason: dynamic conditional branch
+    uint64_t PicaAlphaPromoUnkOp = 0;              // unknown sub-reason: unsupported op / negate / indexed uniform
+    uint64_t PicaAlphaPromoUnkOut = 0;             // unknown sub-reason: semantic 11 output unwritten/invalid
+    uint64_t PicaAlphaPromoUnkNoFlat = 0;          // unknown sub-reason: flat/slice unavailable
     uint64_t PicaAlphaTestAlwaysFailSkippedDraws = 0; // provably always-fail alpha-test draws skipped whole
     uint64_t PicaAlphaTestAlwaysFailSkippedVertices = 0;
     uint64_t PicaClearQuadsPromoted = 0;       // fullscreen clear quads promoted to HW fast-clear

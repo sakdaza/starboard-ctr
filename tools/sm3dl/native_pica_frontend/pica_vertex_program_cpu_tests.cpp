@@ -2555,20 +2555,34 @@ void TestPrimaryColorAlphaProvenance() {
         Require(withGs.Kind == Kind::Unknown, "active geometry shader must classify as Unknown");
     }
 
-    // 3. Direct uniform & temp-forwarded uniform (with swizzle + negation).
+    // 3. Direct uniform & temp-forwarded uniform (positive swizzle), plus Negate soundness veto.
     {
+        using Why = Sm3dlNativeGame::PicaOutputComponentUnknownWhy;
         Shader s;
         const uint32_t dCopy = s.Desc("xyzw");
-        const uint32_t dNegId = s.Desc("w", "-xxxx");
+        const uint32_t dPosSwz = s.Desc("w", "xxxx");
         s.Code = {
             F1(MOV, R(0), C(12), 0, dCopy),
-            F1(MOV, O(1), R(0), 0, dNegId),
+            F1(MOV, O(1), R(0), 0, dPosSwz),
             F2(END, 0, 0),
         };
         const auto prov = ClassifyPicaPrimaryColorAlphaProvenance(
             s.Code, s.Descriptors, 0U, 0U, false, true, 1U, 3U);
         Require(prov.Kind == Kind::Uniform && prov.UniformRow == 12U && prov.UniformComp == 0U,
-                "temp-forwarded negated uniform must classify as Uniform(12, 0)");
+                "temp-forwarded positive uniform must classify as Uniform(12, 0)");
+
+        Shader sNeg;
+        const uint32_t dNegCopy = sNeg.Desc("xyzw");
+        const uint32_t dNegId = sNeg.Desc("w", "-xxxx");
+        sNeg.Code = {
+            F1(MOV, R(0), C(12), 0, dNegCopy),
+            F1(MOV, O(1), R(0), 0, dNegId),
+            F2(END, 0, 0),
+        };
+        const auto negProv = ClassifyPicaPrimaryColorAlphaProvenance(
+            sNeg.Code, sNeg.Descriptors, 0U, 0U, false, true, 1U, 3U);
+        Require(negProv.Kind == Kind::Unknown && negProv.UnknownWhy == Why::Op,
+                "Wave 32C-Part2: negated operand must veto to Unknown(Op)");
     }
 
     // 4. Direct input attribute through temp.
@@ -2778,17 +2792,36 @@ void TestPrimaryColorAlphaProvenance() {
                         .Kind == Kind::Unknown,
                 "dynamic IFC branch must classify as Unknown");
 
-        // 6f. Loop uniform usage (UsedLoopIntMask != 0).
+        // 6f. Executed LOOP without intUniforms -> Unknown(Loop), WITH intUniforms -> unrolled!
+        using Why = Sm3dlNativeGame::PicaOutputComponentUnknownWhy;
         Shader sLoop;
         const uint32_t dL = sLoop.Desc("xyzw");
         sLoop.Code = {
             F3(LOOP, 1U, 0U, 0U),
-            F1(MOV, O(1), C(4), 0, dL),
+            F1(MOV, O(1), C(10), 0, dL, AL),
             F2(END, 0, 0),
         };
-        Require(ClassifyPicaPrimaryColorAlphaProvenance(sLoop.Code, sLoop.Descriptors, 0U, 0U, false, true, 1U, 3U)
-                        .Kind == Kind::Unknown,
-                "LOOP program (UsedLoopIntMask != 0) must classify as Unknown");
+        bool loopDepNoInts = false;
+        const auto pLoopNoInts = ClassifyPicaPrimaryColorAlphaProvenance(
+            sLoop.Code, sLoop.Descriptors, 0U, 0U, false, true, 1U, 3U, 0U, 0U, nullptr, nullptr, &loopDepNoInts);
+        Require(pLoopNoInts.Kind == Kind::Unknown && pLoopNoInts.UnknownWhy == Why::Loop && loopDepNoInts,
+                "executed LOOP without intUniforms must classify as Unknown(Loop) with loopIntDependent=true");
+
+        std::array<std::array<uint8_t, 4>, 4> intsA{};
+        intsA[0] = {0U, 2U, 1U, 0U}; // 1 iter: aL = 2 -> c12
+        bool loopDepA = false;
+        const auto pLoopA = ClassifyPicaPrimaryColorAlphaProvenance(
+            sLoop.Code, sLoop.Descriptors, 0U, 0U, false, true, 1U, 3U, 0U, 0U, nullptr, &intsA, &loopDepA);
+        Require(pLoopA.Kind == Kind::Uniform && pLoopA.UniformRow == 12U && pLoopA.UniformComp == 3U && loopDepA,
+                "Wave 32C-Part2: executed LOOP with i0={0,2,1} must unroll to Uniform(12, 3)");
+
+        std::array<std::array<uint8_t, 4>, 4> intsB{};
+        intsB[0] = {1U, 2U, 1U, 0U}; // 2 iters: aL = 2, 3 -> last write c13
+        bool loopDepB = false;
+        const auto pLoopB = ClassifyPicaPrimaryColorAlphaProvenance(
+            sLoop.Code, sLoop.Descriptors, 0U, 0U, false, true, 1U, 3U, 0U, 0U, nullptr, &intsB, &loopDepB);
+        Require(pLoopB.Kind == Kind::Uniform && pLoopB.UniformRow == 13U && pLoopB.UniformComp == 3U && loopDepB,
+                "Wave 32C-Part2: changing loop intUniforms must invalidate FlatVariant cache and resolve Uniform(13, 3)");
     }
 
     // 7. Static IFU boolean branch distinguishes b0=1 (Uniform) vs b0=0 (Unknown).
@@ -2811,6 +2844,161 @@ void TestPrimaryColorAlphaProvenance() {
                     provTrue.Kind == Kind::Uniform && provTrue.UniformRow == 6U && provTrue.UniformComp == 3U &&
                     provFalse.Kind == Kind::Unknown,
                 "static IFU branch must distinguish b0=1 (Uniform) vs b0=0 (Unknown)");
+    }
+
+    // 8. Wave 32C-Part2: Unreached LOOP in another entry point must NOT poison static entry point.
+    {
+        Shader sMultiEntry;
+        const uint32_t d = sMultiEntry.Desc("xyzw");
+        sMultiEntry.Code = {
+            // Entry 0: static mesh (no loop reached)
+            F1(MOV, O(1), C(5), 0, d),
+            F2(END, 0, 0),
+            // Entry 2: skinned mesh (contains LOOP)
+            F3(LOOP, 3U, 0U, 0U),
+            F1(ADD, R(0), C(0), R(0), d, AL),
+            F1(MOV, O(1), R(0), 0, d),
+            F2(END, 0, 0),
+        };
+        bool loopDep = true;
+        const auto provStatic = ClassifyPicaPrimaryColorAlphaProvenance(
+            sMultiEntry.Code, sMultiEntry.Descriptors, /*entryPoint=*/0U, 0U, false, true, 1U, 3U,
+            0U, 0U, nullptr, nullptr, &loopDep);
+        Require(provStatic.Kind == Kind::Uniform && provStatic.UniformRow == 5U && provStatic.UniformComp == 3U &&
+                    !loopDep,
+                "Wave 32C-Part2: unreached LOOP in separate entry point must not poison static entry point");
+    }
+
+    // 9. Wave 32C-Part2: BuildOutputFlatSlice ignores unrelated dynamic IFC while rejecting conditional o1.w writes.
+    {
+        using Why = Sm3dlNativeGame::PicaOutputComponentUnknownWhy;
+        // 9a. Dynamic IFC modifies o0 and o1.xyz, while o1.w = MUL(v3.w, c7.w) is unconditional.
+        Shader sUnrelatedIfc;
+        const uint32_t dAll = sUnrelatedIfc.Desc("xyzw");
+        const uint32_t dRgb = sUnrelatedIfc.Desc("xyz");
+        const uint32_t dW = sUnrelatedIfc.Desc("w");
+        sUnrelatedIfc.Code = {
+            Cmp(C(0), V(0), EQ, EQ, dAll),
+            F2(IFC, /*dest=*/4U, /*num=*/0U, CondX, /*refX=*/true, /*refY=*/false),
+            F1(MOV, O(0), C(1), 0, dAll),
+            F1(MOV, O(1), C(2), 0, dRgb),
+            F1(MUL, O(1), C(7), V(3), dW),
+            F2(END, 0, 0),
+        };
+        const auto pUnrel = ClassifyPicaPrimaryColorAlphaProvenance(
+            sUnrelatedIfc.Code, sUnrelatedIfc.Descriptors, 0U, 0U, false, true, 1U, 3U);
+        Require(pUnrel.Kind == Kind::InputTimesUniform && pUnrel.InputReg == 3U && pUnrel.InputComp == 3U &&
+                    pUnrel.UniformRow == 7U && pUnrel.UniformComp == 3U,
+                "Wave 32C-Part2: dynamic IFC modifying o0/o1.xyz must not block unconditional o1.w provenance");
+
+        // 9b. Dynamic IFC conditionally overwrites temp r0.w feeding o1.w -> Unknown(Branch).
+        Shader sCondTempW;
+        const uint32_t d2 = sCondTempW.Desc("xyzw");
+        sCondTempW.Code = {
+            F1(MOV, R(0), C(7), 0, d2),
+            Cmp(C(0), V(0), EQ, EQ, d2),
+            F2(IFC, /*dest=*/4U, /*num=*/0U, CondX, /*refX=*/true, /*refY=*/false),
+            F1(MOV, R(0), C(8), 0, d2),
+            F1(MOV, O(1), R(0), 0, d2),
+            F2(END, 0, 0),
+        };
+        const auto pCond = ClassifyPicaPrimaryColorAlphaProvenance(
+            sCondTempW.Code, sCondTempW.Descriptors, 0U, 0U, false, true, 1U, 3U);
+        Require(pCond.Kind == Kind::Unknown && pCond.UnknownWhy == Why::Branch,
+                "Wave 32C-Part2: conditional write to temp feeding PrimaryColor.a must classify as Unknown(Branch)");
+    }
+
+    // 10. Wave 32C-Part2: Min / Max / saturate clamp idioms + all UnknownWhy buckets.
+    {
+        using Why = Sm3dlNativeGame::PicaOutputComponentUnknownWhy;
+        // 10a. MIN(v3.w * c5.w, c95.y) -> MinOfTwo(InputTimesUniform, Uniform, RequirePositive=true).
+        {
+            Shader sMin;
+            const uint32_t d = sMin.Desc("xyzw");
+            const uint32_t dMin = sMin.Desc("xyzw", "yyyy", "wwww");
+            sMin.Code = {
+                F1(MUL, R(0), C(5), V(3), d),
+                F1(MIN, O(1), C(95), R(0), dMin),
+                F2(END, 0, 0),
+            };
+            const auto p = ClassifyPicaPrimaryColorAlphaProvenance(
+                sMin.Code, sMin.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(p.Kind == Kind::MinOfTwo && p.RequirePositive && !p.HasFloorUniform &&
+                        p.Term0Kind == Kind::Uniform && p.UniformRow == 95U && p.UniformComp == 1U &&
+                        p.Term1Kind == Kind::InputTimesUniform && p.Term1InputReg == 3U && p.Term1InputComp == 3U &&
+                        p.Term1UniformRow == 5U && p.Term1UniformComp == 3U,
+                    "Wave 32C-Part2: MIN(c95.y, v3.w*c5.w) must classify as MinOfTwo");
+        }
+        // 10b. Saturate Order 1: MAX(v3.w * c5.w, c95.x) then MIN(r, c95.y).
+        {
+            Shader sSat1;
+            const uint32_t d = sSat1.Desc("xyzw");
+            const uint32_t dFloor = sSat1.Desc("xyzw", "xxxx", "wwww");
+            const uint32_t dCeil = sSat1.Desc("xyzw", "yyyy", "wwww");
+            sSat1.Code = {
+                F1(MUL, R(0), C(5), V(3), d),
+                F1(MAX, R(1), C(95), R(0), dFloor),
+                F1(MIN, O(1), C(95), R(1), dCeil),
+                F2(END, 0, 0),
+            };
+            const auto p = ClassifyPicaPrimaryColorAlphaProvenance(
+                sSat1.Code, sSat1.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(p.Kind == Kind::MinOfTwo && p.RequirePositive && p.HasFloorUniform &&
+                        p.FloorUniformRow == 95U && p.FloorUniformComp == 0U &&
+                        p.Term0Kind == Kind::InputTimesUniform && p.InputReg == 3U && p.InputComp == 3U &&
+                        p.UniformRow == 5U && p.UniformComp == 3U &&
+                        p.Term1Kind == Kind::Uniform && p.Term1UniformRow == 95U && p.Term1UniformComp == 1U,
+                    "Wave 32C-Part2: MIN(MAX(v3*c5, c95.x), c95.y) saturate must classify as MinOfTwo+Floor");
+        }
+        // 10c. Saturate Order 2: MIN(v3.w * c5.w, c95.y) then MAX(r, c95.x).
+        {
+            Shader sSat2;
+            const uint32_t d = sSat2.Desc("xyzw");
+            const uint32_t dFloor = sSat2.Desc("xyzw", "xxxx", "wwww");
+            const uint32_t dCeil = sSat2.Desc("xyzw", "yyyy", "wwww");
+            sSat2.Code = {
+                F1(MUL, R(0), C(5), V(3), d),
+                F1(MIN, R(1), C(95), R(0), dCeil),
+                F1(MAX, O(1), C(95), R(1), dFloor),
+                F2(END, 0, 0),
+            };
+            const auto p = ClassifyPicaPrimaryColorAlphaProvenance(
+                sSat2.Code, sSat2.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(p.Kind == Kind::MinOfTwo && p.RequirePositive && p.HasFloorUniform &&
+                        p.FloorUniformRow == 95U && p.FloorUniformComp == 0U &&
+                        p.Term0Kind == Kind::Uniform && p.UniformRow == 95U && p.UniformComp == 1U &&
+                        p.Term1Kind == Kind::InputTimesUniform && p.Term1InputReg == 3U && p.Term1InputComp == 3U &&
+                        p.Term1UniformRow == 5U && p.Term1UniformComp == 3U,
+                    "Wave 32C-Part2: MAX(MIN(v3*c5, c95.y), c95.x) saturate must classify as MinOfTwo+Floor");
+        }
+        // 10d. MAX(Unknown, c_zero) stays Unknown(Op).
+        {
+            Shader sMaxUnk;
+            const uint32_t d = sMaxUnk.Desc("xyzw");
+            sMaxUnk.Code = {
+                F1(ADD, R(0), C(1), V(0), d),
+                F1(MAX, O(1), C(95), R(0), d),
+                F2(END, 0, 0),
+            };
+            const auto p = ClassifyPicaPrimaryColorAlphaProvenance(
+                sMaxUnk.Code, sMaxUnk.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(p.Kind == Kind::Unknown && p.UnknownWhy == Why::Op,
+                    "Wave 32C-Part2: MAX(Unknown, Uniform) must stay Unknown(Op)");
+        }
+        // 10e. Verify remaining UnknownWhy buckets: Gs, Out (unwritten + OOB), NoFlat (empty).
+        {
+            Shader sEmpty;
+            const auto pGs = ClassifyPicaPrimaryColorAlphaProvenance({}, {}, 0U, 0U, /*gs=*/true, true, 1U, 3U);
+            const auto pOutOob = ClassifyPicaPrimaryColorAlphaProvenance({}, {}, 0U, 0U, false, true, 16U, 3U);
+            const auto pNoFlat = ClassifyPicaPrimaryColorAlphaProvenance({}, {}, 0U, 0U, false, true, 1U, 3U);
+            const uint32_t d = sEmpty.Desc("xyzw");
+            sEmpty.Code = {F1(MOV, O(0), V(0), 0, d), F2(END, 0, 0)};
+            const auto pOutUnwritten = ClassifyPicaPrimaryColorAlphaProvenance(
+                sEmpty.Code, sEmpty.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(pGs.UnknownWhy == Why::Gs && pOutOob.UnknownWhy == Why::Out &&
+                        pOutUnwritten.UnknownWhy == Why::Out && pNoFlat.UnknownWhy == Why::NoFlat,
+                    "Wave 32C-Part2: UnknownWhy buckets Gs, Out, NoFlat must classify accurately");
+        }
     }
 }
 

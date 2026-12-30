@@ -635,7 +635,11 @@ struct PicaAlphaByteRange {
 [[nodiscard]] inline float ComputePicaVertexAttributeComponentMinAbs(
     std::span<const uint8_t> bytes, uint16_t byteStride, bool perInstance,
     Renderer3ds::PicaVertexFormat format, uint8_t componentCount,
-    uint16_t byteOffset, uint8_t componentIndex) noexcept {
+    uint16_t byteOffset, uint8_t componentIndex,
+    bool* allNonNegativeOut = nullptr) noexcept {
+    if (allNonNegativeOut != nullptr) {
+        *allNonNegativeOut = false;
+    }
     if (componentCount == 0U || componentCount > 4U ||
         componentIndex >= componentCount || bytes.empty()) {
         return 0.0F;
@@ -682,16 +686,26 @@ struct PicaAlphaByteRange {
                 if (v < minVal) {
                     minVal = v;
                     if (minVal == 0U) {
+                        if (allNonNegativeOut != nullptr) {
+                            *allNonNegativeOut = true;
+                        }
                         return 0.0F;
                     }
                 }
+            }
+            if (allNonNegativeOut != nullptr) {
+                *allNonNegativeOut = true;
             }
             return static_cast<float>(minVal);
         }
         case Renderer3ds::PicaVertexFormat::SignedByte: {
             uint8_t minAbs = 128U;
+            bool allNonNeg = true;
             for (size_t i = 0U; i < count; ++i, ptr += stride) {
                 const int8_t s = static_cast<int8_t>(*ptr);
+                if (s < 0) {
+                    allNonNeg = false;
+                }
                 const uint8_t a = s < 0 ? static_cast<uint8_t>(-static_cast<int>(s))
                                         : static_cast<uint8_t>(s);
                 if (a < minAbs) {
@@ -701,13 +715,20 @@ struct PicaAlphaByteRange {
                     }
                 }
             }
+            if (allNonNegativeOut != nullptr) {
+                *allNonNegativeOut = allNonNeg;
+            }
             return static_cast<float>(minAbs);
         }
         case Renderer3ds::PicaVertexFormat::SignedShort: {
             uint16_t minAbs = 32768U;
+            bool allNonNeg = true;
             for (size_t i = 0U; i < count; ++i, ptr += stride) {
                 int16_t s = 0;
                 std::memcpy(&s, ptr, sizeof(int16_t));
+                if (s < 0) {
+                    allNonNeg = false;
+                }
                 const uint16_t a = s < 0 ? static_cast<uint16_t>(-static_cast<int>(s))
                                          : static_cast<uint16_t>(s);
                 if (a < minAbs) {
@@ -717,16 +738,23 @@ struct PicaAlphaByteRange {
                     }
                 }
             }
+            if (allNonNegativeOut != nullptr) {
+                *allNonNegativeOut = allNonNeg;
+            }
             return static_cast<float>(minAbs);
         }
         case Renderer3ds::PicaVertexFormat::Float: {
             bool haveMin = false;
             float minAbs = 0.0F;
+            bool allNonNeg = true;
             for (size_t i = 0U; i < count; ++i, ptr += stride) {
                 float v = 0.0F;
                 std::memcpy(&v, ptr, sizeof(float));
                 if (!std::isfinite(v)) {
                     return 0.0F;
+                }
+                if (v < 0.0F) {
+                    allNonNeg = false;
                 }
                 const float a = std::abs(v);
                 if (!haveMin || a < minAbs) {
@@ -736,6 +764,9 @@ struct PicaAlphaByteRange {
                         return 0.0F;
                     }
                 }
+            }
+            if (haveMin && allNonNegativeOut != nullptr) {
+                *allNonNegativeOut = allNonNeg;
             }
             return haveMin ? minAbs : 0.0F;
         }
@@ -751,84 +782,133 @@ struct PicaAlphaByteRange {
 [[nodiscard]] inline PicaAlphaByteRange EvaluatePicaPrimaryColorAlphaRange(
     const Renderer3ds::PicaPrimaryColorAlphaProvenance& provenance,
     std::span<const uint8_t> vertexUniformBytes,
-    bool hasVertexInputMinAbs, float vertexInputMinAbs) noexcept {
+    bool hasVertexInputMinAbs, float vertexInputMinAbs,
+    bool vertexInputAllNonNegative = true,
+    bool hasTerm1InputMinAbs = false, float term1InputMinAbs = 0.0F,
+    bool term1InputAllNonNegative = true) noexcept {
     static constexpr PicaAlphaByteRange kUnknown{0, 255};
     static constexpr PicaAlphaByteRange kOpaquePrimary{254, 255};
-    switch (provenance.Kind) {
-        case Renderer3ds::PicaPrimaryColorAlphaKind::Unmapped:
-            return kOpaquePrimary;
-        case Renderer3ds::PicaPrimaryColorAlphaKind::Uniform: {
-            float u = 0.0F;
-            if (ReadPicaVertexUniformFloat(vertexUniformBytes, provenance.UniformRow,
-                                           provenance.UniformComp, u) &&
-                std::abs(u) >= 1.0F) {
-                return kOpaquePrimary;
-            }
-            return kUnknown;
-        }
-        case Renderer3ds::PicaPrimaryColorAlphaKind::Input:
-            if (hasVertexInputMinAbs && std::isfinite(vertexInputMinAbs) &&
-                vertexInputMinAbs >= 1.0F) {
-                return kOpaquePrimary;
-            }
-            return kUnknown;
-        case Renderer3ds::PicaPrimaryColorAlphaKind::InputTimesUniform: {
-            float u = 0.0F;
-            if (hasVertexInputMinAbs && std::isfinite(vertexInputMinAbs) &&
-                vertexInputMinAbs > 0.0F &&
-                ReadPicaVertexUniformFloat(vertexUniformBytes, provenance.UniformRow,
-                                           provenance.UniformComp, u)) {
-                const double prod =
-                    static_cast<double>(vertexInputMinAbs) *
-                    std::abs(static_cast<double>(u));
-                if (prod >= 0.999) {
-                    return kOpaquePrimary;
+    using Kind = Renderer3ds::PicaPrimaryColorAlphaKind;
+
+    struct TermEval {
+        bool ProvenOpaque = false;
+        bool ProvenFinite = false;
+    };
+    const auto evalSimpleTerm = [&](Kind kind, uint8_t uRow, uint8_t uComp,
+                                    uint8_t u2Row, uint8_t u2Comp,
+                                    bool hasIn, float inMinAbs, bool inNonNeg,
+                                    bool requirePositive) noexcept -> TermEval {
+        switch (kind) {
+            case Kind::Uniform: {
+                float u = 0.0F;
+                if (!ReadPicaVertexUniformFloat(vertexUniformBytes, uRow, uComp, u)) {
+                    return {};
                 }
+                const bool ok = requirePositive ? (u >= 0.999F) : (std::abs(u) >= 1.0F);
+                return {ok, true};
             }
-            return kUnknown;
-        }
-        case Renderer3ds::PicaPrimaryColorAlphaKind::UniformTimesUniform: {
-            float u1 = 0.0F;
-            float u2 = 0.0F;
-            if (ReadPicaVertexUniformFloat(vertexUniformBytes, provenance.UniformRow,
-                                           provenance.UniformComp, u1) &&
-                ReadPicaVertexUniformFloat(vertexUniformBytes, provenance.Uniform2Row,
-                                           provenance.Uniform2Comp, u2)) {
+            case Kind::Input: {
+                if (!hasIn || !std::isfinite(inMinAbs)) {
+                    return {};
+                }
+                // Note: minAbs > 0 guarantees ComputePicaVertexAttributeComponentMinAbs
+                // scanned every element without early-exit and verified all floats finite.
+                const bool finite = inMinAbs > 0.0F;
+                const bool ok = finite && (!requirePositive || inNonNeg) && inMinAbs >= 1.0F;
+                return {ok, finite};
+            }
+            case Kind::InputTimesUniform: {
+                float u = 0.0F;
+                if (!hasIn || !std::isfinite(inMinAbs) || inMinAbs <= 0.0F ||
+                    !ReadPicaVertexUniformFloat(vertexUniformBytes, uRow, uComp, u)) {
+                    return {};
+                }
+                const double mag =
+                    static_cast<double>(inMinAbs) * std::abs(static_cast<double>(u));
+                const bool finite = std::isfinite(mag);
+                const bool signOk = !requirePositive || (inNonNeg && u > 0.0F);
+                return {finite && signOk && mag >= 0.999, finite};
+            }
+            case Kind::UniformTimesUniform: {
+                float u1 = 0.0F;
+                float u2 = 0.0F;
+                if (!ReadPicaVertexUniformFloat(vertexUniformBytes, uRow, uComp, u1) ||
+                    !ReadPicaVertexUniformFloat(vertexUniformBytes, u2Row, u2Comp, u2)) {
+                    return {};
+                }
                 const float prodF = std::abs(u1) * std::abs(u2);
                 const double prod =
-                    std::abs(static_cast<double>(u1)) *
-                    std::abs(static_cast<double>(u2));
-                if (std::isfinite(prodF) && prod >= 0.999) {
-                    return kOpaquePrimary;
-                }
+                    std::abs(static_cast<double>(u1)) * std::abs(static_cast<double>(u2));
+                const bool finite = std::isfinite(prodF);
+                const bool positive = (u1 > 0.0F && u2 > 0.0F) || (u1 < 0.0F && u2 < 0.0F);
+                const bool signOk = !requirePositive || positive;
+                return {finite && signOk && prod >= 0.999, finite};
             }
-            return kUnknown;
-        }
-        case Renderer3ds::PicaPrimaryColorAlphaKind::InputTimesTwoUniforms: {
-            float u1 = 0.0F;
-            float u2 = 0.0F;
-            if (hasVertexInputMinAbs && std::isfinite(vertexInputMinAbs) &&
-                vertexInputMinAbs > 0.0F &&
-                ReadPicaVertexUniformFloat(vertexUniformBytes, provenance.UniformRow,
-                                           provenance.UniformComp, u1) &&
-                ReadPicaVertexUniformFloat(vertexUniformBytes, provenance.Uniform2Row,
-                                           provenance.Uniform2Comp, u2) &&
-                u1 != 0.0F && u2 != 0.0F) {
+            case Kind::InputTimesTwoUniforms: {
+                float u1 = 0.0F;
+                float u2 = 0.0F;
+                if (!hasIn || !std::isfinite(inMinAbs) || inMinAbs <= 0.0F ||
+                    !ReadPicaVertexUniformFloat(vertexUniformBytes, uRow, uComp, u1) ||
+                    !ReadPicaVertexUniformFloat(vertexUniformBytes, u2Row, u2Comp, u2)) {
+                    return {};
+                }
                 const float uProdF = std::abs(u1) * std::abs(u2);
-                const double prod =
-                    static_cast<double>(vertexInputMinAbs) *
-                    std::abs(static_cast<double>(u1)) *
-                    std::abs(static_cast<double>(u2));
-                if (std::isfinite(uProdF) && std::isfinite(prod) && prod >= 0.999) {
-                    return kOpaquePrimary;
-                }
+                const double prod = static_cast<double>(inMinAbs) *
+                                    std::abs(static_cast<double>(u1)) *
+                                    std::abs(static_cast<double>(u2));
+                const bool finite = std::isfinite(uProdF) && std::isfinite(prod);
+                const bool uPositive = (u1 > 0.0F && u2 > 0.0F) || (u1 < 0.0F && u2 < 0.0F);
+                const bool signOk = !requirePositive || (inNonNeg && uPositive);
+                return {finite && signOk && u1 != 0.0F && u2 != 0.0F && prod >= 0.999, finite};
             }
+            default:
+                return {};
+        }
+    };
+
+    if (provenance.Kind == Kind::Unmapped) {
+        return kOpaquePrimary;
+    }
+    if (provenance.Kind == Kind::Unknown) {
+        return kUnknown;
+    }
+    if (provenance.HasFloorUniform) {
+        float uFloor = 0.0F;
+        if (!ReadPicaVertexUniformFloat(vertexUniformBytes, provenance.FloorUniformRow,
+                                        provenance.FloorUniformComp, uFloor)) {
             return kUnknown;
         }
-        case Renderer3ds::PicaPrimaryColorAlphaKind::Unknown:
-        default:
-            return kUnknown;
     }
+    const bool reqPos = provenance.RequirePositive || provenance.HasFloorUniform;
+    if (provenance.Kind == Kind::MinOfTwo) {
+        const TermEval t0 = evalSimpleTerm(
+            provenance.Term0Kind, provenance.UniformRow, provenance.UniformComp,
+            provenance.Uniform2Row, provenance.Uniform2Comp,
+            hasVertexInputMinAbs, vertexInputMinAbs, vertexInputAllNonNegative, true);
+        const TermEval t1 = evalSimpleTerm(
+            provenance.Term1Kind, provenance.Term1UniformRow, provenance.Term1UniformComp,
+            provenance.Term1Uniform2Row, provenance.Term1Uniform2Comp,
+            hasTerm1InputMinAbs, term1InputMinAbs, term1InputAllNonNegative, true);
+        return (t0.ProvenOpaque && t1.ProvenOpaque) ? kOpaquePrimary : kUnknown;
+    }
+    if (provenance.Kind == Kind::MaxOfTwo) {
+        const TermEval t0 = evalSimpleTerm(
+            provenance.Term0Kind, provenance.UniformRow, provenance.UniformComp,
+            provenance.Uniform2Row, provenance.Uniform2Comp,
+            hasVertexInputMinAbs, vertexInputMinAbs, vertexInputAllNonNegative, true);
+        const TermEval t1 = evalSimpleTerm(
+            provenance.Term1Kind, provenance.Term1UniformRow, provenance.Term1UniformComp,
+            provenance.Term1Uniform2Row, provenance.Term1Uniform2Comp,
+            hasTerm1InputMinAbs, term1InputMinAbs, term1InputAllNonNegative, true);
+        return (t0.ProvenFinite && t1.ProvenFinite && (t0.ProvenOpaque || t1.ProvenOpaque))
+                   ? kOpaquePrimary
+                   : kUnknown;
+    }
+    const TermEval t = evalSimpleTerm(
+        provenance.Kind, provenance.UniformRow, provenance.UniformComp,
+        provenance.Uniform2Row, provenance.Uniform2Comp,
+        hasVertexInputMinAbs, vertexInputMinAbs, vertexInputAllNonNegative, reqPos);
+    return t.ProvenOpaque ? kOpaquePrimary : kUnknown;
 }
 
 // intermediate constants and products widen conservatively by +/- 1 LSB so

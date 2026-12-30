@@ -16086,6 +16086,152 @@ int main() {
     }
     std::puts("sm3dl_deko3d_backend_tests: Wave 32C-Part1 ZCULL TargetUnbound elision + SMAA scissors: ok");
   }
+  // Wave 32C-Part2: idle slab recycle + <=1 destroy/Evict cap + MinOfTwo/MaxOfTwo Early-Z soundness.
+  {
+    using Fast::Deko3d::ComputePicaVertexAttributeComponentMinAbs;
+    using Fast::Deko3d::EvaluatePicaPrimaryColorAlphaRange;
+    using Fast::Deko3d::kPicaMaxSlabDestroysPerEvict;
+    using Fast::Deko3d::PicaIdleSlabReclaimAction;
+    using Fast::Deko3d::PlanPicaIdleSlabReclaim;
+    using Fast::Renderer3ds::PicaPrimaryColorAlphaKind;
+    using Fast::Renderer3ds::PicaPrimaryColorAlphaProvenance;
+    using Fast::Renderer3ds::PicaVertexFormat;
+
+    // 1) Idle slab reclaim recycles into ready pools first and caps actual destroys to <= 1 per Evict.
+    {
+      Require(kPicaMaxSlabDestroysPerEvict == 1U, "Wave 32C-Part2: Evict slab destroy cap defaults to 1/frame");
+      // Within idle hysteresis, inRetired, or at warm reserve -> Keep.
+      Require(PlanPicaIdleSlabReclaim(5U, 4U, 300U, 200U, 180U, false, 0U, 2U, 0U) == PicaIdleSlabReclaimAction::Keep &&
+                  PlanPicaIdleSlabReclaim(5U, 4U, 400U, 200U, 180U, true, 0U, 2U, 0U) == PicaIdleSlabReclaimAction::Keep &&
+                  PlanPicaIdleSlabReclaim(4U, 4U, 400U, 200U, 180U, false, 0U, 2U, 0U) == PicaIdleSlabReclaimAction::Keep,
+              "Wave 32C-Part2: idle slab within hysteresis, retired, or at warm reserve is kept");
+      // Above reserve + expired + ready pool below target -> RecycleReady (0 destroys consumed).
+      Require(PlanPicaIdleSlabReclaim(6U, 4U, 380U, 200U, 180U, false, 0U, 2U, 0U) ==
+                      PicaIdleSlabReclaimAction::RecycleReady &&
+                  PlanPicaIdleSlabReclaim(6U, 4U, 380U, 200U, 180U, false, 1U, 2U, 1U) ==
+                      PicaIdleSlabReclaimAction::RecycleReady,
+              "Wave 32C-Part2: idle slab recycles into ready pool even after per-frame destroy cap is reached");
+      // Ready pool full -> DeferDestroy for first slab, Keep for second slab in same Evict.
+      Require(PlanPicaIdleSlabReclaim(6U, 4U, 380U, 200U, 180U, false, 2U, 2U, 0U) ==
+                      PicaIdleSlabReclaimAction::DeferDestroy &&
+                  PlanPicaIdleSlabReclaim(5U, 4U, 380U, 200U, 180U, false, 2U, 2U, 1U) ==
+                      PicaIdleSlabReclaimAction::Keep,
+              "Wave 32C-Part2: Evict caps actual slab ReleaseMemBlock calls to <= 1 per frame");
+    }
+
+    // 2) Vertex attribute allNonNegative tracking + MinOfTwo/MaxOfTwo/FloorUniform Early-Z evaluation.
+    {
+      const std::array<uint8_t, 4> u8Opaque{255U, 255U, 255U, 255U};
+      bool nonNegU8 = false;
+      const float minU8 = ComputePicaVertexAttributeComponentMinAbs(
+          u8Opaque, 1U, false, PicaVertexFormat::UnsignedByte, 1U, 0U, 0U, &nonNegU8);
+      Require(minU8 == 255.0F && nonNegU8, "UnsignedByte attribute must report allNonNegative=true");
+
+      const std::array<float, 2> fPos{1.0F, 2.0F};
+      const std::array<float, 2> fNeg{1.0F, -1.0F};
+      bool nonNegFPos = false;
+      bool nonNegFNeg = true;
+      const float minFPos = ComputePicaVertexAttributeComponentMinAbs(
+          std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(fPos.data()), sizeof(fPos)),
+          4U, false, PicaVertexFormat::Float, 1U, 0U, 0U, &nonNegFPos);
+      const float minFNeg = ComputePicaVertexAttributeComponentMinAbs(
+          std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(fNeg.data()), sizeof(fNeg)),
+          4U, false, PicaVertexFormat::Float, 1U, 0U, 0U, &nonNegFNeg);
+      Require(minFPos == 1.0F && nonNegFPos && minFNeg == 1.0F && !nonNegFNeg,
+              "Float attribute must clear allNonNegative when any vertex element is negative");
+
+      std::vector<uint8_t> uBuf(
+          Fast::Sm3dl::kPicaPackedVertexFloatOffset + 96U * Fast::Sm3dl::kPicaPackedVec4Bytes, 0U);
+      const auto setUniform = [&](uint32_t row, uint32_t comp, float val) {
+        const size_t off = Fast::Sm3dl::kPicaPackedVertexFloatOffset +
+                           row * Fast::Sm3dl::kPicaPackedVec4Bytes + comp * sizeof(float);
+        std::memcpy(uBuf.data() + off, &val, sizeof(float));
+      };
+      setUniform(5U, 3U, 1.0F);  // c5.w = +1.0
+      setUniform(6U, 3U, -1.0F); // c6.w = -1.0
+      setUniform(7U, 3U, 0.5F);  // c7.w = +0.5
+      setUniform(95U, 0U, 0.0F); // c95.x = 0.0 (floor)
+      setUniform(95U, 1U, 1.0F); // c95.y = 1.0 (ceil)
+      setUniform(95U, 2U, std::numeric_limits<float>::quiet_NaN()); // c95.z = NaN
+      const auto uBytes = std::span<const uint8_t>(uBuf.data(), uBuf.size());
+
+      // MinOfTwo(InputTimesUniform(v3.w*c5.w), Uniform(c95.y)) + FloorUniform(c95.x): saturate [0,1].
+      PicaPrimaryColorAlphaProvenance satProv{};
+      satProv.Kind = PicaPrimaryColorAlphaKind::MinOfTwo;
+      satProv.Term0Kind = PicaPrimaryColorAlphaKind::InputTimesUniform;
+      satProv.InputReg = 3U;
+      satProv.InputComp = 3U;
+      satProv.UniformRow = 5U;
+      satProv.UniformComp = 3U;
+      satProv.Term1Kind = PicaPrimaryColorAlphaKind::Uniform;
+      satProv.Term1UniformRow = 95U;
+      satProv.Term1UniformComp = 1U;
+      satProv.HasFloorUniform = true;
+      satProv.FloorUniformRow = 95U;
+      satProv.FloorUniformComp = 0U;
+      satProv.RequirePositive = true;
+
+      Require(EvaluatePicaPrimaryColorAlphaRange(satProv, uBytes, true, 1.0F, true).MinByte == 254U,
+              "Wave 32C-Part2: saturate(v*c5, 0, 1) proves opaque when v>=1 non-neg and c5>=1");
+      Require(EvaluatePicaPrimaryColorAlphaRange(satProv, uBytes, true, 1.0F, false).MinByte == 0U,
+              "Wave 32C-Part2: saturate rejects negative vertex input (allNonNegative=false)");
+      auto satNegUniform = satProv;
+      satNegUniform.UniformRow = 6U; // -1.0
+      Require(EvaluatePicaPrimaryColorAlphaRange(satNegUniform, uBytes, true, 1.0F, true).MinByte == 0U,
+              "Wave 32C-Part2: saturate rejects negative uniform factor (-1.0)");
+      auto satHalfCeil = satProv;
+      satHalfCeil.Term1UniformRow = 7U;
+      satHalfCeil.Term1UniformComp = 3U; // 0.5
+      Require(EvaluatePicaPrimaryColorAlphaRange(satHalfCeil, uBytes, true, 1.0F, true).MinByte == 0U,
+              "Wave 32C-Part2: MinOfTwo rejects ceiling uniform < 0.999");
+      auto satNanFloor = satProv;
+      satNanFloor.FloorUniformComp = 2U; // NaN
+      Require(EvaluatePicaPrimaryColorAlphaRange(satNanFloor, uBytes, true, 1.0F, true).MinByte == 0U,
+              "Wave 32C-Part2: saturate rejects non-finite NaN floor uniform");
+
+      // MaxOfTwo(InputTimesUniform(v3.w*c5.w), Uniform(c95.x=0.0)):
+      PicaPrimaryColorAlphaProvenance maxProv{};
+      maxProv.Kind = PicaPrimaryColorAlphaKind::MaxOfTwo;
+      maxProv.Term0Kind = PicaPrimaryColorAlphaKind::InputTimesUniform;
+      maxProv.InputReg = 3U;
+      maxProv.InputComp = 3U;
+      maxProv.UniformRow = 5U;
+      maxProv.UniformComp = 3U;
+      maxProv.Term1Kind = PicaPrimaryColorAlphaKind::Uniform;
+      maxProv.Term1UniformRow = 95U;
+      maxProv.Term1UniformComp = 0U;
+      maxProv.RequirePositive = true;
+      Require(EvaluatePicaPrimaryColorAlphaRange(maxProv, uBytes, true, 1.0F, true).MinByte == 254U,
+              "Wave 32C-Part2: MAX(v*c5, 0.0) proves opaque when v>=1 non-neg and c5>=1");
+      Require(EvaluatePicaPrimaryColorAlphaRange(maxProv, uBytes, true, 1.0F, false).MinByte == 0U,
+              "Wave 32C-Part2: MAX(v*c5, 0.0) rejects negative vertex input");
+      Require(EvaluatePicaPrimaryColorAlphaRange(maxProv, uBytes, true, 0.5F, true).MinByte == 0U,
+              "Wave 32C-Part2: MAX(0.5, 0.0) stays unproven");
+
+      // Two-input MinOfTwo(v3*c5, v4*c5): requires BOTH inputs non-negative & >= 1.
+      PicaPrimaryColorAlphaProvenance minTwoInputs{};
+      minTwoInputs.Kind = PicaPrimaryColorAlphaKind::MinOfTwo;
+      minTwoInputs.Term0Kind = PicaPrimaryColorAlphaKind::InputTimesUniform;
+      minTwoInputs.InputReg = 3U;
+      minTwoInputs.InputComp = 3U;
+      minTwoInputs.UniformRow = 5U;
+      minTwoInputs.UniformComp = 3U;
+      minTwoInputs.Term1Kind = PicaPrimaryColorAlphaKind::InputTimesUniform;
+      minTwoInputs.Term1InputReg = 4U;
+      minTwoInputs.Term1InputComp = 3U;
+      minTwoInputs.Term1UniformRow = 5U;
+      minTwoInputs.Term1UniformComp = 3U;
+      minTwoInputs.RequirePositive = true;
+      Require(EvaluatePicaPrimaryColorAlphaRange(minTwoInputs, uBytes, true, 1.0F, true, true, 1.0F, true).MinByte ==
+                      254U &&
+                  EvaluatePicaPrimaryColorAlphaRange(minTwoInputs, uBytes, true, 1.0F, true, true, 0.5F, true).MinByte ==
+                      0U &&
+                  EvaluatePicaPrimaryColorAlphaRange(minTwoInputs, uBytes, true, 1.0F, true, true, 1.0F, false).MinByte ==
+                      0U,
+              "Wave 32C-Part2: MinOfTwo with two vertex inputs requires both >= +0.999 and non-negative");
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Wave 32C-Part2 slab recycle/cap + Min/Max Early-Z: ok");
+  }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;
 }

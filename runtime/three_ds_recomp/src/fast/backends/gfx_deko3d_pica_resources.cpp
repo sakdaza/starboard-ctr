@@ -484,6 +484,7 @@ bool PicaResources::Init(Device& device) {
     const MemoryPolicy::WarmReserve warmReserve = MemoryPolicy::ComputeWarmReserve(fullTitleOverrideRam);
     mWarmImageSlabs = warmReserve.ImageSlabs;
     mWarmLargeImageSlabs = warmReserve.LargeImageSlabs;
+    mWarmHugeImageSlabs = fullTitleOverrideRam ? 1U : 0U;
     mWarmGeometrySlabs = warmReserve.GeometrySlabs;
     Log("resources: warm reserve %s (heap %llu MiB, process %llu MiB)", fullTitleOverrideRam ? "full" : "lean",
         static_cast<unsigned long long>(heapCapacity >> 20),
@@ -1356,6 +1357,7 @@ void PicaResources::StartSlabPrewarmer(bool fullRam) noexcept {
     }
     mTargetReadySmallSlabs = fullRam ? 2U : 1U;
     mTargetReadyHugeSlabs = fullRam ? 1U : 0U;
+    mTargetReadyGeomSlabs = fullRam ? 1U : 0U;
     mSlabPrewarmFailed = false;
     PollAsyncSlabPrewarms();
 }
@@ -1370,6 +1372,10 @@ void PicaResources::StopSlabPrewarmer() noexcept {
             mDevice->AbandonBlockAsync(mHugeSlabPrewarmToken);
             mHugeSlabPrewarmToken = 0U;
         }
+        if (mGeomSlabPrewarmToken != 0U) {
+            mDevice->AbandonBlockAsync(mGeomSlabPrewarmToken);
+            mGeomSlabPrewarmToken = 0U;
+        }
     }
     for (DkMemBlock b : mReadySmallImageSlabs) {
         Device::DestroyBlock(b);
@@ -1381,8 +1387,15 @@ void PicaResources::StopSlabPrewarmer() noexcept {
         }
     }
     mReadyHugeImageSlabs.clear();
+    for (DkMemBlock b : mReadyGeometrySlabs) {
+        if (b != nullptr) {
+            Device::DestroyBlock(b);
+        }
+    }
+    mReadyGeometrySlabs.clear();
     mTargetReadySmallSlabs = 0U;
     mTargetReadyHugeSlabs = 0U;
+    mTargetReadyGeomSlabs = 0U;
     mSlabPrewarmFailed = false;
 }
 
@@ -1424,6 +1437,23 @@ void PicaResources::PollAsyncSlabPrewarms() noexcept {
             mSlabPrewarmFailed = true;
         }
     }
+    if (mGeomSlabPrewarmToken != 0U) {
+        const auto polled = mDevice->PollBlockAsync(mGeomSlabPrewarmToken);
+        if (polled.State == PicaBlockRequestState::Ready) {
+            mGeomSlabPrewarmToken = 0U;
+            if (polled.Block != nullptr) {
+                if (mReadyGeometrySlabs.size() < mTargetReadyGeomSlabs) {
+                    mReadyGeometrySlabs.push_back(polled.Block);
+                } else {
+                    ReleaseMemBlock(polled.Block);
+                }
+            }
+        } else if (polled.State == PicaBlockRequestState::Failed ||
+                   polled.State == PicaBlockRequestState::Invalid) {
+            mGeomSlabPrewarmToken = 0U;
+            mSlabPrewarmFailed = true;
+        }
+    }
     if (!mSlabPrewarmFailed) {
         if (mSmallSlabPrewarmToken == 0U && mReadySmallImageSlabs.size() < mTargetReadySmallSlabs) {
             mSmallSlabPrewarmToken = mDevice->RequestBlockAsync(
@@ -1434,6 +1464,12 @@ void PicaResources::PollAsyncSlabPrewarms() noexcept {
             mHugeSlabPrewarmToken = mDevice->RequestBlockAsync(
                 kHugeImageSlabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
                 "bg prewarm huge image slab");
+        }
+        if (mGeomSlabPrewarmToken == 0U && mReadyGeometrySlabs.size() < mTargetReadyGeomSlabs &&
+            mGeometrySlabs.size() >= mWarmGeometrySlabs) {
+            mGeomSlabPrewarmToken = mDevice->RequestBlockAsync(
+                kGeometrySlabBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached,
+                "bg prewarm geometry slab");
         }
     }
 }
@@ -1450,6 +1486,16 @@ DkMemBlock PicaResources::TryTakePrewarmedImageSlab(uint8_t tier) noexcept {
     if (!q.empty()) {
         block = q.back();
         q.pop_back();
+    }
+    return block;
+}
+
+DkMemBlock PicaResources::TryTakePrewarmedGeometrySlab() noexcept {
+    PollAsyncSlabPrewarms();
+    DkMemBlock block = nullptr;
+    if (!mReadyGeometrySlabs.empty()) {
+        block = mReadyGeometrySlabs.back();
+        mReadyGeometrySlabs.pop_back();
     }
     return block;
 }
@@ -1900,7 +1946,7 @@ size_t PicaResources::ReleaseGpuFreeLargeStaging() {
     for (auto it = mLargeStagingPool.begin(); it != mLargeStagingPool.end(); ++it) {
         if (IsLargeStagingSlotGpuFree(it->LastUsedFrame, mFrame, kFramesInFlight)) {
             if (it->Block != nullptr) {
-                Device::DestroyBlock(it->Block);
+                ReleaseMemBlock(it->Block);
             }
             ++released;
         } else {
@@ -2012,9 +2058,15 @@ bool PicaResources::AllocateGeometryStorage(uint32_t byteSize, SlabAllocation& s
     if (byteSize <= kGeometrySlabMaxAlloc) {
         slabOut = mGeometrySlabPool.TryAllocate(byteSize, kGeometryCacheLineAlign);
         if (!slabOut.Valid()) {
-            DkMemBlock slab =
-                mDevice->MakeBlock(kGeometrySlabBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached,
-                                   "geometry slab");
+            DkMemBlock slab = TryTakePrewarmedGeometrySlab();
+            const bool tookPrewarmed = (slab != nullptr);
+            if (slab == nullptr) {
+                slab = mDevice->MakeBlock(kGeometrySlabBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached,
+                                          "geometry slab");
+            }
+            if (tookPrewarmed) {
+                NotifySlabPrewarmer();
+            }
             if (slab != nullptr) {
                 const uint32_t slabIdx = mGeometrySlabPool.AddSlab(kGeometrySlabBytes);
                 const GeometrySlabInfo info{
@@ -2631,12 +2683,16 @@ void PicaResources::Evict() {
         }
     }
     // Reclaim completely empty image/geometry slabs after idle hysteresis while
-    // keeping the warm reserve so level transitions never churn dkMemBlockCreate
-    // /Destroy and long sessions never bloat Switch RAM past the eviction budget.
+    // keeping the warm reserve, recycling into ready prewarm pools first (0
+    // kernel ioctls) and capping actual async destroys to <= 1 slab per frame
+    // so Evict never bursts dkMemBlockDestroy against gMemBlockMutex.
     constexpr uint64_t kSlabReclaimIdleFrames = 180U;
+    uint32_t slabDestroysThisFrame = 0U;
     const auto reclaimTier = [&](uint8_t tier, std::vector<DkMemBlock>& slabs,
                                  std::vector<uint64_t>& emptySince, SlabPool& pool,
-                                 size_t warmReserve, uint64_t idleFrames) {
+                                 size_t warmReserve, uint64_t idleFrames,
+                                 std::vector<DkMemBlock>& readyPool, size_t targetReady,
+                                 uint64_t& prewarmToken) {
         for (uint32_t i = 0U; i < slabs.size(); ++i) {
             if (slabs[i] == nullptr) {
                 continue;
@@ -2649,29 +2705,42 @@ void PicaResources::Evict() {
                 emptySince[i] = mFrame;
                 continue;
             }
-            if (pool.ActiveSlabCount() > warmReserve &&
-                mFrame >= emptySince[i] + idleFrames) {
-                bool inRetired = false;
-                for (const RetiredImage& retired : mRetiredImages) {
-                    if (retired.Allocation.PoolTier == tier && retired.Allocation.Slab.Valid() &&
-                        retired.Allocation.Slab.SlabIndex == i) {
-                        inRetired = true;
-                        break;
+            bool inRetired = false;
+            for (const RetiredImage& retired : mRetiredImages) {
+                if (retired.Allocation.PoolTier == tier && retired.Allocation.Slab.Valid() &&
+                    retired.Allocation.Slab.SlabIndex == i) {
+                    inRetired = true;
+                    break;
+                }
+            }
+            const auto action = PlanPicaIdleSlabReclaim(
+                pool.ActiveSlabCount(), warmReserve, mFrame, emptySince[i], idleFrames,
+                inRetired, readyPool.size(), targetReady, slabDestroysThisFrame);
+            if (action == PicaIdleSlabReclaimAction::Keep) {
+                continue;
+            }
+            if (pool.ReclaimEmptySlab(i)) {
+                if (action == PicaIdleSlabReclaimAction::RecycleReady) {
+                    readyPool.push_back(slabs[i]);
+                    if (readyPool.size() >= targetReady && prewarmToken != 0U && mDevice != nullptr) {
+                        mDevice->AbandonBlockAsync(prewarmToken);
+                        prewarmToken = 0U;
                     }
-                }
-                if (!inRetired && pool.ReclaimEmptySlab(i)) {
+                } else {
                     ReleaseMemBlock(slabs[i]);
-                    slabs[i] = nullptr;
-                    emptySince[i] = ~0ULL;
+                    ++slabDestroysThisFrame;
                 }
+                slabs[i] = nullptr;
+                emptySince[i] = ~0ULL;
             }
         }
     };
-    reclaimTier(0U, mImageSlabs, mImageSlabEmptySince, mImageSlabPool, mWarmImageSlabs, kSlabReclaimIdleFrames);
+    reclaimTier(0U, mImageSlabs, mImageSlabEmptySince, mImageSlabPool, mWarmImageSlabs, kSlabReclaimIdleFrames,
+                mReadySmallImageSlabs, mTargetReadySmallSlabs, mSmallSlabPrewarmToken);
     reclaimTier(1U, mLargeImageSlabs, mLargeImageSlabEmptySince, mLargeImageSlabPool, mWarmLargeImageSlabs,
-                kSlabReclaimIdleFrames);
-    reclaimTier(2U, mHugeImageSlabs, mHugeImageSlabEmptySince, mHugeImageSlabPool, kWarmHugeImageSlabs,
-                kSlabReclaimIdleFrames);
+                kSlabReclaimIdleFrames, mReadySmallImageSlabs, mTargetReadySmallSlabs, mSmallSlabPrewarmToken);
+    reclaimTier(2U, mHugeImageSlabs, mHugeImageSlabEmptySince, mHugeImageSlabPool, mWarmHugeImageSlabs,
+                kSlabReclaimIdleFrames, mReadyHugeImageSlabs, mTargetReadyHugeSlabs, mHugeSlabPrewarmToken);
     for (uint32_t i = 0U; i < mGeometrySlabs.size(); ++i) {
         if (mGeometrySlabs[i].Block == nullptr) {
             continue;
@@ -2684,19 +2753,33 @@ void PicaResources::Evict() {
             mGeometrySlabs[i].EmptySinceFrame = mFrame;
             continue;
         }
-        if (mGeometrySlabPool.ActiveSlabCount() > mWarmGeometrySlabs &&
-            mFrame >= mGeometrySlabs[i].EmptySinceFrame + kSlabReclaimIdleFrames) {
-            bool inRetired = false;
-            for (const RetiredGeometry& retired : mRetiredGeometry) {
-                if (retired.Slab.Valid() && retired.Slab.SlabIndex == i) {
-                    inRetired = true;
-                    break;
+        bool inRetired = false;
+        for (const RetiredGeometry& retired : mRetiredGeometry) {
+            if (retired.Slab.Valid() && retired.Slab.SlabIndex == i) {
+                inRetired = true;
+                break;
+            }
+        }
+        const auto action = PlanPicaIdleSlabReclaim(
+            mGeometrySlabPool.ActiveSlabCount(), mWarmGeometrySlabs, mFrame,
+            mGeometrySlabs[i].EmptySinceFrame, kSlabReclaimIdleFrames, inRetired,
+            mReadyGeometrySlabs.size(), mTargetReadyGeomSlabs, slabDestroysThisFrame);
+        if (action == PicaIdleSlabReclaimAction::Keep) {
+            continue;
+        }
+        if (mGeometrySlabPool.ReclaimEmptySlab(i)) {
+            if (action == PicaIdleSlabReclaimAction::RecycleReady) {
+                mReadyGeometrySlabs.push_back(mGeometrySlabs[i].Block);
+                if (mReadyGeometrySlabs.size() >= mTargetReadyGeomSlabs && mGeomSlabPrewarmToken != 0U &&
+                    mDevice != nullptr) {
+                    mDevice->AbandonBlockAsync(mGeomSlabPrewarmToken);
+                    mGeomSlabPrewarmToken = 0U;
                 }
-            }
-            if (!inRetired && mGeometrySlabPool.ReclaimEmptySlab(i)) {
+            } else {
                 ReleaseMemBlock(mGeometrySlabs[i].Block);
-                mGeometrySlabs[i] = {};
+                ++slabDestroysThisFrame;
             }
+            mGeometrySlabs[i] = {};
         }
     }
     if (mAddressVersions.size() > mTextures.size() * 2U + 256U) {

@@ -2312,6 +2312,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     bool primNeedsInput = false;
     bool primHasMinAbs = false;
     float primMinAbs = 0.0F;
+    bool primAllNonNeg = true;
     bool primOpaque = false;
     if (canEvalAlphaTest && !noColorShader &&
         alphaEval.Outcome == Deko3d::PicaAlphaTestOutcome::Dynamic &&
@@ -2319,86 +2320,112 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         Deko3d::PicaAlphaByteRange primaryAlphaRange{0, 255};
         const auto& primProv = draw.PrimaryColorAlphaProvenance;
         primTevReadsSrc0 = Deko3d::PicaTevAlphaReadsSource(*draw.TevProgram, 0U);
-        primNeedsInput =
-            primProv.Kind == Renderer3ds::PicaPrimaryColorAlphaKind::Input ||
-            primProv.Kind == Renderer3ds::PicaPrimaryColorAlphaKind::InputTimesUniform ||
-            primProv.Kind == Renderer3ds::PicaPrimaryColorAlphaKind::InputTimesTwoUniforms;
+        const auto kindNeedsInput = [](Renderer3ds::PicaPrimaryColorAlphaKind k) noexcept -> bool {
+            return k == Renderer3ds::PicaPrimaryColorAlphaKind::Input ||
+                   k == Renderer3ds::PicaPrimaryColorAlphaKind::InputTimesUniform ||
+                   k == Renderer3ds::PicaPrimaryColorAlphaKind::InputTimesTwoUniforms;
+        };
+        const bool isBinaryClamp =
+            primProv.Kind == Renderer3ds::PicaPrimaryColorAlphaKind::MinOfTwo ||
+            primProv.Kind == Renderer3ds::PicaPrimaryColorAlphaKind::MaxOfTwo;
+        const bool term0NeedsInput =
+            isBinaryClamp ? kindNeedsInput(primProv.Term0Kind) : kindNeedsInput(primProv.Kind);
+        const bool term1NeedsInput = isBinaryClamp && kindNeedsInput(primProv.Term1Kind);
+        primNeedsInput = term0NeedsInput || term1NeedsInput;
         if (primProv.Kind != Renderer3ds::PicaPrimaryColorAlphaKind::Unknown &&
             primTevReadsSrc0) {
-            float minAbs = 0.0F;
-            bool hasMinAbs = false;
-            if (primNeedsInput) {
+            const auto resolveInputMinAbs = [&](uint8_t inputReg, uint8_t inputComp,
+                                                float& minAbsOut, bool& allNonNegOut) -> bool {
                 const Renderer3ds::PicaVertexAttributeView* matchedAttr = nullptr;
                 for (const auto& attr : draw.VertexAttributes) {
-                    if (attr.Location == primProv.InputReg) {
+                    if (attr.Location == inputReg) {
                         matchedAttr = &attr;
                         break;
                     }
                 }
-                if (matchedAttr != nullptr && primProv.InputComp == 3U &&
-                    matchedAttr->ComponentCount < 4U) {
+                if (matchedAttr == nullptr) {
+                    return false;
+                }
+                if (inputComp == 3U && matchedAttr->ComponentCount < 4U) {
                     // FillDkVertexInputState maps 1/2/3-component attributes to
                     // DkVtxAttribSize_{1,2,3}x*, where HW vertex fetch fills
-                    // the missing .w lane (component 3) with exact 1.0F.
-                    minAbs = 1.0F;
-                    hasMinAbs = true;
-                } else if (matchedAttr != nullptr && primProv.InputComp < matchedAttr->ComponentCount) {
-                    const Renderer3ds::PicaVertexBindingView* matchedBinding = nullptr;
-                    for (const auto& b : draw.VertexBindings) {
-                        if (b.Binding == matchedAttr->Binding) {
-                            matchedBinding = &b;
-                            break;
-                        }
-                    }
-                    if (matchedBinding != nullptr) {
-                        if (matchedBinding->PerInstance) {
-                            minAbs = Deko3d::ComputePicaVertexAttributeComponentMinAbs(
-                                matchedBinding->Bytes, matchedBinding->ByteStride, true,
-                                matchedAttr->Format, matchedAttr->ComponentCount,
-                                matchedAttr->ByteOffset, primProv.InputComp);
-                            hasMinAbs = true;
-                        } else if (mDrawResources.CachedGeometry != nullptr) {
-                            const auto* cachedGeo = mDrawResources.CachedGeometry;
-                            const uint8_t fmtKey = static_cast<uint8_t>(matchedAttr->Format);
-                            bool memoHit = false;
-                            for (uint8_t i = 0U; i < cachedGeo->ColorAttribAlphaMemoCount; ++i) {
-                                const auto& m = cachedGeo->ColorAttribAlphaMemos[i];
-                                if (m.Binding == matchedAttr->Binding && m.Format == fmtKey &&
-                                    m.ComponentCount == matchedAttr->ComponentCount &&
-                                    m.ComponentIndex == primProv.InputComp &&
-                                    m.ByteOffset == matchedAttr->ByteOffset && !m.PerInstance) {
-                                    minAbs = m.MinAbs;
-                                    memoHit = true;
-                                    break;
-                                }
-                            }
-                            if (!memoHit) {
-                                minAbs = Deko3d::ComputePicaVertexAttributeComponentMinAbs(
-                                    matchedBinding->Bytes, matchedBinding->ByteStride, false,
-                                    matchedAttr->Format, matchedAttr->ComponentCount,
-                                    matchedAttr->ByteOffset, primProv.InputComp);
-                                if (cachedGeo->ColorAttribAlphaMemoCount <
-                                    cachedGeo->ColorAttribAlphaMemos.size()) {
-                                    cachedGeo->ColorAttribAlphaMemos[cachedGeo->ColorAttribAlphaMemoCount++] = {
-                                        matchedAttr->Binding,
-                                        fmtKey,
-                                        matchedAttr->ComponentCount,
-                                        primProv.InputComp,
-                                        matchedAttr->ByteOffset,
-                                        false,
-                                        minAbs,
-                                    };
-                                }
-                            }
-                            hasMinAbs = true;
-                        }
+                    // the missing .w lane (component 3) with exact +1.0F.
+                    minAbsOut = 1.0F;
+                    allNonNegOut = true;
+                    return true;
+                }
+                if (inputComp >= matchedAttr->ComponentCount) {
+                    return false;
+                }
+                const Renderer3ds::PicaVertexBindingView* matchedBinding = nullptr;
+                for (const auto& b : draw.VertexBindings) {
+                    if (b.Binding == matchedAttr->Binding) {
+                        matchedBinding = &b;
+                        break;
                     }
                 }
-            }
-            primHasMinAbs = hasMinAbs;
-            primMinAbs = minAbs;
+                if (matchedBinding == nullptr) {
+                    return false;
+                }
+                if (matchedBinding->PerInstance) {
+                    minAbsOut = Deko3d::ComputePicaVertexAttributeComponentMinAbs(
+                        matchedBinding->Bytes, matchedBinding->ByteStride, true,
+                        matchedAttr->Format, matchedAttr->ComponentCount,
+                        matchedAttr->ByteOffset, inputComp, &allNonNegOut);
+                    return true;
+                }
+                if (mDrawResources.CachedGeometry == nullptr) {
+                    return false;
+                }
+                const auto* cachedGeo = mDrawResources.CachedGeometry;
+                const uint8_t fmtKey = static_cast<uint8_t>(matchedAttr->Format);
+                for (uint8_t i = 0U; i < cachedGeo->ColorAttribAlphaMemoCount; ++i) {
+                    const auto& m = cachedGeo->ColorAttribAlphaMemos[i];
+                    if (m.Binding == matchedAttr->Binding && m.Format == fmtKey &&
+                        m.ComponentCount == matchedAttr->ComponentCount &&
+                        m.ComponentIndex == inputComp &&
+                        m.ByteOffset == matchedAttr->ByteOffset && !m.PerInstance) {
+                        minAbsOut = m.MinAbs;
+                        allNonNegOut = m.AllNonNegative;
+                        return true;
+                    }
+                }
+                minAbsOut = Deko3d::ComputePicaVertexAttributeComponentMinAbs(
+                    matchedBinding->Bytes, matchedBinding->ByteStride, false,
+                    matchedAttr->Format, matchedAttr->ComponentCount,
+                    matchedAttr->ByteOffset, inputComp, &allNonNegOut);
+                if (cachedGeo->ColorAttribAlphaMemoCount <
+                    cachedGeo->ColorAttribAlphaMemos.size()) {
+                    cachedGeo->ColorAttribAlphaMemos[cachedGeo->ColorAttribAlphaMemoCount++] = {
+                        matchedAttr->Binding,
+                        fmtKey,
+                        matchedAttr->ComponentCount,
+                        inputComp,
+                        matchedAttr->ByteOffset,
+                        false,
+                        allNonNegOut,
+                        minAbsOut,
+                    };
+                }
+                return true;
+            };
+            float minAbs0 = 0.0F;
+            bool allNonNeg0 = true;
+            const bool hasMinAbs0 =
+                term0NeedsInput && resolveInputMinAbs(primProv.InputReg, primProv.InputComp,
+                                                      minAbs0, allNonNeg0);
+            float minAbs1 = 0.0F;
+            bool allNonNeg1 = true;
+            const bool hasMinAbs1 =
+                term1NeedsInput && resolveInputMinAbs(primProv.Term1InputReg, primProv.Term1InputComp,
+                                                      minAbs1, allNonNeg1);
+            primHasMinAbs = (!term0NeedsInput || hasMinAbs0) && (!term1NeedsInput || hasMinAbs1);
+            primMinAbs = (term0NeedsInput && term1NeedsInput) ? std::min(minAbs0, minAbs1)
+                                                              : (term0NeedsInput ? minAbs0 : minAbs1);
+            primAllNonNeg = (!term0NeedsInput || allNonNeg0) && (!term1NeedsInput || allNonNeg1);
             primaryAlphaRange = Deko3d::EvaluatePicaPrimaryColorAlphaRange(
-                primProv, draw.VertexUniformBytes, hasMinAbs, minAbs);
+                primProv, draw.VertexUniformBytes, hasMinAbs0, minAbs0, allNonNeg0,
+                hasMinAbs1, minAbs1, allNonNeg1);
         }
         primOpaque = (primaryAlphaRange.MinByte >= 254);
         if (primOpaque) {
@@ -2455,9 +2482,32 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
             } else if (draw.PrimaryColorAlphaProvenance.Kind ==
                        Renderer3ds::PicaPrimaryColorAlphaKind::Unknown) {
                 ++mCounters.PicaAlphaPromoWhyUnknown;
+                switch (draw.PrimaryColorAlphaProvenance.UnknownWhy) {
+                    case Renderer3ds::PicaPrimaryColorAlphaUnknownWhy::Gs:
+                        ++mCounters.PicaAlphaPromoUnkGs;
+                        break;
+                    case Renderer3ds::PicaPrimaryColorAlphaUnknownWhy::Loop:
+                        ++mCounters.PicaAlphaPromoUnkLoop;
+                        break;
+                    case Renderer3ds::PicaPrimaryColorAlphaUnknownWhy::Branch:
+                        ++mCounters.PicaAlphaPromoUnkBranch;
+                        break;
+                    case Renderer3ds::PicaPrimaryColorAlphaUnknownWhy::Op:
+                        ++mCounters.PicaAlphaPromoUnkOp;
+                        break;
+                    case Renderer3ds::PicaPrimaryColorAlphaUnknownWhy::Out:
+                        ++mCounters.PicaAlphaPromoUnkOut;
+                        break;
+                    case Renderer3ds::PicaPrimaryColorAlphaUnknownWhy::NoFlat:
+                    case Renderer3ds::PicaPrimaryColorAlphaUnknownWhy::None:
+                    default:
+                        ++mCounters.PicaAlphaPromoUnkNoFlat;
+                        break;
+                }
             } else if (primNeedsInput && !primHasMinAbs) {
                 ++mCounters.PicaAlphaPromoWhyInputNoAttr;
-            } else if (primNeedsInput && primMinAbs < 0.999F) {
+            } else if (primNeedsInput && (primMinAbs < 0.999F ||
+                                          (draw.PrimaryColorAlphaProvenance.RequirePositive && !primAllNonNeg))) {
                 ++mCounters.PicaAlphaPromoWhyInputLt1;
             } else if (!primOpaque) {
                 ++mCounters.PicaAlphaPromoWhyUniformLt1;

@@ -78,6 +78,18 @@ enum class PicaOutputComponentProvenanceKind : uint8_t {
     InputTimesUniform = 4,
     UniformTimesUniform = 5,
     InputTimesTwoUniforms = 6,
+    MinOfTwo = 7,
+    MaxOfTwo = 8,
+};
+
+enum class PicaOutputComponentUnknownWhy : uint8_t {
+    None = 0,
+    Gs = 1,
+    Loop = 2,
+    Branch = 3,
+    Op = 4,
+    Out = 5,
+    NoFlat = 6,
 };
 
 struct PicaOutputComponentProvenance {
@@ -89,6 +101,21 @@ struct PicaOutputComponentProvenance {
     uint8_t UniformComp = 0U;
     uint8_t Uniform2Row = 0U;
     uint8_t Uniform2Comp = 0U;
+    PicaOutputComponentProvenanceKind Term0Kind =
+        PicaOutputComponentProvenanceKind::Unknown;
+    PicaOutputComponentProvenanceKind Term1Kind =
+        PicaOutputComponentProvenanceKind::Unknown;
+    uint8_t Term1InputReg = 0U;
+    uint8_t Term1InputComp = 0U;
+    uint8_t Term1UniformRow = 0U;
+    uint8_t Term1UniformComp = 0U;
+    uint8_t Term1Uniform2Row = 0U;
+    uint8_t Term1Uniform2Comp = 0U;
+    uint8_t FloorUniformRow = 0U;
+    uint8_t FloorUniformComp = 0U;
+    bool HasFloorUniform = false;
+    bool RequirePositive = false;
+    PicaOutputComponentUnknownWhy UnknownWhy = PicaOutputComponentUnknownWhy::None;
 
     [[nodiscard]] constexpr bool operator==(
         const PicaOutputComponentProvenance&) const noexcept = default;
@@ -346,6 +373,9 @@ struct OutputSlice {
     bool MovaIsUniformOnly = true;
     bool HasDynamicBranch = false;
     bool UsesLoopInts = false;
+    bool HitUnunrolledLoop = false;
+    bool OutputProvenanceReady = false;
+    std::array<PicaOutputComponentProvenance, 4> OutputProvenance{};
     uint16_t TempZeroMask = 0;
     uint16_t InputRegMask = 0;
     Rows StaticUniformReads{};
@@ -372,6 +402,9 @@ struct FlatVariant {
     bool HasMova = false;
     bool StaticTaintReady = false;
     bool StaticOutputProvenanceReady = false;
+    bool ExecutedLoop = false;
+    bool HitUnunrolledLoop = false;
+    bool HitDynamicBranch = false;
     bool HasLoopInts = false;
     std::array<uint32_t, 4> LoopInts{};
     uint16_t TempZeroMask = 0;
@@ -977,6 +1010,9 @@ inline void BuildFlatVariant(const DecodedProgram& prog, uint32_t entryPoint, ui
     out.HasMova = false;
     out.StaticTaintReady = false;
     out.StaticOutputProvenanceReady = false;
+    out.ExecutedLoop = false;
+    out.HitUnunrolledLoop = false;
+    out.HitDynamicBranch = false;
     out.StaticReadMask = {};
     out.TempZeroMask = 0xFFFFU;
     out.OutputZeroMask = 0xFFFFU;
@@ -1058,7 +1094,9 @@ inline void BuildFlatVariant(const DecodedProgram& prog, uint32_t entryPoint, ui
                 }
                 break;
             case DecodedOp::Loop: {
+                out.ExecutedLoop = true;
                 if (intUniforms == nullptr) {
+                    out.HitUnunrolledLoop = true;
                     out.Insts.clear();
                     return;
                 }
@@ -1077,6 +1115,10 @@ inline void BuildFlatVariant(const DecodedProgram& prog, uint32_t entryPoint, ui
             default:
                 // Dynamic conditional control flow (IFC, CALLC, JMPC, BREAKC)
                 // or Invalid opcode: let BuildOutputFlatSlice or RunGeneral handle it.
+                if (inst.Op == DecodedOp::Ifc || inst.Op == DecodedOp::Callc ||
+                    inst.Op == DecodedOp::Jmpc || inst.Op == DecodedOp::Breakc) {
+                    out.HitDynamicBranch = true;
+                }
                 out.Insts.clear();
                 return;
             }
@@ -1113,6 +1155,9 @@ inline void BuildFlatVariant(const DecodedProgram& prog, uint32_t entryPoint, ui
                 }
             }
         }
+    }
+    if (out.ExecutedLoop) {
+        out.HitUnunrolledLoop = true;
     }
     out.Insts.clear();
 }
@@ -1627,6 +1672,9 @@ struct InlineBranchRegion {
     slice.MovaIsUniformOnly = true;
     slice.HasDynamicBranch = false;
     slice.UsesLoopInts = usesLoopInts;
+    slice.HitUnunrolledLoop = false;
+    slice.OutputProvenanceReady = false;
+    slice.OutputProvenance = {};
     slice.TempZeroMask = 0xFFFFU;
     slice.InputRegMask = 0xFFFFU;
     slice.StaticUniformReads = {};
@@ -1852,6 +1900,9 @@ inline void BuildOutputFlatSlice(const DecodedProgram& prog, uint32_t entryPoint
     slice.Valid = true;
     slice.HasStraightLine = false;
     slice.NeedsTargetZero = true;
+    slice.HitUnunrolledLoop = false;
+    slice.OutputProvenanceReady = false;
+    slice.OutputProvenance = {};
     slice.TempZeroMask = 0xFFFFU;
     slice.InputRegMask = 0xFFFFU;
     slice.Insts.clear();
@@ -1967,8 +2018,12 @@ inline void BuildOutputFlatSlice(const DecodedProgram& prog, uint32_t entryPoint
                 }
                 break;
             case DecodedOp::Loop: {
-                if (intUniforms == nullptr) return;
                 usesLoopInts = true;
+                if (intUniforms == nullptr) {
+                    slice.UsesLoopInts = true;
+                    slice.HitUnunrolledLoop = true;
+                    return;
+                }
                 const auto& parameters = (*intUniforms)[inst.UniformId];
                 loops.Push({next, inst.EndOrCount, parameters[0], parameters[2],
                             static_cast<uint8_t>(curAL)});
@@ -2086,6 +2141,10 @@ inline void BuildOutputFlatSlice(const DecodedProgram& prog, uint32_t entryPoint
                 }
             }
         }
+    }
+    if (usesLoopInts) {
+        slice.UsesLoopInts = true;
+        slice.HitUnunrolledLoop = true;
     }
 }
 
@@ -3168,36 +3227,146 @@ inline void BuildStaticTaint(FlatVariant& variant) {
     variant.StaticTaintReady = true;
 }
 
-inline void BuildStaticOutputProvenance(FlatVariant& variant) {
-    if (variant.StaticOutputProvenance == nullptr) {
-        variant.StaticOutputProvenance =
-            std::make_unique<FlatVariant::OutputProvenanceTable>();
-    }
-    auto& outTable = *variant.StaticOutputProvenance;
-    outTable = {};
-    FlatVariant::OutputProvenanceTable tempTable{};
-
+inline void AnalyzeStaticOutputProvenanceInsts(
+    std::span<const DecodedInst> insts,
+    FlatVariant::OutputProvenanceTable& outTable) {
     using Kind = PicaOutputComponentProvenanceKind;
+    using Why = PicaOutputComponentUnknownWhy;
+
+    const auto makeUnknown = [](Why why) noexcept -> PicaOutputComponentProvenance {
+        PicaOutputComponentProvenance p{};
+        p.Kind = Kind::Unknown;
+        p.UnknownWhy = why;
+        return p;
+    };
+    const auto isSimpleProduct = [](const PicaOutputComponentProvenance& p) noexcept -> bool {
+        return p.Kind == Kind::Uniform || p.Kind == Kind::Input ||
+               p.Kind == Kind::InputTimesUniform || p.Kind == Kind::UniformTimesUniform ||
+               p.Kind == Kind::InputTimesTwoUniforms;
+    };
+    const auto combineUnknownWhy = [](const PicaOutputComponentProvenance& a,
+                                      const PicaOutputComponentProvenance& b) noexcept -> Why {
+        if ((a.Kind == Kind::Unknown && a.UnknownWhy == Why::Branch) ||
+            (b.Kind == Kind::Unknown && b.UnknownWhy == Why::Branch)) {
+            return Why::Branch;
+        }
+        return Why::Op;
+    };
+    const auto makeMinOrMax = [](Kind opKind, const PicaOutputComponentProvenance& a,
+                                 const PicaOutputComponentProvenance& b,
+                                 bool hasFloor, uint8_t floorRow, uint8_t floorComp) noexcept
+        -> PicaOutputComponentProvenance {
+        PicaOutputComponentProvenance p{};
+        p.Kind = opKind;
+        p.Term0Kind = a.Kind;
+        p.InputReg = a.InputReg;
+        p.InputComp = a.InputComp;
+        p.UniformRow = a.UniformRow;
+        p.UniformComp = a.UniformComp;
+        p.Uniform2Row = a.Uniform2Row;
+        p.Uniform2Comp = a.Uniform2Comp;
+        p.Term1Kind = b.Kind;
+        p.Term1InputReg = b.InputReg;
+        p.Term1InputComp = b.InputComp;
+        p.Term1UniformRow = b.UniformRow;
+        p.Term1UniformComp = b.UniformComp;
+        p.Term1Uniform2Row = b.Uniform2Row;
+        p.Term1Uniform2Comp = b.Uniform2Comp;
+        p.FloorUniformRow = floorRow;
+        p.FloorUniformComp = floorComp;
+        p.HasFloorUniform = hasFloor;
+        p.RequirePositive = true;
+        return p;
+    };
+    const auto extractTerm0 = [](const PicaOutputComponentProvenance& src) noexcept
+        -> PicaOutputComponentProvenance {
+        PicaOutputComponentProvenance t{};
+        t.Kind = src.Term0Kind;
+        t.InputReg = src.InputReg;
+        t.InputComp = src.InputComp;
+        t.UniformRow = src.UniformRow;
+        t.UniformComp = src.UniformComp;
+        t.Uniform2Row = src.Uniform2Row;
+        t.Uniform2Comp = src.Uniform2Comp;
+        return t;
+    };
+    const auto extractTerm1 = [](const PicaOutputComponentProvenance& src) noexcept
+        -> PicaOutputComponentProvenance {
+        PicaOutputComponentProvenance t{};
+        t.Kind = src.Term1Kind;
+        t.InputReg = src.Term1InputReg;
+        t.InputComp = src.Term1InputComp;
+        t.UniformRow = src.Term1UniformRow;
+        t.UniformComp = src.Term1UniformComp;
+        t.Uniform2Row = src.Term1Uniform2Row;
+        t.Uniform2Comp = src.Term1Uniform2Comp;
+        return t;
+    };
+
+    for (auto& reg : outTable) {
+        for (auto& lane : reg) {
+            lane = makeUnknown(Why::Out);
+        }
+    }
+    FlatVariant::OutputProvenanceTable tempTable{};
+    for (auto& reg : tempTable) {
+        for (auto& lane : reg) {
+            lane = makeUnknown(Why::Op);
+        }
+    }
+
     const auto readLane = [&](const DecodedOperand& op,
                               unsigned lane) noexcept -> PicaOutputComponentProvenance {
+        // Reject operand negation so a positive value cannot flip negative
+        // and clamp to 0 inside Min/Max or UNORM conversion.
+        if (op.Negate != 0U) {
+            return makeUnknown(Why::Op);
+        }
         const uint8_t sc = op.Swz[lane];
         if (op.Reg < 0x10U) {
-            return {Kind::Input, op.Reg, sc, 0U, 0U};
+            PicaOutputComponentProvenance p{};
+            p.Kind = Kind::Input;
+            p.InputReg = op.Reg;
+            p.InputComp = sc;
+            return p;
         }
         if (op.Reg < 0x20U) {
             return tempTable[op.Reg - 0x10U][sc];
         }
         if (op.AddrReg != 0U) {
-            return {};
+            return makeUnknown(Why::Op);
         }
         const uint8_t row = static_cast<uint8_t>(op.Reg - 0x20U);
         if (row < 96U) {
-            return {Kind::Uniform, 0U, 0U, row, sc};
+            PicaOutputComponentProvenance p{};
+            p.Kind = Kind::Uniform;
+            p.UniformRow = row;
+            p.UniformComp = sc;
+            return p;
         }
-        return {};
+        return makeUnknown(Why::Op);
     };
 
-    for (const DecodedInst& inst : variant.Insts) {
+    const auto storeLane = [&](uint8_t dst, uint8_t mask,
+                               const std::array<PicaOutputComponentProvenance, 4>& vals) noexcept {
+        if (dst < 0x10U) {
+            for (unsigned c = 0U; c < 4U; ++c) {
+                if ((mask & (0x8U >> c)) != 0U) {
+                    outTable[dst][c] = vals[c];
+                }
+            }
+        } else if (dst < 0x20U) {
+            for (unsigned c = 0U; c < 4U; ++c) {
+                if ((mask & (0x8U >> c)) != 0U) {
+                    tempTable[dst - 0x10U][c] = vals[c];
+                }
+            }
+        }
+    };
+
+    const size_t n = insts.size();
+    for (size_t idx = 0U; idx < n; ++idx) {
+        const DecodedInst& inst = insts[idx];
         if (inst.Op == DecodedOp::End) {
             break;
         }
@@ -3205,7 +3374,33 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
             inst.Op == DecodedOp::Mova) {
             continue;
         }
-        std::array<PicaOutputComponentProvenance, 4> computed{};
+        // Inline pure conditional branch emitted by BuildOutputFlatSlice:
+        // poison every output/temp lane written inside its body as Branch,
+        // leaving untouched lanes (such as an unconditional o1.w) intact.
+        if (inst.Op == DecodedOp::Ifc || inst.Op == DecodedOp::Jmpc) {
+            const size_t bodyEnd = std::min<size_t>(n, idx + 1U + static_cast<size_t>(inst.Target));
+            std::array<PicaOutputComponentProvenance, 4> poisoned;
+            poisoned.fill(makeUnknown(Why::Branch));
+            for (size_t j = idx + 1U; j < bodyEnd; ++j) {
+                const DecodedInst& bi = insts[j];
+                if (bi.Op <= DecodedOp::Nop && bi.Op != DecodedOp::Nop &&
+                    bi.Op != DecodedOp::Cmp && bi.Op != DecodedOp::Mova) {
+                    storeLane(bi.Dst, bi.WriteMask, poisoned);
+                }
+            }
+            idx = bodyEnd - 1U;
+            continue;
+        }
+        if (inst.Op > DecodedOp::Nop) {
+            for (auto& reg : outTable) {
+                for (auto& lane : reg) {
+                    lane = makeUnknown(Why::Branch);
+                }
+            }
+            break;
+        }
+        std::array<PicaOutputComponentProvenance, 4> computed;
+        computed.fill(makeUnknown(Why::Op));
         if (inst.Op == DecodedOp::Mov || inst.Op == DecodedOp::MovFast) {
             for (unsigned c = 0U; c < 4U; ++c) {
                 if ((inst.WriteMask & (0x8U >> c)) == 0U) {
@@ -3220,49 +3415,170 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
                 }
                 const auto a = readLane(inst.Src[0], c);
                 const auto b = readLane(inst.Src[1], c);
-                if (a.Kind == Kind::Input && b.Kind == Kind::Uniform) {
-                    computed[c] = {Kind::InputTimesUniform, a.InputReg, a.InputComp,
-                                   b.UniformRow, b.UniformComp, 0U, 0U};
-                } else if (a.Kind == Kind::Uniform && b.Kind == Kind::Input) {
-                    computed[c] = {Kind::InputTimesUniform, b.InputReg, b.InputComp,
-                                   a.UniformRow, a.UniformComp, 0U, 0U};
-                } else if (a.Kind == Kind::Uniform && b.Kind == Kind::Uniform) {
-                    computed[c] = {Kind::UniformTimesUniform, 0U, 0U,
-                                   a.UniformRow, a.UniformComp,
-                                   b.UniformRow, b.UniformComp};
-                } else if (a.Kind == Kind::InputTimesUniform && b.Kind == Kind::Uniform) {
-                    computed[c] = {Kind::InputTimesTwoUniforms, a.InputReg, a.InputComp,
-                                   a.UniformRow, a.UniformComp,
-                                   b.UniformRow, b.UniformComp};
-                } else if (a.Kind == Kind::Uniform && b.Kind == Kind::InputTimesUniform) {
-                    computed[c] = {Kind::InputTimesTwoUniforms, b.InputReg, b.InputComp,
-                                   b.UniformRow, b.UniformComp,
-                                   a.UniformRow, a.UniformComp};
-                } else if (a.Kind == Kind::Input && b.Kind == Kind::UniformTimesUniform) {
-                    computed[c] = {Kind::InputTimesTwoUniforms, a.InputReg, a.InputComp,
-                                   b.UniformRow, b.UniformComp,
-                                   b.Uniform2Row, b.Uniform2Comp};
-                } else if (a.Kind == Kind::UniformTimesUniform && b.Kind == Kind::Input) {
-                    computed[c] = {Kind::InputTimesTwoUniforms, b.InputReg, b.InputComp,
-                                   a.UniformRow, a.UniformComp,
-                                   a.Uniform2Row, a.Uniform2Comp};
+                if (!a.HasFloorUniform && !b.HasFloorUniform) {
+                    if (a.Kind == Kind::Input && b.Kind == Kind::Uniform) {
+                        PicaOutputComponentProvenance p{};
+                        p.Kind = Kind::InputTimesUniform;
+                        p.InputReg = a.InputReg;
+                        p.InputComp = a.InputComp;
+                        p.UniformRow = b.UniformRow;
+                        p.UniformComp = b.UniformComp;
+                        computed[c] = p;
+                        continue;
+                    }
+                    if (a.Kind == Kind::Uniform && b.Kind == Kind::Input) {
+                        PicaOutputComponentProvenance p{};
+                        p.Kind = Kind::InputTimesUniform;
+                        p.InputReg = b.InputReg;
+                        p.InputComp = b.InputComp;
+                        p.UniformRow = a.UniformRow;
+                        p.UniformComp = a.UniformComp;
+                        computed[c] = p;
+                        continue;
+                    }
+                    if (a.Kind == Kind::Uniform && b.Kind == Kind::Uniform) {
+                        PicaOutputComponentProvenance p{};
+                        p.Kind = Kind::UniformTimesUniform;
+                        p.UniformRow = a.UniformRow;
+                        p.UniformComp = a.UniformComp;
+                        p.Uniform2Row = b.UniformRow;
+                        p.Uniform2Comp = b.UniformComp;
+                        computed[c] = p;
+                        continue;
+                    }
+                    if (a.Kind == Kind::InputTimesUniform && b.Kind == Kind::Uniform) {
+                        PicaOutputComponentProvenance p{};
+                        p.Kind = Kind::InputTimesTwoUniforms;
+                        p.InputReg = a.InputReg;
+                        p.InputComp = a.InputComp;
+                        p.UniformRow = a.UniformRow;
+                        p.UniformComp = a.UniformComp;
+                        p.Uniform2Row = b.UniformRow;
+                        p.Uniform2Comp = b.UniformComp;
+                        computed[c] = p;
+                        continue;
+                    }
+                    if (a.Kind == Kind::Uniform && b.Kind == Kind::InputTimesUniform) {
+                        PicaOutputComponentProvenance p{};
+                        p.Kind = Kind::InputTimesTwoUniforms;
+                        p.InputReg = b.InputReg;
+                        p.InputComp = b.InputComp;
+                        p.UniformRow = b.UniformRow;
+                        p.UniformComp = b.UniformComp;
+                        p.Uniform2Row = a.UniformRow;
+                        p.Uniform2Comp = a.UniformComp;
+                        computed[c] = p;
+                        continue;
+                    }
+                    if (a.Kind == Kind::Input && b.Kind == Kind::UniformTimesUniform) {
+                        PicaOutputComponentProvenance p{};
+                        p.Kind = Kind::InputTimesTwoUniforms;
+                        p.InputReg = a.InputReg;
+                        p.InputComp = a.InputComp;
+                        p.UniformRow = b.UniformRow;
+                        p.UniformComp = b.UniformComp;
+                        p.Uniform2Row = b.Uniform2Row;
+                        p.Uniform2Comp = b.Uniform2Comp;
+                        computed[c] = p;
+                        continue;
+                    }
+                    if (a.Kind == Kind::UniformTimesUniform && b.Kind == Kind::Input) {
+                        PicaOutputComponentProvenance p{};
+                        p.Kind = Kind::InputTimesTwoUniforms;
+                        p.InputReg = b.InputReg;
+                        p.InputComp = b.InputComp;
+                        p.UniformRow = a.UniformRow;
+                        p.UniformComp = a.UniformComp;
+                        p.Uniform2Row = a.Uniform2Row;
+                        p.Uniform2Comp = a.Uniform2Comp;
+                        computed[c] = p;
+                        continue;
+                    }
+                }
+                computed[c] = makeUnknown(combineUnknownWhy(a, b));
+            }
+        } else if (inst.Op == DecodedOp::Min) {
+            for (unsigned c = 0U; c < 4U; ++c) {
+                if ((inst.WriteMask & (0x8U >> c)) == 0U) {
+                    continue;
+                }
+                const auto a = readLane(inst.Src[0], c);
+                const auto b = readLane(inst.Src[1], c);
+                if (isSimpleProduct(a) && isSimpleProduct(b) &&
+                    (!a.HasFloorUniform || !b.HasFloorUniform)) {
+                    const bool hasFloor = a.HasFloorUniform || b.HasFloorUniform;
+                    const uint8_t fRow = a.HasFloorUniform ? a.FloorUniformRow : b.FloorUniformRow;
+                    const uint8_t fComp = a.HasFloorUniform ? a.FloorUniformComp : b.FloorUniformComp;
+                    computed[c] = makeMinOrMax(Kind::MinOfTwo, a, b, hasFloor, fRow, fComp);
+                } else if (a.Kind == Kind::MaxOfTwo && !a.HasFloorUniform &&
+                           isSimpleProduct(b) && !b.HasFloorUniform) {
+                    // MIN(MAX(expr, c_floor), c_ceil) saturate idiom.
+                    if (a.Term1Kind == Kind::Uniform) {
+                        computed[c] = makeMinOrMax(Kind::MinOfTwo, extractTerm0(a), b,
+                                                   true, a.Term1UniformRow, a.Term1UniformComp);
+                    } else if (a.Term0Kind == Kind::Uniform) {
+                        computed[c] = makeMinOrMax(Kind::MinOfTwo, extractTerm1(a), b,
+                                                   true, a.UniformRow, a.UniformComp);
+                    } else {
+                        computed[c] = makeUnknown(combineUnknownWhy(a, b));
+                    }
+                } else if (b.Kind == Kind::MaxOfTwo && !b.HasFloorUniform &&
+                           isSimpleProduct(a) && !a.HasFloorUniform) {
+                    if (b.Term1Kind == Kind::Uniform) {
+                        computed[c] = makeMinOrMax(Kind::MinOfTwo, extractTerm0(b), a,
+                                                   true, b.Term1UniformRow, b.Term1UniformComp);
+                    } else if (b.Term0Kind == Kind::Uniform) {
+                        computed[c] = makeMinOrMax(Kind::MinOfTwo, extractTerm1(b), a,
+                                                   true, b.UniformRow, b.UniformComp);
+                    } else {
+                        computed[c] = makeUnknown(combineUnknownWhy(a, b));
+                    }
+                } else {
+                    computed[c] = makeUnknown(combineUnknownWhy(a, b));
+                }
+            }
+        } else if (inst.Op == DecodedOp::Max) {
+            for (unsigned c = 0U; c < 4U; ++c) {
+                if ((inst.WriteMask & (0x8U >> c)) == 0U) {
+                    continue;
+                }
+                const auto a = readLane(inst.Src[0], c);
+                const auto b = readLane(inst.Src[1], c);
+                if (a.Kind == Kind::MinOfTwo && !a.HasFloorUniform &&
+                    b.Kind == Kind::Uniform && !b.HasFloorUniform) {
+                    // MAX(MIN(expr, c_ceil), c_floor) saturate idiom.
+                    auto out = a;
+                    out.HasFloorUniform = true;
+                    out.FloorUniformRow = b.UniformRow;
+                    out.FloorUniformComp = b.UniformComp;
+                    out.RequirePositive = true;
+                    computed[c] = out;
+                } else if (b.Kind == Kind::MinOfTwo && !b.HasFloorUniform &&
+                           a.Kind == Kind::Uniform && !a.HasFloorUniform) {
+                    auto out = b;
+                    out.HasFloorUniform = true;
+                    out.FloorUniformRow = a.UniformRow;
+                    out.FloorUniformComp = a.UniformComp;
+                    out.RequirePositive = true;
+                    computed[c] = out;
+                } else if (isSimpleProduct(a) && isSimpleProduct(b) &&
+                           !a.HasFloorUniform && !b.HasFloorUniform) {
+                    computed[c] = makeMinOrMax(Kind::MaxOfTwo, a, b, false, 0U, 0U);
+                } else {
+                    computed[c] = makeUnknown(combineUnknownWhy(a, b));
                 }
             }
         }
-        if (inst.Dst < 0x10U) {
-            for (unsigned c = 0U; c < 4U; ++c) {
-                if ((inst.WriteMask & (0x8U >> c)) != 0U) {
-                    outTable[inst.Dst][c] = computed[c];
-                }
-            }
-        } else if (inst.Dst < 0x20U) {
-            for (unsigned c = 0U; c < 4U; ++c) {
-                if ((inst.WriteMask & (0x8U >> c)) != 0U) {
-                    tempTable[inst.Dst - 0x10U][c] = computed[c];
-                }
-            }
-        }
+        storeLane(inst.Dst, inst.WriteMask, computed);
     }
+}
+
+inline void BuildStaticOutputProvenance(FlatVariant& variant) {
+    if (variant.StaticOutputProvenance == nullptr) {
+        variant.StaticOutputProvenance =
+            std::make_unique<FlatVariant::OutputProvenanceTable>();
+    }
+    AnalyzeStaticOutputProvenanceInsts(variant.Insts, *variant.StaticOutputProvenance);
     variant.StaticOutputProvenanceReady = true;
 }
 
@@ -3526,10 +3842,10 @@ inline bool EvaluateWithTaintStraightLine(const PicaVertexProgramCpuInput& input
     return present;
 }
 
-// Classifies output semantic 11 (pica_primary_color.a) on a cached FlatVariant.
-// Returns Unknown conservatively for active geometry shaders, loop uniforms,
-// non-straight-line control flow, indexed uniform reads, uninitialized temps,
-// unwritten outputs, or any non-Mov/Mul operation.
+// Classifies output semantic 11 (pica_primary_color.a) on a cached FlatVariant
+// or per-output straight-line slice (BuildOutputFlatSlice when unrelated
+// dynamic branches exist). Unrolls executed LOOP instructions when intUniforms
+// are supplied and ignores unreached LOOPs in other entry points.
 [[nodiscard]] inline PicaOutputComponentProvenance
 ClassifyPicaPrimaryColorAlphaProvenance(
     std::span<const uint32_t> program,
@@ -3542,38 +3858,82 @@ ClassifyPicaPrimaryColorAlphaProvenance(
     uint8_t semantic11Comp,
     uint64_t programIdentity = 0U,
     uint64_t swizzleIdentity = 0U,
-    bool* boolDependentOut = nullptr) {
+    bool* boolDependentOut = nullptr,
+    const std::array<std::array<uint8_t, 4>, 4>* intUniforms = nullptr,
+    bool* loopIntDependentOut = nullptr) {
+    using Why = PicaOutputComponentUnknownWhy;
+    const auto makeUnknown = [](Why why) noexcept -> PicaOutputComponentProvenance {
+        PicaOutputComponentProvenance p{};
+        p.Kind = PicaOutputComponentProvenanceKind::Unknown;
+        p.UnknownWhy = why;
+        return p;
+    };
     if (boolDependentOut != nullptr) {
         *boolDependentOut = false;
     }
+    if (loopIntDependentOut != nullptr) {
+        *loopIntDependentOut = false;
+    }
     if (geometryShaderEnabled) {
-        return {};
+        return makeUnknown(Why::Gs);
     }
     if (!semantic11Present) {
-        return {PicaOutputComponentProvenanceKind::Unmapped, 0U, 0U, 0U, 0U};
+        PicaOutputComponentProvenance p{};
+        p.Kind = PicaOutputComponentProvenanceKind::Unmapped;
+        return p;
     }
-    if (semantic11Reg >= 16U || semantic11Comp >= 4U ||
-        program.empty() || swizzles.empty()) {
-        return {};
+    if (semantic11Reg >= 16U || semantic11Comp >= 4U) {
+        return makeUnknown(Why::Out);
+    }
+    if (program.empty() || swizzles.empty()) {
+        return makeUnknown(Why::NoFlat);
     }
     auto& prog = PicaVertexProgramCpuDetail::GetDecodedProgram(
         program, swizzles, programIdentity, swizzleIdentity);
     if (boolDependentOut != nullptr) {
         *boolDependentOut = prog.HasBranches;
     }
-    if (prog.UsedLoopIntMask != 0U) {
-        return {};
-    }
     const uint16_t effBoolMask = prog.HasBranches ? boolMask : uint16_t{0U};
     auto& variant = PicaVertexProgramCpuDetail::GetFlatVariant(
-        prog, entryPoint, effBoolMask, nullptr);
-    if (!variant.Valid || !variant.StraightLine) {
-        return {};
+        prog, entryPoint, effBoolMask, intUniforms);
+    if (!variant.Valid) {
+        return makeUnknown(Why::NoFlat);
     }
-    if (!variant.StaticOutputProvenanceReady) [[unlikely]] {
-        PicaVertexProgramCpuDetail::BuildStaticOutputProvenance(variant);
+    if (variant.StraightLine) {
+        if (loopIntDependentOut != nullptr) {
+            *loopIntDependentOut = variant.ExecutedLoop;
+        }
+        if (!variant.StaticOutputProvenanceReady) [[unlikely]] {
+            PicaVertexProgramCpuDetail::BuildStaticOutputProvenance(variant);
+        }
+        return (*variant.StaticOutputProvenance)[semantic11Reg][semantic11Comp];
     }
-    return (*variant.StaticOutputProvenance)[semantic11Reg][semantic11Comp];
+    // Full program did not flatten (e.g. dynamic branch in lighting/skinning):
+    // fall back to a per-output straight-line slice for semantic11Reg, poisoning
+    // any lanes touched by inline conditional branches while preserving
+    // unconditional PrimaryColor.a writes.
+    const auto& sliceConst = PicaVertexProgramCpuDetail::GetOutputSlice(
+        prog, variant, intUniforms, semantic11Reg);
+    auto& slice = const_cast<PicaVertexProgramCpuDetail::OutputSlice&>(sliceConst);
+    if (loopIntDependentOut != nullptr) {
+        *loopIntDependentOut = variant.ExecutedLoop || slice.UsesLoopInts || slice.HitUnunrolledLoop;
+    }
+    if (slice.Valid && slice.HasStraightLine) {
+        if (!slice.OutputProvenanceReady) [[unlikely]] {
+            PicaVertexProgramCpuDetail::FlatVariant::OutputProvenanceTable sliceTable{};
+            PicaVertexProgramCpuDetail::AnalyzeStaticOutputProvenanceInsts(slice.Insts, sliceTable);
+            slice.OutputProvenance = sliceTable[semantic11Reg];
+            slice.OutputProvenanceReady = true;
+        }
+        return slice.OutputProvenance[semantic11Comp];
+    }
+    if (variant.HitUnunrolledLoop || slice.HitUnunrolledLoop) {
+        return makeUnknown(Why::Loop);
+    }
+    if (variant.HitDynamicBranch) {
+        return makeUnknown(Why::Branch);
+    }
+    return makeUnknown(Why::NoFlat);
 }
 
 // inputs: the 16 shader input registers of one vertex.

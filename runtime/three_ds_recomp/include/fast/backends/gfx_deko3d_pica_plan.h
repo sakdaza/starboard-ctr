@@ -9339,4 +9339,34 @@ class PicaStripStagingRingTracker {
     std::array<SlotState, RingSlots> mSlots{};
 };
 
+// Per-frame cap on async slab destructions queued from PicaResources::Evict()
+// so idle-slab expiry never bursts dkMemBlockDestroy calls across Core 1 while
+// the render thread allocates or prewarms slabs (eliminating ~100 ms
+// gMemBlockMutex priority-inversion spikes).
+inline constexpr uint32_t kPicaMaxSlabDestroysPerEvict = 1U;
+
+enum class PicaIdleSlabReclaimAction : uint8_t {
+    Keep = 0U,          // busy, within warm reserve/hysteresis, or destroy budget exhausted
+    RecycleReady = 1U,  // move empty slab directly into warm ready pool (0 kernel ioctls)
+    DeferDestroy = 2U,  // queue async ReleaseMemBlock (<= kPicaMaxSlabDestroysPerEvict/frame)
+};
+
+[[nodiscard]] constexpr PicaIdleSlabReclaimAction PlanPicaIdleSlabReclaim(
+    size_t activeSlabs, size_t warmReserve, uint64_t frame, uint64_t emptySinceFrame,
+    uint64_t idleFrames, bool inRetired, size_t readyPoolSize, size_t targetReadyPoolSize,
+    uint32_t destroysThisFrame,
+    uint32_t maxDestroysPerFrame = kPicaMaxSlabDestroysPerEvict) noexcept {
+    if (inRetired || activeSlabs <= warmReserve || emptySinceFrame == ~0ULL ||
+        frame < emptySinceFrame + idleFrames) {
+        return PicaIdleSlabReclaimAction::Keep;
+    }
+    if (readyPoolSize < targetReadyPoolSize) {
+        return PicaIdleSlabReclaimAction::RecycleReady;
+    }
+    if (destroysThisFrame >= maxDestroysPerFrame) {
+        return PicaIdleSlabReclaimAction::Keep;
+    }
+    return PicaIdleSlabReclaimAction::DeferDestroy;
+}
+
 } // namespace Fast::Deko3d

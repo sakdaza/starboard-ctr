@@ -1539,12 +1539,17 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
 
     if (geometryShaderEnabled) {
         plan.VertexShader.PrimaryColorAlphaProvenance = {};
+        plan.VertexShader.PrimaryColorAlphaProvenance.UnknownWhy =
+            Fast::Renderer3ds::PicaPrimaryColorAlphaUnknownWhy::Gs;
     } else {
         const uint16_t effBoolMask = static_cast<uint16_t>(
             plan.VertexShader.Uniforms.BooleanMask & 0xFFFFU);
+        const auto& intUniforms = packet.VertexShader.IntegerUniforms;
         if (vertexEntry != nullptr && vertexEntry->PrimaryAlphaCached &&
             (!vertexEntry->PrimaryAlphaBoolDependent ||
-             vertexEntry->PrimaryAlphaCachedBoolMask == effBoolMask)) {
+             vertexEntry->PrimaryAlphaCachedBoolMask == effBoolMask) &&
+            (!vertexEntry->PrimaryAlphaLoopIntDependent ||
+             vertexEntry->PrimaryAlphaCachedIntUniforms == intUniforms)) {
             plan.VertexShader.PrimaryColorAlphaProvenance =
                 vertexEntry->PrimaryAlphaProvenance;
         } else {
@@ -1571,6 +1576,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 }
             }
             bool boolDependent = false;
+            bool loopIntDependent = false;
             const auto rawProv = ClassifyPicaPrimaryColorAlphaProvenance(
                 std::span<const uint32_t>(packet.VertexShader.Program.data(),
                                           packet.VertexShader.ProgramWordCount),
@@ -1579,7 +1585,8 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 submission.State.ShaderInterface.VertexMainOffset, effBoolMask,
                 false, sem11Present, sem11Reg, sem11Comp,
                 packet.VertexShader.Program.MutationIdentity(),
-                packet.VertexShader.Swizzles.MutationIdentity(), &boolDependent);
+                packet.VertexShader.Swizzles.MutationIdentity(), &boolDependent,
+                &intUniforms, &loopIntDependent);
             const Fast::Renderer3ds::PicaPrimaryColorAlphaProvenance provenance{
                 static_cast<Fast::Renderer3ds::PicaPrimaryColorAlphaKind>(
                     static_cast<uint8_t>(rawProv.Kind)),
@@ -1589,12 +1596,30 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 rawProv.UniformComp,
                 rawProv.Uniform2Row,
                 rawProv.Uniform2Comp,
+                static_cast<Fast::Renderer3ds::PicaPrimaryColorAlphaKind>(
+                    static_cast<uint8_t>(rawProv.Term0Kind)),
+                static_cast<Fast::Renderer3ds::PicaPrimaryColorAlphaKind>(
+                    static_cast<uint8_t>(rawProv.Term1Kind)),
+                rawProv.Term1InputReg,
+                rawProv.Term1InputComp,
+                rawProv.Term1UniformRow,
+                rawProv.Term1UniformComp,
+                rawProv.Term1Uniform2Row,
+                rawProv.Term1Uniform2Comp,
+                rawProv.FloorUniformRow,
+                rawProv.FloorUniformComp,
+                rawProv.HasFloorUniform,
+                rawProv.RequirePositive,
+                static_cast<Fast::Renderer3ds::PicaPrimaryColorAlphaUnknownWhy>(
+                    static_cast<uint8_t>(rawProv.UnknownWhy)),
             };
             plan.VertexShader.PrimaryColorAlphaProvenance = provenance;
             if (vertexEntry != nullptr) {
                 vertexEntry->PrimaryAlphaCached = true;
                 vertexEntry->PrimaryAlphaBoolDependent = boolDependent;
+                vertexEntry->PrimaryAlphaLoopIntDependent = loopIntDependent;
                 vertexEntry->PrimaryAlphaCachedBoolMask = effBoolMask;
+                vertexEntry->PrimaryAlphaCachedIntUniforms = intUniforms;
                 vertexEntry->PrimaryAlphaProvenance = provenance;
             }
         }

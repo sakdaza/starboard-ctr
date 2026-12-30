@@ -472,6 +472,18 @@ enum class PicaPrimaryColorAlphaKind : uint8_t {
     InputTimesUniform = 4,     // v[InputReg][InputComp] * c[UniformRow][UniformComp]
     UniformTimesUniform = 5,   // c[UniformRow][UniformComp] * c[Uniform2Row][Uniform2Comp]
     InputTimesTwoUniforms = 6, // v[InputReg][InputComp] * c[UniformRow][UniformComp] * c[Uniform2Row][Uniform2Comp]
+    MinOfTwo = 7,              // min(Term0, Term1) over two product terms (with optional uniform floor)
+    MaxOfTwo = 8,              // max(Term0, Term1) over two product terms (strictly positive & finite)
+};
+
+enum class PicaPrimaryColorAlphaUnknownWhy : uint8_t {
+    None = 0,
+    Gs = 1,
+    Loop = 2,
+    Branch = 3,
+    Op = 4,
+    Out = 5,
+    NoFlat = 6,
 };
 
 struct PicaPrimaryColorAlphaProvenance {
@@ -482,6 +494,19 @@ struct PicaPrimaryColorAlphaProvenance {
     uint8_t UniformComp = 0U;
     uint8_t Uniform2Row = 0U;
     uint8_t Uniform2Comp = 0U;
+    PicaPrimaryColorAlphaKind Term0Kind = PicaPrimaryColorAlphaKind::Unknown;
+    PicaPrimaryColorAlphaKind Term1Kind = PicaPrimaryColorAlphaKind::Unknown;
+    uint8_t Term1InputReg = 0U;
+    uint8_t Term1InputComp = 0U;
+    uint8_t Term1UniformRow = 0U;
+    uint8_t Term1UniformComp = 0U;
+    uint8_t Term1Uniform2Row = 0U;
+    uint8_t Term1Uniform2Comp = 0U;
+    uint8_t FloorUniformRow = 0U;
+    uint8_t FloorUniformComp = 0U;
+    bool HasFloorUniform = false;
+    bool RequirePositive = false;
+    PicaPrimaryColorAlphaUnknownWhy UnknownWhy = PicaPrimaryColorAlphaUnknownWhy::None;
 
     [[nodiscard]] constexpr bool operator==(
         const PicaPrimaryColorAlphaProvenance&) const noexcept = default;
