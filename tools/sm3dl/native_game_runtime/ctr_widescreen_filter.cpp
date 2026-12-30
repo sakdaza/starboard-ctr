@@ -2657,6 +2657,9 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
         return true;
     };
     const auto clearBlackoutOnVisibleDraw = [&]() {
+        if (!mUpperSolidBlackoutSeenThisPass && !HasBlackFilledUpperPhys(colorPhys)) {
+            return;
+        }
         if (!isVisibleUpperRgbDraw()) {
             return;
         }

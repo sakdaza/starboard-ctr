@@ -3760,6 +3760,172 @@ void TestPrimaryColorAlphaProvenance() {
     }
 }
 
+void TestWave37StaticCfgTaint() {
+    using namespace Sm3dlNativeGame;
+    const auto hasRow = [](const std::array<uint64_t, 2>& mask, uint32_t row) noexcept -> bool {
+        return row < 96U && (((mask[row >> 6U]) >> (row & 63U)) & 1ULL) != 0ULL;
+    };
+    const auto makeInput = [](const Shader& s, const std::array<bool, 16>& bools,
+                              const std::array<std::array<uint8_t, 4>, 4>& ints,
+                              uint64_t id) {
+        PicaVertexProgramCpuInput in{};
+        in.Program = s.Code;
+        in.Swizzles = s.Descriptors;
+        in.BooleanUniforms = &bools;
+        in.IntegerUniforms = &ints;
+        in.ProgramIdentity = id;
+        in.SwizzleIdentity = id;
+        return in;
+    };
+    std::array<bool, 16> bools{};
+    std::array<std::array<uint8_t, 4>, 4> ints{};
+    ints[0] = {2U, 0U, 1U, 0U};
+
+    // 1. Untaken LOOP behind IFU: TryGetStaticPicaVertexProgramTaint must succeed
+    //    when b0==false (no LOOP executed), and return nullptr when b0==true.
+    {
+        Shader s;
+        const uint32_t d = s.Desc("xyzw");
+        s.Code = {
+            F1(MOV, O(0), V(0), 0, d),
+            F3(IFU, /*dest=*/4U, /*num=*/0U, /*boolId=*/0U),
+            F3(LOOP, /*dest=*/3U, /*num=*/0U, /*intId=*/0U),
+            F1(ADD, O(1), C(12), V(1), d),
+            F1(ADD, O(2), C(30), V(2), d),
+            F2(END, 0, 0),
+        };
+        bools[0] = false;
+        const auto inOff = makeInput(s, bools, ints, 0x3701001ULL);
+        const auto* stOff = TryGetStaticPicaVertexProgramTaint(inOff);
+        Require(stOff != nullptr && hasRow(stOff->Outputs[2][0], 30U) &&
+                    !hasRow(stOff->Outputs[1][0], 12U),
+                "Wave 37: TryGetStaticPicaVertexProgramTaint must succeed when LOOP is behind untaken IFU");
+
+        bools[0] = true;
+        const auto inOn = makeInput(s, bools, ints, 0x3701001ULL);
+        Require(TryGetStaticPicaVertexProgramTaint(inOn) == nullptr,
+                "Wave 37 negative: TryGetStaticPicaVertexProgramTaint must reject reached LOOP");
+        bool usedLoops = false;
+        const auto* cfgOn = TryGetStaticPicaCfgTaint(inOn, &usedLoops);
+        Require(cfgOn != nullptr && usedLoops && hasRow(cfgOn->Outputs[1][0], 12U) &&
+                    hasRow(cfgOn->Outputs[2][0], 30U),
+                "Wave 37: TryGetStaticPicaCfgTaint must unroll reached LOOP with outUsesLoopInts=true");
+        bools[0] = false;
+    }
+
+    // 2. Dynamically branched IFC..ELSE uber-shader (lighting branch on o1, isolated
+    //    straight-line texcoord on o2): conservative union across both arms + CMP in Discrete.
+    {
+        Shader s;
+        const uint32_t d = s.Desc("xyzw");
+        s.Code = {
+            F1(DP4, O(0), C(0), V(0), d),
+            Cmp(C(10), V(0), GT, GT, d),
+            F2(IFC, /*dest=*/4U, /*num=*/1U, CondX, true, false),
+            F1(ADD, O(1), C(20), V(1), d), // then
+            F1(MUL, O(1), C(21), V(1), d), // else
+            F1(ADD, O(2), C(30), V(2), d), // isolated texcoord
+            F2(END, 0, 0),
+        };
+        bool usedLoops = true;
+        const auto in = makeInput(s, bools, ints, 0x3701002ULL);
+        const auto* t = TryGetStaticPicaCfgTaint(in, &usedLoops);
+        Require(t != nullptr && !usedLoops,
+                "Wave 37: TryGetStaticPicaCfgTaint must succeed on IFC..ELSE without MOVA");
+        Require(hasRow(t->Discrete, 10U),
+                "Wave 37: CMP uniform row feeding IFC must be marked in Discrete");
+        Require(hasRow(t->Outputs[1][0], 20U) && hasRow(t->Outputs[1][0], 21U),
+                "Wave 37: IFC..ELSE must union both arms into o1");
+        Require(hasRow(t->Outputs[2][0], 30U) && !hasRow(t->Outputs[1][0], 30U) &&
+                    !hasRow(t->Outputs[0][0], 30U) && !hasRow(t->Discrete, 30U),
+                "Wave 37: straight-line texcoord uniform c30 must remain cleanly isolated");
+    }
+
+    // 3. 8 sequential IFC blocks: linear merge must complete cleanly without blowup.
+    {
+        Shader s;
+        const uint32_t d = s.Desc("xyzw");
+        s.Code.push_back(F1(MOV, R(0), V(1), 0, d));
+        for (uint32_t i = 0U; i < 8U; ++i) {
+            const uint32_t basePc = static_cast<uint32_t>(s.Code.size());
+            s.Code.push_back(Cmp(C(10U + i), V(0), GT, GT, d));
+            s.Code.push_back(F2(IFC, /*dest=*/basePc + 3U, /*num=*/0U, CondX, true, false));
+            s.Code.push_back(F1(ADD, R(0), C(20U + i), R(0), d));
+        }
+        s.Code.push_back(F1(MOV, O(1), R(0), 0, d));
+        s.Code.push_back(F1(ADD, O(2), C(50), V(2), d));
+        s.Code.push_back(F2(END, 0, 0));
+        bool usedLoops = true;
+        const auto in = makeInput(s, bools, ints, 0x3701003ULL);
+        const auto* t = TryGetStaticPicaCfgTaint(in, &usedLoops);
+        Require(t != nullptr && !usedLoops,
+                "Wave 37: 8 sequential IFC blocks must merge linearly without exceeding budget");
+        for (uint32_t i = 0U; i < 8U; ++i) {
+            Require(hasRow(t->Discrete, 10U + i) && hasRow(t->Outputs[1][0], 20U + i),
+                    "Wave 37: every sequential IFC block must union its CMP and body rows");
+        }
+        Require(hasRow(t->Outputs[2][0], 50U) && !hasRow(t->Outputs[1][0], 50U) &&
+                    !hasRow(t->Discrete, 50U),
+                "Wave 37: texcoord c50 stays isolated past 8 sequential IFC blocks");
+    }
+
+    // 4. Negative: texcoord uniform leaking into CMP or into ONE arm of IFC -> NOT isolated!
+    {
+        Shader sCmpLeak;
+        const uint32_t d = sCmpLeak.Desc("xyzw");
+        sCmpLeak.Code = {
+            Cmp(C(30), V(0), GT, GT, d),
+            F2(IFC, /*dest=*/3U, /*num=*/0U, CondX, true, false),
+            F1(MOV, O(1), C(20), 0, d),
+            F1(ADD, O(2), C(30), V(2), d),
+            F2(END, 0, 0),
+        };
+        const auto* tCmp = TryGetStaticPicaCfgTaint(makeInput(sCmpLeak, bools, ints, 0x3701004ULL));
+        Require(tCmp != nullptr && hasRow(tCmp->Discrete, 30U),
+                "Wave 37 negative: uniform read by CMP->IFC must be marked Discrete");
+
+        Shader sArmLeak;
+        const uint32_t dA = sArmLeak.Desc("xyzw");
+        sArmLeak.Code = {
+            Cmp(C(10), V(0), GT, GT, dA),
+            F2(IFC, /*dest=*/3U, /*num=*/1U, CondX, true, false),
+            F1(MOV, O(1), C(20), 0, dA),
+            F1(MOV, O(1), C(30), 0, dA), // else arm leaks c30 into non-tex o1!
+            F1(ADD, O(2), C(30), V(2), dA),
+            F2(END, 0, 0),
+        };
+        const auto* tArm = TryGetStaticPicaCfgTaint(makeInput(sArmLeak, bools, ints, 0x3701005ULL));
+        Require(tArm != nullptr && hasRow(tArm->Outputs[1][0], 30U),
+                "Wave 37 negative: uniform written to o1 in else arm must appear in Outputs[o1]");
+    }
+
+    // 5. Negative: reachable MOVA or backward JMPC -> TryGetStaticPicaCfgTaint returns nullptr.
+    {
+        Shader sMova;
+        const uint32_t d = sMova.Desc("xyzw");
+        sMova.Code = {
+            Cmp(C(10), V(0), GT, GT, d),
+            F2(IFC, /*dest=*/3U, /*num=*/0U, CondX, true, false),
+            F1(MOVA, 0, V(0), 0, d),
+            F1(ADD, O(2), C(30), V(2), d),
+            F2(END, 0, 0),
+        };
+        Require(TryGetStaticPicaCfgTaint(makeInput(sMova, bools, ints, 0x3701006ULL)) == nullptr,
+                "Wave 37 negative: reachable MOVA must reject static CFG taint");
+
+        Shader sBackJmp;
+        const uint32_t dB = sBackJmp.Desc("xyzw");
+        sBackJmp.Code = {
+            Cmp(C(10), V(0), GT, GT, dB),
+            F2(JMPC, /*dest=*/0U, /*num=*/0U, CondX, true, false),
+            F1(ADD, O(2), C(30), V(2), dB),
+            F2(END, 0, 0),
+        };
+        Require(TryGetStaticPicaCfgTaint(makeInput(sBackJmp, bools, ints, 0x3701007ULL)) == nullptr,
+                "Wave 37 negative: backward JMPC must reject static CFG taint");
+    }
+}
+
 int main() {
     TestEncoders();
     TestBinaryArithmetic();
@@ -3785,6 +3951,7 @@ int main() {
     TestBoundedCallEarlyExitAndInlineConditionalSlices();
     TestGeometryEmitAndSetEmit();
     TestPrimaryColorAlphaProvenance();
+    TestWave37StaticCfgTaint();
     std::cout << "sm3dl_pica_vertex_program_cpu_tests: ok\n";
     return 0;
 }

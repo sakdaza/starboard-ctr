@@ -1545,14 +1545,29 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         const uint16_t effBoolMask = static_cast<uint16_t>(
             plan.VertexShader.Uniforms.BooleanMask & 0xFFFFU);
         const auto& intUniforms = packet.VertexShader.IntegerUniforms;
+        bool primaryAlphaHit = false;
         if (vertexEntry != nullptr && vertexEntry->PrimaryAlphaCached &&
-            (!vertexEntry->PrimaryAlphaBoolDependent ||
-             vertexEntry->PrimaryAlphaCachedBoolMask == effBoolMask) &&
-            (!vertexEntry->PrimaryAlphaLoopIntDependent ||
-             vertexEntry->PrimaryAlphaCachedIntUniforms == intUniforms)) {
-            plan.VertexShader.PrimaryColorAlphaProvenance =
-                vertexEntry->PrimaryAlphaProvenance;
-        } else {
+            vertexEntry->PrimaryAlphaCacheCount > 0U) {
+            if (!vertexEntry->PrimaryAlphaBoolDependent &&
+                !vertexEntry->PrimaryAlphaLoopIntDependent) {
+                plan.VertexShader.PrimaryColorAlphaProvenance =
+                    vertexEntry->PrimaryAlphaCache[0].Provenance;
+                primaryAlphaHit = true;
+            } else {
+                for (uint8_t i = 0U; i < vertexEntry->PrimaryAlphaCacheCount; ++i) {
+                    const auto& e = vertexEntry->PrimaryAlphaCache[i];
+                    if ((!vertexEntry->PrimaryAlphaBoolDependent ||
+                         e.BoolMask == effBoolMask) &&
+                        (!vertexEntry->PrimaryAlphaLoopIntDependent ||
+                         e.IntUniforms == intUniforms)) {
+                        plan.VertexShader.PrimaryColorAlphaProvenance = e.Provenance;
+                        primaryAlphaHit = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!primaryAlphaHit) {
             uint8_t sem11Reg = 0U;
             uint8_t sem11Comp = 0U;
             bool sem11Present = false;
@@ -1619,11 +1634,26 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             plan.VertexShader.PrimaryColorAlphaProvenance = provenance;
             if (vertexEntry != nullptr) {
                 vertexEntry->PrimaryAlphaCached = true;
-                vertexEntry->PrimaryAlphaBoolDependent = boolDependent;
-                vertexEntry->PrimaryAlphaLoopIntDependent = loopIntDependent;
-                vertexEntry->PrimaryAlphaCachedBoolMask = effBoolMask;
-                vertexEntry->PrimaryAlphaCachedIntUniforms = intUniforms;
-                vertexEntry->PrimaryAlphaProvenance = provenance;
+                vertexEntry->PrimaryAlphaBoolDependent =
+                    vertexEntry->PrimaryAlphaBoolDependent || boolDependent;
+                vertexEntry->PrimaryAlphaLoopIntDependent =
+                    vertexEntry->PrimaryAlphaLoopIntDependent || loopIntDependent;
+                uint8_t slot = 0U;
+                if (!vertexEntry->PrimaryAlphaBoolDependent &&
+                    !vertexEntry->PrimaryAlphaLoopIntDependent) {
+                    slot = 0U;
+                    vertexEntry->PrimaryAlphaCacheCount = 1U;
+                    vertexEntry->PrimaryAlphaCacheNext = 0U;
+                } else if (vertexEntry->PrimaryAlphaCacheCount <
+                           Sm3dlPicaVulkanCachedVertexStructuralState::kPrimaryAlphaCacheCapacity) {
+                    slot = vertexEntry->PrimaryAlphaCacheCount++;
+                } else {
+                    slot = vertexEntry->PrimaryAlphaCacheNext;
+                    vertexEntry->PrimaryAlphaCacheNext = static_cast<uint8_t>(
+                        (slot + 1U) %
+                        Sm3dlPicaVulkanCachedVertexStructuralState::kPrimaryAlphaCacheCapacity);
+                }
+                vertexEntry->PrimaryAlphaCache[slot] = {effBoolMask, intUniforms, provenance};
             }
         }
     }
@@ -3048,8 +3078,10 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 cpuIn.EntryPoint = submission.State.ShaderInterface.VertexMainOffset;
                 cpuIn.ProgramIdentity = vs.Program.MutationIdentity();
                 cpuIn.SwizzleIdentity = vs.Swizzles.MutationIdentity();
-                bool allOk = true;
-                for (size_t item = 0U; item < count; ++item) {
+                PicaVertexProgramOutputSession clearSession;
+                const bool sessionOk = clearSession.Init(cpuIn, posReg);
+                bool allOk = sessionOk;
+                for (size_t item = 0U; allOk && item < count; ++item) {
                     uint32_t idx = static_cast<uint32_t>(item);
                     if (plan.Indexed) {
                         if (plan.IndicesAre16Bit) {
@@ -3140,8 +3172,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                         break;
                     }
                     std::array<float, 4> rawOut{};
-                    if (!EvaluatePicaVertexProgramOutputOnCpu(
-                            cpuIn, vsInputs, posReg, rawOut)) {
+                    if (!clearSession.Eval(vsInputs, rawOut)) {
                         allOk = false;
                         break;
                     }

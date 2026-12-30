@@ -416,6 +416,9 @@ struct FlatVariant {
     uint8_t CfgAlphaReg = 0;
     uint8_t CfgAlphaComp = 0;
     PicaOutputComponentProvenance CfgAlphaProvenance{};
+    bool CfgTaintChecked = false;
+    bool CfgTaintValid = false;
+    bool CfgTaintUsesLoopInts = false;
     bool ExecutedLoop = false;
     bool HitUnunrolledLoop = false;
     bool HitDynamicBranch = false;
@@ -429,6 +432,7 @@ struct FlatVariant {
     uint8_t SliceNext = 0;
     Rows StaticReadMask{};
     std::unique_ptr<PicaVertexProgramCpuTaint> StaticTaint;
+    std::unique_ptr<PicaVertexProgramCpuTaint> CfgTaint;
     using OutputProvenanceTable =
         std::array<std::array<PicaOutputComponentProvenance, 4>, 16>;
     std::unique_ptr<OutputProvenanceTable> StaticOutputProvenance;
@@ -1026,6 +1030,9 @@ inline void BuildFlatVariant(const DecodedProgram& prog, uint32_t entryPoint, ui
     out.StaticOutputProvenanceReady = false;
     out.CfgAlphaProvenanceValid = false;
     out.CfgAlphaLoopIntDependent = false;
+    out.CfgTaintChecked = false;
+    out.CfgTaintValid = false;
+    out.CfgTaintUsesLoopInts = false;
     out.ExecutedLoop = false;
     out.HitUnunrolledLoop = false;
     out.HitDynamicBranch = false;
@@ -3240,6 +3247,607 @@ inline void BuildStaticTaint(FlatVariant& variant) {
     variant.StaticTaintReady = true;
 }
 
+// Conservative monotone-join CFG taint over all reachable paths for
+// (variant.EntryPoint, variant.BoolMask) when dynamic branches (IFC/JMPC/
+// CALLC/BREAKC) prevent straight-line flattening. Bails cleanly on MOVA or
+// a0-indexed uniform reads, backward dynamic jumps, ununrolled loops, or
+// exceeding bounded step/node budgets. Any uniform row influencing a CMP
+// consumed by a dynamic branch is marked in Discrete; outputs and temps join
+// via bitwise union across both arms of every dynamic branch.
+inline void BuildCfgTaint(const DecodedProgram& prog, FlatVariant& variant,
+                          const std::array<std::array<uint8_t, 4>, 4>* intUniforms) {
+    variant.CfgTaintChecked = true;
+    variant.CfgTaintValid = false;
+    variant.CfgTaintUsesLoopInts = false;
+
+    const DecodedInst* const base = prog.Insts.data();
+    const uint32_t codeSize = static_cast<uint32_t>(prog.Insts.size());
+    if (variant.EntryPoint >= codeSize || codeSize > 4096U) {
+        return;
+    }
+
+    // Mark branch target / rejoin PCs so sequential dynamic branches merge in
+    // linear time instead of exploring 2^K redundant paths.
+    std::array<uint64_t, 64> mergePcBits{};
+    const auto markMergePc = [&](uint32_t p) noexcept {
+        if (p < codeSize) {
+            mergePcBits[p >> 6U] |= uint64_t{1} << (p & 63U);
+        }
+    };
+    const auto isMergePc = [&](uint32_t p) noexcept -> bool {
+        return p < codeSize && ((mergePcBits[p >> 6U] >> (p & 63U)) & 1U) != 0U;
+    };
+    for (uint32_t i = 0U; i < codeSize; ++i) {
+        const auto& ins = base[i];
+        switch (ins.Op) {
+        case DecodedOp::Ifc:
+            markMergePc(ins.Target);
+            markMergePc(ins.EndOrCount);
+            break;
+        case DecodedOp::Jmpc:
+            markMergePc(ins.Target);
+            break;
+        case DecodedOp::Callc:
+            markMergePc(ins.Target);
+            markMergePc(i + 1U);
+            break;
+        case DecodedOp::Loop:
+            markMergePc(ins.EndOrCount);
+            break;
+        default:
+            break;
+        }
+    }
+
+    struct ScopeKey {
+        uint32_t Pc = 0;
+        uint8_t ActiveScopes = 0;
+        uint8_t CallCount = 0;
+        uint8_t IfCount = 0;
+        uint8_t LoopCount = 0;
+        int32_t CurAL = 0;
+        std::array<CallEntry, 4> Calls{};
+        std::array<IfEntry, 8> Ifs{};
+        std::array<LoopEntry, 4> Loops{};
+
+        [[nodiscard]] bool operator==(const ScopeKey& o) const noexcept {
+            if (Pc != o.Pc || ActiveScopes != o.ActiveScopes ||
+                CallCount != o.CallCount || IfCount != o.IfCount ||
+                LoopCount != o.LoopCount || CurAL != o.CurAL) {
+                return false;
+            }
+            for (uint8_t i = 0U; i < CallCount; ++i) {
+                if (Calls[i].EndAddress != o.Calls[i].EndAddress ||
+                    Calls[i].ReturnAddress != o.Calls[i].ReturnAddress) {
+                    return false;
+                }
+            }
+            for (uint8_t i = 0U; i < IfCount; ++i) {
+                if (Ifs[i].ElseAddress != o.Ifs[i].ElseAddress ||
+                    Ifs[i].EndAddress != o.Ifs[i].EndAddress) {
+                    return false;
+                }
+            }
+            for (uint8_t i = 0U; i < LoopCount; ++i) {
+                if (Loops[i].EntryAddress != o.Loops[i].EntryAddress ||
+                    Loops[i].EndAddress != o.Loops[i].EndAddress ||
+                    Loops[i].Remaining != o.Loops[i].Remaining ||
+                    Loops[i].Increment != o.Loops[i].Increment ||
+                    Loops[i].PreviousCounter != o.Loops[i].PreviousCounter) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    };
+
+    struct CfgDataState {
+        std::array<RowVector, 16> Temp{};
+        std::array<RowVector, 16> Out{};
+        std::array<Rows, 2> CmpRows{};
+
+        bool MergeFrom(const CfgDataState& src) noexcept {
+            bool changed = false;
+            for (size_t r = 0U; r < 16U; ++r) {
+                for (size_t c = 0U; c < 4U; ++c) {
+                    const uint64_t t0 = Temp[r][c][0] | src.Temp[r][c][0];
+                    const uint64_t t1 = Temp[r][c][1] | src.Temp[r][c][1];
+                    if (t0 != Temp[r][c][0] || t1 != Temp[r][c][1]) {
+                        Temp[r][c][0] = t0;
+                        Temp[r][c][1] = t1;
+                        changed = true;
+                    }
+                    const uint64_t o0 = Out[r][c][0] | src.Out[r][c][0];
+                    const uint64_t o1 = Out[r][c][1] | src.Out[r][c][1];
+                    if (o0 != Out[r][c][0] || o1 != Out[r][c][1]) {
+                        Out[r][c][0] = o0;
+                        Out[r][c][1] = o1;
+                        changed = true;
+                    }
+                }
+            }
+            for (size_t i = 0U; i < 2U; ++i) {
+                const uint64_t c0 = CmpRows[i][0] | src.CmpRows[i][0];
+                const uint64_t c1 = CmpRows[i][1] | src.CmpRows[i][1];
+                if (c0 != CmpRows[i][0] || c1 != CmpRows[i][1]) {
+                    CmpRows[i][0] = c0;
+                    CmpRows[i][1] = c1;
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+    };
+
+    struct MergeNode {
+        ScopeKey Key;
+        CfgDataState State;
+        bool Queued = false;
+    };
+
+    struct PendingPath {
+        ScopeKey Key;
+        CfgDataState State;
+    };
+
+    const auto makeScopeKey = [](uint32_t pc, uint8_t activeScopes, int32_t curAL,
+                                 const RingStack<CallEntry, 4>& calls,
+                                 const RingStack<IfEntry, 8>& ifs,
+                                 const RingStack<LoopEntry, 4>& loops) noexcept -> ScopeKey {
+        ScopeKey k{};
+        k.Pc = pc;
+        k.ActiveScopes = activeScopes;
+        k.CurAL = curAL;
+        k.CallCount = static_cast<uint8_t>(calls.Size());
+        k.IfCount = static_cast<uint8_t>(ifs.Size());
+        k.LoopCount = static_cast<uint8_t>(loops.Size());
+        for (uint8_t i = 0U; i < k.CallCount; ++i) k.Calls[i] = calls.At(i);
+        for (uint8_t i = 0U; i < k.IfCount; ++i) k.Ifs[i] = ifs.At(i);
+        for (uint8_t i = 0U; i < k.LoopCount; ++i) k.Loops[i] = loops.At(i);
+        return k;
+    };
+
+    const auto restoreScopes = [](const ScopeKey& k, uint32_t& pc, uint8_t& activeScopes,
+                                  int32_t& curAL, RingStack<CallEntry, 4>& calls,
+                                  RingStack<IfEntry, 8>& ifs,
+                                  RingStack<LoopEntry, 4>& loops) noexcept {
+        pc = k.Pc;
+        activeScopes = k.ActiveScopes;
+        curAL = k.CurAL;
+        calls = {};
+        for (uint8_t i = 0U; i < k.CallCount; ++i) calls.Push(k.Calls[i]);
+        ifs = {};
+        for (uint8_t i = 0U; i < k.IfCount; ++i) ifs.Push(k.Ifs[i]);
+        loops = {};
+        for (uint8_t i = 0U; i < k.LoopCount; ++i) loops.Push(k.Loops[i]);
+    };
+
+    constexpr size_t kMaxMergeNodes = 64U;
+    constexpr uint32_t kMaxCfgSteps = 2048U;
+    std::vector<MergeNode> mergeNodes;
+    mergeNodes.reserve(16U);
+    std::vector<size_t> mergeQueue;
+    mergeQueue.reserve(16U);
+    std::vector<PendingPath> directQueue;
+    directQueue.reserve(16U);
+
+    bool bailed = false;
+    bool hasExit = false;
+    bool usedLoopInts = false;
+    uint32_t totalSteps = 0U;
+    PicaVertexProgramCpuTaint outTaint{};
+    const uint16_t boolMask = variant.BoolMask;
+
+    const auto enqueuePath = [&](const ScopeKey& key, const CfgDataState& state) {
+        if (bailed) return;
+        if (isMergePc(key.Pc)) {
+            for (size_t idx = 0U; idx < mergeNodes.size(); ++idx) {
+                if (mergeNodes[idx].Key == key) {
+                    if (mergeNodes[idx].State.MergeFrom(state) && !mergeNodes[idx].Queued) {
+                        mergeNodes[idx].Queued = true;
+                        mergeQueue.push_back(idx);
+                    }
+                    return;
+                }
+            }
+            if (mergeNodes.size() >= kMaxMergeNodes) {
+                bailed = true;
+                return;
+            }
+            const size_t idx = mergeNodes.size();
+            mergeNodes.push_back({key, state, true});
+            mergeQueue.push_back(idx);
+            return;
+        }
+        if (directQueue.size() >= kMaxMergeNodes) {
+            bailed = true;
+            return;
+        }
+        directQueue.push_back({key, state});
+    };
+
+    const auto applyScopePops = [](uint32_t next, bool breakLoop, uint32_t& pc,
+                                   uint8_t& activeScopes, int32_t& curAL,
+                                   RingStack<CallEntry, 4>& calls,
+                                   RingStack<IfEntry, 8>& ifs,
+                                   RingStack<LoopEntry, 4>& loops) noexcept {
+        if (activeScopes == 0U) return;
+        if ((activeScopes & 1U) != 0U && calls.Top().EndAddress == next) {
+            uint32_t callPc = next;
+            for (unsigned popped = 0U; popped < 4U; ++popped) {
+                if (calls.Empty() || calls.Top().EndAddress != callPc) break;
+                if (popped < 3U) {
+                    pc = calls.Top().ReturnAddress;
+                    callPc = pc;
+                }
+                calls.Pop();
+            }
+            if (calls.Empty()) activeScopes &= ~1U;
+        }
+        if ((activeScopes & 2U) != 0U && ifs.Top().ElseAddress == next) {
+            pc = ifs.Top().EndAddress;
+            ifs.Pop();
+            if (ifs.Empty()) activeScopes &= ~2U;
+        }
+        if ((activeScopes & 4U) != 0U && (loops.Top().EndAddress == next || breakLoop)) {
+            auto& loop = loops.Top();
+            curAL += loop.Increment;
+            if (!breakLoop && loop.Remaining-- != 0U) {
+                pc = loop.EntryAddress;
+            } else {
+                pc = loop.EndAddress;
+                if (loops.Size() > 1U) curAL = loop.PreviousCounter;
+                loops.Pop();
+                if (loops.Empty()) activeScopes &= ~4U;
+            }
+        }
+    };
+
+    {
+        ScopeKey initKey{};
+        initKey.Pc = variant.EntryPoint;
+        directQueue.push_back({initKey, CfgDataState{}});
+    }
+
+    while (!bailed && (!directQueue.empty() || !mergeQueue.empty())) {
+        ScopeKey startKey{};
+        CfgDataState state{};
+        if (!directQueue.empty()) {
+            startKey = directQueue.back().Key;
+            state = directQueue.back().State;
+            directQueue.pop_back();
+        } else {
+            const size_t idx = mergeQueue.back();
+            mergeQueue.pop_back();
+            mergeNodes[idx].Queued = false;
+            startKey = mergeNodes[idx].Key;
+            state = mergeNodes[idx].State;
+        }
+
+        uint32_t pc = 0U;
+        uint8_t activeScopes = 0U;
+        int32_t curAL = 0;
+        RingStack<CallEntry, 4> calls;
+        RingStack<IfEntry, 8> ifs;
+        RingStack<LoopEntry, 4> loops;
+        restoreScopes(startKey, pc, activeScopes, curAL, calls, ifs, loops);
+
+        const auto sourceRows = [&](const DecodedOperand& op) noexcept -> RowVector {
+            if (op.Reg < 0x10U) return {};
+            if (op.Reg < 0x20U) {
+                const RowVector& tr = state.Temp[op.Reg - 0x10U];
+                return {tr[op.Swz[0]], tr[op.Swz[1]], tr[op.Swz[2]], tr[op.Swz[3]]};
+            }
+            Rows rows{};
+            const uint32_t idx = static_cast<uint32_t>(op.Reg - 0x20U) & 0x7FU;
+            if (idx < 96U) {
+                rows[idx >> 6U] |= uint64_t{1} << (idx & 63U);
+            }
+            return {rows, rows, rows, rows};
+        };
+
+        const auto storeRows = [&](uint8_t dst, uint8_t mask, const RowVector& rows) noexcept {
+            RowVector& destination = dst < 0x10U ? state.Out[dst] : state.Temp[(dst - 0x10U) & 0xFU];
+            for (unsigned c = 0U; c < 4U; ++c) {
+                if ((mask & (0x8U >> c)) == 0U) continue;
+                destination[c] = rows[c];
+                outTaint.Read = Union(outTaint.Read, rows[c]);
+            }
+        };
+
+        bool firstInstOfRun = true;
+        while (!bailed) {
+            if (pc >= codeSize || ++totalSteps > kMaxCfgSteps) {
+                bailed = true;
+                break;
+            }
+            if (!firstInstOfRun && isMergePc(pc)) {
+                enqueuePath(makeScopeKey(pc, activeScopes, curAL, calls, ifs, loops), state);
+                break;
+            }
+            firstInstOfRun = false;
+
+            const DecodedInst& rawInst = base[pc];
+            const uint32_t next = pc + 1U;
+            if (rawInst.Op == DecodedOp::End) {
+                for (size_t r = 0U; r < 16U; ++r) {
+                    for (size_t c = 0U; c < 4U; ++c) {
+                        outTaint.Outputs[r][c] = Union(outTaint.Outputs[r][c], state.Out[r][c]);
+                    }
+                }
+                hasExit = true;
+                break;
+            }
+            if (rawInst.Op <= DecodedOp::Nop) {
+                if (rawInst.Op == DecodedOp::Mova) {
+                    bailed = true;
+                    break;
+                }
+                if (rawInst.Op != DecodedOp::Nop) {
+                    DecodedInst inst = rawInst;
+                    const unsigned srcCount = DataOpSourceCount(inst.Op);
+                    bool addrOk = true;
+                    for (unsigned s = 0U; s < srcCount; ++s) {
+                        if (inst.Src[s].AddrReg == 1U || inst.Src[s].AddrReg == 2U) {
+                            addrOk = false;
+                            break;
+                        }
+                    }
+                    if (!addrOk || !ResolveAlOperands(inst, curAL)) {
+                        bailed = true;
+                        break;
+                    }
+                    if (inst.Op == DecodedOp::Cmp) {
+                        const RowVector ra = sourceRows(inst.Src[0]);
+                        const RowVector rb = sourceRows(inst.Src[1]);
+                        for (unsigned i = 0U; i < 2U; ++i) {
+                            state.CmpRows[i] = Union(ra[i], rb[i]);
+                            outTaint.Read = Union(outTaint.Read, state.CmpRows[i]);
+                        }
+                    } else if (inst.Op == DecodedOp::Mad) {
+                        const RowVector ra = sourceRows(inst.Src[0]);
+                        const RowVector rb = sourceRows(inst.Src[1]);
+                        const RowVector rc = sourceRows(inst.Src[2]);
+                        RowVector rows{};
+                        for (unsigned i = 0U; i < 4U; ++i) {
+                            rows[i] = Union(Union(ra[i], rb[i]), rc[i]);
+                        }
+                        storeRows(inst.Dst, inst.WriteMask, rows);
+                    } else {
+                        const RowVector ra = sourceRows(inst.Src[0]);
+                        RowVector rows{};
+                        const auto mergeAll = [&](unsigned countA, bool withB, unsigned countB) {
+                            Rows merged{};
+                            for (unsigned i = 0U; i < countA; ++i) merged = Union(merged, ra[i]);
+                            if (withB) {
+                                const RowVector rb = sourceRows(inst.Src[1]);
+                                for (unsigned i = 0U; i < countB; ++i) merged = Union(merged, rb[i]);
+                            }
+                            rows.fill(merged);
+                        };
+                        switch (inst.Op) {
+                        case DecodedOp::Dp3: mergeAll(3U, true, 3U); break;
+                        case DecodedOp::Dp4: mergeAll(4U, true, 4U); break;
+                        case DecodedOp::Dph: mergeAll(3U, true, 4U); break;
+                        case DecodedOp::Dst: {
+                            const RowVector rb = sourceRows(inst.Src[1]);
+                            rows = {Rows{}, Union(ra[1], rb[1]), ra[2], rb[3]};
+                            break;
+                        }
+                        case DecodedOp::Ex2:
+                        case DecodedOp::Lg2:
+                        case DecodedOp::Rcp:
+                        case DecodedOp::Rsq:
+                            mergeAll(1U, false, 0U);
+                            break;
+                        case DecodedOp::Mov:
+                        case DecodedOp::MovFast:
+                        case DecodedOp::Flr:
+                            rows = ra;
+                            break;
+                        default: {
+                            const RowVector rb = sourceRows(inst.Src[1]);
+                            for (unsigned i = 0U; i < 4U; ++i) rows[i] = Union(ra[i], rb[i]);
+                            break;
+                        }
+                        }
+                        storeRows(inst.Dst, inst.WriteMask, rows);
+                    }
+                }
+                pc = next;
+                applyScopePops(next, false, pc, activeScopes, curAL, calls, ifs, loops);
+                continue;
+            }
+
+            uint32_t target = next;
+            bool breakLoop = false;
+            switch (rawInst.Op) {
+            case DecodedOp::Break:
+                if ((activeScopes & 4U) == 0U) {
+                    bailed = true;
+                    break;
+                }
+                breakLoop = true;
+                break;
+            case DecodedOp::Call:
+                if (calls.Size() >= 4U || rawInst.Target >= codeSize) {
+                    bailed = true;
+                    break;
+                }
+                calls.Push({rawInst.EndOrCount, next});
+                activeScopes |= 1U;
+                target = rawInst.Target;
+                break;
+            case DecodedOp::Callu:
+                if (((boolMask >> rawInst.UniformId) & 1U) != 0U) {
+                    if (calls.Size() >= 4U || rawInst.Target >= codeSize) {
+                        bailed = true;
+                        break;
+                    }
+                    calls.Push({rawInst.EndOrCount, next});
+                    activeScopes |= 1U;
+                    target = rawInst.Target;
+                }
+                break;
+            case DecodedOp::Ifu:
+                if (((boolMask >> rawInst.UniformId) & 1U) != 0U) {
+                    if (ifs.Size() >= 8U) {
+                        bailed = true;
+                        break;
+                    }
+                    ifs.Push({rawInst.Target, rawInst.EndOrCount});
+                    activeScopes |= 2U;
+                } else {
+                    target = rawInst.Target;
+                }
+                break;
+            case DecodedOp::Jmpu:
+                if ((((boolMask >> rawInst.UniformId) & 1U) != 0U) == (rawInst.WriteMask != 0U)) {
+                    target = rawInst.Target;
+                }
+                break;
+            case DecodedOp::Loop: {
+                usedLoopInts = true;
+                if (intUniforms == nullptr || loops.Size() >= 4U) {
+                    bailed = true;
+                    break;
+                }
+                const auto& parameters = (*intUniforms)[rawInst.UniformId];
+                if (parameters[0] > 32U) {
+                    bailed = true;
+                    break;
+                }
+                loops.Push({next, rawInst.EndOrCount, parameters[0], parameters[2],
+                            static_cast<uint8_t>(curAL)});
+                activeScopes |= 4U;
+                curAL = parameters[1];
+                break;
+            }
+            case DecodedOp::Ifc: {
+                outTaint.Discrete = Union(outTaint.Discrete, Union(state.CmpRows[0], state.CmpRows[1]));
+                if (ifs.Size() >= 8U || rawInst.Target >= codeSize) {
+                    bailed = true;
+                    break;
+                }
+                auto ifsTrue = ifs;
+                auto callsTrue = calls;
+                auto loopsTrue = loops;
+                uint8_t scopesTrue = static_cast<uint8_t>(activeScopes | 2U);
+                int32_t alTrue = curAL;
+                uint32_t pcTrue = next;
+                ifsTrue.Push({rawInst.Target, rawInst.EndOrCount});
+                applyScopePops(next, false, pcTrue, scopesTrue, alTrue, callsTrue, ifsTrue, loopsTrue);
+                enqueuePath(makeScopeKey(pcTrue, scopesTrue, alTrue, callsTrue, ifsTrue, loopsTrue), state);
+
+                auto ifsFalse = ifs;
+                auto callsFalse = calls;
+                auto loopsFalse = loops;
+                uint8_t scopesFalse = activeScopes;
+                int32_t alFalse = curAL;
+                uint32_t pcFalse = rawInst.Target;
+                applyScopePops(next, false, pcFalse, scopesFalse, alFalse, callsFalse, ifsFalse, loopsFalse);
+                enqueuePath(makeScopeKey(pcFalse, scopesFalse, alFalse, callsFalse, ifsFalse, loopsFalse), state);
+                goto end_run;
+            }
+            case DecodedOp::Jmpc: {
+                outTaint.Discrete = Union(outTaint.Discrete, Union(state.CmpRows[0], state.CmpRows[1]));
+                if (rawInst.Target <= pc || rawInst.Target >= codeSize) {
+                    bailed = true;
+                    break;
+                }
+                auto callsTaken = calls;
+                auto ifsTaken = ifs;
+                auto loopsTaken = loops;
+                uint8_t scopesTaken = activeScopes;
+                int32_t alTaken = curAL;
+                uint32_t pcTaken = rawInst.Target;
+                applyScopePops(next, false, pcTaken, scopesTaken, alTaken, callsTaken, ifsTaken, loopsTaken);
+                enqueuePath(makeScopeKey(pcTaken, scopesTaken, alTaken, callsTaken, ifsTaken, loopsTaken), state);
+
+                auto callsFall = calls;
+                auto ifsFall = ifs;
+                auto loopsFall = loops;
+                uint8_t scopesFall = activeScopes;
+                int32_t alFall = curAL;
+                uint32_t pcFall = next;
+                applyScopePops(next, false, pcFall, scopesFall, alFall, callsFall, ifsFall, loopsFall);
+                enqueuePath(makeScopeKey(pcFall, scopesFall, alFall, callsFall, ifsFall, loopsFall), state);
+                goto end_run;
+            }
+            case DecodedOp::Callc: {
+                outTaint.Discrete = Union(outTaint.Discrete, Union(state.CmpRows[0], state.CmpRows[1]));
+                if (calls.Size() >= 4U || rawInst.Target >= codeSize) {
+                    bailed = true;
+                    break;
+                }
+                auto callsTaken = calls;
+                auto ifsTaken = ifs;
+                auto loopsTaken = loops;
+                uint8_t scopesTaken = static_cast<uint8_t>(activeScopes | 1U);
+                int32_t alTaken = curAL;
+                uint32_t pcTaken = rawInst.Target;
+                callsTaken.Push({rawInst.EndOrCount, next});
+                applyScopePops(next, false, pcTaken, scopesTaken, alTaken, callsTaken, ifsTaken, loopsTaken);
+                enqueuePath(makeScopeKey(pcTaken, scopesTaken, alTaken, callsTaken, ifsTaken, loopsTaken), state);
+
+                auto callsSkip = calls;
+                auto ifsSkip = ifs;
+                auto loopsSkip = loops;
+                uint8_t scopesSkip = activeScopes;
+                int32_t alSkip = curAL;
+                uint32_t pcSkip = next;
+                applyScopePops(next, false, pcSkip, scopesSkip, alSkip, callsSkip, ifsSkip, loopsSkip);
+                enqueuePath(makeScopeKey(pcSkip, scopesSkip, alSkip, callsSkip, ifsSkip, loopsSkip), state);
+                goto end_run;
+            }
+            case DecodedOp::Breakc: {
+                outTaint.Discrete = Union(outTaint.Discrete, Union(state.CmpRows[0], state.CmpRows[1]));
+                if ((activeScopes & 4U) == 0U) {
+                    bailed = true;
+                    break;
+                }
+                auto callsBrk = calls;
+                auto ifsBrk = ifs;
+                auto loopsBrk = loops;
+                uint8_t scopesBrk = activeScopes;
+                int32_t alBrk = curAL;
+                uint32_t pcBrk = next;
+                applyScopePops(next, true, pcBrk, scopesBrk, alBrk, callsBrk, ifsBrk, loopsBrk);
+                enqueuePath(makeScopeKey(pcBrk, scopesBrk, alBrk, callsBrk, ifsBrk, loopsBrk), state);
+
+                auto callsCont = calls;
+                auto ifsCont = ifs;
+                auto loopsCont = loops;
+                uint8_t scopesCont = activeScopes;
+                int32_t alCont = curAL;
+                uint32_t pcCont = next;
+                applyScopePops(next, false, pcCont, scopesCont, alCont, callsCont, ifsCont, loopsCont);
+                enqueuePath(makeScopeKey(pcCont, scopesCont, alCont, callsCont, ifsCont, loopsCont), state);
+                goto end_run;
+            }
+            default:
+                bailed = true;
+                break;
+            }
+            if (bailed) break;
+            pc = target;
+            applyScopePops(next, breakLoop, pc, activeScopes, curAL, calls, ifs, loops);
+        }
+    end_run:
+        ;
+    }
+
+    if (bailed || !hasExit) {
+        return;
+    }
+    if (variant.CfgTaint == nullptr) {
+        variant.CfgTaint = std::make_unique<PicaVertexProgramCpuTaint>();
+    }
+    *variant.CfgTaint = outTaint;
+    variant.CfgTaintUsesLoopInts = usedLoopInts;
+    variant.CfgTaintValid = true;
+}
+
 namespace AlphaProvOps {
 
 using Kind = PicaOutputComponentProvenanceKind;
@@ -4988,9 +5596,9 @@ inline bool EvaluateWithTaintStraightLine(const PicaVertexProgramCpuInput& input
 } // namespace PicaVertexProgramCpuDetail
 
 // Returns cached static row taint when the program's control flow flattens
-// statically for (EntryPoint, BooleanUniforms) and contains no MOVA
-// instructions, meaning the taint is independent of vertex inputs and float
-// uniform values. Returns nullptr otherwise.
+// statically for (EntryPoint, BooleanUniforms) with zero executed loops and no
+// MOVA instructions, meaning the taint is independent of vertex inputs, integer
+// uniforms, and float uniform values. Returns nullptr otherwise.
 [[nodiscard]] inline const PicaVertexProgramCpuTaint* TryGetStaticPicaVertexProgramTaint(
     const PicaVertexProgramCpuInput& input) {
     if (input.BooleanUniforms == nullptr || input.Program.empty()) {
@@ -4998,9 +5606,6 @@ inline bool EvaluateWithTaintStraightLine(const PicaVertexProgramCpuInput& input
     }
     auto& prog = PicaVertexProgramCpuDetail::GetDecodedProgram(
         input.Program, input.Swizzles, input.ProgramIdentity, input.SwizzleIdentity);
-    if (prog.UsedLoopIntMask != 0U) {
-        return nullptr;
-    }
     const uint16_t boolMask =
         prog.HasBranches ? PicaVertexProgramCpuDetail::PackBooleanUniformMask(*input.BooleanUniforms) : uint16_t{0U};
     auto& variant = PicaVertexProgramCpuDetail::GetFlatVariant(prog, input.EntryPoint, boolMask, nullptr);
@@ -5011,6 +5616,44 @@ inline bool EvaluateWithTaintStraightLine(const PicaVertexProgramCpuInput& input
         PicaVertexProgramCpuDetail::BuildStaticTaint(variant);
     }
     return variant.StaticTaint.get();
+}
+
+// Returns cached conservative static row taint for (EntryPoint, BooleanUniforms,
+// optional IntegerUniforms) across both straight-line and dynamically branched
+// (IFC/JMPC/CALLC/BREAKC) programs without MOVA or a0-indexed reads. Sets
+// *outUsesLoopInts true iff a LOOP instruction was actually reached/unrolled.
+[[nodiscard]] inline const PicaVertexProgramCpuTaint* TryGetStaticPicaCfgTaint(
+    const PicaVertexProgramCpuInput& input, bool* outUsesLoopInts = nullptr) {
+    if (outUsesLoopInts != nullptr) *outUsesLoopInts = false;
+    if (const auto* straight = TryGetStaticPicaVertexProgramTaint(input); straight != nullptr) {
+        return straight;
+    }
+    if (input.BooleanUniforms == nullptr || input.Program.empty()) {
+        return nullptr;
+    }
+    auto& prog = PicaVertexProgramCpuDetail::GetDecodedProgram(
+        input.Program, input.Swizzles, input.ProgramIdentity, input.SwizzleIdentity);
+    const uint16_t boolMask =
+        prog.HasBranches ? PicaVertexProgramCpuDetail::PackBooleanUniformMask(*input.BooleanUniforms) : uint16_t{0U};
+    auto& variant = PicaVertexProgramCpuDetail::GetFlatVariant(prog, input.EntryPoint, boolMask, input.IntegerUniforms);
+    if (variant.StraightLine) {
+        if (variant.HasMova) {
+            return nullptr;
+        }
+        if (!variant.StaticTaintReady) [[unlikely]] {
+            PicaVertexProgramCpuDetail::BuildStaticTaint(variant);
+        }
+        if (outUsesLoopInts != nullptr) *outUsesLoopInts = variant.ExecutedLoop;
+        return variant.StaticTaint.get();
+    }
+    if (!variant.CfgTaintChecked) [[unlikely]] {
+        PicaVertexProgramCpuDetail::BuildCfgTaint(prog, variant, input.IntegerUniforms);
+    }
+    if (!variant.CfgTaintValid) {
+        return nullptr;
+    }
+    if (outUsesLoopInts != nullptr) *outUsesLoopInts = variant.CfgTaintUsesLoopInts;
+    return variant.CfgTaint.get();
 }
 
 // Decodes the vertex output register and component mapped to semantic 11

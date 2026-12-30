@@ -1382,7 +1382,7 @@ int main() {
             fixedIndexProg->SwizzleWords = std::make_shared<const std::vector<uint32_t>>(std::initializer_list<uint32_t>{
                 mkSwiz(0xFU), mkSwiz(0x8U), mkSwiz(0x4U), mkSwiz(0x2U),
             });
-            const Kind fixedIndexKind{"fixed-mova single bone", fixedIndexProg, 9U + static_cast<uint64_t>(scaleCase), false};
+            const Kind fixedIndexKind{"fixed-mova single bone", fixedIndexProg, static_cast<uint8_t>(9U + scaleCase), false};
 
             Sm3dlPicaVisualFrame f0, f1;
             f0.Sequence = 140U + static_cast<uint64_t>(scaleCase * 2);
@@ -10306,6 +10306,256 @@ int main() {
                     worker.join();
                     Check(verbatimChecks > 0U && verbatimHits == verbatimChecks,
                           "Wave 32D (c2): 100% VerbatimSerial alignment across consecutive Half-Lead steps");
+                }
+            }
+        }
+
+        // Wave 37: (1) Non-NW4C pass-through 2D NDC UI draw tagged with FlatRows.Known
+        // interpolates per-vertex RGBA8 color fades and dynamic-VBO positions at 60 Hz,
+        // while perspective / depth-tested / OpaqueWorld draws stay rejected;
+        // (2) Dynamically branched (IFC..ELSE) vertex shader with isolated straight-line
+        // scrolling texcoord unwraps across wrap boundary cleanly, while leaking c30 into
+        // non-texcoord o1 or CMP blocks unwrap.
+        {
+            SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
+            SetSm3dlPicaVisualWeakPairPolicy(1);
+            SetSm3dlPicaVisualRigidMatrixBlendOverride(1);
+
+            // (1a) Pass-through 2D NDC lower-screen UI draw with FlatRows.Known == true:
+            //      no uniform projection matrix, WidePlacement == 0, 240x320 lower target,
+            //      dynamic-VBO StructuralOrdinal match + RGBA8 color fade.
+            auto makeFlatPassthrough = [](uint64_t subId, float xOffset,
+                                          std::array<uint8_t, 4> rgba,
+                                          uint64_t geomVer, bool flatKnown,
+                                          bool addPerspective, bool depthTest,
+                                          Sm3dlPicaCompositionLayer layer) {
+                Sm3dlPicaVulkanDrawPlan plan;
+                plan.SubmissionId = subId;
+                plan.CompositionDomain = Sm3dlPicaCompositionDomain::Unknown;
+                plan.Composition.Layer = layer;
+                plan.VertexShader.StateKey = 0x37F1A701ULL;
+                plan.FragmentShader.StateKey = 0x37F1A702ULL;
+                plan.State.Framebuffer.ColorPhysicalAddress = 0x18100000U;
+                plan.State.Framebuffer.Width = 240U;
+                plan.State.Framebuffer.Height = 320U;
+                plan.State.Viewport.HalfWidth = 120.0F;
+                plan.State.Viewport.HalfHeight = 160.0F;
+                plan.State.Viewport.WidePlacement = 0U;
+                plan.State.OutputMerger.ColorWriteMask = 0xFU;
+                plan.State.OutputMerger.Depth.TestEnabled = depthTest;
+                plan.State.OutputMerger.Depth.Compare =
+                    depthTest ? Sm3dlPicaCompareFunction::Less : Sm3dlPicaCompareFunction::Always;
+                plan.State.FlatRows.Known = flatKnown;
+                if (addPerspective) {
+                    plan.VertexShader.Uniforms.Floats[0] = {1.5F, 0.0F, 0.0F, 0.0F};
+                    plan.VertexShader.Uniforms.Floats[1] = {0.0F, 2.0F, 0.0F, 0.0F};
+                    plan.VertexShader.Uniforms.Floats[2] = {0.0F, 0.0F, -1.01F, -0.2F};
+                    plan.VertexShader.Uniforms.Floats[3] = {0.0F, 0.0F, -1.0F, 0.0F};
+                }
+                plan.VertexCount = 4U;
+                plan.GeometryIdentityAvailable = true;
+                plan.GeometryIdentity = 0x37F1A710ULL;
+                plan.GeometryContentVersion = geomVer;
+                // Interleaved float2 pos + uint8x4 color (stride 12 bytes, 4 verts)
+                auto vbBytes = std::make_shared<std::vector<uint8_t>>(4U * 12U, 0U);
+                const float pts[4][2] = {
+                    {xOffset + 0.0F, 0.0F},
+                    {xOffset + 40.0F, 0.0F},
+                    {xOffset + 0.0F, 20.0F},
+                    {xOffset + 40.0F, 20.0F},
+                };
+                for (size_t v = 0U; v < 4U; ++v) {
+                    std::memcpy(vbBytes->data() + v * 12U + 0U, &pts[v][0], 4U);
+                    std::memcpy(vbBytes->data() + v * 12U + 4U, &pts[v][1], 4U);
+                    std::memcpy(vbBytes->data() + v * 12U + 8U, rgba.data(), 4U);
+                }
+                Sm3dlPicaVulkanVertexBinding vb;
+                vb.Binding = 0U;
+                vb.ByteStride = 12U;
+                vb.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+                vb.SourcePhysicalAddress = 0x18500000U;
+                vb.ContentVersionAvailable = true;
+                vb.ContentVersion = geomVer;
+                vb.SharedByteOffset = 0U;
+                vb.SharedByteSize = static_cast<uint32_t>(vbBytes->size());
+                vb.SharedBytes = std::move(vbBytes);
+                plan.VertexBindings.push_back(std::move(vb));
+                plan.VertexAttributes.push_back({0U, 0U, Sm3dlPicaVertexFormat::Float, 2U, 0U});
+                plan.VertexAttributes.push_back({1U, 0U, Sm3dlPicaVertexFormat::UnsignedByte, 4U, 8U});
+                return plan;
+            };
+            {
+                Sm3dlPicaVisualFrame f0, f1;
+                f0.Sequence = 900U;
+                f1.Sequence = 901U;
+                f0.Draws.push_back(makeFlatPassthrough(
+                    1U, 10.0F, {250U, 100U, 20U, 40U}, 100U, true, false, false,
+                    Sm3dlPicaCompositionLayer::Unknown));
+                f1.Draws.push_back(makeFlatPassthrough(
+                    2U, 20.0F, {50U, 200U, 120U, 240U}, 101U, true, false, false,
+                    Sm3dlPicaCompositionLayer::Unknown));
+                Sm3dlPicaPreparedVisualTransition tr;
+                Sm3dlPicaVisualFrameViewSample mid;
+                Check(tr.Prepare(f0, f1) && tr.Sample(f0, f1, 0.5F, mid) &&
+                          mid.Draws.size() == 1U && mid.Draws[0].HasVertexBindingOverrides,
+                      "Wave 37: FlatRows.Known pass-through 2D UI draw interpolates at 60 Hz");
+                const auto bytes = mid.Draws[0].VertexBindings[0].ResolvedBytes();
+                float midX = 0.0F;
+                std::memcpy(&midX, bytes.data(), 4U);
+                const uint8_t midR = bytes[8U];
+                const uint8_t midA = bytes[11U];
+                Check(std::fabs(midX - 15.0F) < 0.01F &&
+                          std::abs(static_cast<int>(midR) - 150) <= 1 &&
+                          std::abs(static_cast<int>(midA) - 140) <= 1,
+                      "Wave 37: FlatRows.Known pass-through 2D UI blends both position and RGBA8 color");
+            }
+            // (1b) Negative: perspective projection, active depth test, or OpaqueWorld layer
+            //      must NOT be classified as flat 2D UI (no RGBA8 per-vertex blend on 3D).
+            for (int negCase = 0; negCase < 3; ++negCase) {
+                const bool persp = (negCase == 0);
+                const bool depth = (negCase == 1);
+                const auto layer = (negCase == 2) ? Sm3dlPicaCompositionLayer::OpaqueWorld
+                                                  : Sm3dlPicaCompositionLayer::Unknown;
+                Sm3dlPicaVisualFrame f0, f1;
+                f0.Sequence = static_cast<uint64_t>(910U + negCase * 2);
+                f1.Sequence = f0.Sequence + 1U;
+                f0.Draws.push_back(makeFlatPassthrough(
+                    10U, 10.0F, {250U, 100U, 20U, 40U}, 200U, true, persp, depth, layer));
+                f1.Draws.push_back(makeFlatPassthrough(
+                    11U, 10.0F, {50U, 200U, 120U, 240U}, 201U, true, persp, depth, layer));
+                Sm3dlPicaPreparedVisualTransition tr;
+                Sm3dlPicaVisualFrameViewSample mid;
+                Check(tr.Prepare(f0, f1) && tr.Sample(f0, f1, 0.5F, mid) && mid.Draws.size() == 1U,
+                      "Wave 37 negative: non-flat guard draw samples");
+                const auto bytes = mid.Draws[0].HasVertexBindingOverrides
+                                       ? mid.Draws[0].VertexBindings[0].ResolvedBytes()
+                                       : mid.Draws[0].BasePlan->VertexBindings[0].ResolvedBytes();
+                Check(bytes[8U] == 50U && bytes[11U] == 240U,
+                      "Wave 37 negative: perspective/depth-tested/OpaqueWorld draw must not get flat RGBA8 blend");
+            }
+
+            // (2) Dynamically branched (IFC..ELSE) vertex shader B42 texcoord unwrap:
+            //     isolated straight-line texcoord c30 unwraps cleanly (cold + warm PureAffineFastHit),
+            //     whereas c30 leaking into o1 on the else arm or into CMP must NOT unwrap.
+            {
+                auto encodeF1 = [](uint32_t op, uint32_t dst, uint32_t s1, uint32_t s2, uint32_t desc) {
+                    return (op << 26U) | (dst << 21U) | (s1 << 12U) | (s2 << 7U) | desc;
+                };
+                auto encodeCmp = [](uint32_t s1, uint32_t s2, uint32_t opX, uint32_t opY, uint32_t desc) {
+                    return (0x17U << 27U) | (opX << 24U) | (opY << 21U) | (s1 << 12U) | (s2 << 7U) | desc;
+                };
+                auto encodeIfc = [](uint32_t dest, uint32_t num) {
+                    // op=0x28 (IFC), condOp=2 (CondX), refX=1, refY=0
+                    return (0x28U << 26U) | (1U << 25U) | (2U << 22U) | (dest << 10U) | num;
+                };
+                const uint32_t kIdentitySwiz =
+                    0xFU | (0x1BU << 5U) | (0x1BU << 14U) | (0x1BU << 23U);
+
+                auto makeBranchedTexProgram = [&](int mode) {
+                    auto prog = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+                    auto words = std::make_shared<std::vector<uint32_t>>();
+                    // o0 = v0 (pos), CMP c10/c30 vs v0, IFC..ELSE writing o1 (color), o2 = v1 + c30 (tex0)
+                    words->push_back(encodeF1(0x13U, 0U, 0U, 0U, 0U)); // MOV o0, v0
+                    const uint32_t cmpSrc1 = (mode == 2) ? (0x20U + 30U) : (0x20U + 10U);
+                    words->push_back(encodeCmp(cmpSrc1, 0U, 4U, 4U, 0U)); // CMP c10/c30, GT, v0
+                    words->push_back(encodeIfc(/*dest=*/4U, /*num=*/1U));
+                    words->push_back(encodeF1(0x00U, 1U, 0x20U + 20U, 0U, 0U)); // then: ADD o1, c20, v0
+                    const uint32_t elseSrc1 = (mode == 1) ? (0x20U + 30U) : (0x20U + 21U);
+                    words->push_back(encodeF1(0x00U, 1U, elseSrc1, 0U, 0U));    // else: ADD o1, c21/c30, v0
+                    words->push_back(encodeF1(0x00U, 2U, 0x20U + 30U, 1U, 0U)); // ADD o2, c30, v1
+                    words->push_back(0x22U << 26U); // END
+                    prog->ProgramWords = std::move(words);
+                    prog->SwizzleWords = std::make_shared<const std::vector<uint32_t>>(
+                        std::initializer_list<uint32_t>{kIdentitySwiz});
+                    prog->MainOffset = 0U;
+                    prog->OutputSemantics.fill({0xFFU, 0xFFU});
+                    prog->OutputSemantics[0] = {0U, 0U};
+                    prog->OutputSemantics[1] = {0U, 1U};
+                    prog->OutputSemantics[2] = {0U, 2U};
+                    prog->OutputSemantics[3] = {0U, 3U};
+                    prog->OutputSemantics[8] = {1U, 0U};
+                    prog->OutputSemantics[9] = {1U, 1U};
+                    prog->OutputSemantics[10] = {1U, 2U};
+                    prog->OutputSemantics[11] = {1U, 3U};
+                    prog->OutputSemantics[12] = {2U, 0U}; // texcoord0.u
+                    prog->OutputSemantics[13] = {2U, 1U}; // texcoord0.v
+                    return prog;
+                };
+
+                auto makeBranchedTexDraw = [&](const std::shared_ptr<const Sm3dlPicaTemporalVertexProgram>& prog,
+                                               uint64_t subId, uint64_t vkey, float scrollU) {
+                    Sm3dlPicaVulkanDrawPlan plan;
+                    plan.SubmissionId = subId;
+                    plan.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+                    plan.Composition.Layer = Sm3dlPicaCompositionLayer::OpaqueWorld;
+                    plan.VertexShader.StateKey = vkey;
+                    plan.VertexShader.TemporalProgram = prog;
+                    plan.FragmentShader.StateKey = 0x37B42F01ULL;
+                    plan.State.Framebuffer.ColorPhysicalAddress = 0x18000000U;
+                    plan.State.Framebuffer.Width = 240U;
+                    plan.State.Framebuffer.Height = 400U;
+                    plan.State.OutputMerger.ColorWriteMask = 0xFU;
+                    plan.State.OutputMerger.Depth.TestEnabled = true;
+                    plan.State.OutputMerger.Depth.Compare = Sm3dlPicaCompareFunction::Less;
+                    plan.State.Textures[0].Enabled = true;
+                    plan.State.Textures[0].Type = 0U;
+                    plan.State.Textures[0].WrapS = 2U; // Repeat
+                    plan.State.Textures[0].WrapT = 2U; // Repeat
+                    plan.VertexShader.Uniforms.Floats[10] = {0.5F, 0.5F, 0.5F, 0.5F};
+                    plan.VertexShader.Uniforms.Floats[20] = {0.2F, 0.2F, 0.2F, 1.0F};
+                    plan.VertexShader.Uniforms.Floats[21] = {0.8F, 0.8F, 0.8F, 1.0F};
+                    plan.VertexShader.Uniforms.Floats[30] = {scrollU, 0.0F, 0.0F, 0.0F};
+                    plan.VertexCount = 3U;
+                    plan.GeometryIdentityAvailable = true;
+                    plan.GeometryIdentity = vkey ^ 0x99U;
+                    plan.GeometryContentVersion = 1U;
+                    plan.VertexAttributes.push_back({0U, 0U, Sm3dlPicaVertexFormat::Float, 4U, 0U});
+                    plan.VertexAttributes.push_back({1U, 0U, Sm3dlPicaVertexFormat::Float, 2U, 16U});
+                    Sm3dlPicaVulkanVertexBinding vb;
+                    vb.Binding = 0U;
+                    vb.ByteStride = 24U;
+                    vb.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+                    vb.SharedBytes = std::make_shared<std::vector<uint8_t>>(3U * 24U, 0U);
+                    plan.VertexBindings.push_back(std::move(vb));
+                    return plan;
+                };
+
+                // Positive (mode 0): isolated c30 unwraps 0.95 -> 0.05 through 1.00 on both cold and warm hits.
+                {
+                    auto prog = makeBranchedTexProgram(0);
+                    for (int pass = 0; pass < 2; ++pass) {
+                        Sm3dlPicaVisualFrame f0, f1;
+                        f0.Sequence = static_cast<uint64_t>(930U + pass * 2);
+                        f1.Sequence = f0.Sequence + 1U;
+                        f0.Draws.push_back(makeBranchedTexDraw(prog, 1U, 0x37B42001ULL, 0.95F));
+                        f1.Draws.push_back(makeBranchedTexDraw(prog, 2U, 0x37B42001ULL, 0.05F));
+                        Sm3dlPicaPreparedVisualTransition tr;
+                        Sm3dlPicaVisualFrameViewSample mid;
+                        Check(tr.Prepare(f0, f1) && tr.Sample(f0, f1, 0.5F, mid) &&
+                                  mid.Draws.size() == 1U && mid.Draws[0].VertexUniforms.has_value(),
+                              "Wave 37: branched uber-shader isolated texcoord draw samples");
+                        const float midU = mid.Draws[0].VertexUniforms->Floats[30][0];
+                        Check(std::fabs(midU - 1.00F) < 0.01F,
+                              "Wave 37: branched uber-shader isolated c30 must unwrap 0.95->0.05 to 1.00 (cold+warm)");
+                    }
+                }
+                // Negative (mode 1: else leaks c30 into o1; mode 2: CMP reads c30): must stay linear 0.50!
+                for (int negMode : {1, 2}) {
+                    auto prog = makeBranchedTexProgram(negMode);
+                    Sm3dlPicaVisualFrame f0, f1;
+                    f0.Sequence = static_cast<uint64_t>(940U + negMode * 2);
+                    f1.Sequence = f0.Sequence + 1U;
+                    const uint64_t vkey = 0x37B42010ULL + static_cast<uint64_t>(negMode);
+                    f0.Draws.push_back(makeBranchedTexDraw(prog, 1U, vkey, 0.95F));
+                    f1.Draws.push_back(makeBranchedTexDraw(prog, 2U, vkey, 0.05F));
+                    Sm3dlPicaPreparedVisualTransition tr;
+                    Sm3dlPicaVisualFrameViewSample mid;
+                    Check(tr.Prepare(f0, f1) && tr.Sample(f0, f1, 0.5F, mid) &&
+                              mid.Draws.size() == 1U && mid.Draws[0].VertexUniforms.has_value(),
+                          "Wave 37 negative: leaking branched shader draw samples");
+                    const float midU = mid.Draws[0].VertexUniforms->Floats[30][0];
+                    Check(std::fabs(midU - 0.50F) < 0.01F,
+                          "Wave 37 negative: c30 leaking into else-arm o1 or CMP must NOT unwrap");
                 }
             }
         }

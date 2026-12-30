@@ -1,6 +1,7 @@
 // Deferred PICA planning must produce exactly the plans of the serial build,
 // whoever builds them (plan worker, render thread, dependency flush).
 #include "sm3dl_native_pica_deferred_plan.h"
+#include "ctr_widescreen_measure.h"
 #include "fast/backends/gfx_deko3d.h"
 #include "fast/backends/pica_ab_cycle.h"
 #include "fast/sm3dl/pica_etc1_transcode.h"
@@ -1796,6 +1797,239 @@ void TestSkipStrictIdentitiesAndBoundedVertexFloatCopy() {
     }
 }
 
+void TestWave37PrimaryAlphaCacheClearQuadAndEarlyConstWProbe() {
+    // 1. Multi-entry inline PrimaryAlphaCache: alternating 6 distinct bool masks
+    //    on one bool-dependent vertex shader must return exact per-mask UniformRow
+    //    without thrashing or stale provenance across draws.
+    {
+        Sm3dlPicaDrawSubmission sub = MakeSubmission(9001U, 0U, 0x18100000U, false);
+        sub.State.ShaderInterface.OutputMask = 0x3U;
+        sub.State.ShaderInterface.VertexMainOffset = 0U;
+        sub.Packet.Registers[0x04FU] = 1U;
+        sub.Packet.Registers[0x050U] = 0x03020100U;
+        sub.Packet.Registers[0x051U] = 0x0B0A0908U; // o1 = primary color RGBA
+        sub.Packet.Registers[0x2BDU] = 0x3U;
+        const uint32_t kIdSwiz = 0xFU | (0x1BU << 5U) | (0x1BU << 14U) | (0x1BU << 23U);
+        const auto encMov = [](uint32_t dst, uint32_t src) {
+            return (0x13U << 26U) | (dst << 21U) | (src << 12U) | 0U;
+        };
+        const auto encIfu = [](uint32_t bId, uint32_t dest, uint32_t num) {
+            return (0x27U << 26U) | (bId << 22U) | (dest << 10U) | num;
+        };
+        sub.Packet.VertexShader.Swizzles[0] = kIdSwiz;
+        sub.Packet.VertexShader.SwizzleWordCount = 1U;
+        // o0 = v0; o1 = c4; if (b0) o1 = c5; if (b1) o1 = c6; if (b2) o1 = c7; END
+        sub.Packet.VertexShader.Program[0] = encMov(0U, 0U);
+        sub.Packet.VertexShader.Program[1] = encMov(1U, 0x20U + 4U);
+        sub.Packet.VertexShader.Program[2] = encIfu(0U, 4U, 0U);
+        sub.Packet.VertexShader.Program[3] = encMov(1U, 0x20U + 5U);
+        sub.Packet.VertexShader.Program[4] = encIfu(1U, 6U, 0U);
+        sub.Packet.VertexShader.Program[5] = encMov(1U, 0x20U + 6U);
+        sub.Packet.VertexShader.Program[6] = encIfu(2U, 8U, 0U);
+        sub.Packet.VertexShader.Program[7] = encMov(1U, 0x20U + 7U);
+        sub.Packet.VertexShader.Program[8] = 0x22U << 26U;
+        sub.Packet.VertexShader.ProgramWordCount = 9U;
+
+        Sm3dlPicaVulkanShaderSourceCache cache;
+        cache.MinimalPlan = true;
+        cache.SkipTemporalProgram = true;
+        const std::array<std::pair<uint32_t, uint8_t>, 6> cases{{
+            {0x0U, 4U}, {0x1U, 5U}, {0x2U, 6U}, {0x3U, 6U}, {0x4U, 7U}, {0x7U, 7U},
+        }};
+        std::string err;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const auto& [bMask, expectedRow] : cases) {
+                for (size_t b = 0U; b < 16U; ++b) {
+                    sub.Packet.VertexShader.BooleanUniforms[b] = ((bMask >> b) & 1U) != 0U;
+                }
+                Sm3dlPicaVulkanDrawPlan plan;
+                Require(BuildSm3dlPicaVulkanDrawPlan(sub, plan, &err, &cache), err);
+                const auto& prov = plan.VertexShader.PrimaryColorAlphaProvenance;
+                Require(prov.Kind == Fast::Renderer3ds::PicaPrimaryColorAlphaKind::Uniform &&
+                            prov.UniformRow == expectedRow && prov.UniformComp == 3U,
+                        "Wave 37: multi-entry PrimaryAlphaCache returned wrong provenance for bool mask");
+            }
+        }
+    }
+
+    // 2. Clear-quad pre-evaluation via PicaVertexProgramOutputSession produces exact
+    //    clip positions for all 4 vertices of a fullscreen DepthCompare=Always strip.
+    {
+        Sm3dlPicaDrawSubmission sub = MakeSubmission(9002U, 0U, 0x18100000U, false);
+        sub.State.Topology = Sm3dlPicaPrimitiveTopology::TriangleStrip;
+        sub.State.VertexInput.Indexed = false;
+        sub.State.VertexInput.VertexCount = 4U;
+        sub.State.OutputMerger.FragmentOperationMode = 0U;
+        sub.State.OutputMerger.Depth.TestEnabled = true;
+        sub.State.OutputMerger.Depth.WriteEnabled = true;
+        sub.State.OutputMerger.Depth.Compare = Sm3dlPicaCompareFunction::Always;
+        sub.State.OutputMerger.Blend.Enabled = false;
+        sub.State.ShaderInterface.OutputMask = 0x1U;
+        sub.State.ShaderInterface.VertexMainOffset = 0U;
+        sub.Packet.Registers[0x04FU] = 0U;
+        sub.Packet.Registers[0x050U] = 0x03020100U;
+        sub.Packet.Registers[0x2BDU] = 0x1U;
+        const uint32_t kIdSwiz = 0xFU | (0x1BU << 5U) | (0x1BU << 14U) | (0x1BU << 23U);
+        sub.Packet.VertexShader.Swizzles[0] = kIdSwiz;
+        sub.Packet.VertexShader.SwizzleWordCount = 1U;
+        sub.Packet.VertexShader.Program[0] = (0x13U << 26U) | (0U << 21U) | (0U << 12U) | 0U; // MOV o0, v0
+        sub.Packet.VertexShader.Program[1] = 0x22U << 26U; // END
+        sub.Packet.VertexShader.ProgramWordCount = 2U;
+
+        const std::array<std::array<float, 4>, 4> corners{{
+            {-1.0F, -1.0F, 0.5F, 1.0F},
+            { 1.0F, -1.0F, 0.5F, 1.0F},
+            {-1.0F,  1.0F, 0.5F, 1.0F},
+            { 1.0F,  1.0F, 0.5F, 1.0F},
+        }};
+        for (auto& res : sub.Resources) {
+            if (res.Kind == Sm3dlPicaResourceKind::VertexLoader && res.Slot == 0U) {
+                auto vb = std::make_shared<std::vector<uint8_t>>(sizeof(corners));
+                std::memcpy(vb->data(), corners.data(), sizeof(corners));
+                res.SharedBytes = std::move(vb);
+                res.SharedByteOffset = 0U;
+                res.SharedByteSize = sizeof(corners);
+                res.Bytes.clear();
+            }
+        }
+        sub.State.VertexInput.Loaders[0].ByteStride = 16U;
+        sub.State.VertexInput.Attributes[0].Format = Sm3dlPicaVertexFormat::Float;
+        sub.State.VertexInput.Attributes[0].ComponentCount = 4U;
+
+        Sm3dlPicaVulkanShaderSourceCache cache;
+        Sm3dlPicaVulkanDrawPlan plan;
+        std::string err;
+        Require(BuildSm3dlPicaVulkanDrawPlan(sub, plan, &err, &cache), err);
+        Require(plan.PreEvaluatedClipPositionCount == 4U,
+                "Wave 37: clear-quad session must pre-evaluate all 4 strip clip positions");
+        for (size_t i = 0U; i < 4U; ++i) {
+            for (size_t c = 0U; c < 4U; ++c) {
+                Require(plan.PreEvaluatedClipPositions[i][c] == corners[i][c],
+                        "Wave 37: clear-quad pre-evaluated clip position mismatch");
+            }
+        }
+    }
+
+    // 3. CtrWidescreenMeasureDetail::MeasureNdcFastUncached early 5-vertex streaming
+    //    requireConstantW probe for large (>16 vertex) draws.
+    {
+        struct FlatMem {
+            uint32_t Base = 0x18000000U;
+            std::vector<uint8_t> Data;
+            [[nodiscard]] std::optional<std::span<const uint8_t>> View(
+                uint32_t phys, size_t size) const noexcept {
+                if (phys < Base) return std::nullopt;
+                const size_t off = static_cast<size_t>(phys - Base);
+                if (off > Data.size() || size > Data.size() - off) return std::nullopt;
+                return std::span<const uint8_t>(Data.data() + off, size);
+            }
+        };
+
+        constexpr uint32_t kVerts = 200U;
+        // Shader: o0 = v0 * c0 (straight-line, reads c0).
+        const uint32_t kIdSwiz = 0xFU | (0x1BU << 5U) | (0x1BU << 14U) | (0x1BU << 23U);
+        const std::array<uint32_t, 2> progWords{
+            (0x08U << 26U) | (0U << 21U) | ((0x20U + 0U) << 12U) | (0U << 7U) | 0U, // MUL o0, c0, v0
+            0x22U << 26U, // END
+        };
+        const std::array<uint32_t, 1> swizWords{kIdSwiz};
+        std::array<std::array<float, 4>, 96> floats{};
+        floats[0] = {1.0F, 1.0F, 1.0F, 1.0F};
+        std::array<std::array<uint8_t, 4>, 4> ints{};
+        std::array<bool, 16> bools{};
+        std::array<std::array<float, 4>, 16> defAttrs{};
+        for (auto& a : defAttrs) a = {0.0F, 0.0F, 0.0F, 1.0F};
+
+        CtrWidescreenMeasureDetail::ShaderProgramView sh{};
+        sh.Program = progWords;
+        sh.Swizzles = swizWords;
+        sh.ProgramIdentity = 0x37C05701ULL;
+        sh.SwizzleIdentity = 0x37C05701ULL;
+        sh.FloatUniforms = &floats;
+        sh.IntegerUniforms = &ints;
+        sh.BooleanUniforms = &bools;
+
+        Sm3dlPicaDecodedDrawState st{};
+        st.ShaderInterface.VertexMainOffset = 0U;
+        st.ShaderInterface.InputRegisterByAttribute[0] = 0U;
+        st.VertexInput.Indexed = false;
+        st.VertexInput.VertexCount = kVerts;
+        st.VertexInput.VertexOffset = 0U;
+        st.VertexInput.AttributeCount = 1U;
+        st.VertexInput.Attributes[0].Format = Sm3dlPicaVertexFormat::Float;
+        st.VertexInput.Attributes[0].ComponentCount = 4U;
+        st.VertexInput.Loaders[0].PhysicalAddress = 0x18000000U;
+        st.VertexInput.Loaders[0].ByteStride = 16U;
+        st.VertexInput.Loaders[0].ComponentCount = 1U;
+        st.VertexInput.Loaders[0].Components[0] = 0U;
+
+        CtrWidescreenMeasureDetail::PositionRegInfo posInfo{};
+        posInfo.Found = true;
+        posInfo.Register = 0U;
+        posInfo.Component = {0U, 1U, 2U, 3U};
+
+        // 3a. Varying-W large 3D draw: exits early in <= 5 evals with NonConstantW=true + uniformReads.
+        {
+            FlatMem mem;
+            mem.Data.resize(kVerts * 16U);
+            for (uint32_t i = 0U; i < kVerts; ++i) {
+                const float w = 1.0F + 0.5F * static_cast<float>(i);
+                const float v[4] = {0.2F * w, -0.3F * w, 0.5F * w, w};
+                std::memcpy(mem.Data.data() + i * 16U, v, 16U);
+            }
+            std::array<uint64_t, 2> uReads{};
+            uint32_t evals = 0U;
+            const auto res = CtrWidescreenMeasureDetail::MeasureNdcFastUncached(
+                st, mem, sh, defAttrs, posInfo, &uReads, nullptr, nullptr, nullptr, &evals,
+                nullptr, /*requireConstantW=*/true);
+            Require(!res.Valid && !res.ConstantW && res.NonConstantW && evals <= 5U &&
+                        (uReads[0] & 1ULL) != 0ULL,
+                    "Wave 37: large varying-W requireConstantW draw must exit early in <=5 evals with NonConstantW");
+        }
+
+        // 3b. Negative: behind-camera w <= 0 on probe vertex 0 -> Valid=false, NonConstantW=false.
+        {
+            FlatMem mem;
+            mem.Data.resize(kVerts * 16U);
+            for (uint32_t i = 0U; i < kVerts; ++i) {
+                const float w = (i == 0U) ? -2.0F : (1.0F + static_cast<float>(i));
+                const float v[4] = {0.0F, 0.0F, 0.5F, w};
+                std::memcpy(mem.Data.data() + i * 16U, v, 16U);
+            }
+            uint32_t evals = 0U;
+            const auto res = CtrWidescreenMeasureDetail::MeasureNdcFastUncached(
+                st, mem, sh, defAttrs, posInfo, nullptr, nullptr, nullptr, nullptr, &evals,
+                nullptr, /*requireConstantW=*/true);
+            Require(!res.Valid && !res.NonConstantW && evals == 1U,
+                    "Wave 37 negative: behind-camera w<=0 vertex must fail immediately without NonConstantW");
+        }
+
+        // 3c. Positive: large 200-vertex constant-W 2D batch falls through and measures exact full bounds!
+        {
+            FlatMem mem;
+            mem.Data.resize(kVerts * 16U);
+            for (uint32_t i = 0U; i < kVerts; ++i) {
+                // Place true min/max at interior vertices 73 and 137 (NOT in the 5-vertex probe!)
+                float x = 0.0F;
+                float y = 0.0F;
+                if (i == 73U) { x = -0.85F; y = -0.60F; }
+                if (i == 137U) { x = 0.90F; y = 0.75F; }
+                const float v[4] = {x, y, 0.0F, 2.0F};
+                std::memcpy(mem.Data.data() + i * 16U, v, 16U);
+            }
+            const auto res = CtrWidescreenMeasureDetail::MeasureNdcFastUncached(
+                st, mem, sh, defAttrs, posInfo, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, /*requireConstantW=*/true);
+            Require(res.Valid && res.ConstantW && !res.NonConstantW &&
+                        std::fabs(res.MinX - (-0.425F)) < 1.0e-5F &&
+                        std::fabs(res.MaxX - 0.45F) < 1.0e-5F &&
+                        std::fabs(res.MinY - (-0.30F)) < 1.0e-5F &&
+                        std::fabs(res.MaxY - 0.375F) < 1.0e-5F,
+                    "Wave 37: large constant-W 2D batch must fall through and compute exact full bounds");
+        }
+    }
+}
+
 int main() {
     TestPlanBuildAllocations();
     TestResolvedFrameOutlivesItsBatch(true);
@@ -1812,6 +2046,7 @@ int main() {
     TestDeferredMetaTrackingAndCopyInvalidation();
     TestSmallVectorSpillAndFreshPlanAllocations();
     TestPredecodeBurstAndIncrementalPromptness();
+    TestWave37PrimaryAlphaCacheClearQuadAndEarlyConstWProbe();
     std::cout << "sm3dl_native_pica_deferred_plan_tests: ok\n";
     return 0;
 }

@@ -700,6 +700,13 @@ bool NonNw4cFlatOrthoDraw(const Sm3dlPicaVulkanDrawPlan& current) noexcept {
             }
         }
     }
+    // Depthless pass-through 2D NDC UI draws (e.g. lower-screen HUD/menus or
+    // upper-screen stretched fades without a uniform projection matrix) tagged
+    // by CtrWidescreenFilter as flat candidates still belong to the 2D layer
+    // once all perspective projection checks above have passed.
+    if (current.State.FlatRows.Known) {
+        return true;
+    }
     return false;
 }
 
@@ -14639,6 +14646,7 @@ void InterpolateVisualVertexUniforms(
                     std::array<uint8_t, 6> TexOutRegs{};
                     uint8_t TexOutRegCount = 0U;
                     bool StaticTaint = false;
+                    bool StaticTexIsolated = false;
                     bool AnyTexMapped = false;
                 };
                 struct TexTaintL1Slot {
@@ -14655,6 +14663,7 @@ void InterpolateVisualVertexUniforms(
                     std::array<uint8_t, 6> TexOutRegs{};
                     uint8_t TexOutRegCount = 0U;
                     bool StaticTaint = false;
+                    bool StaticTexIsolated = false;
                     bool AnyTexMapped = false;
                 };
                 static thread_local std::vector<TexTaintEntry> taintMemo;
@@ -14667,6 +14676,7 @@ void InterpolateVisualVertexUniforms(
                 std::array<uint8_t, 6> texOutRegs{};
                 uint8_t texOutRegCount = 0U;
                 bool staticTaint = false;
+                bool staticTexIsolated = false;
                 bool anyTexMapped = false;
                 const auto* progPtr = currentProgram->ProgramWords.get();
                 const auto* swizPtr = currentProgram->SwizzleWords.get();
@@ -14702,6 +14712,7 @@ void InterpolateVisualVertexUniforms(
                             texOutRegs = l1Slot.TexOutRegs;
                             texOutRegCount = l1Slot.TexOutRegCount;
                             staticTaint = l1Slot.StaticTaint;
+                            staticTexIsolated = l1Slot.StaticTexIsolated;
                             anyTexMapped = l1Slot.AnyTexMapped;
                         }
                         l1Matched = true;
@@ -14728,6 +14739,7 @@ void InterpolateVisualVertexUniforms(
                             texOutRegs = entry.TexOutRegs;
                             texOutRegCount = entry.TexOutRegCount;
                             staticTaint = entry.StaticTaint;
+                            staticTexIsolated = entry.StaticTexIsolated;
                             anyTexMapped = entry.AnyTexMapped;
                             hit = true;
                             break;
@@ -14767,10 +14779,12 @@ void InterpolateVisualVertexUniforms(
                             cpuIn.IntegerUniforms = &ints;
                             cpuIn.BooleanUniforms = &bools;
                             cpuIn.EntryPoint = currentProgram->MainOffset;
+                            bool cfgUsesLoopInts = false;
                             const PicaVertexProgramCpuTaint* resolvedTaint =
-                                TryGetStaticPicaVertexProgramTaint(cpuIn);
+                                TryGetStaticPicaCfgTaint(cpuIn, &cfgUsesLoopInts);
                             if (resolvedTaint != nullptr) {
-                                staticTaint = true;
+                                staticTexIsolated = true;
+                                staticTaint = !cfgUsesLoopInts;
                             } else {
                                 std::array<std::array<float, 4>, 16> taintInput{};
                                 for (size_t r = 0; r < 16U; ++r) {
@@ -14820,7 +14834,7 @@ void InterpolateVisualVertexUniforms(
                         taintMemo.push_back({currentProgram->ProgramWords, currentProgram->SwizzleWords,
                                              currentProgram->MainOffset, current.VertexShader.Uniforms.BooleanMask,
                                              ints, outSem, pureRows, texRowsMask, texCoordRows, texAliased,
-                                             texOutRegs, texOutRegCount, staticTaint, anyTexMapped});
+                                             texOutRegs, texOutRegCount, staticTaint, staticTexIsolated, anyTexMapped});
                     }
                     l1Slot.ProgPtr = progPtr;
                     l1Slot.SwizPtr = swizPtr;
@@ -14835,6 +14849,7 @@ void InterpolateVisualVertexUniforms(
                     l1Slot.TexOutRegs = texOutRegs;
                     l1Slot.TexOutRegCount = texOutRegCount;
                     l1Slot.StaticTaint = staticTaint;
+                    l1Slot.StaticTexIsolated = staticTexIsolated;
                     l1Slot.AnyTexMapped = anyTexMapped;
                 }
 
@@ -15119,7 +15134,7 @@ void InterpolateVisualVertexUniforms(
                                 }
                                 if (!compsMatch) continue;
 
-                                if (entry.PureAffineFastHit && staticTaint && allChangedInRange) {
+                                if (entry.PureAffineFastHit && staticTexIsolated && allChangedInRange) {
                                     provenCount = entry.ProvenCount;
                                     for (size_t ci = 0; ci < provenCount; ++ci) {
                                         proven[ci] = entry.Proven[ci];
@@ -15165,7 +15180,7 @@ void InterpolateVisualVertexUniforms(
                             std::array<uint64_t, 2> sliceReadMask{};
                             bool useTexSlice = false;
                             bool afterScratchReady = false;
-                            if (staticTaint && texOutRegCount > 0U && texOutRegCount <= texSessions.size()) {
+                            if (staticTexIsolated && texOutRegCount > 0U && texOutRegCount <= texSessions.size()) {
                                 PicaVertexProgramCpuInput sliceIn{};
                                 sliceIn.Program = *currentProgram->ProgramWords;
                                 sliceIn.Swizzles = *currentProgram->SwizzleWords;
@@ -15179,7 +15194,8 @@ void InterpolateVisualVertexUniforms(
                                 for (size_t k = 0; k < texOutRegCount; ++k) {
                                     if (!texSessions[k].Init(sliceIn, texOutRegs[k]) ||
                                         !texSessions[k].HasStraightLineSlice() ||
-                                        texSessions[k].Slice()->HasMova) {
+                                        texSessions[k].Slice()->HasMova ||
+                                        texSessions[k].Slice()->HasDynamicBranch) {
                                         allOk = false;
                                         break;
                                     }
@@ -15517,7 +15533,7 @@ void InterpolateVisualVertexUniforms(
                                         // zero-MOVA slices so future cache hits (positive, partial, or
                                         // negative provenCount == 0) can skip all CPU shader evaluations.
                                         bool pureAffineFastHit = false;
-                                        if (canMemoProbe && staticTaint && useTexSlice &&
+                                        if (canMemoProbe && staticTexIsolated && useTexSlice &&
                                             allUnchangedWellBehaved && allChangedInRange) {
                                             std::array<std::array<uint8_t, 4>, 96> unifDeg{};
                                             for (size_t ci = 0; ci < changedCount; ++ci) {

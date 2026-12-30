@@ -645,12 +645,19 @@ template <typename StateT, typename MemoryT>
         compactInputs != nullptr && compactInputs->VertexCount >= vertexCount;
     DrawVertexFetcher localFetcher;
     const DrawVertexFetcher* fetcherPtr = prebuiltFetcher;
+    bool localFetcherNeedsBatch = false;
     if (!hasCompactIn && fetcherPtr == nullptr) {
         localFetcher.Init(defaultAttrs, state, /*needFullBase=*/true);
         if (localFetcher.InvalidLayout) {
             return empty;
         }
-        localFetcher.PrepareBatch(state, memory, vertexCount);
+        if (requireConstantW && vertexCount > 16U) {
+            // Defer scanning all indices/bounds until the tiny 5-vertex
+            // constant-W probe below confirms W does not vary across the draw.
+            localFetcherNeedsBatch = true;
+        } else {
+            localFetcher.PrepareBatch(state, memory, vertexCount);
+        }
         fetcherPtr = &localFetcher;
     }
 
@@ -723,6 +730,68 @@ template <typename StateT, typename MemoryT>
         !canAffine && session.CanUseFixedAddrAffineBounds(posInfo.Component);
 
     const CompactActiveInputsView* activeCompact = hasCompactIn ? compactInputs : nullptr;
+    // Early streaming constant-W probe for large uncached draws (> 16 vertices):
+    // perspective 3D draws vary clip.w immediately across spread sample vertices,
+    // avoiding scanning all indices and fetching up to 1,536 vertices into
+    // scratchActiveInputs before discovering NonConstantW.
+    if (requireConstantW && activeCompact == nullptr && fetcherPtr != nullptr &&
+        vertexCount > 16U) {
+        const size_t regCount = fetcherPtr->ActiveRegCount;
+        if (regCount <= 16U) {
+            const std::array<uint32_t, 5> probeIdx{
+                0U, 1U, 2U, vertexCount / 2U, vertexCount - 1U};
+            std::array<std::array<float, 4>, 16> probeRow{};
+            float minW = 0.0F;
+            float maxW = 0.0F;
+            bool anyProbe = false;
+            for (const uint32_t idx : probeIdx) {
+                uint32_t vertex = 0U;
+                if (!fetcherPtr->VertexIndex(state, memory, idx, vertex) ||
+                    !fetcherPtr->FetchActive(defaultAttrs, state, memory, vertex,
+                                             probeRow.data())) {
+                    return empty;
+                }
+                for (size_t s = 0U; s < regCount; ++s) {
+                    evalInputs[fetcherPtr->ActiveRegs[s]] = probeRow[s];
+                }
+                std::array<float, 4> clip{};
+                if (!runEval(clip)) {
+                    return empty;
+                }
+                float ndcX = 0.0F;
+                float ndcY = 0.0F;
+                if (!evalClipNdc(clip, ndcX, ndcY)) {
+                    return empty;
+                }
+                const float w = clip[posW];
+                if (!anyProbe) {
+                    minW = maxW = w;
+                    anyProbe = true;
+                } else {
+                    minW = std::min(minW, w);
+                    maxW = std::max(maxW, w);
+                    if ((maxW - minW) > 1.0e-3F * std::max(1.0F, maxW)) {
+                        empty.ConstantW = false;
+                        if (session.HasStraightLineSlice() && !session.Slice()->HasMova) {
+                            if (uniformReads != nullptr) {
+                                (*uniformReads)[0] |= session.Slice()->StaticUniformReads[0];
+                                (*uniformReads)[1] |= session.Slice()->StaticUniformReads[1];
+                            }
+                            empty.NonConstantW = true;
+                        }
+                        return empty;
+                    }
+                }
+            }
+            for (auto& reg : evalInputs) {
+                reg = {0.0F, 0.0F, 0.0F, 1.0F};
+            }
+        }
+        if (localFetcherNeedsBatch) {
+            localFetcher.PrepareBatch(state, memory, vertexCount);
+            localFetcherNeedsBatch = false;
+        }
+    }
     std::array<std::array<float, 4>, 256> stackCompactBuf{};
     std::vector<std::array<float, 4>> localHeapCompactBuf;
     CompactActiveInputsView localCompactView{};
