@@ -17,6 +17,7 @@ inline constexpr uint16_t kSbtVersion = 1U;
 inline constexpr uint8_t kSbtFormatBc1Rgb = 1U;
 inline constexpr uint8_t kSbtFormatBc3Rgba = 2U;
 inline constexpr uint8_t kSbtFormatBc7Rgba = 3U;
+inline constexpr uint8_t kSbtFormatRgba8 = 4U;
 inline constexpr uint32_t kSbtMaxMipLevels = 12U;
 
 inline constexpr uint32_t kSbtFlagFlipPng = 1U << 0U;
@@ -28,6 +29,8 @@ inline constexpr uint32_t kSbtFlagPcPrebaked = 1U << 16U;
 inline constexpr uint32_t kSbtFlagAutoCodecBc7 = 1U << 17U;
 inline constexpr uint32_t kSbtFlagCrispWorldMips = 1U << 18U;
 inline constexpr uint32_t kSbtFlagNativeAlphaRgbRepair = 1U << 19U;
+inline constexpr uint32_t kSbtFlagUiProcessed = 1U << 20U;
+inline constexpr uint32_t kSbtEncodeFlagUiProcessed = kSbtFlagUiProcessed;
 
 inline constexpr uint64_t kDefaultTextureCacheMaxBytes = 1024ULL << 20; // 1024 MiB
 
@@ -53,7 +56,8 @@ static_assert(sizeof(SbtFileHeader) == 64U);
                                                     bool pcPrebaked = false,
                                                     bool autoCodecBc7 = true,
                                                     bool crispWorldMips = false,
-                                                    bool nativeAlphaRgbRepair = true) noexcept {
+                                                    bool nativeAlphaRgbRepair = true,
+                                                    bool uiProcessed = false) noexcept {
     const uint32_t clampedShift = std::min<uint32_t>(downscaleShift, 2U);
     const uint32_t clampedDim = std::min<uint32_t>(maxWorldDimension, 4096U);
     return (flipPngFiles ? kSbtFlagFlipPng : 0U) |
@@ -62,7 +66,12 @@ static_assert(sizeof(SbtFileHeader) == 64U);
            (pcPrebaked ? kSbtFlagPcPrebaked : 0U) |
            ((!pcPrebaked && autoCodecBc7) ? kSbtFlagAutoCodecBc7 : 0U) |
            (crispWorldMips ? kSbtFlagCrispWorldMips : 0U) |
-           (nativeAlphaRgbRepair ? kSbtFlagNativeAlphaRgbRepair : 0U);
+           (nativeAlphaRgbRepair ? kSbtFlagNativeAlphaRgbRepair : 0U) |
+           (uiProcessed ? kSbtFlagUiProcessed : 0U);
+}
+
+[[nodiscard]] constexpr bool SbtFormatIsUncompressed(uint8_t format) noexcept {
+    return format == kSbtFormatRgba8;
 }
 
 [[nodiscard]] constexpr uint32_t SbtFormatBlockBytes(uint8_t format) noexcept {
@@ -70,6 +79,7 @@ static_assert(sizeof(SbtFileHeader) == 64U);
         case kSbtFormatBc1Rgb: return 8U;
         case kSbtFormatBc3Rgba:
         case kSbtFormatBc7Rgba: return 16U;
+        case kSbtFormatRgba8: return 4U;
         default: return 0U;
     }
 }
@@ -78,6 +88,9 @@ static_assert(sizeof(SbtFileHeader) == 64U);
                                                   uint32_t blockBytes) noexcept {
     if (width == 0U || height == 0U || blockBytes == 0U) {
         return 0U;
+    }
+    if (blockBytes == 4U) {
+        return static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ULL;
     }
     const uint64_t blkW = (static_cast<uint64_t>(width) + 3ULL) / 4ULL;
     const uint64_t blkH = (static_cast<uint64_t>(height) + 3ULL) / 4ULL;
@@ -188,6 +201,10 @@ struct SbtLoadedTexture {
 [[nodiscard]] uint64_t SbtFnv1a64(std::span<const uint8_t> data,
                                   uint64_t seed = 0xCBF29CE484222325ULL) noexcept;
 [[nodiscard]] uint64_t SbtCanonicalPathHash(std::string_view relativePath) noexcept;
+[[nodiscard]] uint64_t SbtUiCachePathHash(uint64_t basePathHash, uint16_t nativeWidth,
+                                          uint16_t nativeHeight, uint8_t nativeFormat,
+                                          uint32_t maxUiDim, bool enforceSwitchLimits,
+                                          bool constrainedApplet) noexcept;
 [[nodiscard]] std::string SbtCacheFilename(uint64_t srcPathHash);
 [[nodiscard]] std::array<uint8_t, 64> SerializeSbtHeader(const SbtFileHeader& header) noexcept;
 [[nodiscard]] SbtFileHeader DeserializeSbtHeader(std::span<const uint8_t> bytes) noexcept;

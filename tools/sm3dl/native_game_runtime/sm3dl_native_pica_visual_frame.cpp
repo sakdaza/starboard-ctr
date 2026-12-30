@@ -2696,7 +2696,14 @@ inline constexpr uint8_t kFragDiffFogLut = 1U << 2U;
 inline constexpr uint8_t kFragDiffLighting = 1U << 3U;
 inline constexpr uint8_t kFragDiffLodBias = 1U << 4U;
 inline constexpr uint8_t kFragDiffShadowBias = 1U << 5U;
-inline constexpr uint8_t kFragDiffAll = 0x3FU;
+inline constexpr uint8_t kFragDiffAlphaRef = 1U << 6U;
+inline constexpr uint8_t kFragDiffAll = 0x7FU;
+
+bool SameFragmentControlForAlphaRef(const std::array<uint32_t, 4>& a,
+                                    const std::array<uint32_t, 4>& b) noexcept {
+    return a[0] == b[0] && ((a[1] & ~0xFF00U) == (b[1] & ~0xFF00U)) &&
+           a[2] == b[2] && a[3] == b[3];
+}
 
 struct VisualLightingDiffMemo {
     struct Entry {
@@ -2939,6 +2946,12 @@ bool ComputeFragmentUniformDiffMask(
                           prev.FogLut.Values().size() * 2U, lutIeee, lutSample);
         if (lutIeee) anyIeeeDiff = true;
         if (lutSample) sampleMask |= kFragDiffFogLut;
+    }
+
+    if (prev.AlphaReference != cur.AlphaReference &&
+        SameFragmentControlForAlphaRef(prev.FragmentControl, cur.FragmentControl)) {
+        anyIeeeDiff = true;
+        sampleMask |= kFragDiffAlphaRef;
     }
 
     outSampleMask = anyIeeeDiff ? sampleMask : uint8_t{0U};
@@ -3456,9 +3469,30 @@ bool IsStaticMeshTextureSwapPair(const Sm3dlPicaVulkanDrawPlan& previous,
                                  const Sm3dlPicaVulkanDrawPlan& current,
                                  VisualDrawMatchKind kind) noexcept {
     if (kind != VisualDrawMatchKind::StructuralOrdinal) return false;
-    if (!current.VertexShader.TemporalProgram ||
-        !current.VertexShader.TemporalProgram->UsesWorldProjectionRows) {
+    const auto& prog = current.VertexShader.TemporalProgram;
+    if (!prog) {
         return false;
+    }
+    if (gNw4cViewMatrixUniforms.load(std::memory_order_relaxed)) {
+        if (!prog->UsesWorldProjectionRows) {
+            return false;
+        }
+    } else {
+        if (NonNw4cFlatOrthoDraw(current) || !prog->Hooks.Transform.Available()) {
+            return false;
+        }
+        // Keep skinned meshes (active skeleton palette or lacking a DP4 model
+        // row) on the conservative weak path so only rigid transforms blend.
+        if (prog->Hooks.Skeleton.Available() &&
+            (((current.VertexShader.Uniforms.BooleanMask |
+               previous.VertexShader.Uniforms.BooleanMask) &
+              (1U << prog->Hooks.Skeleton.EnableBooleanUniform)) != 0U)) {
+            return false;
+        }
+        if (prog->ProgramWords && !prog->ProgramWords->empty() &&
+            !FindDp4CameraUniformRows(*prog).HasModel) {
+            return false;
+        }
     }
     if (current.State.VertexInput.PhysicalBaseAddress == 0U ||
         previous.State.VertexInput.PhysicalBaseAddress !=
@@ -5577,6 +5611,15 @@ bool NonNw4cDrawTransformJumps(const Sm3dlPicaVulkanDrawPlan& previousDraw,
         !SameFloatRowBits(prevFloats[matRow + 0U], curFloats[matRow + 0U]) ||
         !SameFloatRowBits(prevFloats[matRow + 1U], curFloats[matRow + 1U]) ||
         !SameFloatRowBits(prevFloats[matRow + 2U], curFloats[matRow + 2U]);
+    if (!modelChanged) {
+        NonNw4cWorldPlace placeCur{};
+        if (ExtractNonNw4cWorldPlace(curFloats, curFloats, dp4Rows.ProjectionFirstRow,
+                                     dp4Rows.ViewFirstRow, matRow, placeCur)) {
+            outWorldDelta = {0.0F, 0.0F, 0.0F};
+            outDeltaValid = true;
+        }
+        return false;
+    }
     if (modelChanged) {
         NonNw4cWorldPlace placePrev{};
         NonNw4cWorldPlace placeCur{};
@@ -7503,6 +7546,26 @@ void BuildVisualDrawMatching(
                         } else if (scratch.CurrentMatched[open.Index] != 0U) {
                             continue;
                         }
+                    } else if (!gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) &&
+                               !RecordArrayDraw(currentDraw) &&
+                               SameTextureAddresses(prevBest, currentDraw)) {
+                        std::array<float, 3> worldDelta{};
+                        bool deltaValid = false;
+                        const bool jump = NonNw4cDrawTransformJumps(
+                            prevBest, currentDraw, false, {}, worldDelta, deltaValid);
+                        if (deltaValid && !jump) {
+                            const float distSq = worldDelta[0] * worldDelta[0] +
+                                                 worldDelta[1] * worldDelta[1] +
+                                                 worldDelta[2] * worldDelta[2];
+                            if (distSq <= kStaticMeshTextureSwapMaxTranslation *
+                                              kStaticMeshTextureSwapMaxTranslation) {
+                                promote = true;
+                                if (activeMoveState != nullptr) {
+                                    hasMoveDelta = true;
+                                    moveDelta = worldDelta;
+                                }
+                            }
+                        }
                     }
                     finalPairs.push_back({best, open.Index, bestPrevious, promote, hasMoveDelta, moveDelta});
                 }
@@ -7536,6 +7599,7 @@ void BuildVisualDrawMatching(
                 matching.PreviousByCurrent[pair.Current] = VisualDrawMatch{pair.Previous, matchKind, false, false, true};
                 previousTaken[pair.Previous] = 1U;
                 if (pair.HasMoveDelta &&
+                    activeMoveState != nullptr &&
                     pair.Current < activeMoveState->Building.Delta.size() &&
                     activeMoveState->Building.Known[pair.Current] != 1U) {
                     const float distSq =
@@ -8345,7 +8409,9 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                 }
 #endif
             }
-            bool textureSwapAllowed = IsStaticMeshTextureSwapPair(previousDraw, currentDraw, kind);
+            bool textureSwapAllowed =
+                (nw4cView || currentMatch.EqualCardinality) &&
+                IsStaticMeshTextureSwapPair(previousDraw, currentDraw, kind);
             if (textureSwapAllowed) {
                 const PlaceMove& swapMove = getMeasuredMove();
                 const float maxTrans =
@@ -15892,6 +15958,30 @@ void InterpolateVisualFragmentUniforms(
             prev.ShadowBiasLinear,
             cur.ShadowBiasLinear, alpha);
     }
+    if ((changedSectionMask & kFragDiffAlphaRef) == 0U ||
+        prev.AlphaReference == cur.AlphaReference ||
+        !SameFragmentControlForAlphaRef(prev.FragmentControl, cur.FragmentControl)) {
+        if (!initializedFromCurrent) {
+            fragmentUniforms.AlphaReference = cur.AlphaReference;
+            fragmentUniforms.FragmentControl[1] = cur.FragmentControl[1];
+        }
+    } else {
+        const float blended = InterpolateFinite(
+            static_cast<float>(prev.AlphaReference),
+            static_cast<float>(cur.AlphaReference), alpha);
+        const int32_t rounded = static_cast<int32_t>(
+            std::clamp<long>(std::lround(blended), 0L, 255L));
+        fragmentUniforms.AlphaReference = rounded;
+        const bool controlTracksRef =
+            prev.FragmentControl[1] != cur.FragmentControl[1] ||
+            ((cur.FragmentControl[1] & 1U) != 0U &&
+             static_cast<int32_t>((cur.FragmentControl[1] >> 8U) & 0xFFU) == cur.AlphaReference);
+        if (controlTracksRef) {
+            fragmentUniforms.FragmentControl[1] =
+                (cur.FragmentControl[1] & ~0xFF00U) |
+                (static_cast<uint32_t>(rounded & 0xFF) << 8U);
+        }
+    }
 }
 
 void InterpolateVisualViewport(
@@ -16125,7 +16215,10 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
                 }
                 return sampleMeasuredMove;
             };
-            bool textureSwapAllowed = IsStaticMeshTextureSwapPair(previousDraw, currentDraw, match->Kind);
+            const bool nw4cSampleMode = gNw4cViewMatrixUniforms.load(std::memory_order_relaxed);
+            bool textureSwapAllowed =
+                (nw4cSampleMode || match->EqualCardinality) &&
+                IsStaticMeshTextureSwapPair(previousDraw, currentDraw, match->Kind);
             if (textureSwapAllowed) {
                 const PlaceMove& swapMove = getSampleMove();
                 const float maxTrans =
@@ -18710,13 +18803,16 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         // particles and rejecting HUD 3D icons and screen-space 1/120 effects in O(1).
         const bool knownWorld = CarryWorldLayer(draw);
         if ((!knownWorld && (!CarryUnknownWorldLayer(draw) || NonNw4cFlatOrthoDraw(draw))) ||
-            draw.State.Framebuffer.ColorPhysicalAddress != topInput)
+            draw.State.Framebuffer.ColorPhysicalAddress != topInput) {
+            ++carry.Stats.SkippedNonWorld;
             continue;
+        }
         // Damage-blinking consistency: on blink-off -> blink-on frames, do not
         // camera-carry newly appeared skeletal characters or their attached rigid
         // sub-draws (eyes, cap, tail, held items, shadow) to View(0.5)*Model(1.0),
         // which snaps Mario forward half a step relative to the camera on blink-on.
         if (IsCarrySkeletalCharacterDraw(draw)) {
+            ++carry.Stats.SkippedSkinned;
             continue;
         }
         // Fluctuating-count SPBD particle batches (e.g. 36 -> 42 -> 36 verts)
@@ -18729,11 +18825,13 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         }
         if (!unmatchedParticleProjPerm.has_value() && blinkHistory != nullptr &&
             blinkHistory->RecentlyVanished(CarryBlinkSignature(draw))) {
+            ++carry.Stats.SkippedBlink;
             continue;
         }
         if (!curUnmatchedSkeletalPos.empty() &&
             IsNearAnyCarryPos(ExtractCarryWorldPos(draw, curViewInv), curUnmatchedSkeletalPos,
                               kBlinkAttachmentRadiusSq)) {
+            ++carry.Stats.SkippedBlink;
             continue;
         }
         // Stencil draws in CarryCurrent: skip non-writing stencil-test passes,
@@ -18742,6 +18840,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         // teleporting by the camera delta.
         if (draw.State.OutputMerger.Stencil.Enabled) {
             if (!IsStencilWriteDraw(draw)) {
+                ++carry.Stats.SkippedStencilTest;
                 continue;
             }
             if (CarryLayout(draw) == nullptr && nw4cCarry && IsNw4cViewModelC3C5Draw(draw)) {
@@ -18771,32 +18870,39 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
             ++carry.Stats.CarriedCurrent;
             continue;
         }
+        bool particleAccounted = false;
         if (carryParticles) {
             if (!carry.Camera) {
                 if (knownWorld && cachedParticleBases(current, c, scratch.CurParticleCache) != 0ULL) {
                     ++carry.Stats.WithoutCamera;
+                    particleAccounted = true;
                 }
-                continue;
+            } else {
+                const auto projPerm = unmatchedParticleProjPerm.has_value()
+                                          ? unmatchedParticleProjPerm
+                                          : MatchParticleSceneProjection(draw.VertexShader.Uniforms.Floats,
+                                                                         carry.ProjectionCurrent);
+                if (projPerm) {
+                    const uint64_t bases = cachedParticleBases(current, c, scratch.CurParticleCache);
+                    if (bases != 0ULL) {
+                        carry.CarryCurrent[c] = 2U;
+                        ++carry.Stats.CarriedCurrent;
+                        currentParticleDraws.push_back({
+                            static_cast<uint32_t>(c),
+                            bases,
+                            *projPerm,
+                            MakeParticleBatchGroupKey(draw),
+                            0U,
+                            false,
+                            false,
+                        });
+                        particleAccounted = true;
+                    }
+                }
             }
-            const auto projPerm = unmatchedParticleProjPerm.has_value()
-                                      ? unmatchedParticleProjPerm
-                                      : MatchParticleSceneProjection(draw.VertexShader.Uniforms.Floats,
-                                                                     carry.ProjectionCurrent);
-            if (!projPerm) continue;
-            const uint64_t bases = cachedParticleBases(current, c, scratch.CurParticleCache);
-            if (bases != 0ULL) {
-                carry.CarryCurrent[c] = 2U;
-                ++carry.Stats.CarriedCurrent;
-                currentParticleDraws.push_back({
-                    static_cast<uint32_t>(c),
-                    bases,
-                    *projPerm,
-                    MakeParticleBatchGroupKey(draw),
-                    0U,
-                    false,
-                    false,
-                });
-            }
+        }
+        if (!particleAccounted) {
+            ++carry.Stats.SkippedNoLayout;
         }
     }
     // Per-particle world-space matching across previous and current SPBD particle
@@ -19237,20 +19343,25 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         }
         const auto& draw = previous.Draws[p];
         if (IsCarrySkeletalCharacterDraw(draw)) {
+            ++carry.Stats.SkippedSkinned;
             continue;
         }
         if (blinkHistory != nullptr && blinkHistory->RecentlyAppeared(CarryBlinkSignature(draw))) {
+            ++carry.Stats.SkippedBlink;
             continue;
         }
         if (!prevUnmatchedSkeletalPos.empty() &&
             IsNearAnyCarryPos(ExtractCarryWorldPos(draw, prevViewInv), prevUnmatchedSkeletalPos,
                               kBlinkAttachmentRadiusSq)) {
+            ++carry.Stats.SkippedBlink;
             continue;
         }
         const bool knownWorld = CarryWorldLayer(draw);
         if ((!knownWorld && (!CarryUnknownWorldLayer(draw) || NonNw4cFlatOrthoDraw(draw))) || !sameTop ||
-            draw.State.Framebuffer.ColorPhysicalAddress != topInput)
+            draw.State.Framebuffer.ColorPhysicalAddress != topInput) {
+            ++carry.Stats.SkippedNonWorld;
             continue;
+        }
         // A previous-only draw that uses the stencil buffer is part of the previous step's stencil shadow (the
         // game draws the shadow volume into the stencil buffer, then darkens where it is set). Moved into the
         // in-between picture, its volume marks the stencil for the CURRENT step's darkening pass, which shades
@@ -19258,6 +19369,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         // 0x02 (gray shapes), all from vertex program 0d139fdf36eb6d45 with stencil on (c26-diag dump). Such
         // draws are not inserted.
         if (draw.State.OutputMerger.Stencil.Enabled) {
+            ++carry.Stats.SkippedStencilTest;
             if (std::FILE* dump = CarryDumpFile(); dump != nullptr) {
                 std::fprintf(dump,
                              "  skipped seq %llu prev=%zu vkey=%016llx fkey=%016llx vertices=%u (stencil: part of "
@@ -19287,18 +19399,29 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         uint64_t particleBases = 0ULL;
         std::array<uint8_t, 4> particleProjPerm{0U, 1U, 2U, 3U};
         if (!ResolveCarryLayoutUnpaired(draw).has_value()) {
-            if (!carryParticles || !nw4cCarry) continue;
+            if (!carryParticles || !nw4cCarry) {
+                ++carry.Stats.SkippedNoLayout;
+                continue;
+            }
             if (!carry.Camera) {
                 if (knownWorld && cachedParticleBases(previous, p, scratch.PrevParticleCache) != 0ULL) {
                     ++carry.Stats.WithoutCamera;
+                } else {
+                    ++carry.Stats.SkippedNoLayout;
                 }
                 continue;
             }
             const auto projPerm =
                 MatchParticleSceneProjection(draw.VertexShader.Uniforms.Floats, carry.ProjectionPrevious);
-            if (!projPerm) continue;
+            if (!projPerm) {
+                ++carry.Stats.SkippedNoLayout;
+                continue;
+            }
             particleBases = cachedParticleBases(previous, p, scratch.PrevParticleCache);
-            if (particleBases == 0ULL) continue;
+            if (particleBases == 0ULL) {
+                ++carry.Stats.SkippedNoLayout;
+                continue;
+            }
             particleProjPerm = *projPerm;
         }
         // After the current partner of its previous neighbour, on the same

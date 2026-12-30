@@ -822,6 +822,119 @@ void TestBc7AlphaOpaqueDetection() {
     }
 }
 
+void TestUiRgba8SbtFormatAndCache() {
+    using namespace Sm3dl::Renderer;
+    Require(SbtFormatBlockBytes(kSbtFormatRgba8) == 4U, "kSbtFormatRgba8 block bytes is 4");
+    Require(SbtFormatIsUncompressed(kSbtFormatRgba8), "kSbtFormatRgba8 is uncompressed");
+    Require(!SbtFormatIsUncompressed(kSbtFormatBc1Rgb) &&
+                !SbtFormatIsUncompressed(kSbtFormatBc3Rgba) &&
+                !SbtFormatIsUncompressed(kSbtFormatBc7Rgba),
+            "BC formats are not uncompressed");
+    Require(SbtFormatBlockBytes(99U) == 0U, "unknown SBT format returns 0 block bytes");
+    Require(SbtMipLevelBytes(257U, 131U, SbtFormatBlockBytes(kSbtFormatRgba8)) ==
+                257ULL * 131ULL * 4ULL,
+            "non-mul-4 RGBA8 mip bytes exact");
+    Require(SbtTotalPayloadBytes(257U, 131U, 1U, 4U) == 257ULL * 131ULL * 4ULL,
+            "non-mul-4 RGBA8 total payload bytes exact");
+
+    const uint32_t worldFlags = MakeSbtEncodeFlags(true, 0U, 2048U);
+    const uint32_t uiFlags = MakeSbtEncodeFlags(
+        true, 0U, 2048U, false, false, false, false, /*uiProcessed=*/true);
+    Require((worldFlags & kSbtEncodeFlagUiProcessed) == 0U, "world flags omit uiProcessed bit");
+    Require((uiFlags & kSbtEncodeFlagUiProcessed) != 0U, "UI flags set uiProcessed bit");
+
+    const uint64_t baseHash = SbtCanonicalPathHash("ui/hud_atlas.png");
+    const uint64_t uiHashA = SbtUiCachePathHash(baseHash, 256U, 256U, 0U, 1024U, true, false);
+    const uint64_t uiHashB = SbtUiCachePathHash(baseHash, 512U, 256U, 0U, 1024U, true, false);
+    const uint64_t uiHashC = SbtUiCachePathHash(baseHash, 256U, 256U, 1U, 1024U, true, false);
+    const uint64_t uiHashD = SbtUiCachePathHash(baseHash, 256U, 256U, 0U, 2048U, true, false);
+    const uint64_t uiHashE = SbtUiCachePathHash(baseHash, 256U, 256U, 0U, 1024U, false, false);
+    const uint64_t uiHashF = SbtUiCachePathHash(baseHash, 256U, 256U, 0U, 1024U, true, true);
+    Require(uiHashA != baseHash, "UI cache hash isolated from world base path hash");
+    Require(uiHashA != uiHashB && uiHashA != uiHashC && uiHashA != uiHashD &&
+                uiHashA != uiHashE && uiHashA != uiHashF,
+            "UI cache hash distinguishes native dims, format, cap, and mode");
+
+    const std::filesystem::path tmpDir =
+        std::filesystem::temp_directory_path() / "sm3dl_sbt_ui_rgba8_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+
+    // Non-multiple-of-4 RGBA8 UI texture round-trip.
+    constexpr uint32_t kW = 258U;
+    constexpr uint32_t kH = 262U;
+    std::vector<uint8_t> uiPixels;
+    FillPseudoRandomRgba(uiPixels, kW, kH, true, 0x77AA3311U);
+    SbtFileHeader hdr{};
+    hdr.Format = kSbtFormatRgba8;
+    hdr.MipCount = 1U;
+    hdr.Width = kW;
+    hdr.Height = kH;
+    hdr.SrcFileSize = 123456U;
+    hdr.SrcMtimeSec = 1700001111LL;
+    hdr.SrcPathHash = uiHashA;
+    hdr.EncodeFlags = uiFlags;
+    hdr.PayloadBytes = uiPixels.size();
+
+    uint64_t writtenBytes = 0U;
+    Require(WriteSbtFileAtomic(tmpDir, uiHashA, hdr, uiPixels, &writtenBytes),
+            "WriteSbtFileAtomic UI RGBA8 non-mul-4");
+    Require(writtenBytes == 64ULL + uiPixels.size(), "UI RGBA8 written size exact");
+    Require(HasFreshSbtHeader(tmpDir, uiHashA, hdr.SrcFileSize, hdr.SrcMtimeSec, uiFlags, false),
+            "HasFreshSbtHeader accepts UI RGBA8 non-mul-4");
+    Require(!HasFreshSbtHeader(tmpDir, uiHashA, hdr.SrcFileSize, hdr.SrcMtimeSec, worldFlags, false),
+            "HasFreshSbtHeader rejects world flags on UI RGBA8 entry");
+
+    SbtLoadedTexture loaded{};
+    Require(TryLoadSbtFile(tmpDir, uiHashA, hdr.SrcFileSize, hdr.SrcMtimeSec, uiFlags, false, loaded),
+            "TryLoadSbtFile loads UI RGBA8 non-mul-4");
+    Require(loaded.Format == kSbtFormatRgba8 && loaded.Width == kW && loaded.Height == kH,
+            "loaded UI RGBA8 metadata exact");
+    Require(loaded.BasePixels != nullptr && *loaded.BasePixels == uiPixels,
+            "loaded UI RGBA8 base pixels bit-exact");
+    Require(loaded.ExtraMips == nullptr, "UI RGBA8 base-only load has no extra mips");
+
+    // Verify unknown format ID (simulating an older reader encountering a newer format ID) is rejected.
+    SbtFileHeader badFmtHdr = hdr;
+    badFmtHdr.Format = 99U;
+    const uint64_t badHash = SbtCanonicalPathHash("ui/bad_fmt.png");
+    badFmtHdr.SrcPathHash = badHash;
+    Require(WriteSbtFileAtomic(tmpDir, badHash, badFmtHdr, uiPixels), "write unknown format header");
+    SbtLoadedTexture badLoaded{};
+    Require(!HasFreshSbtHeader(tmpDir, badHash, hdr.SrcFileSize, hdr.SrcMtimeSec, uiFlags, false) &&
+                !TryLoadSbtFile(tmpDir, badHash, hdr.SrcFileSize, hdr.SrcMtimeSec, uiFlags, false, badLoaded),
+            "unknown format ID cleanly rejected");
+
+    // Quick 1024x1024 RGBA8 write + read throughput sanity check.
+    std::vector<uint8_t> bigUi;
+    FillPseudoRandomRgba(bigUi, 1024U, 1024U, true, 0x11223344U);
+    SbtFileHeader bigHdr{};
+    bigHdr.Format = kSbtFormatRgba8;
+    bigHdr.MipCount = 1U;
+    bigHdr.Width = 1024U;
+    bigHdr.Height = 1024U;
+    bigHdr.SrcFileSize = 999999U;
+    bigHdr.SrcMtimeSec = 1700002222LL;
+    bigHdr.SrcPathHash = uiHashB;
+    bigHdr.EncodeFlags = uiFlags;
+    bigHdr.PayloadBytes = bigUi.size();
+    const auto wt0 = std::chrono::steady_clock::now();
+    Require(WriteSbtFileAtomic(tmpDir, uiHashB, bigHdr, bigUi), "write 1024x1024 UI RGBA8");
+    const auto wt1 = std::chrono::steady_clock::now();
+    SbtLoadedTexture bigLoaded{};
+    Require(TryLoadSbtFile(tmpDir, uiHashB, bigHdr.SrcFileSize, bigHdr.SrcMtimeSec, uiFlags, false, bigLoaded),
+            "read 1024x1024 UI RGBA8");
+    const auto wt2 = std::chrono::steady_clock::now();
+    Require(bigLoaded.BasePixels != nullptr && *bigLoaded.BasePixels == bigUi,
+            "1024x1024 UI RGBA8 round-trip bit-exact");
+    std::printf("sm3dl_sbt_texture_cache_tests: 1024x1024 UI RGBA8 write=%.2f ms, read=%.2f ms\n",
+                std::chrono::duration<double, std::milli>(wt1 - wt0).count(),
+                std::chrono::duration<double, std::milli>(wt2 - wt1).count());
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 void Benchmark1024x1024() {
     using namespace Sm3dl::Renderer;
     constexpr uint32_t kDim = 1024U;
@@ -866,6 +979,7 @@ int main() {
     TestBc7QualityAndParity();
     TestBc7AlphaOpaqueDetection();
     TestSbtFormatAndDiskCache();
+    TestUiRgba8SbtFormatAndCache();
     Benchmark1024x1024();
     if (gFailures != 0) {
         std::fprintf(stderr, "sm3dl_sbt_texture_cache_tests: %d failure(s)\n", gFailures);

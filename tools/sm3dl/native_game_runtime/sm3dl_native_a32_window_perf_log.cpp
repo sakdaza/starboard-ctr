@@ -372,6 +372,18 @@ void NativeA32WindowSession::FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api) {
                << " rows_proj_rejected=" << perTransition(now.RowsProjectionRejected, before.RowsProjectionRejected)
                << " camera_measured=" << (now.CameraMeasured - before.CameraMeasured)
                << " discontinuities=" << (now.Discontinuities - before.Discontinuities);
+          const uint64_t skipSkinned = now.SkippedSkinned - before.SkippedSkinned;
+          const uint64_t skipBlink = now.SkippedBlink - before.SkippedBlink;
+          const uint64_t skipStencil = now.SkippedStencilTest - before.SkippedStencilTest;
+          const uint64_t skipNoLayout = now.SkippedNoLayout - before.SkippedNoLayout;
+          const uint64_t skipNonWorld = now.SkippedNonWorld - before.SkippedNonWorld;
+          if ((skipSkinned | skipBlink | skipStencil | skipNoLayout | skipNonWorld) != 0U) {
+            perf << " uncarried_skip(skin=" << perTransition(now.SkippedSkinned, before.SkippedSkinned)
+                 << ",blink=" << perTransition(now.SkippedBlink, before.SkippedBlink)
+                 << ",stencil=" << perTransition(now.SkippedStencilTest, before.SkippedStencilTest)
+                 << ",nolayout=" << perTransition(now.SkippedNoLayout, before.SkippedNoLayout)
+                 << ",nonworld=" << perTransition(now.SkippedNonWorld, before.SkippedNonWorld) << ")";
+          }
         }
         perf << " est_step_ms=" << current.StepCostMs
              << " est_full_ms=" << current.FullEstimateMs

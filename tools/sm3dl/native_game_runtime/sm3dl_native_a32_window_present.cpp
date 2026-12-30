@@ -1348,6 +1348,11 @@ void NativeA32WindowSession::PresentVisualFrame(
                   totals.InsertedPrevious += unmatched.InsertedPrevious;
                   totals.WithoutCamera += unmatched.WithoutCamera;
                   totals.RowsProjectionRejected += unmatched.RowsProjectionRejected;
+                  totals.SkippedSkinned += unmatched.SkippedSkinned;
+                  totals.SkippedBlink += unmatched.SkippedBlink;
+                  totals.SkippedStencilTest += unmatched.SkippedStencilTest;
+                  totals.SkippedNoLayout += unmatched.SkippedNoLayout;
+                  totals.SkippedNonWorld += unmatched.SkippedNonWorld;
                   totals.CameraMeasured += unmatched.CameraMeasured ? 1U : 0U;
                   totals.Discontinuities += continuousTransition ? 0U : 1U;
                 }

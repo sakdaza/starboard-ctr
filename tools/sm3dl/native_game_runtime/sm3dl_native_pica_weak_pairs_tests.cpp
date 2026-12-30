@@ -9491,6 +9491,398 @@ int main() {
             }
         }
 
+        // --- Wave 32A: Non-NW4C rigid texture-swap strong blending, bounded final-tier
+        //     promotion, 60 Hz AlphaReference interpolation, and uncarried-skip breakdown ---
+        {
+            const auto makeDp4Inst = [](uint32_t dst, uint32_t cRow, uint32_t src2, uint32_t addr = 0U) -> uint32_t {
+                return (0x02U << 26U) | ((dst & 0x1FU) << 21U) | ((addr & 3U) << 19U) |
+                       (((32U + cRow) & 0x7FU) << 12U) | ((src2 & 0x1FU) << 7U);
+            };
+            constexpr uint32_t kTopW32 = 0x18100000U;
+            auto makeNonNw4cRigidProg = [&](bool withModelDp4, bool withTransformHook, bool withSkeletonHook) {
+                auto prog = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+                prog->UsesWorldProjectionRows = false;
+                prog->UsesAddressRegister = withSkeletonHook;
+                prog->OutputSemantics[0] = {0U, 0U};
+                prog->OutputSemantics[1] = {0U, 1U};
+                prog->OutputSemantics[2] = {0U, 2U};
+                prog->OutputSemantics[3] = {0U, 3U};
+                auto words = std::make_shared<std::vector<uint32_t>>();
+                if (withModelDp4) {
+                    words->push_back(makeDp4Inst(18U, 8U, 0U));
+                    words->push_back(makeDp4Inst(18U, 9U, 0U));
+                    words->push_back(makeDp4Inst(18U, 10U, 0U));
+                    words->push_back(makeDp4Inst(19U, 4U, 18U));
+                    words->push_back(makeDp4Inst(19U, 5U, 18U));
+                    words->push_back(makeDp4Inst(19U, 6U, 18U));
+                } else {
+                    words->push_back(makeDp4Inst(19U, 4U, 0U));
+                    words->push_back(makeDp4Inst(19U, 5U, 0U));
+                    words->push_back(makeDp4Inst(19U, 6U, 0U));
+                }
+                words->push_back(makeDp4Inst(0U, 0U, 19U));
+                words->push_back(makeDp4Inst(0U, 1U, 19U));
+                words->push_back(makeDp4Inst(0U, 2U, 19U));
+                words->push_back(makeDp4Inst(0U, 3U, 19U));
+                words->push_back(0x21U << 26U);
+                prog->ProgramWords = words;
+                if (withTransformHook) {
+                    prog->Hooks.Transform.Operation =
+                        Sm3dl::Renderer::PicaVertexTransformOperation::ModelViewProjection3x4;
+                    prog->Hooks.Transform.ProjectionFirstUniform = 0U;
+                    prog->Hooks.Transform.ProjectionRowCount = 4U;
+                    prog->Hooks.Transform.ViewFirstUniform = 4U;
+                    prog->Hooks.Transform.ViewRowCount = 3U;
+                    prog->Hooks.Transform.ModelFirstUniform = 8U;
+                    prog->Hooks.Transform.ModelRowCount = 3U;
+                    prog->Hooks.Transform.PositionInputRegister = 0U;
+                    prog->Hooks.Transform.NormalInputRegister = 1U;
+                }
+                if (withSkeletonHook) {
+                    prog->Hooks.Skeleton.Operation =
+                        Sm3dl::Renderer::PicaVertexSkeletonOperation::MatrixPalette3x4;
+                    prog->Hooks.Skeleton.EnableBooleanUniform = 1U;
+                    prog->Hooks.Skeleton.MultipleInfluenceBooleanUniform = 2U;
+                    prog->Hooks.Skeleton.PaletteFirstUniform = 20U;
+                    prog->Hooks.Skeleton.RowsPerMatrix = 3U;
+                    prog->Hooks.Skeleton.BoneIndexInputRegister = 2U;
+                    prog->Hooks.Skeleton.BoneWeightInputRegister = 3U;
+                    prog->Hooks.Skeleton.MaximumInfluences = 2U;
+                }
+                return prog;
+            };
+            auto makeNonNw4cRigidDraw = [&](const std::shared_ptr<Sm3dlPicaTemporalVertexProgram>& prog,
+                                            uint64_t subId, uint64_t vkey, uint32_t vboAddr, uint32_t vtxOffset,
+                                            uint32_t texAddr, float tx, float camX, uint16_t boolMask = 0U) {
+                Sm3dlPicaVulkanDrawPlan d{};
+                d.SubmissionId = subId;
+                d.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+                d.Composition.Layer = Sm3dlPicaCompositionLayer::OpaqueWorld;
+                d.VertexShader.StateKey = vkey;
+                d.FragmentShader.StateKey = 0x32A0F001ULL;
+                d.VertexShader.TemporalProgram = prog;
+                d.VertexShader.Uniforms.BooleanMask = boolMask;
+                d.State.Framebuffer.ColorPhysicalAddress = kTopW32;
+                d.State.Framebuffer.DepthPhysicalAddress = kTopW32 + 0x100000U;
+                d.State.Framebuffer.Width = 240U;
+                d.State.Framebuffer.Height = 400U;
+                d.State.Viewport.HalfWidth = 120.0F;
+                d.State.Viewport.HalfHeight = 200.0F;
+                d.State.Viewport.DepthRange = 1.0F;
+                d.State.OutputMerger.Depth.TestEnabled = true;
+                d.State.OutputMerger.Depth.WriteEnabled = true;
+                d.State.VertexInput.AttributeCount = 4U;
+                d.State.VertexInput.PhysicalBaseAddress = vboAddr;
+                d.State.VertexInput.VertexOffset = vtxOffset;
+                d.State.VertexInput.Loaders[0].PhysicalAddress = vboAddr;
+                d.State.VertexInput.Loaders[0].ByteStride = 12U;
+                d.State.VertexInput.Loaders[0].ComponentCount = 1U;
+                d.State.Textures[0].Enabled = true;
+                d.State.Textures[0].PhysicalAddress = texAddr;
+                d.State.Textures[0].Width = 64U;
+                d.State.Textures[0].Height = 64U;
+                Sm3dlPicaVulkanTextureBinding tb{};
+                tb.Slot = 0U;
+                tb.State = d.State.Textures[0];
+                d.Textures.push_back(tb);
+                d.VertexCount = 48U;
+                auto& f = d.VertexShader.Uniforms.Floats;
+                f[0] = {0.0F, 2.4142F, 0.0F, 0.0F};
+                f[1] = {-1.4485F, 0.0F, 0.0F, 0.0F};
+                f[2] = {0.0F, 0.0F, -1.001F, -0.2F};
+                f[3] = {0.0F, 0.0F, -1.0F, 0.0F};
+                // View matrix at c4..c6 (camera at camX, looking down -Z from z=500 -> view translation -camX, 0, -500)
+                f[4] = {1.0F, 0.0F, 0.0F, -camX};
+                f[5] = {0.0F, 1.0F, 0.0F, 0.0F};
+                f[6] = {0.0F, 0.0F, 1.0F, -500.0F};
+                // Model matrix at c8..c10
+                f[8] = {1.0F, 0.0F, 0.0F, tx};
+                f[9] = {0.0F, 1.0F, 0.0F, 0.0F};
+                f[10] = {0.0F, 0.0F, 1.0F, 0.0F};
+                return d;
+            };
+
+            SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
+            SetSm3dlPicaVisualWeakPairPolicy(1);
+
+            // (a) Rigid non-NW4C texture-swap strong blend vs unequal-cardinality & active-skinning & jump vetoes.
+            {
+                auto rigidProg = makeNonNw4cRigidProg(true, true, false);
+                auto skelProg = makeNonNw4cRigidProg(true, true, true);
+                auto noModelProg = makeNonNw4cRigidProg(false, true, false);
+
+                // (a1) Equal-cardinality rigid texture swap blends model tx smoothly (10 -> 30 => 20 at 0.5).
+                Sm3dlPicaVisualFrame p, c;
+                p.Sequence = 32001U; c.Sequence = 32002U;
+                p.TopTransfer.InputPhysicalAddress = kTopW32;
+                c.TopTransfer.InputPhysicalAddress = kTopW32;
+                p.Draws.push_back(makeNonNw4cRigidDraw(rigidProg, 1U, 0x32A00101ULL, 0x16001000U, 0U, 0x17001000U, 10.0F, 0.0F));
+                c.Draws.push_back(makeNonNw4cRigidDraw(rigidProg, 2U, 0x32A00101ULL, 0x16001000U, 0U, 0x17002000U, 30.0F, 4.0F));
+                Sm3dlPicaPreparedVisualTransition tr;
+                Sm3dlPicaVisualFrameViewSample sample;
+                Check(tr.Prepare(p, c) && tr.Sample(p, c, 0.5F, sample), "Wave 32A (a1): rigid tex-swap prepares/samples");
+                uint8_t kind = 0xFFU;
+                Check(tr.PreviousIndexOf(0U, &kind) == 0 && kind == 2U, "Wave 32A (a1): matched as StructuralOrdinal");
+                Check(sample.Draws[0].VertexUniforms.has_value() &&
+                          Near(sample.Draws[0].VertexUniforms->Floats[8U][3], 20.0F, 0.1F),
+                      "Wave 32A (a1): rigid non-NW4C texture-swap blends model row strongly");
+
+                // (a2) Unequal cardinality (2 -> 1) stays weak (model row snaps to cur 30.0).
+                Sm3dlPicaVisualFrame pUnequal = p;
+                pUnequal.Draws.push_back(makeNonNw4cRigidDraw(rigidProg, 3U, 0x32A00101ULL, 0x16001000U, 0U, 0x17003000U, 12.0F, 0.0F));
+                Sm3dlPicaPreparedVisualTransition trUnequal;
+                Sm3dlPicaVisualFrameViewSample sUnequal;
+                Check(trUnequal.Prepare(pUnequal, c) && trUnequal.Sample(pUnequal, c, 0.5F, sUnequal),
+                      "Wave 32A (a2): unequal cardinality prepares/samples");
+                const float unequalTx = sUnequal.Draws[0].VertexUniforms.has_value()
+                                            ? sUnequal.Draws[0].VertexUniforms->Floats[8U][3]
+                                            : 30.0F;
+                Check(Near(unequalTx, 30.0F, 0.1F),
+                      "Wave 32A (a2): unequal cardinality non-NW4C texture-swap stays weak");
+
+                // (a3) Active skinned mesh (skeleton enable bool set) stays weak.
+                Sm3dlPicaVisualFrame pSkel, cSkel;
+                pSkel.Sequence = 32011U; cSkel.Sequence = 32012U;
+                pSkel.TopTransfer.InputPhysicalAddress = kTopW32;
+                cSkel.TopTransfer.InputPhysicalAddress = kTopW32;
+                pSkel.Draws.push_back(makeNonNw4cRigidDraw(skelProg, 4U, 0x32A00102ULL, 0x16002000U, 0U, 0x17001000U, 10.0F, 0.0F, 1U << 1U));
+                cSkel.Draws.push_back(makeNonNw4cRigidDraw(skelProg, 5U, 0x32A00102ULL, 0x16002000U, 0U, 0x17002000U, 30.0F, 4.0F, 1U << 1U));
+                Sm3dlPicaPreparedVisualTransition trSkel;
+                Sm3dlPicaVisualFrameViewSample sSkel;
+                Check(trSkel.Prepare(pSkel, cSkel) && trSkel.Sample(pSkel, cSkel, 0.5F, sSkel),
+                      "Wave 32A (a3): active skinned tex-swap prepares/samples");
+                const float skelTx = sSkel.Draws[0].VertexUniforms.has_value()
+                                         ? sSkel.Draws[0].VertexUniforms->Floats[8U][3]
+                                         : 30.0F;
+                Check(Near(skelTx, 30.0F, 0.1F),
+                      "Wave 32A (a3): active skinned non-NW4C tex-swap stays weak");
+
+                // (a4) Shader lacking a DP4 model row stays weak.
+                Sm3dlPicaVisualFrame pNoModel, cNoModel;
+                pNoModel.Sequence = 32021U; cNoModel.Sequence = 32022U;
+                pNoModel.TopTransfer.InputPhysicalAddress = kTopW32;
+                cNoModel.TopTransfer.InputPhysicalAddress = kTopW32;
+                pNoModel.Draws.push_back(makeNonNw4cRigidDraw(noModelProg, 6U, 0x32A00103ULL, 0x16003000U, 0U, 0x17001000U, 10.0F, 0.0F));
+                cNoModel.Draws.push_back(makeNonNw4cRigidDraw(noModelProg, 7U, 0x32A00103ULL, 0x16003000U, 0U, 0x17002000U, 30.0F, 4.0F));
+                Sm3dlPicaPreparedVisualTransition trNoModel;
+                Sm3dlPicaVisualFrameViewSample sNoModel;
+                Check(trNoModel.Prepare(pNoModel, cNoModel) && trNoModel.Sample(pNoModel, cNoModel, 0.5F, sNoModel),
+                      "Wave 32A (a4): no-model-DP4 tex-swap prepares/samples");
+                const float noModelTx = sNoModel.Draws[0].VertexUniforms.has_value()
+                                            ? sNoModel.Draws[0].VertexUniforms->Floats[8U][3]
+                                            : 30.0F;
+                Check(Near(noModelTx, 30.0F, 0.1F),
+                      "Wave 32A (a4): non-NW4C program without DP4 model row stays weak");
+
+                // (a5) Large jump on rigid texture swap is still vetoed by NonNw4cDrawTransformJumps.
+                Sm3dlPicaVisualFrame pJump = p, cJump = c;
+                pJump.Sequence = 32031U; cJump.Sequence = 32032U;
+                cJump.Draws[0].VertexShader.Uniforms.Floats[8U][3] = 500.0F;
+                Sm3dlPicaPreparedVisualTransition trJump;
+                Sm3dlPicaVisualFrameViewSample sJump;
+                Check(trJump.Prepare(pJump, cJump) && trJump.Sample(pJump, cJump, 0.5F, sJump),
+                      "Wave 32A (a5): rigid tex-swap jump prepares/samples");
+                const float jumpTx = sJump.Draws[0].VertexUniforms.has_value()
+                                         ? sJump.Draws[0].VertexUniforms->Floats[8U][3]
+                                         : 500.0F;
+                Check(Near(jumpTx, 500.0F, 0.1F),
+                      "Wave 32A (a5): rigid non-NW4C tex-swap large jump still vetoed");
+            }
+
+            // (b) Bounded final-tier promotion on non-NW4C (<= 55u promotes to StrictOrdinal, > 55u does not).
+            {
+                auto rigidProg = makeNonNw4cRigidProg(true, true, false);
+                // Two draws sharing an ambiguous TemporalIdentity are settled out of
+                // Strict/Structural/Pipeline tiers and matched exclusively by the final tier.
+                Sm3dlPicaVisualFrame p, c;
+                p.Sequence = 32101U; c.Sequence = 32102U;
+                p.TopTransfer.InputPhysicalAddress = kTopW32;
+                c.TopTransfer.InputPhysicalAddress = kTopW32;
+                auto dPrevA = makeNonNw4cRigidDraw(rigidProg, 10U, 0x32A00201ULL, 0x16010000U, 0U, 0x17010000U, 500.0F, 500.0F);
+                auto dPrevB = makeNonNw4cRigidDraw(rigidProg, 11U, 0x32A00201ULL, 0x16010000U, 0U, 0x17010000U, -500.0F, 500.0F);
+                auto dCurA = makeNonNw4cRigidDraw(rigidProg, 12U, 0x32A00201ULL, 0x16010000U, 0U, 0x17010000U, 512.0F, 500.0F);
+                auto dCurB = makeNonNw4cRigidDraw(rigidProg, 13U, 0x32A00201ULL, 0x16010000U, 0U, 0x17010000U, -500.0F, 500.0F);
+                const Fast::Renderer3ds::PicaTemporalIdentity sharedId{1U, 1001U, 1U, 0U, 1U};
+                dPrevA.Composition.TemporalIdentity = sharedId;
+                dPrevB.Composition.TemporalIdentity = sharedId;
+                dCurA.Composition.TemporalIdentity = sharedId;
+                dCurB.Composition.TemporalIdentity = sharedId;
+                p.Draws = {dPrevA, dPrevB};
+                c.Draws = {dCurA, dCurB};
+                Sm3dlPicaPreparedVisualTransition trProm;
+                Sm3dlPicaVisualFrameViewSample sProm;
+                Check(trProm.Prepare(p, c) && trProm.Sample(p, c, 0.5F, sProm),
+                      "Wave 32A (b1): bounded non-NW4C final-tier prepares/samples");
+                uint8_t k0 = 0xFFU;
+                Check(trProm.PreviousIndexOf(0U, &k0) == 0 && k0 == 1U,
+                      "Wave 32A (b1): bounded non-NW4C final-tier pair promotes to StrictOrdinal");
+                Check(sProm.Draws[0].VertexUniforms.has_value() &&
+                          Near(sProm.Draws[0].VertexUniforms->Floats[8U][3], 506.0F, 0.1F),
+                      "Wave 32A (b1): promoted non-NW4C final-tier pair blends smoothly");
+
+                // Unbounded (> 55u) step in final tier (delta still <= 0.2) must NOT promote.
+                Sm3dlPicaVisualFrame pFar = p, cFar = c;
+                pFar.Sequence = 32111U; cFar.Sequence = 32112U;
+                cFar.Draws[0].VertexShader.Uniforms.Floats[8U][3] = 565.0F; // 65u > 55u
+                Sm3dlPicaPreparedVisualTransition trFar;
+                Check(trFar.Prepare(pFar, cFar), "Wave 32A (b2): unbounded non-NW4C final-tier prepares");
+                uint8_t kFar = 0xFFU;
+                const int64_t prevFar = trFar.PreviousIndexOf(0U, &kFar);
+                Check(prevFar == 0 && kFar == 2U,
+                      "Wave 32A (b2): >55u non-NW4C final-tier pair stays StructuralOrdinal (not promoted)");
+            }
+
+            // (c) 60 Hz AlphaReference interpolation on strong pairs (and no-op on control mismatch / weak pair).
+            {
+                auto rigidProg = makeNonNw4cRigidProg(true, true, false);
+                Sm3dlPicaVisualFrame p, c;
+                p.Sequence = 32201U; c.Sequence = 32202U;
+                p.TopTransfer.InputPhysicalAddress = kTopW32;
+                c.TopTransfer.InputPhysicalAddress = kTopW32;
+                auto d0 = makeNonNw4cRigidDraw(rigidProg, 20U, 0x32A00301ULL, 0x16020000U, 0U, 0x17020000U, 0.0F, 0.0F);
+                auto d1 = makeNonNw4cRigidDraw(rigidProg, 21U, 0x32A00301ULL, 0x16020000U, 0U, 0x17020000U, 0.0F, 0.0F);
+                d0.FragmentShader.Uniforms.AlphaReference = 20;
+                d0.FragmentShader.Uniforms.FragmentControl = {0U, (20U << 8U) | (6U << 4U) | 1U, 0U, 0U};
+                d1.FragmentShader.Uniforms.AlphaReference = 61;
+                d1.FragmentShader.Uniforms.FragmentControl = {0U, (61U << 8U) | (6U << 4U) | 1U, 0U, 0U};
+                p.Draws.push_back(d0);
+                c.Draws.push_back(d1);
+                Sm3dlPicaPreparedVisualTransition tr;
+                Sm3dlPicaVisualFrameViewSample s;
+                Check(tr.Prepare(p, c) && tr.Sample(p, c, 0.5F, s), "Wave 32A (c1): AlphaReference strong pair prepares");
+                Check(s.Draws[0].FragmentUniforms.has_value() &&
+                          s.Draws[0].FragmentUniforms->AlphaReference == 41 &&
+                          ((s.Draws[0].FragmentUniforms->FragmentControl[1] >> 8U) & 0xFFU) == 41U,
+                      "Wave 32A (c1): AlphaReference and FragmentControl[1] interpolate rounded at 60 Hz");
+
+                // Mismatched compare function in FragmentControl[1]: must NOT interpolate AlphaReference.
+                c.Draws[0].FragmentShader.Uniforms.FragmentControl[1] = (61U << 8U) | (4U << 4U) | 1U;
+                Sm3dlPicaPreparedVisualTransition trMis;
+                Sm3dlPicaVisualFrameViewSample sMis;
+                Check(trMis.Prepare(p, c) && trMis.Sample(p, c, 0.5F, sMis),
+                      "Wave 32A (c2): FragmentControl mismatch prepares");
+                Check(!sMis.Draws[0].FragmentUniforms.has_value(),
+                      "Wave 32A (c2): FragmentControl compare mismatch does not interpolate AlphaReference");
+
+                // Weak pair (different VertexCount -> PipelineOrdinal): must NOT interpolate AlphaReference.
+                c.Draws[0].FragmentShader.Uniforms.FragmentControl[1] = (61U << 8U) | (6U << 4U) | 1U;
+                c.Draws[0].VertexCount = 96U;
+                Sm3dlPicaPreparedVisualTransition trWeak;
+                Sm3dlPicaVisualFrameViewSample sWeak;
+                Check(trWeak.Prepare(p, c) && trWeak.Sample(p, c, 0.5F, sWeak),
+                      "Wave 32A (c3): weak pair AlphaReference prepares");
+                Check(!sWeak.Draws[0].FragmentUniforms.has_value(),
+                      "Wave 32A (c3): weak pair does not interpolate AlphaReference");
+            }
+
+            // (d) Split uncarried draw counters in Sm3dlPicaVisualUnmatchedStats.
+            {
+                SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+                auto worldProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+                worldProg->UsesWorldProjectionRows = true;
+                worldProg->Hooks.Transform.Operation =
+                    Sm3dl::Renderer::PicaVertexTransformOperation::ModelViewProjection3x4;
+                worldProg->Hooks.Transform.ProjectionFirstUniform = 0x56U;
+                worldProg->Hooks.Transform.ProjectionRowCount = 4U;
+                worldProg->Hooks.Transform.ViewFirstUniform = 0x5AU;
+                worldProg->Hooks.Transform.ViewRowCount = 3U;
+                worldProg->Hooks.Transform.ModelFirstUniform = 0U;
+                worldProg->Hooks.Transform.ModelRowCount = 3U;
+                worldProg->Hooks.Transform.PositionInputRegister = 0U;
+                worldProg->Hooks.Transform.NormalInputRegister = 1U;
+
+                auto skinnedWorldProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>(*worldProg);
+                skinnedWorldProg->UsesAddressRegister = true;
+
+                auto noLayoutWorldProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+                noLayoutWorldProg->UsesWorldProjectionRows = false;
+
+                auto makeNw4cBase = [&](const std::shared_ptr<Sm3dlPicaTemporalVertexProgram>& prog,
+                                        uint64_t subId, uint64_t vkey, uint64_t fkey, float camX) {
+                    Sm3dlPicaVulkanDrawPlan d{};
+                    d.SubmissionId = subId;
+                    d.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+                    d.Composition.Layer = Sm3dlPicaCompositionLayer::OpaqueWorld;
+                    d.VertexShader.StateKey = vkey;
+                    d.FragmentShader.StateKey = fkey;
+                    d.VertexShader.TemporalProgram = prog;
+                    d.State.Framebuffer.ColorPhysicalAddress = kTopW32;
+                    d.State.Framebuffer.DepthPhysicalAddress = kTopW32 + 0x100000U;
+                    d.State.Framebuffer.Width = 240U;
+                    d.State.Framebuffer.Height = 400U;
+                    d.State.Viewport.HalfWidth = 120.0F;
+                    d.State.Viewport.HalfHeight = 200.0F;
+                    d.State.Viewport.DepthRange = 1.0F;
+                    d.State.OutputMerger.Depth.TestEnabled = true;
+                    d.State.OutputMerger.Depth.WriteEnabled = true;
+                    d.VertexCount = 36U;
+                    auto& f = d.VertexShader.Uniforms.Floats;
+                    f[0] = {1.0F, 0.0F, 0.0F, 0.0F};
+                    f[1] = {0.0F, 1.0F, 0.0F, 0.0F};
+                    f[2] = {0.0F, 0.0F, 1.0F, 0.0F};
+                    f[0x56U] = {0.0F, 2.4142F, 0.0F, 0.0F};
+                    f[0x57U] = {-1.4485F, 0.0F, 0.0F, 0.0F};
+                    f[0x58U] = {0.0F, 0.0F, -1.001F, -0.2F};
+                    f[0x59U] = {0.0F, 0.0F, -1.0F, 0.0F};
+                    f[0x5AU] = {1.0F, 0.0F, 0.0F, -camX};
+                    f[0x5BU] = {0.0F, 1.0F, 0.0F, 0.0F};
+                    f[0x5CU] = {0.0F, 0.0F, 1.0F, -200.0F};
+                    return d;
+                };
+
+                Sm3dlPicaVisualTransitionOptions opts{};
+                opts.ExactStep = true;
+                opts.CarryUnmatched = true;
+                Sm3dlPicaPreparedVisualTransition tr;
+                tr.SetOptions(opts);
+
+                // Frame 0 -> Frame 1: donor + a blinking draw that vanishes on Frame 1 (records in BlinkHistory).
+                Sm3dlPicaVisualFrame f0, f1, f2;
+                f0.Sequence = 32300U; f1.Sequence = 32301U; f2.Sequence = 32302U;
+                f0.TopTransfer.InputPhysicalAddress = kTopW32;
+                f1.TopTransfer.InputPhysicalAddress = kTopW32;
+                f2.TopTransfer.InputPhysicalAddress = kTopW32;
+                f0.Draws.push_back(makeNw4cBase(worldProg, 1U, 0x32A00401ULL, 0x32A00401ULL, 0.0F));
+                auto blinkDraw = makeNw4cBase(worldProg, 2U, 0x32A00402ULL, 0x32A00402ULL, 0.0F);
+                blinkDraw.VertexCount = 60U;
+                f0.Draws.push_back(blinkDraw);
+
+                f1.Draws.push_back(makeNw4cBase(worldProg, 3U, 0x32A00401ULL, 0x32A00401ULL, 2.0F));
+
+                // Frame 2: donor + 5 distinct unmatched current draws hitting all 5 skip counters.
+                f2.Draws.push_back(makeNw4cBase(worldProg, 4U, 0x32A00401ULL, 0x32A00401ULL, 4.0F));
+                // 1) SkippedSkinned
+                auto skinUnmatched = makeNw4cBase(skinnedWorldProg, 5U, 0x32A00410ULL, 0x32A00410ULL, 4.0F);
+                skinUnmatched.State.VertexInput.AttributeCount = 4U;
+                skinUnmatched.VertexCount = 120U;
+                f2.Draws.push_back(skinUnmatched);
+                // 2) SkippedBlink (blinkDraw reappears)
+                auto blinkReappear = makeNw4cBase(worldProg, 6U, 0x32A00402ULL, 0x32A00402ULL, 4.0F);
+                blinkReappear.VertexCount = 60U;
+                f2.Draws.push_back(blinkReappear);
+                // 3) SkippedStencilTest (stencil enabled, WriteMask = 0 -> read-only test)
+                auto stencilTest = makeNw4cBase(worldProg, 7U, 0x32A00411ULL, 0x32A00411ULL, 4.0F);
+                stencilTest.State.OutputMerger.Stencil.Enabled = true;
+                stencilTest.State.OutputMerger.Stencil.WriteMask = 0U;
+                f2.Draws.push_back(stencilTest);
+                // 4) SkippedNoLayout (world layer draw with no carry layout)
+                auto noLayout = makeNw4cBase(noLayoutWorldProg, 8U, 0x32A00412ULL, 0x32A00412ULL, 4.0F);
+                f2.Draws.push_back(noLayout);
+                // 5) SkippedNonWorld (2D UI / off-top-target draw)
+                auto nonWorld = makeNw4cBase(worldProg, 9U, 0x32A00413ULL, 0x32A00413ULL, 4.0F);
+                nonWorld.Composition.Layer = Sm3dlPicaCompositionLayer::Ui;
+                f2.Draws.push_back(nonWorld);
+
+                Check(tr.Prepare(f0, f1) && tr.Prepare(f1, f2),
+                      "Wave 32A (d): unmatched skip-reason sequence prepares");
+                const auto& u = tr.UnmatchedStats();
+                Check(u.SkippedSkinned >= 1U && u.SkippedBlink >= 1U &&
+                          u.SkippedStencilTest >= 1U && u.SkippedNoLayout >= 1U &&
+                          u.SkippedNonWorld >= 1U,
+                      "Wave 32A (d): all 5 uncarried skip-reason counters populated");
+            }
+        }
+
         SetSm3dlPicaVisualCarryCameraRowsOverride(-1);
         SetSm3dlPicaVisualCarryParticlesOverride(-1);
         SetSm3dlPicaVisualRigidMatrixBlendOverride(-1);

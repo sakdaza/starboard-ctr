@@ -4504,7 +4504,8 @@ TEST_F(Sm3dlAzaharTexturePackTest, PersistentTextureCacheEncodesWorldTexturesAnd
         ASSERT_NE(rAlpha, nullptr);
         EXPECT_EQ(rAlpha->Format, AzaharTexturePixelFormat::Rgba8);
 
-        // Quality guards: UI, <256px, non-multiple-of-4, and allowTexCache=false must NEVER be cached.
+        // Quality guards: UI caches as lossless RGBA8 .sbt (never BC7); <256px,
+        // non-multiple-of-4 world, and allowTexCache=false must NEVER be cached.
         const auto rUi = rt.ResolveAndMaybeDump({.Width = 64U, .Height = 64U, .NativeFormat = 0U,
                                                  .NativeBytes = nativeUi, .UiTexture = true});
         ASSERT_NE(rUi, nullptr);
@@ -4524,13 +4525,14 @@ TEST_F(Sm3dlAzaharTexturePackTest, PersistentTextureCacheEncodesWorldTexturesAnd
         rt.WaitForPendingTexCacheEncodes();
         const auto status = rt.Snapshot();
         EXPECT_EQ(status.TexCacheHits, 0U);
-        EXPECT_EQ(status.TexCacheEncoded, 2U);
+        EXPECT_EQ(status.TexCacheEncoded, 3U);
     }
 
-    // Pass 2: fresh runtime hits .sbt cache (BC7 for both opaque and translucent, full 9-level mip chain).
+    // Pass 2: fresh runtime hits .sbt cache (BC7 for world textures, lossless RGBA8 for UI).
     {
-        // Confirm on-disk .sbt headers record kSbtFormatBc7Rgba + kSbtFlagAutoCodecBc7.
-        size_t sbtCount = 0U;
+        // Confirm on-disk .sbt headers: 2 world BC7 entries + 1 UI lossless RGBA8 entry.
+        size_t bc7Count = 0U;
+        size_t uiRgbaCount = 0U;
         for (const auto& entry : std::filesystem::directory_iterator(cacheDir)) {
             if (!entry.is_regular_file() || entry.path().extension() != ".sbt") {
                 continue;
@@ -4540,12 +4542,19 @@ TEST_F(Sm3dlAzaharTexturePackTest, PersistentTextureCacheEncodesWorldTexturesAnd
             in.read(reinterpret_cast<char*>(rawHdr.data()), static_cast<std::streamsize>(rawHdr.size()));
             const auto hdr = DeserializeSbtHeader(rawHdr);
             EXPECT_EQ(hdr.Magic, kSbtMagic);
-            EXPECT_EQ(hdr.Format, kSbtFormatBc7Rgba);
-            EXPECT_NE(hdr.EncodeFlags & kSbtFlagAutoCodecBc7, 0U);
             EXPECT_EQ(hdr.EncodeFlags & kSbtFlagCrispWorldMips, 0U);
-            ++sbtCount;
+            if (hdr.Format == kSbtFormatRgba8) {
+                EXPECT_NE(hdr.EncodeFlags & kSbtFlagUiProcessed, 0U);
+                EXPECT_EQ(hdr.MipCount, 1U);
+                ++uiRgbaCount;
+            } else {
+                EXPECT_EQ(hdr.Format, kSbtFormatBc7Rgba);
+                EXPECT_NE(hdr.EncodeFlags & kSbtFlagAutoCodecBc7, 0U);
+                ++bc7Count;
+            }
         }
-        EXPECT_EQ(sbtCount, 2U);
+        EXPECT_EQ(bc7Count, 2U);
+        EXPECT_EQ(uiRgbaCount, 1U);
 
         AzaharTexturePackRuntime rt;
         rt.Configure({
@@ -4576,11 +4585,12 @@ TEST_F(Sm3dlAzaharTexturePackTest, PersistentTextureCacheEncodesWorldTexturesAnd
         EXPECT_EQ(rAlpha->MipLevelCount(), 9U);
         EXPECT_EQ(rAlpha->BasePixelSpan().size(), rAlpha->ExpectedLevelBytes(256U, 256U));
 
-        // Guarded textures still decode as RGBA8 (never cached).
+        // UI hits lossless RGBA8 .sbt cache; <256px and non-mult-4 world stay uncached.
         const auto rUi = rt.ResolveAndMaybeDump({.Width = 64U, .Height = 64U, .NativeFormat = 0U,
                                                  .NativeBytes = nativeUi, .UiTexture = true});
         ASSERT_NE(rUi, nullptr);
         EXPECT_EQ(rUi->Format, AzaharTexturePixelFormat::Rgba8);
+        EXPECT_TRUE(rUi->UiTexture);
 
         const auto rSmall = rt.ResolveAndMaybeDump({64U, 64U, 0U, 0U, nativeSmall, {}});
         ASSERT_NE(rSmall, nullptr);
@@ -4591,7 +4601,7 @@ TEST_F(Sm3dlAzaharTexturePackTest, PersistentTextureCacheEncodesWorldTexturesAnd
         EXPECT_EQ(rNonMult4->Format, AzaharTexturePixelFormat::Rgba8);
 
         const auto status = rt.Snapshot();
-        EXPECT_EQ(status.TexCacheHits, 2U);
+        EXPECT_EQ(status.TexCacheHits, 3U);
 
         // Wave 11B: ResolveByHashOrQueue(allowTexCache=false) after a BC7 .sbt
         // hit on the same hash must evict the BC7 entry and return uncompressed
@@ -6451,12 +6461,13 @@ TEST_F(Sm3dlAzaharTexturePackTest, PremulAlphaRgbRepairFixesMaterialMasksImmedia
     rt.WaitForPendingTexCacheEncodes();
 
     // Deferred boot-prewarm entry must be flagged PendingNativeAlphaRgbRepair,
-    // withheld from pre-upload collection, and NOT yet written to .sbt cache.
+    // withheld from pre-upload collection, and NOT yet written to .sbt cache
+    // (only the stale ui=1 prewarm entry writes its isolated lossless UI .sbt).
     const auto prewarmDeferred = rt.PollQueued(hashDeferred);
     ASSERT_EQ(prewarmDeferred.State, AzaharTextureResolveState::Ready);
     ASSERT_NE(prewarmDeferred.Replacement, nullptr);
     EXPECT_TRUE(prewarmDeferred.Replacement->PendingNativeAlphaRgbRepair);
-    EXPECT_EQ(rt.Snapshot().TexCacheEncoded, 0U);
+    EXPECT_EQ(rt.Snapshot().TexCacheEncoded, 1U);
     {
         std::vector<std::shared_ptr<const AzaharTextureReplacement>> preupload;
         rt.CollectReadyBootPrewarmReplacements(rt.PackGeneration(), preupload, 64U);
@@ -6473,7 +6484,7 @@ TEST_F(Sm3dlAzaharTexturePackTest, PremulAlphaRgbRepairFixesMaterialMasksImmedia
     ASSERT_NE(immRepl, nullptr);
     checkRepairedMaterial(*immRepl, 142, 125);
     rt.WaitForPendingTexCacheEncodes();
-    EXPECT_EQ(rt.Snapshot().TexCacheEncoded, 1U);
+    EXPECT_EQ(rt.Snapshot().TexCacheEncoded, 2U);
 
     // (b) First live bind of deferred prewarm entry queues urgent repair and writes .sbt.
     const auto defFirst = rt.ResolveOrQueue({
@@ -6490,7 +6501,7 @@ TEST_F(Sm3dlAzaharTexturePackTest, PremulAlphaRgbRepairFixesMaterialMasksImmedia
     ASSERT_NE(defAfter.Replacement, nullptr);
     EXPECT_NE(defAfter.Replacement->SourceId, defFirst.Replacement->SourceId);
     checkRepairedMaterial(*defAfter.Replacement, 142, 134);
-    EXPECT_EQ(rt.Snapshot().TexCacheEncoded, 2U);
+    EXPECT_EQ(rt.Snapshot().TexCacheEncoded, 3U);
 
     // (c) Stale ui=1 prewarm entry initially has UiTexture=true and 3 UI mips;
     //     world bind triggers worldNeedsUpgradeFromUi, produces 9 world mips +
@@ -6513,7 +6524,7 @@ TEST_F(Sm3dlAzaharTexturePackTest, PremulAlphaRgbRepairFixesMaterialMasksImmedia
     ASSERT_EQ(worldAfter.State, AzaharTextureResolveState::Ready);
     ASSERT_NE(worldAfter.Replacement, nullptr);
     checkRepairedMaterial(*worldAfter.Replacement, 150, 125);
-    EXPECT_EQ(rt.Snapshot().TexCacheEncoded, 3U);
+    EXPECT_EQ(rt.Snapshot().TexCacheEncoded, 4U);
 
     // Shutdown persists the cured ui=0 entry back to pack_boot_prewarm.txt.
     rt.Shutdown();
@@ -7200,4 +7211,395 @@ TEST_F(Sm3dlAzaharTexturePackTest, BackgroundPrewarmByteBudgetAndTraceCallback) 
     }
     EXPECT_TRUE(sawLoadTrace);
     EXPECT_TRUE(sawShutdownTrace);
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, UiRgba8SbtCacheRoundTripAndWorldIsolation) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "ui_sbt_pack";
+    const auto cacheDir = Root / "ui_sbt_cache";
+    std::filesystem::create_directories(packDir / "ui");
+    WriteTextFile(packDir / "pack.json", R"({"options":{"use_new_hash":true,"flip_png_files":true}})");
+
+    std::vector<uint8_t> natAlpha(128U * 128U * 4U, 0x21U);
+    std::vector<uint8_t> natOpaque(128U * 128U * 4U, 0x42U);
+    std::vector<uint8_t> natGiant(512U * 512U * 4U, 0x63U);
+    const uint64_t hashAlpha = AzaharCityHash64(natAlpha);
+    const uint64_t hashOpaque = AzaharCityHash64(natOpaque);
+    const uint64_t hashGiant = AzaharCityHash64(natGiant);
+
+    // 512x512 semi-transparent colorful UI atlas (<= 8 MiB -> builds 3 alpha-weighted UI mip levels).
+    std::vector<uint8_t> uiAlphaRgba(512U * 512U * 4U, 0U);
+    for (uint32_t y = 0U; y < 512U; ++y) {
+        for (uint32_t x = 0U; x < 512U; ++x) {
+            const size_t o = (static_cast<size_t>(y) * 512U + x) * 4U;
+            const bool inside = (x >= 40U && x < 472U && y >= 40U && y < 472U);
+            uiAlphaRgba[o + 0U] = static_cast<uint8_t>((x * 3U + y) & 0xFFU);
+            uiAlphaRgba[o + 1U] = static_cast<uint8_t>((y * 5U + 17U) & 0xFFU);
+            uiAlphaRgba[o + 2U] = static_cast<uint8_t>(((x ^ y) * 7U) & 0xFFU);
+            uiAlphaRgba[o + 3U] = inside ? static_cast<uint8_t>((x + y) % 16U == 0U ? 160U : 255U) : 0U;
+        }
+    }
+    // 512x512 fully opaque colorful UI sheet (also bound as a world texture to test UI/world isolation).
+    std::vector<uint8_t> uiOpaqueRgba(512U * 512U * 4U, 255U);
+    for (uint32_t y = 0U; y < 512U; ++y) {
+        for (uint32_t x = 0U; x < 512U; ++x) {
+            const size_t o = (static_cast<size_t>(y) * 512U + x) * 4U;
+            uiOpaqueRgba[o + 0U] = static_cast<uint8_t>((x * 5U + 11U) & 0xFFU);
+            uiOpaqueRgba[o + 1U] = static_cast<uint8_t>((y * 3U + 37U) & 0xFFU);
+            uiOpaqueRgba[o + 2U] = static_cast<uint8_t>(((x + y) * 11U) & 0xFFU);
+            uiOpaqueRgba[o + 3U] = 255U;
+        }
+    }
+    // 2048x2048 (> 8 MiB base) colorful UI sheet: caches lossless base RGBA8 only, no extra mips.
+    std::vector<uint8_t> uiGiantRgba(2048U * 2048U * 4U, 0U);
+    for (uint32_t y = 0U; y < 2048U; ++y) {
+        for (uint32_t x = 0U; x < 2048U; ++x) {
+            const size_t o = (static_cast<size_t>(y) * 2048U + x) * 4U;
+            const bool inside = (x >= 128U && x < 1920U && y >= 128U && y < 1920U);
+            uiGiantRgba[o + 0U] = static_cast<uint8_t>((x >> 3U) & 0xFFU);
+            uiGiantRgba[o + 1U] = static_cast<uint8_t>((y >> 3U) & 0xFFU);
+            uiGiantRgba[o + 2U] = static_cast<uint8_t>(((x ^ y) >> 3U) & 0xFFU);
+            uiGiantRgba[o + 3U] = inside ? 255U : 0U;
+        }
+    }
+
+    WriteAzaharTexturePng(packDir / "ui" / MakeAzaharTextureFilename(128U, 128U, hashAlpha, 0U, 0U),
+                          512U, 512U, uiAlphaRgba);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(128U, 128U, hashOpaque, 0U, 0U),
+                          512U, 512U, uiOpaqueRgba);
+    WriteAzaharTexturePng(packDir / "ui" / MakeAzaharTextureFilename(512U, 512U, hashGiant, 0U, 0U),
+                          2048U, 2048U, uiGiantRgba);
+
+    std::vector<uint8_t> coldAlphaBase;
+    std::vector<std::vector<uint8_t>> coldAlphaMips;
+    std::vector<uint8_t> coldOpaqueBase;
+    std::vector<std::vector<uint8_t>> coldOpaqueMips;
+    std::vector<uint8_t> coldGiantBase;
+
+    // Session 1: cold decode writes lossless RGBA8 .sbt for UI entries and BC7 .sbt for world entry.
+    {
+        AzaharTexturePackRuntime rt1;
+        rt1.SetProactivePrewarmBudgetBytesForTest(0U);
+        rt1.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .TextureCacheEnabled = true,
+            .TextureCacheDirectory = cacheDir,
+            .TextureCacheMaxBytes = 128ULL << 20,
+        });
+        const auto a1 = rt1.ResolveAndMaybeDump({
+            .Width = 128U, .Height = 128U, .NativeFormat = 0U, .NativeBytes = natAlpha, .UiTexture = true,
+        });
+        ASSERT_NE(a1, nullptr);
+        EXPECT_EQ(a1->Format, AzaharTexturePixelFormat::Rgba8);
+        EXPECT_TRUE(a1->UiTexture);
+        EXPECT_FALSE(a1->OpaqueAlpha);
+        ASSERT_NE(a1->Rgba8, nullptr);
+        ASSERT_NE(a1->ExtraMipsRgba8, nullptr);
+        EXPECT_EQ(a1->ExtraMipsRgba8->size(), 2U); // Mip0..2 (3 levels total)
+        coldAlphaBase = *a1->Rgba8;
+        coldAlphaMips = *a1->ExtraMipsRgba8;
+
+        const auto o1 = rt1.ResolveAndMaybeDump({
+            .Width = 128U, .Height = 128U, .NativeFormat = 0U, .NativeBytes = natOpaque, .UiTexture = true,
+        });
+        ASSERT_NE(o1, nullptr);
+        EXPECT_EQ(o1->Format, AzaharTexturePixelFormat::Rgba8);
+        EXPECT_TRUE(o1->UiTexture);
+        EXPECT_TRUE(o1->OpaqueAlpha);
+        ASSERT_NE(o1->Rgba8, nullptr);
+        ASSERT_NE(o1->ExtraMipsRgba8, nullptr);
+        coldOpaqueBase = *o1->Rgba8;
+        coldOpaqueMips = *o1->ExtraMipsRgba8;
+
+        const auto g1 = rt1.ResolveAndMaybeDump({
+            .Width = 512U, .Height = 512U, .NativeFormat = 0U, .NativeBytes = natGiant, .UiTexture = true,
+        });
+        ASSERT_NE(g1, nullptr);
+        EXPECT_EQ(g1->Format, AzaharTexturePixelFormat::Rgba8);
+        EXPECT_TRUE(g1->UiTexture);
+        EXPECT_EQ(g1->Width, 2048U);
+        EXPECT_EQ(g1->Height, 2048U);
+        EXPECT_FALSE(g1->OpaqueAlpha);
+        ASSERT_NE(g1->Rgba8, nullptr);
+        EXPECT_EQ(g1->ExtraMipsRgba8, nullptr); // 16 MiB > 8 MiB UI mip cap
+        coldGiantBase = *g1->Rgba8;
+
+        rt1.WaitForPendingTexCacheEncodes();
+        EXPECT_EQ(rt1.Snapshot().TexCacheEncoded, 3U);
+    }
+
+    // Bind the SAME opaque PNG as a world texture in a separate runtime: must NOT collide with UI .sbt!
+    {
+        AzaharTexturePackRuntime rtWorld;
+        rtWorld.SetProactivePrewarmBudgetBytesForTest(0U);
+        rtWorld.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .TextureCacheEnabled = true,
+            .TextureCacheDirectory = cacheDir,
+            .TextureCacheMaxBytes = 128ULL << 20,
+        });
+        const auto w1 = rtWorld.ResolveAndMaybeDump({
+            .Width = 128U, .Height = 128U, .NativeFormat = 0U, .NativeBytes = natOpaque, .UiTexture = false,
+        });
+        ASSERT_NE(w1, nullptr);
+        EXPECT_FALSE(w1->UiTexture);
+        EXPECT_EQ(rtWorld.Snapshot().TexCacheHits, 0U);
+        rtWorld.WaitForPendingTexCacheEncodes();
+        EXPECT_EQ(rtWorld.Snapshot().TexCacheEncoded, 1U);
+    }
+
+    // Count .sbt files: must be 4 distinct files (3 UI RGBA8 + 1 World BC7).
+    size_t sbtCount = 0U;
+    for (const auto& entry : std::filesystem::directory_iterator(cacheDir)) {
+        if (entry.path().extension() == ".sbt") {
+            ++sbtCount;
+        }
+    }
+    EXPECT_EQ(sbtCount, 4U);
+
+    // Session 2: warm .sbt hits must be 100% bit-identical to cold PNG decode for UI, and BC7 for world!
+    {
+        AzaharTexturePackRuntime rt2;
+        rt2.SetProactivePrewarmBudgetBytesForTest(0U);
+        rt2.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .TextureCacheEnabled = true,
+            .TextureCacheDirectory = cacheDir,
+            .TextureCacheMaxBytes = 128ULL << 20,
+        });
+        const auto a2 = rt2.ResolveAndMaybeDump({
+            .Width = 128U, .Height = 128U, .NativeFormat = 0U, .NativeBytes = natAlpha, .UiTexture = true,
+        });
+        ASSERT_NE(a2, nullptr);
+        EXPECT_EQ(a2->Format, AzaharTexturePixelFormat::Rgba8);
+        EXPECT_TRUE(a2->UiTexture);
+        EXPECT_FALSE(a2->OpaqueAlpha);
+        ASSERT_NE(a2->Rgba8, nullptr);
+        ASSERT_NE(a2->ExtraMipsRgba8, nullptr);
+        EXPECT_EQ(*a2->Rgba8, coldAlphaBase);
+        EXPECT_EQ(*a2->ExtraMipsRgba8, coldAlphaMips);
+
+        const auto o2 = rt2.ResolveAndMaybeDump({
+            .Width = 128U, .Height = 128U, .NativeFormat = 0U, .NativeBytes = natOpaque, .UiTexture = true,
+        });
+        ASSERT_NE(o2, nullptr);
+        EXPECT_EQ(o2->Format, AzaharTexturePixelFormat::Rgba8);
+        EXPECT_TRUE(o2->UiTexture);
+        EXPECT_TRUE(o2->OpaqueAlpha);
+        ASSERT_NE(o2->Rgba8, nullptr);
+        ASSERT_NE(o2->ExtraMipsRgba8, nullptr);
+        EXPECT_EQ(*o2->Rgba8, coldOpaqueBase);
+        EXPECT_EQ(*o2->ExtraMipsRgba8, coldOpaqueMips);
+
+        const auto g2 = rt2.ResolveAndMaybeDump({
+            .Width = 512U, .Height = 512U, .NativeFormat = 0U, .NativeBytes = natGiant, .UiTexture = true,
+        });
+        ASSERT_NE(g2, nullptr);
+        EXPECT_EQ(g2->Format, AzaharTexturePixelFormat::Rgba8);
+        EXPECT_TRUE(g2->UiTexture);
+        EXPECT_FALSE(g2->OpaqueAlpha);
+        ASSERT_NE(g2->Rgba8, nullptr);
+        EXPECT_EQ(g2->ExtraMipsRgba8, nullptr);
+        EXPECT_EQ(*g2->Rgba8, coldGiantBase);
+
+        rt2.WaitForPendingTexCacheEncodes();
+        EXPECT_EQ(rt2.Snapshot().TexCacheHits, 3U);
+        EXPECT_EQ(rt2.Snapshot().TexCacheEncoded, 0U);
+    }
+    {
+        AzaharTexturePackRuntime rtWorld2;
+        rtWorld2.SetProactivePrewarmBudgetBytesForTest(0U);
+        rtWorld2.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .TextureCacheEnabled = true,
+            .TextureCacheDirectory = cacheDir,
+            .TextureCacheMaxBytes = 128ULL << 20,
+        });
+        const auto w2 = rtWorld2.ResolveAndMaybeDump({
+            .Width = 128U, .Height = 128U, .NativeFormat = 0U, .NativeBytes = natOpaque, .UiTexture = false,
+        });
+        ASSERT_NE(w2, nullptr);
+        EXPECT_EQ(w2->Format, AzaharTexturePixelFormat::Bc7Rgba);
+        EXPECT_FALSE(w2->UiTexture);
+        EXPECT_TRUE(w2->OpaqueAlpha);
+        EXPECT_EQ(rtWorld2.Snapshot().TexCacheHits, 1U);
+    }
+}
+
+TEST(Sm3dlAzaharTexturePack, BleedTransparentRgba8FrontierMatchesReference) {
+    using Sm3dl::Renderer::BleedTransparentRgba8;
+    auto referenceBleed = [](std::vector<uint8_t>& rgba8, uint32_t width, uint32_t height, uint32_t passes) {
+        if (width == 0U || height == 0U || passes == 0U) return false;
+        const size_t nPix = static_cast<size_t>(width) * height;
+        bool anyT = false, anyV = false;
+        for (size_t i = 0U; i < nPix; ++i) {
+            if (rgba8[i * 4U + 3U] == 0U) anyT = true;
+            else anyV = true;
+        }
+        if (!anyT || !anyV) return false;
+        std::vector<uint8_t> st(nPix);
+        for (size_t i = 0U; i < nPix; ++i) st[i] = rgba8[i * 4U + 3U] != 0U ? 255U : 0U;
+        bool changed = false;
+        const uint32_t clamped = std::min<uint32_t>(passes, 254U);
+        for (uint32_t pass = 1U; pass <= clamped; ++pass) {
+            bool passChanged = false;
+            for (uint32_t y = 0U; y < height; ++y) {
+                const uint32_t y0 = y > 0U ? y - 1U : 0U;
+                const uint32_t y1 = std::min(y + 1U, height - 1U);
+                for (uint32_t x = 0U; x < width; ++x) {
+                    const size_t idx = static_cast<size_t>(y) * width + x;
+                    if (st[idx] != 0U) continue;
+                    const uint32_t x0 = x > 0U ? x - 1U : 0U;
+                    const uint32_t x1 = std::min(x + 1U, width - 1U);
+                    uint32_t sw = 0U, sr = 0U, sg = 0U, sb = 0U;
+                    for (uint32_t ny = y0; ny <= y1; ++ny) {
+                        for (uint32_t nx = x0; nx <= x1; ++nx) {
+                            const size_t ni = static_cast<size_t>(ny) * width + nx;
+                            const uint8_t s = st[ni];
+                            if (s == 0U || s == pass) continue;
+                            const uint32_t w = s == 255U ? rgba8[ni * 4U + 3U] : 1U;
+                            sw += w;
+                            sr += rgba8[ni * 4U + 0U] * w;
+                            sg += rgba8[ni * 4U + 1U] * w;
+                            sb += rgba8[ni * 4U + 2U] * w;
+                        }
+                    }
+                    if (sw == 0U) continue;
+                    rgba8[idx * 4U + 0U] = static_cast<uint8_t>((sr + (sw >> 1U)) / sw);
+                    rgba8[idx * 4U + 1U] = static_cast<uint8_t>((sg + (sw >> 1U)) / sw);
+                    rgba8[idx * 4U + 2U] = static_cast<uint8_t>((sb + (sw >> 1U)) / sw);
+                    st[idx] = static_cast<uint8_t>(pass);
+                    passChanged = true;
+                }
+            }
+            if (!passChanged) break;
+            changed = true;
+        }
+        return changed;
+    };
+
+    struct Case { uint32_t W, H, Passes, Seed, VisiblePct; };
+    const Case cases[] = {
+        {64U, 64U, 4U, 0x1111U, 10U},  // sparse UI atlas (visibleCount <= transparentCount)
+        {64U, 64U, 8U, 0x2222U, 85U},  // dense mask (transparentCount < visibleCount)
+        {37U, 29U, 6U, 0x3333U, 30U},  // non-POT mixed weights
+        {1U, 17U, 5U, 0x4444U, 25U},   // vertical strip
+        {19U, 1U, 5U, 0x5555U, 60U},   // horizontal strip
+        {8U, 8U, 20U, 0x6666U, 5U},    // full flood fill
+    };
+    for (const auto& c : cases) {
+        std::vector<uint8_t> img(static_cast<size_t>(c.W) * c.H * 4U, 0U);
+        uint32_t rng = c.Seed;
+        auto nextU8 = [&]() -> uint8_t {
+            rng = rng * 1664525U + 1013904223U;
+            return static_cast<uint8_t>(rng >> 24U);
+        };
+        for (size_t i = 0U; i < static_cast<size_t>(c.W) * c.H; ++i) {
+            img[i * 4U + 0U] = nextU8();
+            img[i * 4U + 1U] = nextU8();
+            img[i * 4U + 2U] = nextU8();
+            const bool vis = (static_cast<uint32_t>(nextU8()) * 100U / 256U) < c.VisiblePct;
+            img[i * 4U + 3U] = vis ? static_cast<uint8_t>(1U + (nextU8() % 255U)) : 0U;
+        }
+        std::vector<uint8_t> ref = img;
+        const bool gotChanged = BleedTransparentRgba8(img.data(), c.W, c.H, c.Passes);
+        const bool refChanged = referenceBleed(ref, c.W, c.H, c.Passes);
+        EXPECT_EQ(gotChanged, refChanged);
+        EXPECT_EQ(img, ref);
+    }
+}
+
+TEST(Sm3dlAzaharTexturePack, DownscaleHalfAlphaWeightedFastPathMatchesReference) {
+    using Sm3dl::Renderer::DownscaleRg8HalfAlphaWeighted;
+    using Sm3dl::Renderer::DownscaleRgba8HalfAlphaWeighted;
+    auto refDownscale = [](const std::vector<uint8_t>& src, uint32_t srcW, uint32_t srcH, uint32_t ch) {
+        const uint32_t dstW = std::max<uint32_t>(1U, srcW >> 1U);
+        const uint32_t dstH = std::max<uint32_t>(1U, srcH >> 1U);
+        std::vector<uint8_t> dst(static_cast<size_t>(dstW) * dstH * ch, 0U);
+        const uint32_t ai = ch - 1U;
+        for (uint32_t y = 0U; y < dstH; ++y) {
+            const uint32_t sy0 = std::min(y * 2U, srcH - 1U);
+            const uint32_t sy1 = std::min(y * 2U + 1U, srcH - 1U);
+            for (uint32_t x = 0U; x < dstW; ++x) {
+                const uint32_t sx0 = std::min(x * 2U, srcW - 1U);
+                const uint32_t sx1 = std::min(x * 2U + 1U, srcW - 1U);
+                const uint8_t* p00 = src.data() + (static_cast<size_t>(sy0) * srcW + sx0) * ch;
+                const uint8_t* p10 = src.data() + (static_cast<size_t>(sy0) * srcW + sx1) * ch;
+                const uint8_t* p01 = src.data() + (static_cast<size_t>(sy1) * srcW + sx0) * ch;
+                const uint8_t* p11 = src.data() + (static_cast<size_t>(sy1) * srcW + sx1) * ch;
+                uint8_t* out = dst.data() + (static_cast<size_t>(y) * dstW + x) * ch;
+                const uint32_t a0 = p00[ai], a1 = p10[ai], a2 = p01[ai], a3 = p11[ai];
+                const uint32_t sumA = a0 + a1 + a2 + a3;
+                const bool uniform = a0 == a1 && a1 == a2 && a2 == a3;
+                for (uint32_t c = 0U; c < ai; ++c) {
+                    if (uniform || sumA == 0U) {
+                        out[c] = static_cast<uint8_t>(
+                            (static_cast<uint32_t>(p00[c]) + p10[c] + p01[c] + p11[c] + 2U) >> 2U);
+                    } else {
+                        const uint32_t w = p00[c] * a0 + p10[c] * a1 + p01[c] * a2 + p11[c] * a3;
+                        out[c] = static_cast<uint8_t>((w + (sumA >> 1U)) / sumA);
+                    }
+                }
+                out[ai] = static_cast<uint8_t>((sumA + 2U) >> 2U);
+            }
+        }
+        return dst;
+    };
+
+    const std::pair<uint32_t, uint32_t> dims[] = {
+        {64U, 32U}, {33U, 19U}, {17U, 1U}, {1U, 9U}, {26U, 22U},
+    };
+    uint32_t rng = 0xCAFEBABEU;
+    auto nextU8 = [&]() -> uint8_t {
+        rng = rng * 1664525U + 1013904223U;
+        return static_cast<uint8_t>(rng >> 24U);
+    };
+    for (const auto [w, h] : dims) {
+        for (int mode = 0; mode < 4; ++mode) {
+            for (const uint32_t ch : {4U, 2U}) {
+                std::vector<uint8_t> src(static_cast<size_t>(w) * h * ch);
+                for (uint32_t y = 0U; y < h; ++y) {
+                    for (uint32_t x = 0U; x < w; ++x) {
+                        const size_t o = (static_cast<size_t>(y) * w + x) * ch;
+                        for (uint32_t c = 0U; c + 1U < ch; ++c) src[o + c] = nextU8();
+                        if (mode == 0) src[o + ch - 1U] = 255U;
+                        else if (mode == 1) src[o + ch - 1U] = 0U;
+                        else if (mode == 2) src[o + ch - 1U] = 73U;
+                        else {
+                            // Mix uniform-alpha tiles and edge-straddling random alpha.
+                            if (((x / 4U) + (y / 4U)) % 3U == 0U) src[o + ch - 1U] = 255U;
+                            else if (((x / 4U) + (y / 4U)) % 3U == 1U) src[o + ch - 1U] = 0U;
+                            else src[o + ch - 1U] = nextU8();
+                        }
+                    }
+                }
+                const uint32_t dstW = std::max<uint32_t>(1U, w >> 1U);
+                const uint32_t dstH = std::max<uint32_t>(1U, h >> 1U);
+                std::vector<uint8_t> got(static_cast<size_t>(dstW) * dstH * ch, 0xCCU);
+                if (ch == 4U) {
+                    DownscaleRgba8HalfAlphaWeighted(src.data(), w, h, got.data());
+                } else {
+                    DownscaleRg8HalfAlphaWeighted(src.data(), w, h, got.data());
+                }
+                const std::vector<uint8_t> expected = refDownscale(src, w, h, ch);
+                EXPECT_EQ(got, expected);
+            }
+        }
+    }
 }

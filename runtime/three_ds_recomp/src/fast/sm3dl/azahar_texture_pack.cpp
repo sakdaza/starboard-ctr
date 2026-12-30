@@ -3037,6 +3037,7 @@ struct TexCacheEncodeJob {
     uint64_t MaxBytes = kDefaultTextureCacheMaxBytes;
     uint64_t EstimatedBytes = 0U;
     bool HighPriority = false;
+    bool UiRgba8 = false;
     std::filesystem::path CacheDirectory;
     std::shared_ptr<const std::vector<uint8_t>> Rgba8;
     std::shared_ptr<const std::vector<std::vector<uint8_t>>> ExtraMipsRgba8;
@@ -3091,69 +3092,158 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     const bool constrainedApplet = IsSwitchConstrainedAppletMode();
     const bool texCacheEligiblePre =
         texCache != nullptr && texCache->Enabled && texCache->AllowTexCache &&
-        !texCache->CacheDirectory.empty() && !uiTexture && !wantColorTransform &&
+        !texCache->CacheDirectory.empty() && !wantColorTransform &&
         !IsAlphaAtlasNativeFormat(nativeFormat);
+    AzaharSwitchTextureLimits switchLimits{};
+    uint32_t streamMaxDim = 0U;
+    const bool uiBudget = uiTexture || IsAlphaAtlasNativeFormat(nativeFormat);
+    if (enforceSwitchLimits) {
+        switchLimits = ResolveSwitchTexturePackLimits(
+            uiBudget, nativeWidth, nativeHeight, maxWorldDimension, texCacheEligiblePre, constrainedApplet);
+        streamMaxDim = ComputeAzaharStreamMaxDim(switchLimits, uiBudget, nativeWidth, nativeHeight, nativeFormat);
+    }
     uint64_t texCachePathHash = 0U;
     uint64_t texCacheSrcSize = 0U;
     int64_t texCacheSrcMtime = 0;
     uint32_t texCacheEncodeFlags = 0U;
     bool texCacheStatOk = false;
     if (texCacheEligiblePre) {
-        texCachePathHash = ComputeTexCachePathHash(indexed.Path, texCache->PackRootDirectory);
+        const uint64_t basePathHash = ComputeTexCachePathHash(indexed.Path, texCache->PackRootDirectory);
         texCacheStatOk = QueryFileSizeAndMtime(indexed.Path, texCacheSrcSize, texCacheSrcMtime);
-        const uint32_t effectiveSbtWorldDim =
-            (enforceSwitchLimits && maxWorldDimension == 0U)
-                ? (constrainedApplet ? kAzaharSwitchDefaultWorldMaxDim : kAzaharSwitchTexCacheWorldMaxDim)
-                : maxWorldDimension;
-        texCacheEncodeFlags = MakeSbtEncodeFlags(indexed.FlipPngFiles, downscaleShift, effectiveSbtWorldDim);
+        if (uiTexture) {
+            texCachePathHash = SbtUiCachePathHash(basePathHash, nativeWidth, nativeHeight, nativeFormat,
+                                                  streamMaxDim, enforceSwitchLimits, constrainedApplet);
+            texCacheEncodeFlags = MakeSbtEncodeFlags(
+                indexed.FlipPngFiles, downscaleShift, streamMaxDim,
+                /*pcPrebaked=*/false, /*autoCodecBc7=*/false, /*crispWorldMips=*/false,
+                /*nativeAlphaRgbRepair=*/false, /*uiProcessed=*/true);
+        } else {
+            texCachePathHash = basePathHash;
+            const uint32_t effectiveSbtWorldDim =
+                (enforceSwitchLimits && maxWorldDimension == 0U)
+                    ? (constrainedApplet ? kAzaharSwitchDefaultWorldMaxDim : kAzaharSwitchTexCacheWorldMaxDim)
+                    : maxWorldDimension;
+            texCacheEncodeFlags = MakeSbtEncodeFlags(indexed.FlipPngFiles, downscaleShift, effectiveSbtWorldDim);
+        }
         if (texCacheStatOk) {
             SbtLoadedTexture cached{};
             if (TryLoadSbtFile(texCache->CacheDirectory, texCachePathHash, texCacheSrcSize, texCacheSrcMtime,
-                               texCacheEncodeFlags, generateMipmaps, cached) &&
-                std::max(cached.Width, cached.Height) >= 256U && (cached.Width % 4U) == 0U &&
-                (cached.Height % 4U) == 0U &&
+                               texCacheEncodeFlags, uiTexture ? false : generateMipmaps, cached) &&
+                std::max(cached.Width, cached.Height) >= 256U &&
                 (nativeWidth == 0U || nativeHeight == 0U ||
                  cached.Width > nativeWidth || cached.Height > nativeHeight) &&
                 cached.BasePixels != nullptr) {
-                AzaharTexturePixelFormat bcFmt = AzaharTexturePixelFormat::Rgba8;
-                if (cached.Format == kSbtFormatBc1Rgb) {
-                    bcFmt = AzaharTexturePixelFormat::Bc1Rgb;
-                } else if (cached.Format == kSbtFormatBc3Rgba) {
-                    bcFmt = AzaharTexturePixelFormat::Bc3Rgba;
-                } else if (cached.Format == kSbtFormatBc7Rgba) {
-                    bcFmt = AzaharTexturePixelFormat::Bc7Rgba;
-                }
-                if (IsBlockCompressedAzaharFormat(bcFmt)) {
-                    auto replacement = std::make_shared<AzaharTextureReplacement>();
-                    replacement->Width = cached.Width;
-                    replacement->Height = cached.Height;
-                    replacement->NativeHash = hash;
-                    replacement->Format = bcFmt;
+                if (uiTexture) {
+                    const size_t expectedBaseBytes =
+                        static_cast<size_t>(cached.Width) * static_cast<size_t>(cached.Height) * 4U;
+                    if (cached.Format == kSbtFormatRgba8 && cached.BasePixels->size() == expectedBaseBytes) {
+                        std::shared_ptr<std::vector<std::vector<uint8_t>>> extraMips;
+                        const bool allowUiMips = expectedBaseBytes <= (8ULL << 20);
+                        if (generateMipmaps && allowUiMips && (cached.Width > 1U || cached.Height > 1U)) {
+                            constexpr uint32_t kMaxUiMipLevels = 3U;
+                            auto mipsOut = std::make_shared<std::vector<std::vector<uint8_t>>>();
+                            const uint8_t* prevData = cached.BasePixels->data();
+                            uint32_t prevW = cached.Width;
+                            uint32_t prevH = cached.Height;
+                            while ((prevW > 1U || prevH > 1U) && (1U + mipsOut->size()) < kMaxUiMipLevels) {
+                                const uint32_t nextW = std::max<uint32_t>(1U, prevW >> 1U);
+                                const uint32_t nextH = std::max<uint32_t>(1U, prevH >> 1U);
+                                std::vector<uint8_t> mip(static_cast<size_t>(nextW) * nextH * 4U);
+                                DownscaleRgba8HalfAlphaWeighted(prevData, prevW, prevH, mip.data());
+                                mipsOut->push_back(std::move(mip));
+                                prevData = mipsOut->back().data();
+                                prevW = nextW;
+                                prevH = nextH;
+                            }
+                            extraMips = std::move(mipsOut);
+                        }
+                        bool opaqueAlpha = !Rgba8HasNonOpaqueAlpha(cached.BasePixels->data(), cached.Width,
+                                                                   cached.Height);
+                        if (opaqueAlpha && extraMips != nullptr) {
+                            uint32_t mipW = cached.Width;
+                            uint32_t mipH = cached.Height;
+                            for (const auto& mip : *extraMips) {
+                                mipW = std::max<uint32_t>(1U, mipW >> 1U);
+                                mipH = std::max<uint32_t>(1U, mipH >> 1U);
+                                const size_t mipBytes = static_cast<size_t>(mipW) * mipH * 4U;
+                                if (mip.size() < mipBytes || Rgba8HasNonOpaqueAlpha(mip.data(), mipW, mipH)) {
+                                    opaqueAlpha = false;
+                                    break;
+                                }
+                            }
+                        }
+                        auto replacement = std::make_shared<AzaharTextureReplacement>();
+                        replacement->Width = cached.Width;
+                        replacement->Height = cached.Height;
+                        replacement->NativeHash = hash;
+                        replacement->Format = AzaharTexturePixelFormat::Rgba8;
 #if defined(__SWITCH__)
-                    replacement->PixelContentHash = 0U;
+                        replacement->PixelContentHash = 0U;
 #else
-                    replacement->PixelContentHash = AzaharCityHash64(std::span<const uint8_t>(*cached.BasePixels));
+                        replacement->PixelContentHash =
+                            AzaharCityHash64(std::span<const uint8_t>(*cached.BasePixels));
 #endif
-                    replacement->Generation = generation;
-                    replacement->UseNewHash = indexed.UseNewHash;
-                    replacement->PendingAlphaGlyphPatch = false;
-                    replacement->GenerateMipmaps = generateMipmaps;
-                    replacement->CompactFormats = compactFormats;
-                    replacement->UiTexture = false;
-                    replacement->ColorTransformApplied = false;
-                    replacement->ColorTransformRevision = 0U;
-                    replacement->OpaqueAlpha =
-                        bcFmt == AzaharTexturePixelFormat::Bc1Rgb ||
-                        (bcFmt == AzaharTexturePixelFormat::Bc7Rgba &&
-                         Bc7LevelsAlphaOpaque(*cached.BasePixels, cached.ExtraMips.get()));
-                    replacement->CompactPixels = std::move(cached.BasePixels);
-                    replacement->CompactExtraMips = std::move(cached.ExtraMips);
-                    replacement->SourcePath = indexed.Path;
-                    replacement->SourceId = sourceId;
-                    if (outTexCacheHit != nullptr) {
-                        *outTexCacheHit = true;
+                        replacement->Generation = generation;
+                        replacement->UseNewHash = indexed.UseNewHash;
+                        replacement->PendingAlphaGlyphPatch = false;
+                        replacement->PendingNativeAlphaRgbRepair = false;
+                        replacement->GenerateMipmaps = generateMipmaps;
+                        replacement->CompactFormats = compactFormats;
+                        replacement->UiTexture = true;
+                        replacement->ColorTransformApplied = false;
+                        replacement->ColorTransformRevision = 0U;
+                        replacement->OpaqueAlpha = opaqueAlpha;
+                        replacement->Rgba8 = std::move(cached.BasePixels);
+                        replacement->ExtraMipsRgba8 = std::move(extraMips);
+                        replacement->SourcePath = indexed.Path;
+                        replacement->SourceId = sourceId;
+                        if (outTexCacheHit != nullptr) {
+                            *outTexCacheHit = true;
+                        }
+                        return replacement;
                     }
-                    return replacement;
+                } else if ((cached.Width % 4U) == 0U && (cached.Height % 4U) == 0U) {
+                    AzaharTexturePixelFormat bcFmt = AzaharTexturePixelFormat::Rgba8;
+                    if (cached.Format == kSbtFormatBc1Rgb) {
+                        bcFmt = AzaharTexturePixelFormat::Bc1Rgb;
+                    } else if (cached.Format == kSbtFormatBc3Rgba) {
+                        bcFmt = AzaharTexturePixelFormat::Bc3Rgba;
+                    } else if (cached.Format == kSbtFormatBc7Rgba) {
+                        bcFmt = AzaharTexturePixelFormat::Bc7Rgba;
+                    }
+                    if (IsBlockCompressedAzaharFormat(bcFmt)) {
+                        auto replacement = std::make_shared<AzaharTextureReplacement>();
+                        replacement->Width = cached.Width;
+                        replacement->Height = cached.Height;
+                        replacement->NativeHash = hash;
+                        replacement->Format = bcFmt;
+#if defined(__SWITCH__)
+                        replacement->PixelContentHash = 0U;
+#else
+                        replacement->PixelContentHash =
+                            AzaharCityHash64(std::span<const uint8_t>(*cached.BasePixels));
+#endif
+                        replacement->Generation = generation;
+                        replacement->UseNewHash = indexed.UseNewHash;
+                        replacement->PendingAlphaGlyphPatch = false;
+                        replacement->GenerateMipmaps = generateMipmaps;
+                        replacement->CompactFormats = compactFormats;
+                        replacement->UiTexture = false;
+                        replacement->ColorTransformApplied = false;
+                        replacement->ColorTransformRevision = 0U;
+                        replacement->OpaqueAlpha =
+                            bcFmt == AzaharTexturePixelFormat::Bc1Rgb ||
+                            (bcFmt == AzaharTexturePixelFormat::Bc7Rgba &&
+                             Bc7LevelsAlphaOpaque(*cached.BasePixels, cached.ExtraMips.get()));
+                        replacement->CompactPixels = std::move(cached.BasePixels);
+                        replacement->CompactExtraMips = std::move(cached.ExtraMips);
+                        replacement->SourcePath = indexed.Path;
+                        replacement->SourceId = sourceId;
+                        if (outTexCacheHit != nullptr) {
+                            *outTexCacheHit = true;
+                        }
+                        return replacement;
+                    }
                 }
             }
         }
@@ -3183,14 +3273,6 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     int channels = 0;
     const uint32_t minWidth = std::max<uint32_t>(1U, static_cast<uint32_t>(nativeWidth));
     const uint32_t minHeight = std::max<uint32_t>(1U, static_cast<uint32_t>(nativeHeight));
-    AzaharSwitchTextureLimits switchLimits{};
-    uint32_t streamMaxDim = 0U;
-    const bool uiBudget = uiTexture || IsAlphaAtlasNativeFormat(nativeFormat);
-    if (enforceSwitchLimits) {
-        switchLimits = ResolveSwitchTexturePackLimits(
-            uiBudget, nativeWidth, nativeHeight, maxWorldDimension, texCacheEligiblePre, constrainedApplet);
-        streamMaxDim = ComputeAzaharStreamMaxDim(switchLimits, uiBudget, nativeWidth, nativeHeight, nativeFormat);
-    }
     std::shared_ptr<std::vector<uint8_t>> pixels;
     std::unique_ptr<stbi_uc, StbiImageDeleter> decoded;
     bool streamShiftApplied = false;
@@ -3468,9 +3550,9 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     replacement->SourceId = sourceId;
     if (texCacheEligiblePre && texCacheStatOk && outTexCacheEncodeJob != nullptr &&
         !pendingNativeAlphaRgbRepair &&
-        pixelFormat == AzaharTexturePixelFormat::Rgba8 && !wantColorTransform && !uiTexture &&
-        !IsAlphaAtlasNativeFormat(nativeFormat) && std::max(curW, curH) >= 256U && (curW % 4U) == 0U &&
-        (curH % 4U) == 0U &&
+        pixelFormat == AzaharTexturePixelFormat::Rgba8 && !wantColorTransform &&
+        !IsAlphaAtlasNativeFormat(nativeFormat) && std::max(curW, curH) >= 256U &&
+        (uiTexture || ((curW % 4U) == 0U && (curH % 4U) == 0U)) &&
         (nativeWidth == 0U || nativeHeight == 0U || curW > nativeWidth || curH > nativeHeight) &&
         replacement->Rgba8 != nullptr) {
         outTexCacheEncodeJob->Generation = generation;
@@ -3481,16 +3563,22 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
         outTexCacheEncodeJob->Width = curW;
         outTexCacheEncodeJob->Height = curH;
         outTexCacheEncodeJob->MaxBytes = texCache->MaxBytes;
+        outTexCacheEncodeJob->UiRgba8 = uiTexture;
         outTexCacheEncodeJob->CacheDirectory = texCache->CacheDirectory;
         outTexCacheEncodeJob->Rgba8 = replacement->Rgba8;
-        outTexCacheEncodeJob->ExtraMipsRgba8 = replacement->ExtraMipsRgba8;
-        uint64_t est = replacement->Rgba8->size();
-        if (replacement->ExtraMipsRgba8 != nullptr) {
-            for (const auto& mip : *replacement->ExtraMipsRgba8) {
-                est += mip.size();
+        if (uiTexture) {
+            outTexCacheEncodeJob->ExtraMipsRgba8.reset();
+            outTexCacheEncodeJob->EstimatedBytes = replacement->Rgba8->size();
+        } else {
+            outTexCacheEncodeJob->ExtraMipsRgba8 = replacement->ExtraMipsRgba8;
+            uint64_t est = replacement->Rgba8->size();
+            if (replacement->ExtraMipsRgba8 != nullptr) {
+                for (const auto& mip : *replacement->ExtraMipsRgba8) {
+                    est += mip.size();
+                }
             }
+            outTexCacheEncodeJob->EstimatedBytes = est;
         }
-        outTexCacheEncodeJob->EstimatedBytes = est;
     }
     return replacement;
 }
@@ -4017,7 +4105,103 @@ void DownscaleHalfAlphaWeighted(const uint8_t* src, uint32_t srcW, uint32_t srcH
         const uint8_t* row0 = src + static_cast<size_t>(sy0) * srcRowBytes;
         const uint8_t* row1 = src + static_cast<size_t>(sy1) * srcRowBytes;
         uint8_t* dstRow = dst + static_cast<size_t>(y) * dstRowBytes;
-        for (uint32_t x = 0U; x < dstW; ++x) {
+        uint32_t x = 0U;
+#if defined(__aarch64__) && defined(__ARM_NEON) && \
+    (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        if (srcW >= 2U && channels == 4U) {
+            const uint32_t simdEnd = dstW & ~3U;
+            const uint32x4_t alphaMask = vdupq_n_u32(0xFF000000U);
+            for (; x < simdEnd; x += 4U) {
+                const uint32x4x2_t r0 =
+                    vld2q_u32(reinterpret_cast<const uint32_t*>(row0 + static_cast<size_t>(x) * 8U));
+                const uint32x4x2_t r1 =
+                    vld2q_u32(reinterpret_cast<const uint32_t*>(row1 + static_cast<size_t>(x) * 8U));
+                const uint32x4_t a0 = vandq_u32(r0.val[0], alphaMask);
+                const uint32x4_t a1 = vandq_u32(r0.val[1], alphaMask);
+                const uint32x4_t a2 = vandq_u32(r1.val[0], alphaMask);
+                const uint32x4_t a3 = vandq_u32(r1.val[1], alphaMask);
+                const uint32x4_t diff =
+                    vorrq_u32(vorrq_u32(veorq_u32(a0, a1), veorq_u32(a0, a2)), veorq_u32(a0, a3));
+                if (vmaxvq_u32(diff) == 0U) {
+                    const uint8x16_t b00 = vreinterpretq_u8_u32(r0.val[0]);
+                    const uint8x16_t b10 = vreinterpretq_u8_u32(r0.val[1]);
+                    const uint8x16_t b01 = vreinterpretq_u8_u32(r1.val[0]);
+                    const uint8x16_t b11 = vreinterpretq_u8_u32(r1.val[1]);
+                    const uint16x8_t sumLo = vaddq_u16(
+                        vaddl_u8(vget_low_u8(b00), vget_low_u8(b10)),
+                        vaddl_u8(vget_low_u8(b01), vget_low_u8(b11)));
+                    const uint16x8_t sumHi = vaddq_u16(
+                        vaddl_high_u8(b00, b10),
+                        vaddl_high_u8(b01, b11));
+                    vst1q_u8(dstRow + static_cast<size_t>(x) * 4U,
+                             vcombine_u8(vrshrn_n_u16(sumLo, 2), vrshrn_n_u16(sumHi, 2)));
+                } else {
+                    for (uint32_t k = 0U; k < 4U; ++k) {
+                        const size_t sx = static_cast<size_t>(x + k) * 2U;
+                        AlphaWeightedAverage4(row0 + sx * 4U, row0 + (sx + 1U) * 4U,
+                                              row1 + sx * 4U, row1 + (sx + 1U) * 4U, 4U,
+                                              dstRow + static_cast<size_t>(x + k) * 4U);
+                    }
+                }
+            }
+        } else if (srcW >= 2U && channels == 2U) {
+            const uint32_t simdEnd = dstW & ~7U;
+            const uint16x8_t alphaMask = vdupq_n_u16(0xFF00U);
+            for (; x < simdEnd; x += 8U) {
+                const uint16x8x2_t r0 =
+                    vld2q_u16(reinterpret_cast<const uint16_t*>(row0 + static_cast<size_t>(x) * 4U));
+                const uint16x8x2_t r1 =
+                    vld2q_u16(reinterpret_cast<const uint16_t*>(row1 + static_cast<size_t>(x) * 4U));
+                const uint16x8_t a0 = vandq_u16(r0.val[0], alphaMask);
+                const uint16x8_t a1 = vandq_u16(r0.val[1], alphaMask);
+                const uint16x8_t a2 = vandq_u16(r1.val[0], alphaMask);
+                const uint16x8_t a3 = vandq_u16(r1.val[1], alphaMask);
+                const uint16x8_t diff =
+                    vorrq_u16(vorrq_u16(veorq_u16(a0, a1), veorq_u16(a0, a2)), veorq_u16(a0, a3));
+                if (vmaxvq_u16(diff) == 0U) {
+                    const uint8x16_t b00 = vreinterpretq_u8_u16(r0.val[0]);
+                    const uint8x16_t b10 = vreinterpretq_u8_u16(r0.val[1]);
+                    const uint8x16_t b01 = vreinterpretq_u8_u16(r1.val[0]);
+                    const uint8x16_t b11 = vreinterpretq_u8_u16(r1.val[1]);
+                    const uint16x8_t sumLo = vaddq_u16(
+                        vaddl_u8(vget_low_u8(b00), vget_low_u8(b10)),
+                        vaddl_u8(vget_low_u8(b01), vget_low_u8(b11)));
+                    const uint16x8_t sumHi = vaddq_u16(
+                        vaddl_high_u8(b00, b10),
+                        vaddl_high_u8(b01, b11));
+                    vst1q_u8(dstRow + static_cast<size_t>(x) * 2U,
+                             vcombine_u8(vrshrn_n_u16(sumLo, 2), vrshrn_n_u16(sumHi, 2)));
+                } else {
+                    for (uint32_t k = 0U; k < 8U; ++k) {
+                        const size_t sx = static_cast<size_t>(x + k) * 2U;
+                        AlphaWeightedAverage4(row0 + sx * 2U, row0 + (sx + 1U) * 2U,
+                                              row1 + sx * 2U, row1 + (sx + 1U) * 2U, 2U,
+                                              dstRow + static_cast<size_t>(x + k) * 2U);
+                    }
+                }
+            }
+        }
+#endif
+        if (srcW >= 2U && channels == 4U) {
+            for (; x < dstW; ++x) {
+                const size_t sx = static_cast<size_t>(x) * 2U;
+                const uint8_t* p00 = row0 + sx * 4U;
+                const uint8_t* p10 = p00 + 4U;
+                const uint8_t* p01 = row1 + sx * 4U;
+                const uint8_t* p11 = p01 + 4U;
+                uint8_t* out = dstRow + static_cast<size_t>(x) * 4U;
+                if (p00[3] == p10[3] && p00[3] == p01[3] && p00[3] == p11[3]) {
+                    out[0] = static_cast<uint8_t>((static_cast<uint32_t>(p00[0]) + p10[0] + p01[0] + p11[0] + 2U) >> 2U);
+                    out[1] = static_cast<uint8_t>((static_cast<uint32_t>(p00[1]) + p10[1] + p01[1] + p11[1] + 2U) >> 2U);
+                    out[2] = static_cast<uint8_t>((static_cast<uint32_t>(p00[2]) + p10[2] + p01[2] + p11[2] + 2U) >> 2U);
+                    out[3] = p00[3];
+                } else {
+                    AlphaWeightedAverage4(p00, p10, p01, p11, 4U, out);
+                }
+            }
+            continue;
+        }
+        for (; x < dstW; ++x) {
             const uint32_t sx0 = std::min(x * 2U, srcW - 1U);
             const uint32_t sx1 = std::min(x * 2U + 1U, srcW - 1U);
             AlphaWeightedAverage4(row0 + static_cast<size_t>(sx0) * channels,
@@ -4349,61 +4533,193 @@ bool BleedTransparentRgba8(uint8_t* rgba8, uint32_t width, uint32_t height, uint
     if (!anyTransparent || !anyVisible) {
         return false;
     }
-    // state: 0 = transparent and unfilled; 255 = source (visible); k = filled
-    // during pass k (a source only for later passes).
-    std::vector<uint8_t> state(pixelCount);
-    for (size_t i = 0U; i < pixelCount; ++i) {
-        state[i] = rgba8[i * 4U + 3U] != 0U ? 255U : 0U;
+    // Frontier-based BFS expansion (100% bit-identical to full-image passes):
+    //   0   = transparent and unfilled
+    //   1   = transparent and queued in current/next frontier
+    //   2   = filled in an earlier pass (source with weight 1)
+    //   3   = filled in the current pass (becomes 2 at end of pass)
+    //   255 = original visible texel (source with weight alpha)
+    constexpr uint8_t kUnfilled = 0U;
+    constexpr uint8_t kQueued = 1U;
+    constexpr uint8_t kFilledPrev = 2U;
+    constexpr uint8_t kFilledCurr = 3U;
+    constexpr uint8_t kVisible = 255U;
+
+    std::vector<uint8_t> state(pixelCount, kUnfilled);
+    std::vector<uint8_t> rowHasVisible(height, 0U);
+    std::vector<uint8_t> rowHasTransparent(height, 0U);
+    size_t visibleCount = 0U;
+    for (uint32_t y = 0U; y < height; ++y) {
+        const size_t rowBase = static_cast<size_t>(y) * width;
+        uint8_t* stRow = state.data() + rowBase;
+        const uint8_t* pxRow = rgba8 + rowBase * 4U;
+        uint8_t vis = 0U;
+        uint8_t trans = 0U;
+        for (uint32_t x = 0U; x < width; ++x) {
+            if (pxRow[static_cast<size_t>(x) * 4U + 3U] != 0U) {
+                stRow[x] = kVisible;
+                vis = 1U;
+                ++visibleCount;
+            } else {
+                trans = 1U;
+            }
+        }
+        rowHasVisible[y] = vis;
+        rowHasTransparent[y] = trans;
     }
-    bool changed = false;
-    const uint32_t clampedPasses = std::min<uint32_t>(passes, 254U);
-    for (uint32_t pass = 1U; pass <= clampedPasses; ++pass) {
-        bool passChanged = false;
+    const size_t transparentCount = pixelCount - visibleCount;
+
+    std::vector<uint32_t> frontier;
+    std::vector<uint32_t> nextFrontier;
+    std::vector<uint32_t> filledThisPass;
+    frontier.reserve(std::min<size_t>(pixelCount, (static_cast<size_t>(width) + height) * 8U));
+
+    if (visibleCount <= transparentCount) {
         for (uint32_t y = 0U; y < height; ++y) {
+            if (rowHasVisible[y] == 0U) {
+                continue;
+            }
+            const bool adjTrans =
+                rowHasTransparent[y] != 0U || (y > 0U && rowHasTransparent[y - 1U] != 0U) ||
+                (y + 1U < height && rowHasTransparent[y + 1U] != 0U);
+            if (!adjTrans) {
+                continue;
+            }
             const uint32_t y0 = y > 0U ? y - 1U : 0U;
             const uint32_t y1 = std::min(y + 1U, height - 1U);
+            const size_t rowBase = static_cast<size_t>(y) * width;
             for (uint32_t x = 0U; x < width; ++x) {
-                const size_t idx = static_cast<size_t>(y) * width + x;
-                if (state[idx] != 0U) {
+                if (state[rowBase + x] != kVisible) {
                     continue;
                 }
                 const uint32_t x0 = x > 0U ? x - 1U : 0U;
                 const uint32_t x1 = std::min(x + 1U, width - 1U);
-                uint32_t sumW = 0U;
-                uint32_t sumR = 0U;
-                uint32_t sumG = 0U;
-                uint32_t sumB = 0U;
                 for (uint32_t ny = y0; ny <= y1; ++ny) {
+                    const size_t nRow = static_cast<size_t>(ny) * width;
                     for (uint32_t nx = x0; nx <= x1; ++nx) {
-                        const size_t n = static_cast<size_t>(ny) * width + nx;
-                        const uint8_t st = state[n];
-                        if (st == 0U || st == pass) {
-                            continue;
+                        const size_t n = nRow + nx;
+                        if (state[n] == kUnfilled) {
+                            state[n] = kQueued;
+                            frontier.push_back(static_cast<uint32_t>(n));
                         }
-                        // Visible neighbours weigh by their alpha; previously
-                        // filled ones count like a faint visible texel.
-                        const uint32_t w = st == 255U ? rgba8[n * 4U + 3U] : 1U;
-                        sumW += w;
-                        sumR += rgba8[n * 4U + 0U] * w;
-                        sumG += rgba8[n * 4U + 1U] * w;
-                        sumB += rgba8[n * 4U + 2U] * w;
                     }
                 }
-                if (sumW == 0U) {
-                    continue;
-                }
-                uint8_t* px = rgba8 + idx * 4U;
-                px[0] = static_cast<uint8_t>((sumR + (sumW >> 1U)) / sumW);
-                px[1] = static_cast<uint8_t>((sumG + (sumW >> 1U)) / sumW);
-                px[2] = static_cast<uint8_t>((sumB + (sumW >> 1U)) / sumW);
-                state[idx] = static_cast<uint8_t>(pass);
-                passChanged = true;
             }
         }
-        if (!passChanged) {
+    } else {
+        for (uint32_t y = 0U; y < height; ++y) {
+            if (rowHasTransparent[y] == 0U) {
+                continue;
+            }
+            const bool adjVis =
+                rowHasVisible[y] != 0U || (y > 0U && rowHasVisible[y - 1U] != 0U) ||
+                (y + 1U < height && rowHasVisible[y + 1U] != 0U);
+            if (!adjVis) {
+                continue;
+            }
+            const uint32_t y0 = y > 0U ? y - 1U : 0U;
+            const uint32_t y1 = std::min(y + 1U, height - 1U);
+            const size_t rowBase = static_cast<size_t>(y) * width;
+            for (uint32_t x = 0U; x < width; ++x) {
+                const size_t idx = rowBase + x;
+                if (state[idx] != kUnfilled) {
+                    continue;
+                }
+                const uint32_t x0 = x > 0U ? x - 1U : 0U;
+                const uint32_t x1 = std::min(x + 1U, width - 1U);
+                bool hasVisNeighbor = false;
+                for (uint32_t ny = y0; ny <= y1 && !hasVisNeighbor; ++ny) {
+                    const size_t nRow = static_cast<size_t>(ny) * width;
+                    for (uint32_t nx = x0; nx <= x1; ++nx) {
+                        if (state[nRow + nx] == kVisible) {
+                            hasVisNeighbor = true;
+                            break;
+                        }
+                    }
+                }
+                if (hasVisNeighbor) {
+                    state[idx] = kQueued;
+                    frontier.push_back(static_cast<uint32_t>(idx));
+                }
+            }
+        }
+    }
+
+    bool changed = false;
+    const uint32_t clampedPasses = std::min<uint32_t>(passes, 254U);
+    for (uint32_t pass = 1U; pass <= clampedPasses && !frontier.empty(); ++pass) {
+        filledThisPass.clear();
+        for (const uint32_t rawIdx : frontier) {
+            const size_t idx = static_cast<size_t>(rawIdx);
+            const uint32_t y = static_cast<uint32_t>(idx / width);
+            const uint32_t x = static_cast<uint32_t>(idx - static_cast<size_t>(y) * width);
+            const uint32_t y0 = y > 0U ? y - 1U : 0U;
+            const uint32_t y1 = std::min(y + 1U, height - 1U);
+            const uint32_t x0 = x > 0U ? x - 1U : 0U;
+            const uint32_t x1 = std::min(x + 1U, width - 1U);
+            uint32_t sumW = 0U;
+            uint32_t sumR = 0U;
+            uint32_t sumG = 0U;
+            uint32_t sumB = 0U;
+            for (uint32_t ny = y0; ny <= y1; ++ny) {
+                const size_t nRow = static_cast<size_t>(ny) * width;
+                for (uint32_t nx = x0; nx <= x1; ++nx) {
+                    const size_t n = nRow + nx;
+                    const uint8_t st = state[n];
+                    if (st != kVisible && st != kFilledPrev) {
+                        continue;
+                    }
+                    // Visible neighbours weigh by their alpha; previously
+                    // filled ones count like a faint visible texel.
+                    const uint32_t w = st == kVisible ? rgba8[n * 4U + 3U] : 1U;
+                    sumW += w;
+                    sumR += rgba8[n * 4U + 0U] * w;
+                    sumG += rgba8[n * 4U + 1U] * w;
+                    sumB += rgba8[n * 4U + 2U] * w;
+                }
+            }
+            if (sumW == 0U) {
+                state[idx] = kUnfilled;
+                continue;
+            }
+            uint8_t* px = rgba8 + idx * 4U;
+            px[0] = static_cast<uint8_t>((sumR + (sumW >> 1U)) / sumW);
+            px[1] = static_cast<uint8_t>((sumG + (sumW >> 1U)) / sumW);
+            px[2] = static_cast<uint8_t>((sumB + (sumW >> 1U)) / sumW);
+            state[idx] = kFilledCurr;
+            filledThisPass.push_back(rawIdx);
+        }
+        if (filledThisPass.empty()) {
             break;
         }
         changed = true;
+        if (pass == clampedPasses) {
+            break;
+        }
+        for (const uint32_t rawIdx : filledThisPass) {
+            state[rawIdx] = kFilledPrev;
+        }
+        nextFrontier.clear();
+        for (const uint32_t rawIdx : filledThisPass) {
+            const size_t idx = static_cast<size_t>(rawIdx);
+            const uint32_t y = static_cast<uint32_t>(idx / width);
+            const uint32_t x = static_cast<uint32_t>(idx - static_cast<size_t>(y) * width);
+            const uint32_t y0 = y > 0U ? y - 1U : 0U;
+            const uint32_t y1 = std::min(y + 1U, height - 1U);
+            const uint32_t x0 = x > 0U ? x - 1U : 0U;
+            const uint32_t x1 = std::min(x + 1U, width - 1U);
+            for (uint32_t ny = y0; ny <= y1; ++ny) {
+                const size_t nRow = static_cast<size_t>(ny) * width;
+                for (uint32_t nx = x0; nx <= x1; ++nx) {
+                    const size_t n = nRow + nx;
+                    if (state[n] == kUnfilled) {
+                        state[n] = kQueued;
+                        nextFrontier.push_back(static_cast<uint32_t>(n));
+                    }
+                }
+            }
+        }
+        frontier.swap(nextFrontier);
     }
     return changed;
 }
@@ -8292,16 +8608,36 @@ class AzaharTexturePackRuntime::Impl {
                     uint64_t srcSize = 0U;
                     int64_t srcMtime = 0;
                     if (QueryFileSizeAndMtime(spill.Texture.Path, srcSize, srcMtime)) {
-                        const uint32_t effectiveSbtWorldDim =
-                            (spill.EnforceSwitchLimits && spill.MaxWorldDimension == 0U)
-                                ? (IsSwitchConstrainedAppletMode() ? kAzaharSwitchDefaultWorldMaxDim
-                                                                   : kAzaharSwitchTexCacheWorldMaxDim)
-                                : spill.MaxWorldDimension;
-                        const uint32_t expectedFlags = MakeSbtEncodeFlags(
-                            spill.Texture.FlipPngFiles, spill.DownscaleShift, effectiveSbtWorldDim);
-                        alreadyFreshOnDisk = HasFreshSbtHeader(
-                            spill.TexCacheOpts.CacheDirectory, spill.SrcPathHash, srcSize, srcMtime,
-                            expectedFlags, spill.GenerateMipmaps);
+                        if (spill.UiTexture) {
+                            uint32_t spillStreamMaxDim = 0U;
+                            if (spill.EnforceSwitchLimits) {
+                                const auto spillLimits = ResolveSwitchTexturePackLimits(
+                                    /*uiTexture=*/true, spill.NativeWidth, spill.NativeHeight,
+                                    spill.MaxWorldDimension, /*textureCacheEnabled=*/true,
+                                    IsSwitchConstrainedAppletMode());
+                                spillStreamMaxDim = ComputeAzaharStreamMaxDim(
+                                    spillLimits, /*uiTexture=*/true, spill.NativeWidth,
+                                    spill.NativeHeight, spill.NativeFormat);
+                            }
+                            const uint32_t expectedFlags = MakeSbtEncodeFlags(
+                                spill.Texture.FlipPngFiles, spill.DownscaleShift, spillStreamMaxDim,
+                                /*pcPrebaked=*/false, /*autoCodecBc7=*/false, /*crispWorldMips=*/false,
+                                /*nativeAlphaRgbRepair=*/false, /*uiProcessed=*/true);
+                            alreadyFreshOnDisk = HasFreshSbtHeader(
+                                spill.TexCacheOpts.CacheDirectory, spill.SrcPathHash, srcSize, srcMtime,
+                                expectedFlags, /*generateMipmaps=*/false);
+                        } else {
+                            const uint32_t effectiveSbtWorldDim =
+                                (spill.EnforceSwitchLimits && spill.MaxWorldDimension == 0U)
+                                    ? (IsSwitchConstrainedAppletMode() ? kAzaharSwitchDefaultWorldMaxDim
+                                                                       : kAzaharSwitchTexCacheWorldMaxDim)
+                                    : spill.MaxWorldDimension;
+                            const uint32_t expectedFlags = MakeSbtEncodeFlags(
+                                spill.Texture.FlipPngFiles, spill.DownscaleShift, effectiveSbtWorldDim);
+                            alreadyFreshOnDisk = HasFreshSbtHeader(
+                                spill.TexCacheOpts.CacheDirectory, spill.SrcPathHash, srcSize, srcMtime,
+                                expectedFlags, spill.GenerateMipmaps);
+                        }
                     }
                     if (!alreadyFreshOnDisk) {
                         bool texCacheHit = false;
@@ -8363,59 +8699,87 @@ class AzaharTexturePackRuntime::Impl {
                 }
                 if (ok &&
                     job.Rgba8->size() >= static_cast<size_t>(job.Width) * static_cast<size_t>(job.Height) * 4U) {
-                    const uint8_t sbtFormat = kSbtFormatBc7Rgba;
-                    const uint32_t blockBytes = SbtFormatBlockBytes(sbtFormat);
-                    const uint32_t extraCount =
-                        job.ExtraMipsRgba8 != nullptr ? static_cast<uint32_t>(job.ExtraMipsRgba8->size()) : 0U;
-                    const uint32_t mipCount = std::min<uint32_t>(1U + extraCount, kSbtMaxMipLevels);
-                    const uint64_t expectedTotal = SbtTotalPayloadBytes(job.Width, job.Height, mipCount, blockBytes);
-                    payload.clear();
-                    payload.reserve(static_cast<size_t>(expectedTotal));
-
-                    auto encodeLevel = [&](const uint8_t* rgba, uint32_t w, uint32_t h) -> bool {
-                        if (!checkContinue(&yieldCtx)) {
-                            return false;
-                        }
-                        mipEncoded.clear();
-                        const bool encOk = EncodeRgba8ToBc7(rgba, w, h, mipEncoded, checkContinue, &yieldCtx);
-                        if (!encOk) {
-                            return false;
-                        }
-                        payload.insert(payload.end(), mipEncoded.begin(), mipEncoded.end());
-                        return true;
-                    };
-
-                    ok = encodeLevel(job.Rgba8->data(), job.Width, job.Height);
-                    uint32_t w = job.Width;
-                    uint32_t h = job.Height;
-                    for (uint32_t level = 1U; ok && level < mipCount; ++level) {
-                        w = std::max<uint32_t>(1U, w >> 1U);
-                        h = std::max<uint32_t>(1U, h >> 1U);
-                        const auto& mipVec = (*job.ExtraMipsRgba8)[level - 1U];
-                        if (mipVec.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 4U) {
-                            ok = false;
-                            break;
-                        }
-                        ok = encodeLevel(mipVec.data(), w, h);
-                    }
-
-                    if (ok && payload.size() == expectedTotal) {
+                    if (job.UiRgba8) {
+                        const uint64_t baseBytes =
+                            static_cast<uint64_t>(job.Width) * static_cast<uint64_t>(job.Height) * 4ULL;
                         SbtFileHeader header{};
-                        header.Format = sbtFormat;
-                        header.MipCount = static_cast<uint8_t>(mipCount);
+                        header.Format = kSbtFormatRgba8;
+                        header.MipCount = 1U;
                         header.Width = job.Width;
                         header.Height = job.Height;
                         header.SrcFileSize = job.SrcFileSize;
                         header.SrcMtimeSec = job.SrcMtimeSec;
                         header.SrcPathHash = job.SrcPathHash;
                         header.EncodeFlags = job.EncodeFlags;
-                        header.PayloadBytes = payload.size();
+                        header.PayloadBytes = baseBytes;
                         uint64_t writtenBytes = 0U;
-                        if (WriteSbtFileAtomic(job.CacheDirectory, job.SrcPathHash, header, payload, &writtenBytes)) {
+                        if (WriteSbtFileAtomic(
+                                job.CacheDirectory, job.SrcPathHash, header,
+                                std::span<const uint8_t>(job.Rgba8->data(), static_cast<size_t>(baseBytes)),
+                                &writtenBytes)) {
                             mTexCacheEncodedAtomic.fetch_add(1U, std::memory_order_acq_rel);
                             cachedBytesEstimate += writtenBytes;
                             if (cachedBytesEstimate > job.MaxBytes) {
                                 cachedBytesEstimate = EnforceSbtCacheQuota(job.CacheDirectory, job.MaxBytes);
+                            }
+                        }
+                    } else {
+                        const uint8_t sbtFormat = kSbtFormatBc7Rgba;
+                        const uint32_t blockBytes = SbtFormatBlockBytes(sbtFormat);
+                        const uint32_t extraCount =
+                            job.ExtraMipsRgba8 != nullptr ? static_cast<uint32_t>(job.ExtraMipsRgba8->size()) : 0U;
+                        const uint32_t mipCount = std::min<uint32_t>(1U + extraCount, kSbtMaxMipLevels);
+                        const uint64_t expectedTotal =
+                            SbtTotalPayloadBytes(job.Width, job.Height, mipCount, blockBytes);
+                        payload.clear();
+                        payload.reserve(static_cast<size_t>(expectedTotal));
+
+                        auto encodeLevel = [&](const uint8_t* rgba, uint32_t w, uint32_t h) -> bool {
+                            if (!checkContinue(&yieldCtx)) {
+                                return false;
+                            }
+                            mipEncoded.clear();
+                            const bool encOk = EncodeRgba8ToBc7(rgba, w, h, mipEncoded, checkContinue, &yieldCtx);
+                            if (!encOk) {
+                                return false;
+                            }
+                            payload.insert(payload.end(), mipEncoded.begin(), mipEncoded.end());
+                            return true;
+                        };
+
+                        ok = encodeLevel(job.Rgba8->data(), job.Width, job.Height);
+                        uint32_t w = job.Width;
+                        uint32_t h = job.Height;
+                        for (uint32_t level = 1U; ok && level < mipCount; ++level) {
+                            w = std::max<uint32_t>(1U, w >> 1U);
+                            h = std::max<uint32_t>(1U, h >> 1U);
+                            const auto& mipVec = (*job.ExtraMipsRgba8)[level - 1U];
+                            if (mipVec.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 4U) {
+                                ok = false;
+                                break;
+                            }
+                            ok = encodeLevel(mipVec.data(), w, h);
+                        }
+
+                        if (ok && payload.size() == expectedTotal) {
+                            SbtFileHeader header{};
+                            header.Format = sbtFormat;
+                            header.MipCount = static_cast<uint8_t>(mipCount);
+                            header.Width = job.Width;
+                            header.Height = job.Height;
+                            header.SrcFileSize = job.SrcFileSize;
+                            header.SrcMtimeSec = job.SrcMtimeSec;
+                            header.SrcPathHash = job.SrcPathHash;
+                            header.EncodeFlags = job.EncodeFlags;
+                            header.PayloadBytes = payload.size();
+                            uint64_t writtenBytes = 0U;
+                            if (WriteSbtFileAtomic(job.CacheDirectory, job.SrcPathHash, header, payload,
+                                                   &writtenBytes)) {
+                                mTexCacheEncodedAtomic.fetch_add(1U, std::memory_order_acq_rel);
+                                cachedBytesEstimate += writtenBytes;
+                                if (cachedBytesEstimate > job.MaxBytes) {
+                                    cachedBytesEstimate = EnforceSbtCacheQuota(job.CacheDirectory, job.MaxBytes);
+                                }
                             }
                         }
                     }

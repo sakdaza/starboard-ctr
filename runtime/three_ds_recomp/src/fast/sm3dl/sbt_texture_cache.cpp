@@ -928,6 +928,21 @@ uint64_t SbtCanonicalPathHash(std::string_view relativePath) noexcept {
     return h;
 }
 
+uint64_t SbtUiCachePathHash(uint64_t basePathHash, uint16_t nativeWidth, uint16_t nativeHeight,
+                            uint8_t nativeFormat, uint32_t maxUiDim, bool enforceSwitchLimits,
+                            bool constrainedApplet) noexcept {
+    std::array<uint8_t, 29> key{};
+    static constexpr char kTag[11] = {'U', 'I', '-', 'R', 'G', 'B', 'A', '8', '-', 'v', '1'};
+    std::memcpy(key.data(), kTag, sizeof(kTag));
+    StoreLe64(key.data() + 11U, basePathHash);
+    StoreLe16(key.data() + 19U, nativeWidth);
+    StoreLe16(key.data() + 21U, nativeHeight);
+    key[23U] = nativeFormat;
+    StoreLe32(key.data() + 24U, maxUiDim);
+    key[28U] = static_cast<uint8_t>((enforceSwitchLimits ? 1U : 0U) | (constrainedApplet ? 2U : 0U));
+    return SbtFnv1a64(key);
+}
+
 std::string SbtCacheFilename(uint64_t srcPathHash) {
     char buf[24];
     std::snprintf(buf, sizeof(buf), "%016llx.sbt", static_cast<unsigned long long>(srcPathHash));
@@ -1804,10 +1819,12 @@ bool HasFreshSbtHeader(const std::filesystem::path& cacheDir, uint64_t srcPathHa
         }
         const SbtFileHeader header = DeserializeSbtHeader(rawHeader);
         const uint32_t blockBytes = SbtFormatBlockBytes(header.Format);
+        const bool uncompressed = SbtFormatIsUncompressed(header.Format);
         if (header.Magic != kSbtMagic || header.Version != kSbtVersion || blockBytes == 0U ||
             header.MipCount == 0U || header.MipCount > kSbtMaxMipLevels || header.Reserved != 0U ||
-            header.Width < 4U || header.Height < 4U || header.Width > 4096U || header.Height > 4096U ||
-            (header.Width % 4U) != 0U || (header.Height % 4U) != 0U) {
+            header.Width == 0U || header.Height == 0U || header.Width > 4096U || header.Height > 4096U ||
+            (!uncompressed && (header.Width < 4U || header.Height < 4U ||
+                               (header.Width % 4U) != 0U || (header.Height % 4U) != 0U))) {
             return false;
         }
         if (header.SrcPathHash != srcPathHash || header.SrcFileSize != expectedSrcFileSize) {
@@ -1861,10 +1878,12 @@ bool TryLoadSbtFile(const std::filesystem::path& cacheDir, uint64_t srcPathHash,
     }
     const SbtFileHeader header = DeserializeSbtHeader(rawHeader);
     const uint32_t blockBytes = SbtFormatBlockBytes(header.Format);
+    const bool uncompressed = SbtFormatIsUncompressed(header.Format);
     if (header.Magic != kSbtMagic || header.Version != kSbtVersion || blockBytes == 0U ||
         header.MipCount == 0U || header.MipCount > kSbtMaxMipLevels || header.Reserved != 0U ||
-        header.Width < 4U || header.Height < 4U || header.Width > 4096U || header.Height > 4096U ||
-        (header.Width % 4U) != 0U || (header.Height % 4U) != 0U) {
+        header.Width == 0U || header.Height == 0U || header.Width > 4096U || header.Height > 4096U ||
+        (!uncompressed && (header.Width < 4U || header.Height < 4U ||
+                           (header.Width % 4U) != 0U || (header.Height % 4U) != 0U))) {
         return false;
     }
     if (header.SrcPathHash != srcPathHash || header.SrcFileSize != expectedSrcFileSize) {
@@ -1907,7 +1926,12 @@ bool TryLoadSbtFile(const std::filesystem::path& cacheDir, uint64_t srcPathHash,
 
     const uint32_t returnMips = std::min<uint32_t>(header.MipCount, neededMips);
     const size_t baseBytes = static_cast<size_t>(SbtMipLevelBytes(header.Width, header.Height, blockBytes));
-    auto basePixels = std::make_shared<std::vector<uint8_t>>(payload.begin(), payload.begin() + baseBytes);
+    std::shared_ptr<std::vector<uint8_t>> basePixels;
+    if (returnMips == 1U && baseBytes == payload.size()) {
+        basePixels = std::make_shared<std::vector<uint8_t>>(std::move(payload));
+    } else {
+        basePixels = std::make_shared<std::vector<uint8_t>>(payload.begin(), payload.begin() + baseBytes);
+    }
     std::shared_ptr<std::vector<std::vector<uint8_t>>> extraMips;
     if (returnMips > 1U) {
         extraMips = std::make_shared<std::vector<std::vector<uint8_t>>>();

@@ -331,6 +331,11 @@ struct Sm3dlPicaVisualUnmatchedStats {
     size_t InsertedPrevious = 0;  // previous-only draws kept in the sample
     size_t WithoutCamera = 0;     // unmatched world draws left as before
     size_t RowsProjectionRejected = 0;  // camera-rows draws without the scene camera's projection (HUD pieces)
+    size_t SkippedSkinned = 0;      // unmatched skeletal draws skipped by carry
+    size_t SkippedBlink = 0;        // unmatched draws suppressed by blink history / skeletal attachment proximity
+    size_t SkippedStencilTest = 0;  // unmatched stencil-test (or previous stencil) draws skipped
+    size_t SkippedNoLayout = 0;     // unmatched world draws with no camera/particle carry layout
+    size_t SkippedNonWorld = 0;     // unmatched non-world / flat-ortho / off-top-target draws
     bool CameraMeasured = false;
 };
 

@@ -293,6 +293,12 @@ bool ContinuousVertexUniformValuesDiffer(
     return false;
 }
 
+bool SameFragmentControlForAlphaRef(const std::array<uint32_t, 4>& a,
+                                    const std::array<uint32_t, 4>& b) noexcept {
+    return a[0] == b[0] && ((a[1] & ~0xFF00U) == (b[1] & ~0xFF00U)) &&
+           a[2] == b[2] && a[3] == b[3];
+}
+
 bool ContinuousFragmentUniformValuesDiffer(
     const Sm3dlPicaVulkanDrawPlan& previous,
     const Sm3dlPicaVulkanDrawPlan& current) {
@@ -311,7 +317,12 @@ bool ContinuousFragmentUniformValuesDiffer(
            previous.FragmentShader.Uniforms.ShadowBiasConstant !=
                current.FragmentShader.Uniforms.ShadowBiasConstant ||
            previous.FragmentShader.Uniforms.ShadowBiasLinear !=
-               current.FragmentShader.Uniforms.ShadowBiasLinear;
+               current.FragmentShader.Uniforms.ShadowBiasLinear ||
+           (previous.FragmentShader.Uniforms.AlphaReference !=
+                current.FragmentShader.Uniforms.AlphaReference &&
+            SameFragmentControlForAlphaRef(
+                previous.FragmentShader.Uniforms.FragmentControl,
+                current.FragmentShader.Uniforms.FragmentControl));
 }
 
 bool ContinuousViewportValuesDiffer(
@@ -1531,6 +1542,26 @@ void InterpolateVisualFragmentUniforms(
     fragmentUniforms.ShadowBiasLinear = InterpolateFinite(
         previous.FragmentShader.Uniforms.ShadowBiasLinear,
         current.FragmentShader.Uniforms.ShadowBiasLinear, alpha);
+    const auto& prevFrag = previous.FragmentShader.Uniforms;
+    const auto& curFrag = current.FragmentShader.Uniforms;
+    if (prevFrag.AlphaReference != curFrag.AlphaReference &&
+        SameFragmentControlForAlphaRef(prevFrag.FragmentControl, curFrag.FragmentControl)) {
+        const float blended = InterpolateFinite(
+            static_cast<float>(prevFrag.AlphaReference),
+            static_cast<float>(curFrag.AlphaReference), alpha);
+        const int32_t rounded = static_cast<int32_t>(
+            std::clamp<long>(std::lround(blended), 0L, 255L));
+        fragmentUniforms.AlphaReference = rounded;
+        const bool controlTracksRef =
+            prevFrag.FragmentControl[1] != curFrag.FragmentControl[1] ||
+            ((curFrag.FragmentControl[1] & 1U) != 0U &&
+             static_cast<int32_t>((curFrag.FragmentControl[1] >> 8U) & 0xFFU) == curFrag.AlphaReference);
+        if (controlTracksRef) {
+            fragmentUniforms.FragmentControl[1] =
+                (curFrag.FragmentControl[1] & ~0xFF00U) |
+                (static_cast<uint32_t>(rounded & 0xFF) << 8U);
+        }
+    }
 }
 
 void InterpolateVisualViewport(
