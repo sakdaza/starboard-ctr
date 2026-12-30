@@ -125,6 +125,7 @@ struct Deko3dBackendCounters {
     uint64_t PicaLeanMsaaPostPasses = 0;  // lean 100%-SM-occupancy 2x MSAA Bloom+CAS+Grade post passes
     uint64_t PicaResolveGradeMsaaPasses = 0; // fast 9-GPR 2x MSAA resolve + grade passes
     uint64_t PicaDirectMsaaAoPasses = 0;  // direct half-res AO passes sampling 2DMS depth
+    uint64_t PicaMsaaReenters = 0;       // MSAA re-entries preserving authoritative DepthMsaaView
     uint64_t PicaSmaaPasses = 0;          // clean-room analytical SMAA 1x chains
     uint64_t PicaFusedSmaaPostPasses = 0; // fused SMAA Pass 3 blend + 3D remaster post passes
     uint64_t PicaScaleForcePasses = 0; // GPU single-pass xBRZ Freescale texture upscale passes
@@ -315,6 +316,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     void BindMultisampleMode(uint8_t samples, bool alphaToCoverage = false);
     bool SeedPicaTargetMsaaFrom1xBackdrop(Deko3d::PicaTarget& target);
     void ActivatePicaTargetMsaa(Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* depth);
+    bool ReenterPicaTargetMsaaFrom1x(Deko3d::PicaTarget& target);
     bool ResolvePicaColorMsaaSubRect(Deko3d::PicaTarget& target, uint32_t resolveW, uint32_t resolveH);
     bool ResolvePicaTargetMsaaIfDirty(Deko3d::PicaTarget& target, bool exitMsaa = false, bool fullExtent = false);
     static void FormatDiagnosticSnapshot(void* user, char* outBuf, size_t outBufSize);

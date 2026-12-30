@@ -615,6 +615,7 @@ void PicaTargets::DestroyDepthTarget(PicaDepthTarget& depth) noexcept {
     depth.MsaaHwCompressed = false;
     depth.PendingMsaaClear = false;
     depth.Pending1xClear = false;
+    depth.MsaaAuthoritative = false;
 }
 
 uint64_t PicaTargets::RetireDepthTarget(PicaDepthTarget& depth) {
@@ -637,6 +638,7 @@ uint64_t PicaTargets::RetireDepthTarget(PicaDepthTarget& depth) {
     depth.MsaaHwCompressed = false;
     depth.PendingMsaaClear = false;
     depth.Pending1xClear = false;
+    depth.MsaaAuthoritative = false;
     return totalBytes;
 }
 

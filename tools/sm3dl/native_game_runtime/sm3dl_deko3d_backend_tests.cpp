@@ -16606,6 +16606,201 @@ int main() {
     }
     std::puts("sm3dl_deko3d_backend_tests: Wave 33 custom UI strip planner + outdoor ZCULL: ok");
   }
+  {
+    // Wave 34A: 2x MSAA depth/stencil coherence across mid-frame splits and
+    // multi-colour-target shared-depth scenes.
+    using Fast::Deko3d::PicaDrawBlocksMsaaExitSplit;
+    using Fast::Deko3d::PicaDrawRequiresAuthoritativeMsaaDepth;
+    using Fast::Deko3d::PicaDrawRequiresMsaaForDepthOrStencil;
+    using Fast::Deko3d::PicaTargetMsaaShouldActivateForAuthoritativeDepth;
+    using Fast::Deko3d::PicaTargetMsaaShouldReenterForAuthoritativeDepth;
+    using Fast::Renderer3ds::PicaCompositionDomain;
+    using Fast::Renderer3ds::PicaCompositionLayer;
+
+    // 1) Read-only depth/stencil tests before MSAA activation require MSAA so
+    //    DepthView (1x) is never bound ahead of DepthMsaaView (2x).
+    Require(PicaDrawRequiresMsaaForDepthOrStencil(
+                /*hasDepthTarget=*/true, /*depthOnly=*/false, /*colorMask=*/0xFU,
+                /*depthWriteEnabled=*/false, /*stencilWrites=*/false, /*depthStencilInert=*/false),
+            "Wave 34A: read-only depth/stencil test on bound depth target activates MSAA");
+    Require(!PicaDrawRequiresMsaaForDepthOrStencil(
+                /*hasDepthTarget=*/true, /*depthOnly=*/false, /*colorMask=*/0xFU,
+                /*depthWriteEnabled=*/false, /*stencilWrites=*/false, /*depthStencilInert=*/true),
+            "Wave 34A negative: depthless 2D draw stays 1x");
+
+    // 2) Active depth comparison (effectiveDepthTest) or stencil blocks
+    //    premature 3D->2D MSAA exit even when tagged WidescreenPlacement==2 or Ui/Screen,
+    //    while 0x1F40 DepthCompare==Always (effectiveDepthTest==false, stencil==false)
+    //    explicit UI draws still split cleanly.
+    Require(PicaDrawBlocksMsaaExitSplit(true, false, 0xFU, false, false, false,
+                                        PicaCompositionDomain::Unknown, PicaCompositionLayer::Unknown,
+                                        2U, /*effectiveDepthTest=*/true) &&
+                PicaDrawBlocksMsaaExitSplit(true, false, 0xFU, false, false, false,
+                                            PicaCompositionDomain::Ui, PicaCompositionLayer::Ui,
+                                            2U, /*effectiveDepthTest=*/true) &&
+                PicaDrawBlocksMsaaExitSplit(true, false, 0xFU, false, false, false,
+                                            PicaCompositionDomain::Screen, PicaCompositionLayer::Unknown,
+                                            0U, /*effectiveDepthTest=*/true) &&
+                PicaDrawBlocksMsaaExitSplit(true, false, 0xFU, false, true, false,
+                                            PicaCompositionDomain::Ui, PicaCompositionLayer::Ui,
+                                            2U, /*effectiveDepthTest=*/false),
+            "Wave 34A: effectiveDepthTest or stencil always blocks premature MSAA exit split");
+    Require(!PicaDrawBlocksMsaaExitSplit(true, false, 0xFU, true, false, false,
+                                         PicaCompositionDomain::Ui, PicaCompositionLayer::Unknown,
+                                         0U, /*effectiveDepthTest=*/false) &&
+                !PicaDrawBlocksMsaaExitSplit(true, false, 0xFU, true, false, false,
+                                             PicaCompositionDomain::Unknown, PicaCompositionLayer::Ui,
+                                             2U, /*effectiveDepthTest=*/false) &&
+                !PicaDrawBlocksMsaaExitSplit(false, false, 0xFU, false, false, false,
+                                             PicaCompositionDomain::Unknown, PicaCompositionLayer::Unknown,
+                                             2U, /*effectiveDepthTest=*/true),
+            "Wave 34A negative: DepthCompare=Always 0x1F40 UI and depthless targets still split cleanly");
+
+    // 3) Authoritative DepthMsaaView re-entry & multi-colour-target activation:
+    //    after a mid-frame depthless split (or on a second top-screen colour
+    //    target sharing an MSAA-populated depth surface), any draw that tests
+    //    depth/stencil or writes non-UI depth re-enters/activates MSAA rather
+    //    than binding stale/empty 1x DepthView.
+    Require(PicaDrawRequiresAuthoritativeMsaaDepth(true, false, false, true) &&
+                PicaDrawRequiresAuthoritativeMsaaDepth(false, true, false, true) &&
+                PicaDrawRequiresAuthoritativeMsaaDepth(false, false, true, false) &&
+                !PicaDrawRequiresAuthoritativeMsaaDepth(false, false, true, true) &&
+                !PicaDrawRequiresAuthoritativeMsaaDepth(false, false, false, true),
+            "Wave 34A: authoritative MSAA depth covers active depth/stencil tests and 3D writes but excludes 0x1F40 UI");
+    // Mid-frame depthless split exited MSAA -> subsequent depth-tested 3D draw re-enters MSAA.
+    Require(PicaTargetMsaaShouldReenterForAuthoritativeDepth(
+                /*isLowerPass=*/false, /*targetSecondaryLowerScreen=*/false,
+                /*targetMsaaSamples=*/2U, /*targetHasMsaaSurface=*/true,
+                /*targetMsaaActive=*/false, /*targetMsaaPendingActivation=*/false,
+                /*hasDepthTarget=*/true, /*depthMsaaSamples=*/2U, /*depthHasMsaaSurface=*/true,
+                /*depthMsaaAuthoritative=*/true,
+                /*effectiveDepthTest=*/true, /*stencilEnabled=*/false, /*depthWriteEnabled=*/false,
+                /*is2dUi=*/true) &&
+                PicaTargetMsaaShouldReenterForAuthoritativeDepth(
+                    false, false, 2U, true, false, false, true, 2U, true, true,
+                    false, true, false, false) &&
+                PicaTargetMsaaShouldReenterForAuthoritativeDepth(
+                    false, false, 2U, true, false, false, true, 2U, true, true,
+                    false, false, true, false),
+            "Wave 34A: post-exit depth-tested, stencil, or 3D depth-write draws re-enter MSAA for authoritative depth");
+    // Secondary top-screen colour target in PendingActivation sharing MSAA depth activates MSAA.
+    Require(PicaTargetMsaaShouldActivateForAuthoritativeDepth(
+                /*isLowerPass=*/false, /*targetSecondaryLowerScreen=*/false,
+                /*targetMsaaSamples=*/2U, /*targetHasMsaaSurface=*/true,
+                /*targetMsaaActive=*/false, /*targetMsaaPendingActivation=*/true,
+                /*hasDepthTarget=*/true, /*depthMsaaSamples=*/2U, /*depthHasMsaaSurface=*/true,
+                /*depthMsaaAuthoritative=*/true,
+                /*effectiveDepthTest=*/true, /*stencilEnabled=*/false, /*depthWriteEnabled=*/false,
+                /*is2dUi=*/false) &&
+                !PicaTargetMsaaShouldReenterForAuthoritativeDepth(
+                    false, false, 2U, true, false, true, true, 2U, true, true,
+                    true, false, false, false),
+            "Wave 34A: PendingActivation target activates MSAA cleanly instead of seeding from 1x");
+    // Negative tests: lower screen, SecondaryLowerScreen, depthless HUD, 0x1F40 UI,
+    // non-authoritative depth (freshly cleared), sample mismatch / OOM, and already active MSAA.
+    Require(!PicaTargetMsaaShouldReenterForAuthoritativeDepth(
+                /*isLowerPass=*/true, false, 2U, true, false, false, true, 2U, true, true,
+                true, false, false, false) &&
+                !PicaTargetMsaaShouldReenterForAuthoritativeDepth(
+                    false, /*targetSecondaryLowerScreen=*/true, 2U, true, false, false, true, 2U, true, true,
+                    true, false, false, false) &&
+                !PicaTargetMsaaShouldReenterForAuthoritativeDepth(
+                    false, false, 2U, true, false, false, true, 2U, true, true,
+                    /*effectiveDepthTest=*/false, /*stencilEnabled=*/false, /*depthWriteEnabled=*/true,
+                    /*is2dUi=*/true) &&
+                !PicaTargetMsaaShouldReenterForAuthoritativeDepth(
+                    false, false, 2U, true, false, false, true, 2U, true, true,
+                    false, false, false, true) &&
+                !PicaTargetMsaaShouldReenterForAuthoritativeDepth(
+                    false, false, 2U, true, false, false, true, 2U, true,
+                    /*depthMsaaAuthoritative=*/false, true, false, false, false) &&
+                !PicaTargetMsaaShouldReenterForAuthoritativeDepth(
+                    false, false, 2U, true, false, false, true, 2U, /*depthHasMsaaSurface=*/false, true,
+                    true, false, false, false) &&
+                !PicaTargetMsaaShouldReenterForAuthoritativeDepth(
+                    false, false, 2U, true, false, false, true, /*depthMsaaSamples=*/4U, true, true,
+                    true, false, false, false) &&
+                !PicaTargetMsaaShouldReenterForAuthoritativeDepth(
+                    false, false, 2U, true, /*targetMsaaActive=*/true, false, true, 2U, true, true,
+                    true, false, false, false) &&
+                !PicaTargetMsaaShouldActivateForAuthoritativeDepth(
+                    false, true, 2U, true, false, true, true, 2U, true, true,
+                    true, false, false, false),
+            "Wave 34A negative: lower-screen, 0x1F40 UI, depthless HUD, non-authoritative, and OOM paths never re-enter MSAA");
+
+    // Wave 34B: Opaque-alpha textures drawn under engine-wide AlphaTestEnabled
+    // retain Primary anisotropy on unit 0 and honor world LOD bias, while real
+    // transparent cutouts, unit 1/2, UI, alpha atlases, and soft VFX stay capped.
+    using Fast::Deko3d::ClassifyPicaAniso;
+    using Fast::Deko3d::EffectivePicaAlphaTestCutout;
+    using Fast::Deko3d::MakePicaReplacementSamplerKey;
+    using Fast::Deko3d::PicaAnisoClass;
+    using Fast::Deko3d::PicaSamplerMaxAnisotropy;
+    using Fast::Deko3d::PicaSamplerPolicy;
+    using Fast::Deko3d::PromotePicaAnisoForOpaqueAlpha;
+    {
+      const PicaAnisoClass baseSlot0Cutout =
+          ClassifyPicaAniso(0U, false, /*isAlphaTestCutout=*/true, false, false, 128U);
+      const PicaAnisoClass baseSlot1Cutout =
+          ClassifyPicaAniso(1U, false, true, false, false, 128U);
+      const PicaAnisoClass baseSoftCutout =
+          ClassifyPicaAniso(0U, false, true, /*isSoftTranslucent=*/true, false, 128U);
+      const PicaAnisoClass baseUiCutout =
+          ClassifyPicaAniso(0U, /*is2dUi=*/true, true, false, false, 128U);
+      const PicaAnisoClass baseAtlasCutout =
+          ClassifyPicaAniso(0U, false, true, false, /*isAlphaAtlas=*/true, 128U);
+
+      Require(baseSlot0Cutout == PicaAnisoClass::Secondary &&
+                  PromotePicaAnisoForOpaqueAlpha(baseSlot0Cutout, 0U, true, /*textureOpaqueAlpha=*/true) ==
+                      PicaAnisoClass::Primary &&
+                  PromotePicaAnisoForOpaqueAlpha(baseSlot0Cutout, 0U, true, /*textureOpaqueAlpha=*/false) ==
+                      PicaAnisoClass::Secondary &&
+                  !EffectivePicaAlphaTestCutout(true, true) &&
+                  EffectivePicaAlphaTestCutout(true, false) &&
+                  !EffectivePicaAlphaTestCutout(false, false),
+              "Wave 34B: opaque-alpha unit-0 texture under AlphaTest promotes to Primary and clears cutout bias clamp");
+      Require(PromotePicaAnisoForOpaqueAlpha(baseSlot1Cutout, 1U, true, true) == PicaAnisoClass::Secondary &&
+                  PromotePicaAnisoForOpaqueAlpha(baseSoftCutout, 0U, true, true) == PicaAnisoClass::Soft &&
+                  PromotePicaAnisoForOpaqueAlpha(baseUiCutout, 0U, true, true) == PicaAnisoClass::Off &&
+                  PromotePicaAnisoForOpaqueAlpha(baseAtlasCutout, 0U, true, true) == PicaAnisoClass::Off,
+              "Wave 34B negative: unit 1/2, soft VFX, 2D UI, and alpha atlases never promote to Primary");
+
+      Fast::Renderer3ds::PicaTextureView worldTex{};
+      worldTex.Width = 128U;
+      worldTex.Height = 128U;
+      worldTex.MinLinear = true;
+      worldTex.MagLinear = true;
+      worldTex.MipLinear = true;
+      worldTex.NativeFormat = 12U;
+      PicaSamplerPolicy sharpPol{};
+      sharpPol.WorldLodBiasQuarters = -2;
+      sharpPol.MediumWorldLodBiasQuarters = -1;
+
+      const auto opaqueUnderAlphaTest = MakePicaReplacementSamplerKey(
+          worldTex, 1024U, 1024U, 6U, sharpPol,
+          PromotePicaAnisoForOpaqueAlpha(baseSlot0Cutout, 0U, true, true),
+          EffectivePicaAlphaTestCutout(true, true), false);
+      const auto mediumOpaqueUnderAlphaTest = MakePicaReplacementSamplerKey(
+          worldTex, 512U, 512U, 6U, sharpPol,
+          PromotePicaAnisoForOpaqueAlpha(baseSlot0Cutout, 0U, true, true),
+          EffectivePicaAlphaTestCutout(true, true), false);
+      const auto realCutout = MakePicaReplacementSamplerKey(
+          worldTex, 1024U, 1024U, 6U, sharpPol,
+          PromotePicaAnisoForOpaqueAlpha(baseSlot0Cutout, 0U, true, false),
+          EffectivePicaAlphaTestCutout(true, false), false);
+      Require(opaqueUnderAlphaTest.Aniso == PicaAnisoClass::Primary &&
+                  opaqueUnderAlphaTest.DrsLodBiasQuarters == -2 &&
+                  mediumOpaqueUnderAlphaTest.DrsLodBiasQuarters == -1 &&
+                  PicaSamplerMaxAnisotropy(opaqueUnderAlphaTest, 16.0F, /*docked=*/false, sharpPol) == 4.0F &&
+                  PicaSamplerMaxAnisotropy(opaqueUnderAlphaTest, 16.0F, /*docked=*/true, sharpPol) == 8.0F &&
+                  realCutout.Aniso == PicaAnisoClass::Secondary &&
+                  realCutout.DrsLodBiasQuarters == 0 &&
+                  PicaSamplerMaxAnisotropy(realCutout, 16.0F, /*docked=*/false, sharpPol) == 2.0F &&
+                  PicaSamplerMaxAnisotropy(realCutout, 16.0F, /*docked=*/true, sharpPol) == 4.0F,
+              "Wave 34B: opaque world textures under AlphaTest get Primary 4x/8x aniso + world LOD bias while true cutouts stay 2x/4x + 0 bias");
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Wave 34 MSAA depth coherence + opaque aniso: ok");
+  }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;
 }

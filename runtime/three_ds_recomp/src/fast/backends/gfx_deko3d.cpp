@@ -1605,6 +1605,10 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 mResources.SmallImageSlabCount(), mResources.LargeImageSlabCount(),
                 mResources.GeometrySlabCount(), static_cast<unsigned long long>(mResources.SlabBytes() >> 20),
                 mTargets.LiveCopySurfaces(), mTargets.LiveDerivedCopies(), mTargets.RetiredBlocks());
+    if (mCounters.PicaMsaaReenters != 0U) {
+        Deko3d::Log("pica msaa (%s): reenters=%llu", when,
+                    static_cast<unsigned long long>(mCounters.PicaMsaaReenters));
+    }
     const uint64_t smaaFastPasses = mCounters.PicaFusedSmaaPostFastGi1Passes +
                                     mCounters.PicaFusedSmaaPostFastGi2Passes +
                                     mCounters.PicaFusedSmaaPostFastNoGiPasses +

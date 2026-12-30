@@ -117,6 +117,26 @@ struct PicaSamplerPolicy {
     return PicaAnisoClass::Primary;
 }
 
+// When a texture's mip chain is provably 100% opaque (alpha == 255 everywhere),
+// an engine-wide AlphaTestEnabled state cannot create transparent cutout edges
+// on that texture. Preserve Primary anisotropy on unit 0 (when not 2D UI, soft
+// VFX, or an alpha atlas) and honor world LOD bias instead of demoting solid
+// ground/wall surfaces to Secondary 2x/4x cutout filtering.
+[[nodiscard]] constexpr bool EffectivePicaAlphaTestCutout(
+    bool alphaTestCutout, bool textureOpaqueAlpha) noexcept {
+    return alphaTestCutout && !textureOpaqueAlpha;
+}
+
+[[nodiscard]] constexpr PicaAnisoClass PromotePicaAnisoForOpaqueAlpha(
+    PicaAnisoClass baseClass, uint8_t slot, bool alphaTestCutout,
+    bool textureOpaqueAlpha) noexcept {
+    if (alphaTestCutout && textureOpaqueAlpha && slot == 0U &&
+        baseClass == PicaAnisoClass::Secondary) {
+        return PicaAnisoClass::Primary;
+    }
+    return baseClass;
+}
+
 struct PicaSamplerKey {
     bool MinLinear = false;
     bool MagLinear = false;
@@ -7169,30 +7189,39 @@ constexpr void PicaTargetMsaaNoteRawCopy1x(PicaTargetMsaaState& state) noexcept 
     return surfaceFound && (!liveSourceFound || liveSourceVersion == capturedSourceVersion);
 }
 
-// True when a non-lower-screen draw writes to the bound depth/stencil buffer
-// (including full-screen colour+depth clear quads with DepthCompare == Always)
-// or is an active depth/stencil prepass with colour writes disabled, and
-// therefore must activate hardware MSAA so DepthMsaaView stays coherent with
-// subsequent 3D MSAA draws instead of leaving stale previous-frame Z.
+// True when a non-lower-screen draw tests or writes the bound depth/stencil
+// buffer (including full-screen colour+depth clear quads with DepthCompare ==
+// Always and read-only depth/stencil tests) or is an active depth/stencil
+// prepass with colour writes disabled, and therefore must activate hardware
+// MSAA so DepthMsaaView stays coherent with subsequent 3D MSAA draws instead
+// of binding stale 1x DepthView.
 [[nodiscard]] constexpr bool PicaDrawRequiresMsaaForDepthOrStencil(
     bool hasDepthTarget, bool depthOnly, uint8_t colorMask,
     bool depthWriteEnabled, bool stencilWrites, bool depthStencilInert) noexcept {
-    if (hasDepthTarget && (depthWriteEnabled || stencilWrites)) {
+    if (hasDepthTarget && (!depthStencilInert || depthWriteEnabled || stencilWrites)) {
         return true;
     }
     return (depthOnly || colorMask == 0U) && !depthStencilInert;
 }
 
-// A non-UI draw that reads/writes depth or uses stencil on a bound 3D depth
-// target belongs to the active 3D MSAA depth/stencil pass and must never
-// trigger a mid-frame 3D->2D MSAA exit split (which would leave it and later
-// 3D draws testing against an unresolved 1x DepthView lacking DepthMsaaView).
+// Any draw actively comparing against the 3D depth or stencil buffer
+// (effectiveDepthTest or stencilEnabled) belongs to the active 3D MSAA
+// depth/stencil pass and must never trigger a mid-frame 3D->2D MSAA exit split
+// (which would bind an unresolved/stale 1x DepthView lacking DepthMsaaView),
+// even when widescreen placement or UI heuristics tagged it as 2D (e.g. an
+// orthographic depth-tested skybox/backdrop or stencil darken quad). Explicit
+// UI draws with DepthCompare == Always and no stencil (such as 0x1F40 layout
+// panes) still split normally so 2D HUD stays crisp and ungraded at 1x.
 [[nodiscard]] constexpr bool PicaDrawBlocksMsaaExitSplit(
     bool hasDepthTarget, bool depthOnly, uint8_t colorMask,
     bool depthWriteEnabled, bool stencilEnabled, bool depthStencilInert,
     Renderer3ds::PicaCompositionDomain compositionDomain,
     Renderer3ds::PicaCompositionLayer compositionLayer,
-    uint8_t widescreenPlacement) noexcept {
+    uint8_t widescreenPlacement,
+    bool effectiveDepthTest = false) noexcept {
+    if (hasDepthTarget && (effectiveDepthTest || stencilEnabled)) {
+        return true;
+    }
     if (compositionDomain == Renderer3ds::PicaCompositionDomain::Ui ||
         compositionDomain == Renderer3ds::PicaCompositionDomain::Screen ||
         compositionLayer == Renderer3ds::PicaCompositionLayer::Ui ||
@@ -7205,6 +7234,59 @@ constexpr void PicaTargetMsaaNoteRawCopy1x(PicaTargetMsaaState& state) noexcept 
     return PicaDrawRequiresMsaaForDepthOrStencil(
         hasDepthTarget, depthOnly, colorMask, depthWriteEnabled,
         stencilEnabled, depthStencilInert);
+}
+
+// True when a draw reads or writes 3D depth/stencil state (active depth
+// comparison, stencil test/write, or a non-UI depth write) and therefore must
+// bind DepthMsaaView whenever the shared depth surface's authoritative contents
+// live in MSAA. Excludes depthless 2D HUD and 0x1F40 layout panes (is2dUi with
+// DepthCompare == Always and no stencil).
+[[nodiscard]] constexpr bool PicaDrawRequiresAuthoritativeMsaaDepth(
+    bool effectiveDepthTest, bool stencilEnabled, bool depthWriteEnabled,
+    bool is2dUi) noexcept {
+    return effectiveDepthTest || stencilEnabled || (!is2dUi && depthWriteEnabled);
+}
+
+// True when a non-lower-screen draw on an MSAA-capable colour target whose MSAA
+// pass already exited must re-enter MSAA (seeding ColorMsaaView from ColorView)
+// so it pairs with the authoritative DepthMsaaView instead of testing against
+// an unresolved/stale 1x DepthView.
+[[nodiscard]] constexpr bool PicaTargetMsaaShouldReenterForAuthoritativeDepth(
+    bool isLowerPass, bool targetSecondaryLowerScreen,
+    uint8_t targetMsaaSamples, bool targetHasMsaaSurface,
+    bool targetMsaaActive, bool targetMsaaPendingActivation,
+    bool hasDepthTarget, uint8_t depthMsaaSamples, bool depthHasMsaaSurface,
+    bool depthMsaaAuthoritative,
+    bool effectiveDepthTest, bool stencilEnabled, bool depthWriteEnabled,
+    bool is2dUi) noexcept {
+    return !isLowerPass && !targetSecondaryLowerScreen &&
+           targetMsaaSamples > 1U && targetHasMsaaSurface &&
+           !targetMsaaActive && !targetMsaaPendingActivation &&
+           hasDepthTarget && depthMsaaSamples == targetMsaaSamples &&
+           depthHasMsaaSurface && depthMsaaAuthoritative &&
+           PicaDrawRequiresAuthoritativeMsaaDepth(
+               effectiveDepthTest, stencilEnabled, depthWriteEnabled, is2dUi);
+}
+
+// True when an MSAA-capable colour target still in PendingActivation (e.g. a
+// secondary top-screen colour target or sub-viewport pass sharing a depth
+// buffer already populated in MSAA) must activate MSAA so it pairs with the
+// authoritative DepthMsaaView rather than binding stale 1x DepthView.
+[[nodiscard]] constexpr bool PicaTargetMsaaShouldActivateForAuthoritativeDepth(
+    bool isLowerPass, bool targetSecondaryLowerScreen,
+    uint8_t targetMsaaSamples, bool targetHasMsaaSurface,
+    bool targetMsaaActive, bool targetMsaaPendingActivation,
+    bool hasDepthTarget, uint8_t depthMsaaSamples, bool depthHasMsaaSurface,
+    bool depthMsaaAuthoritative,
+    bool effectiveDepthTest, bool stencilEnabled, bool depthWriteEnabled,
+    bool is2dUi) noexcept {
+    return !isLowerPass && !targetSecondaryLowerScreen &&
+           targetMsaaSamples > 1U && targetHasMsaaSurface &&
+           !targetMsaaActive && targetMsaaPendingActivation &&
+           hasDepthTarget && depthMsaaSamples == targetMsaaSamples &&
+           depthHasMsaaSurface && depthMsaaAuthoritative &&
+           PicaDrawRequiresAuthoritativeMsaaDepth(
+               effectiveDepthTest, stencilEnabled, depthWriteEnabled, is2dUi);
 }
 
 // Host-testable model of lazy 3D hardware MSAA activation + deferred color

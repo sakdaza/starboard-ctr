@@ -229,6 +229,9 @@ struct PicaDepthTarget {
     float Pending1xClearDepth = 1.0F;
     uint8_t Pending1xClearStencilMask = 0xFFU;
     uint8_t Pending1xClearStencil = 0U;
+    // True once DepthMsaaView holds the authoritative 3D depth/stencil contents
+    // for this surface (cleared/written in MSAA and not yet reset by a 1x clear).
+    bool MsaaAuthoritative = false;
 };
 
 struct PicaDisplayCopy {
