@@ -2030,6 +2030,109 @@ void TestWave37PrimaryAlphaCacheClearQuadAndEarlyConstWProbe() {
     }
 }
 
+void TestWave38GuardedPrimaryAlphaCache() {
+    // End-to-end test of BuildSm3dlPicaVulkanDrawPlan + PrimaryAlphaCache on a
+    // 3-way float-uniform-dispatched shader (c89.w == c93.x / c93.y / else).
+    // Static float-agnostic CFG cannot merge 3 distinct terms; the guarded
+    // fallback resolves each branch and caches its guards so switching c89.w
+    // across draws returns the exact branch provenance on every pass.
+    Sm3dlPicaDrawSubmission sub = MakeSubmission(9038U, 0U, 0x18100000U, false);
+    sub.State.ShaderInterface.OutputMask = 0x3U;
+    sub.State.ShaderInterface.VertexMainOffset = 0U;
+    sub.Packet.Registers[0x04FU] = 1U;
+    sub.Packet.Registers[0x050U] = 0x03020100U;
+    sub.Packet.Registers[0x051U] = 0x0B0A0908U; // o1 = PrimaryColor (a = semantic 11)
+    sub.Packet.Registers[0x2BDU] = 0x3U;
+
+    const auto makeDesc = [](uint32_t mask, uint32_t s1, uint32_t s2) {
+        return (mask & 0xFU) | ((s1 & 0xFFU) << 5U) | ((s2 & 0xFFU) << 14U) | (0x1BU << 23U);
+    };
+    const auto swz4 = [](uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+        return (a << 6U) | (b << 4U) | (c << 2U) | d;
+    };
+    const uint32_t dAll = makeDesc(0xFU, swz4(0, 1, 2, 3), swz4(0, 1, 2, 3));
+    const uint32_t dXY_W = makeDesc(0xCU, swz4(3, 3, 3, 3), swz4(0, 0, 0, 0));
+    const uint32_t dCmpMode = makeDesc(0xFU, swz4(0, 1, 1, 1), swz4(0, 1, 1, 1));
+    const uint32_t dY = makeDesc(0xFU, swz4(1, 1, 1, 1), swz4(0, 1, 2, 3));
+    const uint32_t dZ_V = makeDesc(0xFU, swz4(2, 2, 2, 2), swz4(0, 1, 2, 3));
+    sub.Packet.VertexShader.Swizzles[0] = dAll;
+    sub.Packet.VertexShader.Swizzles[1] = dXY_W;
+    sub.Packet.VertexShader.Swizzles[2] = dCmpMode;
+    sub.Packet.VertexShader.Swizzles[3] = dY;
+    sub.Packet.VertexShader.Swizzles[4] = dZ_V;
+    sub.Packet.VertexShader.SwizzleWordCount = 5U;
+
+    const auto encF1 = [](uint32_t op, uint32_t dst, uint32_t s1, uint32_t s2, uint32_t desc) {
+        return (op << 26U) | ((dst & 0x1FU) << 21U) | ((s1 & 0x7FU) << 12U) | ((s2 & 0x1FU) << 7U) | (desc & 0x7FU);
+    };
+    const auto encCmp = [](uint32_t s1, uint32_t s2, uint32_t ox, uint32_t oy, uint32_t desc) {
+        return (0x2EU << 26U) | ((ox & 7U) << 24U) | ((oy & 7U) << 21U) | ((s1 & 0x7FU) << 12U) | ((s2 & 0x1FU) << 7U) | (desc & 0x7FU);
+    };
+    const auto encIfc = [](uint32_t dest, uint32_t num, uint32_t cond, bool refX, bool refY) {
+        return (0x28U << 26U) | (static_cast<uint32_t>(refX) << 25U) | (static_cast<uint32_t>(refY) << 24U) |
+               ((cond & 3U) << 22U) | ((dest & 0xFFFU) << 10U) | (num & 0xFFU);
+    };
+    // PC 0: MOV r0.xy, c89.wwww
+    // PC 1: CMP c93.xyyy (EQ,EQ) r0.xyyy
+    // PC 2: IFC condX==1 dest=5 num=6 (end=11)
+    // PC 3: MUL o1, c90.zzzz, v3         (Mode 0: InputTimesUniform)
+    // PC 4: NOP
+    // PC 5: IFC condY==1 dest=8 num=3 (end=11)
+    // PC 6: MOV o1, c93.yyyy             (Mode 1: Uniform)
+    // PC 7: NOP
+    // PC 8: MUL r9, c90.zzzz, v3         (Mode 2: InputTimesTwoUniforms)
+    // PC 9: MUL o1, c8, r9
+    // PC 10: NOP
+    // PC 11: END
+    sub.Packet.VertexShader.Program[0] = encF1(0x13U, 0x10U, 0x20U + 89U, 0U, 1U);
+    sub.Packet.VertexShader.Program[1] = encCmp(0x20U + 93U, 0x10U, 0U, 0U, 2U);
+    sub.Packet.VertexShader.Program[2] = encIfc(5U, 6U, 2U, true, false);
+    sub.Packet.VertexShader.Program[3] = encF1(0x08U, 1U, 0x20U + 90U, 3U, 4U);
+    sub.Packet.VertexShader.Program[4] = 0x21U << 26U;
+    sub.Packet.VertexShader.Program[5] = encIfc(8U, 3U, 3U, false, true);
+    sub.Packet.VertexShader.Program[6] = encF1(0x13U, 1U, 0x20U + 93U, 0U, 3U);
+    sub.Packet.VertexShader.Program[7] = 0x21U << 26U;
+    sub.Packet.VertexShader.Program[8] = encF1(0x08U, 0x19U, 0x20U + 90U, 3U, 4U);
+    sub.Packet.VertexShader.Program[9] = encF1(0x08U, 1U, 0x20U + 8U, 0x19U, 0U);
+    sub.Packet.VertexShader.Program[10] = 0x21U << 26U;
+    sub.Packet.VertexShader.Program[11] = 0x22U << 26U;
+    sub.Packet.VertexShader.ProgramWordCount = 12U;
+
+    sub.Packet.VertexShader.FloatUniforms[93] = {0.0F, 1.0F, 2.0F, 3.0F};
+    sub.Packet.VertexShader.FloatUniforms[8] = {1.0F, 1.0F, 1.0F, 1.0F};
+    sub.Packet.VertexShader.FloatUniforms[90] = {1.0F, 1.0F, 1.0F, 1.0F};
+
+    Sm3dlPicaVulkanShaderSourceCache cache;
+    cache.MinimalPlan = true;
+    cache.SkipTemporalProgram = true;
+    std::string err;
+
+    using Kind = Fast::Renderer3ds::PicaPrimaryColorAlphaKind;
+    const std::array<std::pair<float, Kind>, 3> modes{{
+        {0.0F, Kind::InputTimesUniform},
+        {1.0F, Kind::Uniform},
+        {2.0F, Kind::InputTimesTwoUniforms},
+    }};
+    for (int pass = 0; pass < 3; ++pass) {
+        for (const auto& [modeVal, expectedKind] : modes) {
+            sub.Packet.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, 0.0F, modeVal};
+            Sm3dlPicaVulkanDrawPlan plan;
+            Require(BuildSm3dlPicaVulkanDrawPlan(sub, plan, &err, &cache), err);
+            const auto& prov = plan.VertexShader.PrimaryColorAlphaProvenance;
+            Require(prov.Kind == expectedKind && prov.GuardCount >= 1U,
+                    "Wave 38: guarded PrimaryAlphaCache must return exact branch provenance across mode switches");
+        }
+    }
+    // Negative: NaN in mode uniform must never hit a cached branch and must fail closed to Unknown.
+    sub.Packet.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, 0.0F, std::numeric_limits<float>::quiet_NaN()};
+    {
+        Sm3dlPicaVulkanDrawPlan plan;
+        Require(BuildSm3dlPicaVulkanDrawPlan(sub, plan, &err, &cache), err);
+        Require(plan.VertexShader.PrimaryColorAlphaProvenance.Kind == Kind::Unknown,
+                "Wave 38 negative: NaN float uniform must miss cached guards and fail closed to Unknown");
+    }
+}
+
 int main() {
     TestPlanBuildAllocations();
     TestResolvedFrameOutlivesItsBatch(true);
@@ -2047,6 +2150,7 @@ int main() {
     TestSmallVectorSpillAndFreshPlanAllocations();
     TestPredecodeBurstAndIncrementalPromptness();
     TestWave37PrimaryAlphaCacheClearQuadAndEarlyConstWProbe();
+    TestWave38GuardedPrimaryAlphaCache();
     std::cout << "sm3dl_native_pica_deferred_plan_tests: ok\n";
     return 0;
 }

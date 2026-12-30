@@ -3095,14 +3095,19 @@ constexpr uint32_t kEarlySubmitDefaultMaxPartsPerFrame = 1U;
 // still fires every kEarlySubmitDisabledEmergencyDraws (256) draws on huge cold
 // room loads. Emergency flushes count as parts, so a frame that took one before
 // part 1 gets at most one more steady-state part.
-constexpr uint32_t kEarlySubmitSecondPartHeavyPreviousDraws = 180U; // prev that predicts a heavy frame
+constexpr uint32_t kEarlySubmitSecondPartHeavyPreviousDraws = 180U; // legacy prev that predicts a heavy frame
 constexpr uint32_t kEarlySubmitSecondPartMinFrameDraws = 160U;      // legacy floor (64-draw kickoff)
-// Balanced floor when Auto raises a >= 192-draw heavy scene to 2 parts with the
-// 40-draw kickoff (40 + 80 = 120): splits ~205-draw outdoor frames evenly
-// (~40 | 82 | 83 instead of 40 | 120 | 45), closing mid-frame GPU idle holes.
-constexpr uint32_t kEarlySubmitSecondPartBalancedMinFrameDraws = 120U;
-constexpr uint32_t kEarlySubmitSecondPartMinStrideDraws = 80U;      // draws since the last flush
-constexpr uint32_t kEarlySubmitSecondPartMinTailDraws = 32U;        // predicted draws left after part 2
+// Balanced floor/stride/tail used only by EarlySubmitPartsMode::Auto when a
+// >= 96-draw scene has sustained GPU idle between part 1 and EndFrame: splits
+// medium-heavy frames evenly (e.g. 40 | 33 | 34 at 107 draws, 40 | 57 | 58 at
+// 155 draws, 40 | 82 | 83 at 205 draws) while keeping Fixed and explicit
+// Aligned modes on the legacy >= 180-draw schedule.
+constexpr uint32_t kEarlySubmitSecondPartBalancedPreviousDraws = 96U;
+constexpr uint32_t kEarlySubmitSecondPartBalancedMinFrameDraws = 72U;
+constexpr uint32_t kEarlySubmitSecondPartBalancedMinStrideDraws = 32U;
+constexpr uint32_t kEarlySubmitSecondPartBalancedMinTailDraws = 24U;
+constexpr uint32_t kEarlySubmitSecondPartMinStrideDraws = 80U;      // legacy draws since the last flush
+constexpr uint32_t kEarlySubmitSecondPartMinTailDraws = 32U;        // legacy predicted draws left after part 2
 constexpr uint32_t kEarlySubmitSafetyMaxPartsPerFrame = 12U;
 constexpr uint32_t kEarlySubmitPressureChunkThreshold = 3U; // >= 192 KiB open cmd list
 constexpr uint32_t kEarlySubmitDisabledEmergencyDraws = 256U;
@@ -3164,31 +3169,39 @@ constexpr uint32_t kEarlySubmitPrepassMinShadedDraws = 12U;
 [[nodiscard]] constexpr uint32_t PlanEarlySubmitSecondPartDraw(uint32_t lastPartDraw,
                                                                uint32_t previousFrameDraws,
                                                                bool balancedFloor = false) noexcept {
-    uint64_t stride = kEarlySubmitSecondPartMinStrideDraws;
-    if (previousFrameDraws >= kEarlySubmitSecondPartHeavyPreviousDraws && previousFrameDraws > lastPartDraw) {
+    const bool useBalanced =
+        balancedFloor && previousFrameDraws >= kEarlySubmitSecondPartBalancedPreviousDraws;
+    const uint32_t minFrameDraws =
+        useBalanced ? kEarlySubmitSecondPartBalancedMinFrameDraws : kEarlySubmitSecondPartMinFrameDraws;
+    const uint32_t minStrideDraws =
+        useBalanced ? kEarlySubmitSecondPartBalancedMinStrideDraws : kEarlySubmitSecondPartMinStrideDraws;
+    uint64_t stride = minStrideDraws;
+    if ((useBalanced || previousFrameDraws >= kEarlySubmitSecondPartHeavyPreviousDraws) &&
+        previousFrameDraws > lastPartDraw) {
         stride = std::max<uint64_t>(stride, (previousFrameDraws - lastPartDraw) / 2U);
     }
-    const uint32_t minFrameDraws =
-        (balancedFloor && previousFrameDraws >= kEarlySubmitSecondPartHeavyPreviousDraws)
-            ? kEarlySubmitSecondPartBalancedMinFrameDraws
-            : kEarlySubmitSecondPartMinFrameDraws;
     const uint64_t at =
         std::max<uint64_t>(minFrameDraws, static_cast<uint64_t>(lastPartDraw) + stride);
     return static_cast<uint32_t>(std::min<uint64_t>(at, ~uint32_t{0}));
 }
 
-// Part 2 would be followed by fewer than 32 draws of a similarly sized frame
-// (the EndFrame flush is about to take them anyway), or the frame has only
-// just outgrown the previous one (jitter of a steady scene, not a jump).
+// Part 2 would be followed by fewer than the minimum tail draws of a similarly
+// sized frame (the EndFrame flush is about to take them anyway), or the frame
+// has only just outgrown the previous one (jitter of a steady scene, not a
+// jump).
 [[nodiscard]] constexpr bool IsEarlySubmitSecondPartTailShort(uint32_t drawsThisFrame,
-                                                              uint32_t previousFrameDraws) noexcept {
+                                                              uint32_t previousFrameDraws,
+                                                              bool balancedFloor = false) noexcept {
     if (previousFrameDraws == 0U) {
         return false; // no prediction
     }
+    const uint32_t minTail =
+        (balancedFloor && previousFrameDraws >= kEarlySubmitSecondPartBalancedPreviousDraws)
+            ? kEarlySubmitSecondPartBalancedMinTailDraws
+            : kEarlySubmitSecondPartMinTailDraws;
     const uint64_t draws = drawsThisFrame;
     const uint64_t previous = previousFrameDraws;
-    return draws + kEarlySubmitSecondPartMinTailDraws > previous &&
-           draws < previous + kEarlySubmitSecondPartMinTailDraws;
+    return draws + minTail > previous && draws < previous + minTail;
 }
 
 // Part 2 and later steady-state parts (only part 2 exists while
@@ -3199,19 +3212,20 @@ constexpr uint32_t kEarlySubmitPrepassMinShadedDraws = 12U;
     if (drawsSincePart == 0U || drawsSincePart > drawsThisFrame) {
         return false; // nothing recorded since the last flush / inconsistent counters
     }
+    const bool useBalanced =
+        balancedFloor && previousFrameDraws >= kEarlySubmitSecondPartBalancedPreviousDraws;
     const uint32_t minFrameDraws =
-        (balancedFloor && previousFrameDraws >= kEarlySubmitSecondPartHeavyPreviousDraws)
-            ? kEarlySubmitSecondPartBalancedMinFrameDraws
-            : kEarlySubmitSecondPartMinFrameDraws;
-    if (drawsThisFrame < minFrameDraws ||
-        drawsSincePart < kEarlySubmitSecondPartMinStrideDraws) {
+        useBalanced ? kEarlySubmitSecondPartBalancedMinFrameDraws : kEarlySubmitSecondPartMinFrameDraws;
+    const uint32_t minStrideDraws =
+        useBalanced ? kEarlySubmitSecondPartBalancedMinStrideDraws : kEarlySubmitSecondPartMinStrideDraws;
+    if (drawsThisFrame < minFrameDraws || drawsSincePart < minStrideDraws) {
         return false;
     }
     if (drawsThisFrame < PlanEarlySubmitSecondPartDraw(drawsThisFrame - drawsSincePart, previousFrameDraws,
                                                        balancedFloor)) {
         return false;
     }
-    return !IsEarlySubmitSecondPartTailShort(drawsThisFrame, previousFrameDraws);
+    return !IsEarlySubmitSecondPartTailShort(drawsThisFrame, previousFrameDraws, balancedFloor);
 }
 
 // Decides whether to submit the current partial scene to the GPU (the schedule
@@ -3425,12 +3439,13 @@ enum class EarlySubmitAlignedStep : uint8_t {
     if (drawsSincePart == 0U || drawsSincePart > drawsRecorded) {
         return EarlySubmitAlignedStep::NotArmed; // nothing since the last flush / inconsistent counters
     }
+    const bool useBalanced =
+        balancedFloor && previousFrameDraws >= kEarlySubmitSecondPartBalancedPreviousDraws;
     const uint32_t minFrameDraws =
-        (balancedFloor && previousFrameDraws >= kEarlySubmitSecondPartHeavyPreviousDraws)
-            ? kEarlySubmitSecondPartBalancedMinFrameDraws
-            : kEarlySubmitSecondPartMinFrameDraws;
-    if (drawsRecorded < minFrameDraws ||
-        drawsSincePart < kEarlySubmitSecondPartMinStrideDraws) {
+        useBalanced ? kEarlySubmitSecondPartBalancedMinFrameDraws : kEarlySubmitSecondPartMinFrameDraws;
+    const uint32_t minStrideDraws =
+        useBalanced ? kEarlySubmitSecondPartBalancedMinStrideDraws : kEarlySubmitSecondPartMinStrideDraws;
+    if (drawsRecorded < minFrameDraws || drawsSincePart < minStrideDraws) {
         return EarlySubmitAlignedStep::Early;
     }
     const uint32_t planned =
@@ -3438,14 +3453,18 @@ enum class EarlySubmitAlignedStep : uint8_t {
     if (drawsRecorded < planned) {
         return EarlySubmitAlignedStep::Early;
     }
-    if (drawsRecorded - planned > kEarlySubmitAlignedWindowDraws) {
-        if (IsEarlySubmitSecondPartTailShort(planned, previousFrameDraws) &&
-            IsEarlySubmitSecondPartTailShort(drawsRecorded, previousFrameDraws)) {
+    const uint32_t windowDraws =
+        (useBalanced && previousFrameDraws > planned + 1U)
+            ? std::min<uint32_t>(kEarlySubmitAlignedWindowDraws, previousFrameDraws - planned - 2U)
+            : kEarlySubmitAlignedWindowDraws;
+    if (drawsRecorded - planned > windowDraws) {
+        if (IsEarlySubmitSecondPartTailShort(planned, previousFrameDraws, balancedFloor) &&
+            IsEarlySubmitSecondPartTailShort(drawsRecorded, previousFrameDraws, balancedFloor)) {
             return EarlySubmitAlignedStep::TailShort;
         }
         return EarlySubmitAlignedStep::Expired;
     }
-    if (IsEarlySubmitSecondPartTailShort(drawsRecorded, previousFrameDraws)) {
+    if (IsEarlySubmitSecondPartTailShort(drawsRecorded, previousFrameDraws, balancedFloor)) {
         return EarlySubmitAlignedStep::TailShort;
     }
     return boundaryDrained ? EarlySubmitAlignedStep::Submit : EarlySubmitAlignedStep::Waiting;
@@ -3465,18 +3484,19 @@ struct EarlySubmitGpuSample {
 // The adaptive cap of Auto: 1 part (the kickoff) or 2 (kickoff + aligned part
 // 2), decided from windows of heavy frames.
 //
-// Heavy frame: >= 192 recorded draws (the smallest steady frame the schedule
-// gives a part 2). Lighter frames are not counted; a frame busy for more than
-// two refreshes (a hitch, a cold burst) is not counted either.
+// Heavy frame: >= 96 recorded draws (the smallest steady frame the balanced
+// Auto schedule gives a part 2: 72-draw floor + 24-draw minimum tail). Lighter
+// frames are not counted; a frame busy for more than two refreshes (a hitch, a
+// cold burst) is not counted either.
 //
-//   1 -> 2  A window of 32 heavy frames whose mean idle is >= 1.00 ms, with
-//           half of its frames or more at >= 1.00 ms each. No busy cap: a GPU
-//           that is busy 13 ms and idle 3 ms is the frame that misses its
+//   1 -> 2  A window of 32 heavy frames whose mean idle is >= 0.50 ms, with
+//           half of its frames or more at >= 0.50 ms each. No busy cap: a GPU
+//           that is busy 13 ms and idle 1 ms is the frame that misses its
 //           refresh because of the wait. The window's means are the baseline.
 //   2 -> 1  Every later window of 32 heavy frames is checked, in this order:
 //           barrier  mean barrier > reference barrier + 0.25 ms;
 //           idle     mean idle did not drop below the baseline idle by
-//                    max(0.25 ms, a quarter of the baseline idle);
+//                    max(0.20 ms, a quarter of the baseline idle);
 //           busy     mean busy > reference busy + max(0.50 ms, half of the
 //                    idle that was saved).
 //           The reference is the baseline for the first window after the raise
@@ -3492,12 +3512,12 @@ struct EarlySubmitGpuSample {
 constexpr uint32_t kEarlySubmitAdaptiveWindowFrames = 32U;
 constexpr uint32_t kEarlySubmitAdaptiveSettleFrames = 4U;
 constexpr uint32_t kEarlySubmitAdaptiveMinFrameDraws =
-    kEarlySubmitSecondPartMinFrameDraws + kEarlySubmitSecondPartMinTailDraws;
-constexpr uint64_t kEarlySubmitAdaptiveRaiseIdleNs = 1'000'000U;
+    kEarlySubmitSecondPartBalancedMinFrameDraws + kEarlySubmitSecondPartBalancedMinTailDraws;
+constexpr uint64_t kEarlySubmitAdaptiveRaiseIdleNs = 500'000U;
 constexpr uint64_t kEarlySubmitAdaptiveMaxSampleBusyNs = 33'333'333U;
 constexpr uint64_t kEarlySubmitAdaptiveBarrierSlackNs = 250'000U;
 constexpr uint64_t kEarlySubmitAdaptiveBusySlackNs = 500'000U;
-constexpr uint64_t kEarlySubmitAdaptiveMinIdleGainNs = 250'000U;
+constexpr uint64_t kEarlySubmitAdaptiveMinIdleGainNs = 200'000U;
 constexpr uint32_t kEarlySubmitAdaptiveHoldoffBaseFrames = 300U;
 constexpr uint32_t kEarlySubmitAdaptiveHoldoffMaxShift = 5U;
 constexpr uint32_t kEarlySubmitAdaptiveStableWindows = 8U;

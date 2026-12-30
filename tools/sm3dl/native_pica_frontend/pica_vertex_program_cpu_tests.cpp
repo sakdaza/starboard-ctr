@@ -3926,6 +3926,280 @@ void TestWave37StaticCfgTaint() {
     }
 }
 
+void TestWave38UniformGuardedAlphaProvenance() {
+    using Kind = Sm3dlNativeGame::PicaOutputComponentProvenanceKind;
+    using Why = Sm3dlNativeGame::PicaOutputComponentUnknownWhy;
+    using Sm3dlNativeGame::ClassifyPicaPrimaryColorAlphaProvenance;
+
+    std::array<std::array<float, 4>, 96> fu{};
+    fu[93] = {0.0F, 1.0F, 2.0F, 3.0F};
+    fu[8] = {1.0F, 1.0F, 1.0F, 1.0F};
+    fu[90] = {1.0F, 1.0F, 1.0F, 1.0F};
+    fu[78] = {1.0F, 1.0F, 1.0F, 0.6F};
+    fu[81] = {1.0F, 1.0F, 1.0F, 0.5F};
+    fu[84] = {1.0F, 1.0F, 1.0F, 0.25F};
+    fu[87] = {1.0F, 1.0F, 1.0F, 0.25F};
+
+    // 1. 3-way uniform-dispatched uber-shader with post-o1 subroutine containing
+    //    irrelevant uniform CMP+IFC branches (must NOT add spurious guards!).
+    {
+        Shader s;
+        const uint32_t dAll = s.Desc("xyzw");
+        const uint32_t dXY_W = s.Desc("xy", "wwww", "xxxx");
+        const uint32_t dCmpMode = s.Desc("xyzw", "xyyy", "xyyy");
+        const uint32_t dZ_V = s.Desc("xyzw", "zzzz", "xyzw");
+        const uint32_t dY = s.Desc("xyzw", "yyyy", "xyzw");
+        const uint32_t dX = s.Desc("xyzw", "xxxx", "xyzw");
+        const uint32_t dW = s.Desc("w", "wwww", "wwww");
+        const uint32_t dCmpL01 = s.Desc("xyzw", "yyyy", "xyyy");
+        const uint32_t dCmpL23 = s.Desc("xyzw", "yyyy", "zwww");
+        const uint32_t dXY = s.Desc("xy", "xxxx", "xxxx");
+
+        // PC 0..9: 3-way dispatch on c89.w == c93.x / c93.y / else
+        //   PC 0: MOV r0.xy, c89.wwww
+        //   PC 1: CMP c93.xyyy (EQ,EQ) r0.xyyy
+        //   PC 2: IFC condX==1 dest=5 num=4 (end=9) -> if c89.w==c93.x: CALL 10..39
+        //   PC 3: CALL dest=10 num=30 (end=40)
+        //   PC 4: NOP
+        //   PC 5: IFC condY==1 dest=8 num=1 (end=9) -> if c89.w==c93.y: CALL 40..42
+        //   PC 6: CALL dest=40 num=2 (end=42)
+        //   PC 7: NOP
+        //   PC 8: CALL dest=42 num=7 (end=49) -> else: CALL 42..49
+        //   PC 9: END
+        // PC 10..39: Branch 1 (u9=vertex lighting 4 uniform lights, u5=vtxcolor, then post-o1 texcoord CMP+IFC)
+        // PC 40..41: Branch 2 (o1 = c93.yyyy)
+        // PC 42..48: Branch 3 (o1 = c8 * (c90.z * v3 if u5 else 1))
+        s.Code = {
+            /*00*/ F1(MOV, R(0), C(89), 0, dXY_W),
+            /*01*/ Cmp(C(93), R(0), EQ, EQ, dCmpMode),
+            /*02*/ F2(IFC, /*dest=*/5U, /*num=*/4U, CondX, true, false),
+            /*03*/ F2(CALL, /*dest=*/10U, /*num=*/31U),
+            /*04*/ F2(NOP, 0U, 0U),
+            /*05*/ F2(IFC, /*dest=*/8U, /*num=*/1U, CondY, false, true),
+            /*06*/ F2(CALL, /*dest=*/41U, /*num=*/2U),
+            /*07*/ F2(NOP, 0U, 0U),
+            /*08*/ F2(CALL, /*dest=*/43U, /*num=*/7U),
+            /*09*/ F2(END, 0U, 0U),
+
+            // Branch 1 (PC 10..40):
+            /*10*/ F2(IFU, /*dest=*/32U, /*num=*/3U, /*u=*/9U), // if u9: vertex lighting (PC 11..31), else PC 32..34
+            /*11*/ F1(MOV, R(0), C(8), 0, dAll),
+            /*12*/ F1(MOV, R(10), C(93), 0, dX),
+            /*13*/ F1(MOV, R(2), C(75), 0, dAll),
+            /*14*/ Cmp(C(93), R(2), EQ, EQ, dCmpL01),
+            /*15*/ F2(IFC, /*dest=*/18U, /*num=*/0U, CondX, true, false),
+            /*16*/ F1(MUL, R(4), C(78), R(0), dAll),
+            /*17*/ F1(ADD, R(10), R(10), R(4), dW),
+            /*18*/ F2(IFC, /*dest=*/21U, /*num=*/0U, CondY, false, true),
+            /*19*/ F1(MUL, R(4), C(81), R(0), dAll),
+            /*20*/ F1(ADD, R(10), R(10), R(4), dW),
+            /*21*/ Cmp(C(93), R(2), EQ, EQ, dCmpL23),
+            /*22*/ F2(IFC, /*dest=*/25U, /*num=*/0U, CondX, true, false),
+            /*23*/ F1(MUL, R(4), C(84), R(0), dAll),
+            /*24*/ F1(ADD, R(10), R(10), R(4), dW),
+            /*25*/ F2(IFC, /*dest=*/28U, /*num=*/0U, CondY, false, true),
+            /*26*/ F1(MUL, R(4), C(87), R(0), dAll),
+            /*27*/ F1(ADD, R(10), R(10), R(4), dW),
+            /*28*/ F2(IFU, /*dest=*/31U, /*num=*/0U, /*u=*/5U),
+            /*29*/ F1(MUL, R(9), C(90), V(3), dZ_V),
+            /*30*/ F1(MUL, R(10), R(10), R(9), dAll),
+            /*31*/ F2(NOP, 0U, 0U),
+            // Else u9 == 0 (PC 32..34):
+            /*32*/ F1(MOV, R(10), C(8), 0, dAll),
+            /*33*/ F2(IFU, /*dest=*/35U, /*num=*/0U, /*u=*/5U),
+            /*34*/ F1(MUL, R(10), C(90), V(3), dZ_V),
+            // Write o1 (PC 35), then post-o1 irrelevant uniform CMP+IFC (PC 36..40):
+            /*35*/ F1(MOV, O(1), R(10), 0, dAll),
+            /*36*/ F1(MOV, R(1), C(89), 0, dXY),
+            /*37*/ Cmp(C(93), R(1), EQ, EQ, dCmpMode),
+            /*38*/ F2(IFC, /*dest=*/40U, /*num=*/0U, CondX, true, false),
+            /*39*/ F1(MOV, O(2), C(93), 0, dX),
+            /*40*/ F2(NOP, 0U, 0U),
+
+            // Branch 2 (PC 41..42):
+            /*41*/ F1(MOV, O(1), C(93), 0, dY),
+            /*42*/ F2(NOP, 0U, 0U),
+
+            // Branch 3 (PC 43..49):
+            /*43*/ F1(MOV, R(10), C(8), 0, dAll),
+            /*44*/ F2(IFU, /*dest=*/47U, /*num=*/0U, /*u=*/5U),
+            /*45*/ F1(MUL, R(9), C(90), V(3), dZ_V),
+            /*46*/ F1(MUL, R(10), R(10), R(9), dAll),
+            /*47*/ F1(MOV, O(1), R(10), 0, dAll),
+            /*48*/ F1(MOV, O(2), C(93), 0, dX),
+            /*49*/ F2(NOP, 0U, 0U),
+        };
+
+        const uint16_t bU5 = static_cast<uint16_t>(1U << 5U);
+        const uint16_t bU9 = static_cast<uint16_t>(1U << 9U);
+        const uint16_t bU9U5 = static_cast<uint16_t>(bU9 | bU5);
+
+        // Static (floatUniforms == nullptr) with u5=1 cannot merge 3 distinct terms -> Unknown(Branch).
+        const auto pStatic = ClassifyPicaPrimaryColorAlphaProvenance(
+            s.Code, s.Descriptors, 0U, bU5, false, true, 1U, 3U, 0x3801001ULL, 0x3801001ULL);
+        Require(pStatic.Kind == Kind::Unknown && pStatic.UnknownWhy == Why::Branch &&
+                    pStatic.GuardCount == 0U,
+                "Wave 38: static float-agnostic 3-way dispatch returns Unknown(Branch)");
+
+        // Mode 0 (c89.w == 0.0), u9=0, u5=1 -> InputTimesUniform(v3.w, c90.z) with EXACTLY 1 guard
+        // (post-o1 CMP+IFC at PC 36..37 must NOT add a spurious guard!).
+        fu[89] = {0.0F, 0.0F, 0.0F, 0.0F};
+        bool fdep = false;
+        const auto pM0 = ClassifyPicaPrimaryColorAlphaProvenance(
+            s.Code, s.Descriptors, 0U, bU5, false, true, 1U, 3U, 0x3801001ULL, 0x3801001ULL,
+            nullptr, nullptr, nullptr, &fu, &fdep);
+        Require(pM0.Kind == Kind::InputTimesUniform && pM0.InputReg == 3U && pM0.InputComp == 3U &&
+                    pM0.UniformRow == 90U && pM0.UniformComp == 2U && pM0.GuardCount == 1U && fdep &&
+                    pM0.Guards[0].RowA == 93U && pM0.Guards[0].CompA == 0U &&
+                    pM0.Guards[0].RowB == 89U && pM0.Guards[0].CompB == 3U &&
+                    (pM0.Guards[0].Flags & 4U) != 0U,
+                "Wave 38: Mode 0 resolves InputTimesUniform with 1 exact guard and 0 post-o1 guards");
+
+        // Re-querying static (floatUniforms == nullptr) still sees cached Unknown(Branch).
+        const auto pStaticAgain = ClassifyPicaPrimaryColorAlphaProvenance(
+            s.Code, s.Descriptors, 0U, bU5, false, true, 1U, 3U, 0x3801001ULL, 0x3801001ULL);
+        Require(pStaticAgain.Kind == Kind::Unknown && pStaticAgain.UnknownWhy == Why::Branch,
+                "Wave 38: guarded fallback never corrupts cached static provenance");
+
+        // Mode 1 (c89.w == 1.0), u9=0, u5=1 -> Uniform(c93.y) with 2 guards.
+        fu[89] = {0.0F, 0.0F, 0.0F, 1.0F};
+        const auto pM1 = ClassifyPicaPrimaryColorAlphaProvenance(
+            s.Code, s.Descriptors, 0U, bU5, false, true, 1U, 3U, 0x3801001ULL, 0x3801001ULL,
+            nullptr, nullptr, nullptr, &fu, &fdep);
+        Require(pM1.Kind == Kind::Uniform && pM1.UniformRow == 93U && pM1.UniformComp == 1U &&
+                    pM1.GuardCount == 2U && fdep,
+                "Wave 38: Mode 1 resolves Uniform(c93.y) with 2 guards");
+
+        // Mode 2 (c89.w == 2.0), u9=0, u5=1 -> InputTimesTwoUniforms(v3.w, c90.z, c8.w) with 2 guards.
+        fu[89] = {0.0F, 0.0F, 0.0F, 2.0F};
+        const auto pM2 = ClassifyPicaPrimaryColorAlphaProvenance(
+            s.Code, s.Descriptors, 0U, bU5, false, true, 1U, 3U, 0x3801001ULL, 0x3801001ULL,
+            nullptr, nullptr, nullptr, &fu, &fdep);
+        Require(pM2.Kind == Kind::InputTimesTwoUniforms && pM2.InputReg == 3U && pM2.InputComp == 3U &&
+                    pM2.GuardCount == 2U && fdep,
+                "Wave 38: Mode 2 resolves InputTimesTwoUniforms with 2 guards");
+
+        // Mode 0, u9=1 (vertex lighting): 0, 2, and 4 active lights.
+        fu[89] = {0.0F, 0.0F, 0.0F, 0.0F};
+        fu[75] = {0.0F, 0.0F, 0.0F, 0.0F};
+        const auto pL0 = ClassifyPicaPrimaryColorAlphaProvenance(
+            s.Code, s.Descriptors, 0U, bU9, false, true, 1U, 3U, 0x3801001ULL, 0x3801001ULL,
+            nullptr, nullptr, nullptr, &fu, &fdep);
+        Require(pL0.Kind == Kind::Uniform && pL0.UniformRow == 93U && pL0.UniformComp == 0U &&
+                    pL0.GuardCount == 5U && fdep,
+                "Wave 38: 0-light vertex-lit branch resolves Uniform(c93.x) with 5 guards");
+
+        fu[75] = {1.0F, 1.0F, 0.0F, 0.0F};
+        const auto pL2 = ClassifyPicaPrimaryColorAlphaProvenance(
+            s.Code, s.Descriptors, 0U, bU9, false, true, 1U, 3U, 0x3801001ULL, 0x3801001ULL,
+            nullptr, nullptr, nullptr, &fu, &fdep);
+        Require(pL2.Kind == Kind::UniformSum && pL2.SumTermCount == 3U && pL2.GuardCount == 5U && fdep,
+                "Wave 38: 2-light vertex-lit branch resolves 3-term UniformSum with 5 guards");
+
+        fu[75] = {1.0F, 1.0F, 1.0F, 1.0F};
+        const auto pL4V = ClassifyPicaPrimaryColorAlphaProvenance(
+            s.Code, s.Descriptors, 0U, bU9U5, false, true, 1U, 3U, 0x3801001ULL, 0x3801001ULL,
+            nullptr, nullptr, nullptr, &fu, &fdep);
+        Require(pL4V.Kind == Kind::InputTimesUniformSum && pL4V.SumTermCount == 5U &&
+                    pL4V.InputReg == 3U && pL4V.InputComp == 3U &&
+                    pL4V.UniformRow == 90U && pL4V.UniformComp == 2U &&
+                    pL4V.GuardCount == 5U && fdep,
+                "Wave 38: 4-light vertex-lit + vertex-color branch resolves 5-term InputTimesUniformSum");
+    }
+
+    // 2. Negative: vertex-attribute CMP never becomes a uniform guard; NaN CMP fails closed;
+    //    post-o1 subroutine that DOES overwrite o1.w is NOT fast-forwarded; >5 sum terms -> Unknown(Op).
+    {
+        Shader sVtxCmp;
+        const uint32_t d = sVtxCmp.Desc("xyzw");
+        sVtxCmp.Code = {
+            Cmp(C(93), V(0), EQ, EQ, d),
+            F2(IFC, /*dest=*/3U, /*num=*/2U, CondX, true, false),
+            F1(MOV, O(1), C(8), 0, d),
+            F1(ADD, O(1), C(8), V(0), d), // else arm is Unknown(Op) -> cannot merge
+            F2(NOP, 0U, 0U),
+            F2(END, 0U, 0U),
+        };
+        bool fdep = true;
+        const auto pVtx = ClassifyPicaPrimaryColorAlphaProvenance(
+            sVtxCmp.Code, sVtxCmp.Descriptors, 0U, 0U, false, true, 1U, 3U, 0x3801002ULL, 0x3801002ULL,
+            nullptr, nullptr, nullptr, &fu, &fdep);
+        Require(pVtx.Kind == Kind::Unknown && pVtx.GuardCount == 0U && !fdep,
+                "Wave 38 negative: vertex-attribute CMP must never record a uniform guard");
+
+        Shader sNanCmp;
+        const uint32_t dN = sNanCmp.Desc("xyzw");
+        sNanCmp.Code = {
+            F1(MOV, R(0), C(93), 0, dN),
+            Cmp(C(50), R(0), EQ, EQ, dN),
+            F2(IFC, /*dest=*/4U, /*num=*/2U, CondX, true, false),
+            F1(MOV, O(1), C(8), 0, dN),
+            F1(ADD, O(1), C(8), V(0), dN),
+            F2(NOP, 0U, 0U),
+            F2(END, 0U, 0U),
+        };
+        fu[50] = {std::numeric_limits<float>::quiet_NaN(), 0.0F, 0.0F, 0.0F};
+        const auto pNan = ClassifyPicaPrimaryColorAlphaProvenance(
+            sNanCmp.Code, sNanCmp.Descriptors, 0U, 0U, false, true, 1U, 3U, 0x3801003ULL, 0x3801003ULL,
+            nullptr, nullptr, nullptr, &fu, &fdep);
+        Require(pNan.Kind == Kind::Unknown && pNan.GuardCount == 0U && !fdep,
+                "Wave 38 negative: NaN float uniform in CMP fails closed without guard");
+
+        // Negated uniform in CMP: CMP -c51.x == c93.y (with c51.x = -1.0 -> -(-1.0) == 1.0 true).
+        Shader sNegCmp;
+        const uint32_t dNeg = sNegCmp.Desc("xyzw", "-xxxx", "yyyy");
+        const uint32_t dPlain = sNegCmp.Desc("xyzw");
+        sNegCmp.Code = {
+            F1(MOV, R(0), C(93), 0, dPlain),
+            Cmp(C(51), R(0), EQ, EQ, dNeg),
+            F2(IFC, /*dest=*/4U, /*num=*/2U, CondX, true, false),
+            F1(MOV, O(1), C(8), 0, dPlain),
+            F1(ADD, O(1), C(8), V(0), dPlain),
+            F2(NOP, 0U, 0U),
+            F2(END, 0U, 0U),
+        };
+        fu[51] = {-1.0F, 0.0F, 0.0F, 0.0F};
+        const auto pNeg = ClassifyPicaPrimaryColorAlphaProvenance(
+            sNegCmp.Code, sNegCmp.Descriptors, 0U, 0U, false, true, 1U, 3U, 0x3801004ULL, 0x3801004ULL,
+            nullptr, nullptr, nullptr, &fu, &fdep);
+        Require(pNeg.Kind == Kind::Uniform && pNeg.UniformRow == 8U && pNeg.GuardCount == 1U &&
+                    (pNeg.Guards[0].Flags & 1U) != 0U && (pNeg.Guards[0].Flags & 4U) != 0U && fdep,
+                "Wave 38: negated uniform CMP records NegA flag and resolves active arm");
+
+        // Post-o1 write inside the same CALL must NOT be skipped by dead-suffix fast-forward!
+        Shader sOverwrite;
+        const uint32_t dO = sOverwrite.Desc("xyzw");
+        sOverwrite.Code = {
+            F2(CALL, /*dest=*/2U, /*num=*/3U),
+            F2(END, 0U, 0U),
+            F1(MOV, O(1), C(8), 0, dO),
+            F1(MOV, O(1), C(9), 0, dO), // overwrites o1.w!
+            F2(NOP, 0U, 0U),
+        };
+        const auto pOvr = ClassifyPicaPrimaryColorAlphaProvenance(
+            sOverwrite.Code, sOverwrite.Descriptors, 0U, 0U, false, true, 1U, 3U, 0x3801005ULL, 0x3801005ULL);
+        Require(pOvr.Kind == Kind::Uniform && pOvr.UniformRow == 9U && pOvr.UniformComp == 3U,
+                "Wave 38 negative: later o1.w write in CALL is never skipped");
+
+        // 6-term pure-uniform ADD exceeds kPicaOutputMaxSumTerms (5) -> fails closed to Unknown(Op).
+        Shader sSum6;
+        const uint32_t dS = sSum6.Desc("xyzw");
+        sSum6.Code = {
+            F1(MOV, R(0), C(10), 0, dS),
+            F1(ADD, R(0), C(11), R(0), dS),
+            F1(ADD, R(0), C(12), R(0), dS),
+            F1(ADD, R(0), C(13), R(0), dS),
+            F1(ADD, R(0), C(14), R(0), dS),
+            F1(ADD, O(1), C(15), R(0), dS), // 6th term
+            F2(END, 0U, 0U),
+        };
+        const auto pSum6 = ClassifyPicaPrimaryColorAlphaProvenance(
+            sSum6.Code, sSum6.Descriptors, 0U, 0U, false, true, 1U, 3U, 0x3801006ULL, 0x3801006ULL);
+        Require(pSum6.Kind == Kind::Unknown && pSum6.UnknownWhy == Why::Op,
+                "Wave 38 negative: 6-term uniform sum exceeds cap and fails closed to Unknown(Op)");
+    }
+}
+
 int main() {
     TestEncoders();
     TestBinaryArithmetic();
@@ -3952,6 +4226,7 @@ int main() {
     TestGeometryEmitAndSetEmit();
     TestPrimaryColorAlphaProvenance();
     TestWave37StaticCfgTaint();
+    TestWave38UniformGuardedAlphaProvenance();
     std::cout << "sm3dl_pica_vertex_program_cpu_tests: ok\n";
     return 0;
 }

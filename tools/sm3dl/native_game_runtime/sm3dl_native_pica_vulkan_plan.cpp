@@ -1545,11 +1545,51 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         const uint16_t effBoolMask = static_cast<uint16_t>(
             plan.VertexShader.Uniforms.BooleanMask & 0xFFFFU);
         const auto& intUniforms = packet.VertexShader.IntegerUniforms;
+        const auto& floatUniforms = packet.VertexShader.FloatUniforms;
+        const auto matchesPrimaryAlphaGuards =
+            [&](const Fast::Renderer3ds::PicaPrimaryColorAlphaProvenance& prov) noexcept -> bool {
+            if (prov.GuardCount == 0U) {
+                return true;
+            }
+            if (prov.GuardCount > Fast::Renderer3ds::kPicaPrimaryColorAlphaMaxGuards) {
+                return false;
+            }
+            for (uint8_t gi = 0U; gi < prov.GuardCount; ++gi) {
+                const auto& g = prov.Guards[gi];
+                if (g.RowA >= 96U || g.CompA >= 4U || g.RowB >= 96U || g.CompB >= 4U) {
+                    return false;
+                }
+                float a = floatUniforms[g.RowA][g.CompA];
+                float b = floatUniforms[g.RowB][g.CompB];
+                if ((g.Flags & 1U) != 0U) a = -a;
+                if ((g.Flags & 2U) != 0U) b = -b;
+                if (!std::isfinite(a) || !std::isfinite(b)) {
+                    return false;
+                }
+                bool cmp = false;
+                switch (g.CmpOp) {
+                    case 0U: cmp = (a == b); break;
+                    case 1U: cmp = (a != b); break;
+                    case 2U: cmp = (a < b); break;
+                    case 3U: cmp = (a <= b); break;
+                    case 4U: cmp = (a > b); break;
+                    case 5U: cmp = (a >= b); break;
+                    case 6U:
+                    case 7U: cmp = true; break;
+                    default: return false;
+                }
+                if (cmp != ((g.Flags & 4U) != 0U)) {
+                    return false;
+                }
+            }
+            return true;
+        };
         bool primaryAlphaHit = false;
         if (vertexEntry != nullptr && vertexEntry->PrimaryAlphaCached &&
             vertexEntry->PrimaryAlphaCacheCount > 0U) {
             if (!vertexEntry->PrimaryAlphaBoolDependent &&
-                !vertexEntry->PrimaryAlphaLoopIntDependent) {
+                !vertexEntry->PrimaryAlphaLoopIntDependent &&
+                !vertexEntry->PrimaryAlphaFloatGuarded) {
                 plan.VertexShader.PrimaryColorAlphaProvenance =
                     vertexEntry->PrimaryAlphaCache[0].Provenance;
                 primaryAlphaHit = true;
@@ -1560,9 +1600,17 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                          e.BoolMask == effBoolMask) &&
                         (!vertexEntry->PrimaryAlphaLoopIntDependent ||
                          e.IntUniforms == intUniforms)) {
-                        plan.VertexShader.PrimaryColorAlphaProvenance = e.Provenance;
-                        primaryAlphaHit = true;
-                        break;
+                        const bool guardOk =
+                            (e.Provenance.Kind != Fast::Renderer3ds::PicaPrimaryColorAlphaKind::Unknown)
+                                ? matchesPrimaryAlphaGuards(e.Provenance)
+                                : (!e.FloatDependent ||
+                                   (e.Provenance.GuardCount > 0U &&
+                                    matchesPrimaryAlphaGuards(e.Provenance)));
+                        if (guardOk) {
+                            plan.VertexShader.PrimaryColorAlphaProvenance = e.Provenance;
+                            primaryAlphaHit = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -1592,6 +1640,9 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             }
             bool boolDependent = false;
             bool loopIntDependent = false;
+            bool floatGuardDependent = false;
+            std::array<std::array<float, 4>, 96> flatFloatUniforms{};
+            floatUniforms.CopyTo(flatFloatUniforms);
             const auto rawProv = ClassifyPicaPrimaryColorAlphaProvenance(
                 std::span<const uint32_t>(packet.VertexShader.Program.data(),
                                           packet.VertexShader.ProgramWordCount),
@@ -1601,8 +1652,8 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 false, sem11Present, sem11Reg, sem11Comp,
                 packet.VertexShader.Program.MutationIdentity(),
                 packet.VertexShader.Swizzles.MutationIdentity(), &boolDependent,
-                &intUniforms, &loopIntDependent);
-            const Fast::Renderer3ds::PicaPrimaryColorAlphaProvenance provenance{
+                &intUniforms, &loopIntDependent, &flatFloatUniforms, &floatGuardDependent);
+            Fast::Renderer3ds::PicaPrimaryColorAlphaProvenance provenance{
                 static_cast<Fast::Renderer3ds::PicaPrimaryColorAlphaKind>(
                     static_cast<uint8_t>(rawProv.Kind)),
                 rawProv.InputReg,
@@ -1630,7 +1681,33 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 rawProv.RequirePositive,
                 static_cast<Fast::Renderer3ds::PicaPrimaryColorAlphaUnknownWhy>(
                     static_cast<uint8_t>(rawProv.UnknownWhy)),
+                rawProv.GuardCount,
+                rawProv.SumTermCount,
+                {},
+                {},
             };
+            for (uint8_t gi = 0U;
+                 gi < rawProv.GuardCount && gi < Fast::Renderer3ds::kPicaPrimaryColorAlphaMaxGuards;
+                 ++gi) {
+                provenance.Guards[gi] = {
+                    rawProv.Guards[gi].RowA,
+                    rawProv.Guards[gi].CompA,
+                    rawProv.Guards[gi].RowB,
+                    rawProv.Guards[gi].CompB,
+                    rawProv.Guards[gi].CmpOp,
+                    rawProv.Guards[gi].Flags,
+                };
+            }
+            for (uint8_t si = 0U;
+                 si < rawProv.SumTermCount && si < Fast::Renderer3ds::kPicaPrimaryColorAlphaMaxSumTerms;
+                 ++si) {
+                provenance.SumTerms[si] = {
+                    rawProv.SumTerms[si].Row0,
+                    rawProv.SumTerms[si].Comp0,
+                    rawProv.SumTerms[si].Row1,
+                    rawProv.SumTerms[si].Comp1,
+                };
+            }
             plan.VertexShader.PrimaryColorAlphaProvenance = provenance;
             if (vertexEntry != nullptr) {
                 vertexEntry->PrimaryAlphaCached = true;
@@ -1638,9 +1715,12 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                     vertexEntry->PrimaryAlphaBoolDependent || boolDependent;
                 vertexEntry->PrimaryAlphaLoopIntDependent =
                     vertexEntry->PrimaryAlphaLoopIntDependent || loopIntDependent;
+                vertexEntry->PrimaryAlphaFloatGuarded =
+                    vertexEntry->PrimaryAlphaFloatGuarded || floatGuardDependent;
                 uint8_t slot = 0U;
                 if (!vertexEntry->PrimaryAlphaBoolDependent &&
-                    !vertexEntry->PrimaryAlphaLoopIntDependent) {
+                    !vertexEntry->PrimaryAlphaLoopIntDependent &&
+                    !vertexEntry->PrimaryAlphaFloatGuarded) {
                     slot = 0U;
                     vertexEntry->PrimaryAlphaCacheCount = 1U;
                     vertexEntry->PrimaryAlphaCacheNext = 0U;
@@ -1653,7 +1733,8 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                         (slot + 1U) %
                         Sm3dlPicaVulkanCachedVertexStructuralState::kPrimaryAlphaCacheCapacity);
                 }
-                vertexEntry->PrimaryAlphaCache[slot] = {effBoolMask, intUniforms, provenance};
+                vertexEntry->PrimaryAlphaCache[slot] = {
+                    effBoolMask, intUniforms, floatGuardDependent, provenance};
             }
         }
     }

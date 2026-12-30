@@ -2371,7 +2371,8 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         const auto kindNeedsInput = [](Renderer3ds::PicaPrimaryColorAlphaKind k) noexcept -> bool {
             return k == Renderer3ds::PicaPrimaryColorAlphaKind::Input ||
                    k == Renderer3ds::PicaPrimaryColorAlphaKind::InputTimesUniform ||
-                   k == Renderer3ds::PicaPrimaryColorAlphaKind::InputTimesTwoUniforms;
+                   k == Renderer3ds::PicaPrimaryColorAlphaKind::InputTimesTwoUniforms ||
+                   k == Renderer3ds::PicaPrimaryColorAlphaKind::InputTimesUniformSum;
         };
         const bool isBinaryClamp =
             primProv.Kind == Renderer3ds::PicaPrimaryColorAlphaKind::MinOfTwo ||

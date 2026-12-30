@@ -82,6 +82,8 @@ enum class PicaOutputComponentProvenanceKind : uint8_t {
     InputTimesTwoUniforms = 6,
     MinOfTwo = 7,
     MaxOfTwo = 8,
+    UniformSum = 9,
+    InputTimesUniformSum = 10,
 };
 
 enum class PicaOutputComponentUnknownWhy : uint8_t {
@@ -93,6 +95,29 @@ enum class PicaOutputComponentUnknownWhy : uint8_t {
     Out = 5,
     NoFlat = 6,
 };
+
+struct PicaOutputGuard {
+    uint8_t RowA = 0U;
+    uint8_t CompA = 0U;
+    uint8_t RowB = 0U;
+    uint8_t CompB = 0U;
+    uint8_t CmpOp = 0U;
+    uint8_t Flags = 0U; // bit0: NegA, bit1: NegB, bit2: ExpectTrue
+
+    [[nodiscard]] constexpr bool operator==(const PicaOutputGuard&) const noexcept = default;
+};
+
+struct PicaOutputSumTerm {
+    uint8_t Row0 = 0U;
+    uint8_t Comp0 = 0U;
+    uint8_t Row1 = 0U;
+    uint8_t Comp1 = 0U; // bits 0..1 = comp1, bit 7 = HasSecondFactor
+
+    [[nodiscard]] constexpr bool operator==(const PicaOutputSumTerm&) const noexcept = default;
+};
+
+inline constexpr uint8_t kPicaOutputMaxGuards = 8U;
+inline constexpr uint8_t kPicaOutputMaxSumTerms = 5U;
 
 struct PicaOutputComponentProvenance {
     PicaOutputComponentProvenanceKind Kind =
@@ -121,6 +146,10 @@ struct PicaOutputComponentProvenance {
     bool HasCeilUniform = false;
     bool RequirePositive = false;
     PicaOutputComponentUnknownWhy UnknownWhy = PicaOutputComponentUnknownWhy::None;
+    uint8_t GuardCount = 0U;
+    uint8_t SumTermCount = 0U;
+    std::array<PicaOutputGuard, kPicaOutputMaxGuards> Guards{};
+    std::array<PicaOutputSumTerm, kPicaOutputMaxSumTerms> SumTerms{};
 
     [[nodiscard]] constexpr bool operator==(
         const PicaOutputComponentProvenance&) const noexcept = default;
@@ -413,6 +442,7 @@ struct FlatVariant {
     bool StaticOutputProvenanceReady = false;
     bool CfgAlphaProvenanceValid = false;
     bool CfgAlphaLoopIntDependent = false;
+    bool CfgAlphaGuardedUnsolvable = false;
     uint8_t CfgAlphaReg = 0;
     uint8_t CfgAlphaComp = 0;
     PicaOutputComponentProvenance CfgAlphaProvenance{};
@@ -1030,6 +1060,7 @@ inline void BuildFlatVariant(const DecodedProgram& prog, uint32_t entryPoint, ui
     out.StaticOutputProvenanceReady = false;
     out.CfgAlphaProvenanceValid = false;
     out.CfgAlphaLoopIntDependent = false;
+    out.CfgAlphaGuardedUnsolvable = false;
     out.CfgTaintChecked = false;
     out.CfgTaintValid = false;
     out.CfgTaintUsesLoopInts = false;
@@ -4084,10 +4115,114 @@ using Why = PicaOutputComponentUnknownWhy;
     return MakeUnknown(CombineUnknownWhy(a, b));
 }
 
+[[nodiscard]] constexpr bool ExtractPureUniformSumTerms(
+    const PicaOutputComponentProvenance& p,
+    std::array<PicaOutputSumTerm, kPicaOutputMaxSumTerms>& out,
+    uint8_t& countOut) noexcept {
+    if (p.HasFloorUniform || p.HasCeilUniform) {
+        return false;
+    }
+    if (p.Kind == Kind::Uniform) {
+        out[0] = {p.UniformRow, p.UniformComp, 0U, 0U};
+        countOut = 1U;
+        return true;
+    }
+    if (p.Kind == Kind::UniformTimesUniform) {
+        out[0] = {p.UniformRow, p.UniformComp, p.Uniform2Row,
+                  static_cast<uint8_t>((p.Uniform2Comp & 3U) | 0x80U)};
+        countOut = 1U;
+        return true;
+    }
+    if (p.Kind == Kind::UniformSum && p.SumTermCount > 0U &&
+        p.SumTermCount <= kPicaOutputMaxSumTerms) {
+        for (uint8_t i = 0U; i < p.SumTermCount; ++i) {
+            out[i] = p.SumTerms[i];
+        }
+        countOut = p.SumTermCount;
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] constexpr PicaOutputComponentProvenance ApplyAdd(
+    const PicaOutputComponentProvenance& a, const PicaOutputComponentProvenance& b) noexcept {
+    std::array<PicaOutputSumTerm, kPicaOutputMaxSumTerms> termsA{};
+    std::array<PicaOutputSumTerm, kPicaOutputMaxSumTerms> termsB{};
+    uint8_t countA = 0U;
+    uint8_t countB = 0U;
+    if (!ExtractPureUniformSumTerms(a, termsA, countA) ||
+        !ExtractPureUniformSumTerms(b, termsB, countB) ||
+        static_cast<unsigned>(countA) + countB > kPicaOutputMaxSumTerms) {
+        return MakeUnknown(CombineUnknownWhy(a, b));
+    }
+    PicaOutputComponentProvenance out{};
+    out.Kind = Kind::UniformSum;
+    out.RequirePositive = true;
+    out.SumTermCount = static_cast<uint8_t>(countA + countB);
+    for (uint8_t i = 0U; i < countA; ++i) {
+        out.SumTerms[i] = termsA[i];
+    }
+    for (uint8_t i = 0U; i < countB; ++i) {
+        out.SumTerms[countA + i] = termsB[i];
+    }
+    return out;
+}
+
 [[nodiscard]] constexpr PicaOutputComponentProvenance ApplyMul(
     const PicaOutputComponentProvenance& a, const PicaOutputComponentProvenance& b) noexcept {
     if (IsSimpleProduct(a) && IsSimpleProduct(b)) {
         return MulSimple(a, b);
+    }
+    // Multiply a pure-uniform sum by an input, input*uniform, or uniform.
+    const auto mulUniformSum = [](const PicaOutputComponentProvenance& sum,
+                                  const PicaOutputComponentProvenance& other) noexcept
+        -> PicaOutputComponentProvenance {
+        if (sum.HasFloorUniform || sum.HasCeilUniform ||
+            other.HasFloorUniform || other.HasCeilUniform ||
+            sum.SumTermCount == 0U || sum.SumTermCount > kPicaOutputMaxSumTerms) {
+            return MakeUnknown(CombineUnknownWhy(sum, other));
+        }
+        if (other.Kind == Kind::Input) {
+            PicaOutputComponentProvenance out = sum;
+            out.Kind = Kind::InputTimesUniformSum;
+            out.InputReg = other.InputReg;
+            out.InputComp = other.InputComp;
+            out.UniformRow = 0xFFU;
+            out.UniformComp = 0U;
+            out.RequirePositive = true;
+            return out;
+        }
+        if (other.Kind == Kind::InputTimesUniform) {
+            PicaOutputComponentProvenance out = sum;
+            out.Kind = Kind::InputTimesUniformSum;
+            out.InputReg = other.InputReg;
+            out.InputComp = other.InputComp;
+            out.UniformRow = other.UniformRow;
+            out.UniformComp = other.UniformComp;
+            out.RequirePositive = true;
+            return out;
+        }
+        if (other.Kind == Kind::Uniform) {
+            for (uint8_t i = 0U; i < sum.SumTermCount; ++i) {
+                if ((sum.SumTerms[i].Comp1 & 0x80U) != 0U) {
+                    return MakeUnknown(CombineUnknownWhy(sum, other));
+                }
+            }
+            PicaOutputComponentProvenance out = sum;
+            for (uint8_t i = 0U; i < out.SumTermCount; ++i) {
+                out.SumTerms[i].Row1 = other.UniformRow;
+                out.SumTerms[i].Comp1 = static_cast<uint8_t>((other.UniformComp & 3U) | 0x80U);
+            }
+            out.RequirePositive = true;
+            return out;
+        }
+        return MakeUnknown(CombineUnknownWhy(sum, other));
+    };
+    if (a.Kind == Kind::UniformSum) {
+        return mulUniformSum(a, b);
+    }
+    if (b.Kind == Kind::UniformSum) {
+        return mulUniformSum(b, a);
     }
     // Positive-factor distribution over MinOfTwo: for s > 0 and t0, t1 >= 0,
     // min(t0, t1) * s == min(t0 * s, t1 * s) (MinOfTwo enforces RequirePositive).
@@ -4623,6 +4758,12 @@ inline void AnalyzeStaticOutputProvenanceInsts(
                     computed[c] = AlphaProvOps::ApplyMul(readLane(inst.Src[0], c), readLane(inst.Src[1], c));
                 }
             }
+        } else if (inst.Op == DecodedOp::Add) {
+            for (unsigned c = 0U; c < 4U; ++c) {
+                if ((inst.WriteMask & (0x8U >> c)) != 0U) {
+                    computed[c] = AlphaProvOps::ApplyAdd(readLane(inst.Src[0], c), readLane(inst.Src[1], c));
+                }
+            }
         } else if (inst.Op == DecodedOp::Min) {
             for (unsigned c = 0U; c < 4U; ++c) {
                 if ((inst.WriteMask & (0x8U >> c)) != 0U) {
@@ -4662,10 +4803,15 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
 [[nodiscard]] inline PicaOutputComponentProvenance AnalyzePrimaryColorAlphaCfg(
     const DecodedProgram& prog, uint32_t entryPoint, uint16_t boolMask,
     const std::array<std::array<uint8_t, 4>, 4>* intUniforms,
-    uint8_t targetOutReg, uint8_t targetOutComp, bool& loopIntDependentOut) {
+    uint8_t targetOutReg, uint8_t targetOutComp, bool& loopIntDependentOut,
+    const std::array<std::array<float, 4>, 96>* floatUniforms = nullptr,
+    bool* usedFloatGuardsOut = nullptr) {
     using Kind = PicaOutputComponentProvenanceKind;
     using Why = PicaOutputComponentUnknownWhy;
     loopIntDependentOut = false;
+    if (usedFloatGuardsOut != nullptr) {
+        *usedFloatGuardsOut = false;
+    }
 
     const DecodedInst* const base = prog.Insts.data();
     const uint32_t codeSize = static_cast<uint32_t>(prog.Insts.size());
@@ -4684,6 +4830,19 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
         [[nodiscard]] constexpr bool operator==(const CmpPredicate&) const noexcept = default;
     };
 
+    struct UniformCmpLane {
+        bool Valid = false;
+        uint8_t RowA = 0U;
+        uint8_t CompA = 0U;
+        uint8_t RowB = 0U;
+        uint8_t CompB = 0U;
+        uint8_t CmpOp = 0U;
+        bool NegA = false;
+        bool NegB = false;
+        bool Value = false;
+        [[nodiscard]] constexpr bool operator==(const UniformCmpLane&) const noexcept = default;
+    };
+
     struct CfgState {
         std::array<std::array<PicaOutputComponentProvenance, 4>, 16> Temp{};
         PicaOutputComponentProvenance TargetOut{};
@@ -4691,6 +4850,7 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
         bool ALKnown = true;
         uint8_t PrevALKnownMask = 0U;
         CmpPredicate LastCmp{};
+        std::array<UniformCmpLane, 2> UniformCmp{};
         [[nodiscard]] constexpr bool operator==(const CfgState&) const noexcept = default;
     };
 
@@ -4706,6 +4866,7 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
         st.ALKnown = true;
         st.PrevALKnownMask = 0U;
         st.LastCmp = {};
+        st.UniformCmp = {};
         return st;
     };
 
@@ -4721,6 +4882,12 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
         out.ALValue = out.ALKnown ? a.ALValue : 0;
         out.PrevALKnownMask = static_cast<uint8_t>(a.PrevALKnownMask & b.PrevALKnownMask);
         out.LastCmp = (a.LastCmp.Valid && a.LastCmp == b.LastCmp) ? a.LastCmp : CmpPredicate{};
+        for (size_t lane = 0U; lane < 2U; ++lane) {
+            out.UniformCmp[lane] =
+                (a.UniformCmp[lane].Valid && a.UniformCmp[lane] == b.UniformCmp[lane])
+                    ? a.UniformCmp[lane]
+                    : UniformCmpLane{};
+        }
         return out;
     };
 
@@ -4753,6 +4920,65 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
                 };
             } else {
                 st.LastCmp = {};
+            }
+            st.UniformCmp = {};
+            if (alResolved && floatUniforms != nullptr) {
+                const auto resolveUniformOperand = [&](const DecodedOperand& op, unsigned lane,
+                                                       uint8_t& rowOut, uint8_t& compOut,
+                                                       bool& negOut) noexcept -> bool {
+                    if (op.AddrReg != 0U) {
+                        return false;
+                    }
+                    const uint8_t sc = op.Swz[lane];
+                    if (op.Reg >= 0x20U) {
+                        const uint8_t row = static_cast<uint8_t>(op.Reg - 0x20U);
+                        if (row >= 96U) {
+                            return false;
+                        }
+                        rowOut = row;
+                        compOut = sc;
+                        negOut = (op.Negate != 0U);
+                        return true;
+                    }
+                    if (op.Reg >= 0x10U && op.Reg < 0x20U) {
+                        const auto& tp = st.Temp[op.Reg - 0x10U][sc];
+                        if (tp.Kind == Kind::Uniform && !tp.HasFloorUniform &&
+                            !tp.HasCeilUniform && tp.UniformRow < 96U) {
+                            rowOut = tp.UniformRow;
+                            compOut = tp.UniformComp;
+                            negOut = (op.Negate != 0U);
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                const uint8_t ops[2] = {inst.Dst, inst.WriteMask};
+                for (unsigned lane = 0U; lane < 2U; ++lane) {
+                    uint8_t rA = 0U, cA = 0U, rB = 0U, cB = 0U;
+                    bool nA = false, nB = false;
+                    if (!resolveUniformOperand(inst.Src[0], lane, rA, cA, nA) ||
+                        !resolveUniformOperand(inst.Src[1], lane, rB, cB, nB)) {
+                        continue;
+                    }
+                    float a = (*floatUniforms)[rA][cA];
+                    float b = (*floatUniforms)[rB][cB];
+                    if (nA) a = -a;
+                    if (nB) b = -b;
+                    if (!std::isfinite(a) || !std::isfinite(b)) {
+                        continue;
+                    }
+                    st.UniformCmp[lane] = {
+                        true,
+                        rA,
+                        cA,
+                        rB,
+                        cB,
+                        static_cast<uint8_t>(ops[lane] & 7U),
+                        nA,
+                        nB,
+                        EvalCompareOp(static_cast<uint8_t>(ops[lane] & 7U), a, b),
+                    };
+                }
             }
             return;
         }
@@ -4827,6 +5053,12 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
                 for (unsigned c = 0U; c < 4U; ++c) {
                     if ((inst.WriteMask & (0x8U >> c)) != 0U) {
                         computed[c] = AlphaProvOps::ApplyMul(readLane(inst.Src[0], c), readLane(inst.Src[1], c));
+                    }
+                }
+            } else if (inst.Op == DecodedOp::Add) {
+                for (unsigned c = 0U; c < 4U; ++c) {
+                    if ((inst.WriteMask & (0x8U >> c)) != 0U) {
+                        computed[c] = AlphaProvOps::ApplyAdd(readLane(inst.Src[0], c), readLane(inst.Src[1], c));
                     }
                 }
             } else if (inst.Op == DecodedOp::Min) {
@@ -5100,18 +5332,205 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
         bool InQueue = false;
     };
 
-    // Precompute CFG merge/entry points so straight-line pure blocks run in a
-    // tight inner loop without allocating per-instruction map nodes.
+    // Precompute CFG merge/entry points and direct writes to (targetOutReg, targetOutComp).
     std::vector<uint8_t> isMergePoint(codeSize, 0U);
+    std::vector<uint8_t> writesTarget(codeSize, 0U);
     isMergePoint[entryPoint] = 1U;
     for (uint32_t i = 0U; i < codeSize; ++i) {
         const DecodedInst& di = base[i];
-        if (di.Op > DecodedOp::Nop) {
+        if (di.Op <= DecodedOp::Nop) {
+            if (di.Op != DecodedOp::Nop && di.Op != DecodedOp::Cmp &&
+                di.Op != DecodedOp::Mova && di.Dst == targetOutReg &&
+                (di.WriteMask & (0x8U >> targetOutComp)) != 0U) {
+                writesTarget[i] = 1U;
+            }
+        } else {
             if (i + 1U < codeSize) isMergePoint[i + 1U] = 1U;
             if (di.Target < codeSize) isMergePoint[di.Target] = 1U;
             if (di.EndOrCount < codeSize) isMergePoint[di.EndOrCount] = 1U;
         }
     }
+
+    // Sound dead-suffix check for a CALL body [startPc, callEnd): returns true
+    // iff no instruction reachable inside [startPc, callEnd) (transitively
+    // through nested forward CALLs) writes (targetOutReg, targetOutComp), and
+    // all control flow stays acyclic and bounded inside the range.
+    const auto canFastForwardCallSuffix =
+        [&](uint32_t startPc, const RingStack<CallEntry, 4>& calls,
+            const RingStack<IfEntry, 8>& ifs, const RingStack<LoopEntry, 4>& loops,
+            bool& mayEndOut) -> bool {
+        mayEndOut = false;
+        if (calls.Empty()) {
+            return false;
+        }
+        const uint32_t callEnd = calls.Top().EndAddress;
+        if (startPc >= callEnd || callEnd > codeSize) {
+            return false;
+        }
+        for (size_t i = 0U; i + 1U < calls.Size(); ++i) {
+            if (calls.At(i).EndAddress > startPc && calls.At(i).EndAddress < callEnd) {
+                return false;
+            }
+        }
+        for (size_t i = 0U; i < ifs.Size(); ++i) {
+            const auto& e = ifs.At(i);
+            if ((e.ElseAddress >= startPc && e.ElseAddress <= callEnd) ||
+                (e.EndAddress >= startPc && e.EndAddress <= callEnd)) {
+                return false;
+            }
+        }
+        for (size_t i = 0U; i < loops.Size(); ++i) {
+            const auto& e = loops.At(i);
+            if ((e.EntryAddress >= startPc && e.EntryAddress <= callEnd) ||
+                (e.EndAddress >= startPc && e.EndAddress <= callEnd)) {
+                return false;
+            }
+        }
+        uint32_t visits = 0U;
+        constexpr uint32_t kMaxSuffixVisits = 1024U;
+        auto checkRange = [&](auto&& self, uint32_t rStart, uint32_t rStop,
+                              uint32_t depth) -> bool {
+            if (rStart >= rStop || rStop > codeSize || depth > 4U) {
+                return false;
+            }
+            std::vector<uint8_t> seen(rStop - rStart, 0U);
+            std::vector<uint32_t> stack;
+            stack.reserve(16U);
+            stack.push_back(rStart);
+            seen[0U] = 1U;
+            const auto pushPc = [&](uint32_t target) -> bool {
+                if (target == rStop) {
+                    return true;
+                }
+                if (target < rStart || target > rStop) {
+                    return false;
+                }
+                if (seen[target - rStart] == 0U) {
+                    seen[target - rStart] = 1U;
+                    stack.push_back(target);
+                }
+                return true;
+            };
+            while (!stack.empty()) {
+                if (++visits > kMaxSuffixVisits) {
+                    return false;
+                }
+                const uint32_t cur = stack.back();
+                stack.pop_back();
+                if (writesTarget[cur] != 0U) {
+                    return false;
+                }
+                const DecodedInst& di = base[cur];
+                if (di.Op == DecodedOp::End) {
+                    mayEndOut = true;
+                    continue;
+                }
+                if (di.Op <= DecodedOp::Nop) {
+                    if (!pushPc(cur + 1U)) return false;
+                    continue;
+                }
+                switch (di.Op) {
+                case DecodedOp::Call:
+                case DecodedOp::Callu:
+                case DecodedOp::Callc:
+                    if (!self(self, di.Target, di.EndOrCount, depth + 1U)) {
+                        return false;
+                    }
+                    if (!pushPc(cur + 1U)) return false;
+                    break;
+                case DecodedOp::Ifu:
+                case DecodedOp::Ifc:
+                    if (di.Target <= cur || di.Target > rStop ||
+                        di.EndOrCount < di.Target || di.EndOrCount > rStop) {
+                        return false;
+                    }
+                    if (!pushPc(cur + 1U) || !pushPc(di.Target) || !pushPc(di.EndOrCount)) {
+                        return false;
+                    }
+                    break;
+                case DecodedOp::Jmpu:
+                case DecodedOp::Jmpc:
+                    if (di.Target <= cur || di.Target > rStop) {
+                        return false;
+                    }
+                    if (!pushPc(cur + 1U) || !pushPc(di.Target)) {
+                        return false;
+                    }
+                    break;
+                default:
+                    return false;
+                }
+            }
+            return true;
+        };
+        return checkRange(checkRange, startPc, callEnd, 0U);
+    };
+
+    std::array<PicaOutputGuard, kPicaOutputMaxGuards> guards{};
+    uint8_t guardCount = 0U;
+    const auto tryResolveUniformGuardBranch =
+        [&](uint8_t condPacked, const std::array<UniformCmpLane, 2>& cmp,
+            bool& takenOut) noexcept -> bool {
+        if (floatUniforms == nullptr) {
+            return false;
+        }
+        const uint8_t condSel = condPacked & 3U;
+        std::array<uint8_t, 2> lanes{};
+        uint8_t laneCount = 0U;
+        if (condSel == 2U) {
+            lanes[laneCount++] = 0U;
+        } else if (condSel == 3U) {
+            lanes[laneCount++] = 1U;
+        } else {
+            lanes[laneCount++] = 0U;
+            lanes[laneCount++] = 1U;
+        }
+        std::array<PicaOutputGuard, 2> pending{};
+        uint8_t pendingCount = 0U;
+        for (uint8_t li = 0U; li < laneCount; ++li) {
+            const auto& cl = cmp[lanes[li]];
+            if (!cl.Valid) {
+                return false;
+            }
+            PicaOutputGuard g{};
+            g.RowA = cl.RowA;
+            g.CompA = cl.CompA;
+            g.RowB = cl.RowB;
+            g.CompB = cl.CompB;
+            g.CmpOp = cl.CmpOp;
+            g.Flags = static_cast<uint8_t>((cl.NegA ? 1U : 0U) | (cl.NegB ? 2U : 0U) |
+                                           (cl.Value ? 4U : 0U));
+            bool dup = false;
+            for (uint8_t gi = 0U; gi < guardCount; ++gi) {
+                if (guards[gi] == g) {
+                    dup = true;
+                    break;
+                }
+                if (guards[gi].RowA == g.RowA && guards[gi].CompA == g.CompA &&
+                    guards[gi].RowB == g.RowB && guards[gi].CompB == g.CompB &&
+                    guards[gi].CmpOp == g.CmpOp &&
+                    ((guards[gi].Flags & 3U) == (g.Flags & 3U))) {
+                    return false;
+                }
+            }
+            for (uint8_t pi = 0U; pi < pendingCount && !dup; ++pi) {
+                if (pending[pi] == g) {
+                    dup = true;
+                }
+            }
+            if (!dup) {
+                pending[pendingCount++] = g;
+            }
+        }
+        if (static_cast<unsigned>(guardCount) + pendingCount > kPicaOutputMaxGuards) {
+            return false;
+        }
+        for (uint8_t pi = 0U; pi < pendingCount; ++pi) {
+            guards[guardCount++] = pending[pi];
+        }
+        takenOut = EvalCondition(condPacked, {cmp[0].Value, cmp[1].Value});
+        return true;
+    };
 
     constexpr size_t kMaxCfgNodes = 2048U;
     constexpr uint32_t kMaxCfgSteps = 32768U;
@@ -5242,10 +5661,32 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
                 break;
             }
             if (inst.Op <= DecodedOp::Nop) {
+                const bool wroteTarget = (writesTarget[pc] != 0U);
                 applyPureInst(inst, st);
                 if (hasScopePopAt(next, calls, ifs, loops, activeScopes)) {
                     enqueueAfterScopePops(next, false, next, calls, ifs, loops, activeScopes, st);
                     break;
+                }
+                if (wroteTarget && st.TargetOut.Kind != Kind::Unknown && !calls.Empty()) {
+                    bool suffixMayEnd = false;
+                    if (canFastForwardCallSuffix(next, calls, ifs, loops, suffixMayEnd)) {
+                        if (suffixMayEnd) {
+                            recordExit(st.TargetOut);
+                        }
+                        for (auto& reg : st.Temp) {
+                            for (auto& lane : reg) {
+                                lane = AlphaProvOps::MakeUnknown(Why::Op);
+                            }
+                        }
+                        st.ALKnown = false;
+                        st.ALValue = 0;
+                        st.LastCmp = {};
+                        st.UniformCmp = {};
+                        const uint32_t callEnd = calls.Top().EndAddress;
+                        enqueueAfterScopePops(callEnd, false, callEnd, calls, ifs, loops,
+                                              activeScopes, st);
+                        break;
+                    }
                 }
                 pc = next;
                 if (pc >= codeSize || isMergePoint[pc] != 0U) {
@@ -5324,6 +5765,19 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
                 break;
             }
             case DecodedOp::Ifc: {
+                bool guardTaken = false;
+                if (tryResolveUniformGuardBranch(inst.WriteMask, st.UniformCmp, guardTaken)) {
+                    if (guardTaken) {
+                        auto ifsTrue = ifs;
+                        ifsTrue.Push({inst.Target, inst.EndOrCount});
+                        enqueueAfterScopePops(next, false, next, calls, ifsTrue, loops,
+                                              static_cast<uint8_t>(activeScopes | 2U), st);
+                    } else {
+                        enqueueAfterScopePops(next, false, inst.Target, calls, ifs, loops,
+                                              activeScopes, st);
+                    }
+                    break;
+                }
                 hitDynamicBranch = true;
                 if (inst.Target == pc + 2U && inst.EndOrCount == inst.Target &&
                     tryFoldSingleInstClamp(pc, inst, /*execWhenCondTrue=*/true,
@@ -5339,6 +5793,19 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
                 break;
             }
             case DecodedOp::Callc: {
+                bool guardTaken = false;
+                if (tryResolveUniformGuardBranch(inst.WriteMask, st.UniformCmp, guardTaken)) {
+                    if (guardTaken) {
+                        auto callsTaken = calls;
+                        callsTaken.Push({inst.EndOrCount, next});
+                        enqueueAfterScopePops(next, false, inst.Target, callsTaken, ifs, loops,
+                                              static_cast<uint8_t>(activeScopes | 1U), st);
+                    } else {
+                        enqueueAfterScopePops(next, false, next, calls, ifs, loops,
+                                              activeScopes, st);
+                    }
+                    break;
+                }
                 hitDynamicBranch = true;
                 auto callsTaken = calls;
                 callsTaken.Push({inst.EndOrCount, next});
@@ -5348,6 +5815,12 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
                 break;
             }
             case DecodedOp::Jmpc: {
+                bool guardTaken = false;
+                if (tryResolveUniformGuardBranch(inst.WriteMask, st.UniformCmp, guardTaken)) {
+                    enqueueAfterScopePops(next, false, guardTaken ? inst.Target : next,
+                                          calls, ifs, loops, activeScopes, st);
+                    break;
+                }
                 hitDynamicBranch = true;
                 if (inst.Target == pc + 2U &&
                     tryFoldSingleInstClamp(pc, inst, /*execWhenCondTrue=*/false,
@@ -5360,11 +5833,17 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
                 break;
             }
             case DecodedOp::Breakc: {
-                hitDynamicBranch = true;
                 if ((activeScopes & 4U) == 0U) {
                     noteBailout(Why::NoFlat);
                     break;
                 }
+                bool guardTaken = false;
+                if (tryResolveUniformGuardBranch(inst.WriteMask, st.UniformCmp, guardTaken)) {
+                    enqueueAfterScopePops(next, guardTaken, next, calls, ifs, loops,
+                                          activeScopes, st);
+                    break;
+                }
+                hitDynamicBranch = true;
                 enqueueAfterScopePops(next, true, next, calls, ifs, loops, activeScopes, st);
                 enqueueAfterScopePops(next, false, next, calls, ifs, loops, activeScopes, st);
                 break;
@@ -5378,16 +5857,24 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
     }
 
     loopIntDependentOut = executedLoop || hitUnunrolledLoop;
+    if (usedFloatGuardsOut != nullptr) {
+        *usedFloatGuardsOut = (guardCount > 0U);
+    }
+    const auto attachGuards = [&](PicaOutputComponentProvenance p) noexcept {
+        p.GuardCount = guardCount;
+        p.Guards = guards;
+        return p;
+    };
     if (!bailed && hasExit) {
-        return exitProv;
+        return attachGuards(exitProv);
     }
     if (hitUnunrolledLoop || bailWhy == Why::Loop) {
-        return AlphaProvOps::MakeUnknown(Why::Loop);
+        return attachGuards(AlphaProvOps::MakeUnknown(Why::Loop));
     }
     if (hitDynamicBranch || bailWhy == Why::Branch) {
-        return AlphaProvOps::MakeUnknown(Why::Branch);
+        return attachGuards(AlphaProvOps::MakeUnknown(Why::Branch));
     }
-    return AlphaProvOps::MakeUnknown(Why::NoFlat);
+    return attachGuards(AlphaProvOps::MakeUnknown(Why::NoFlat));
 }
 
 template <bool TrackComponents>
@@ -5703,7 +6190,9 @@ ClassifyPicaPrimaryColorAlphaProvenance(
     uint64_t swizzleIdentity = 0U,
     bool* boolDependentOut = nullptr,
     const std::array<std::array<uint8_t, 4>, 4>* intUniforms = nullptr,
-    bool* loopIntDependentOut = nullptr) {
+    bool* loopIntDependentOut = nullptr,
+    const std::array<std::array<float, 4>, 96>* floatUniforms = nullptr,
+    bool* floatGuardDependentOut = nullptr) {
     using Why = PicaOutputComponentUnknownWhy;
     const auto makeUnknown = [](Why why) noexcept -> PicaOutputComponentProvenance {
         PicaOutputComponentProvenance p{};
@@ -5716,6 +6205,9 @@ ClassifyPicaPrimaryColorAlphaProvenance(
     }
     if (loopIntDependentOut != nullptr) {
         *loopIntDependentOut = false;
+    }
+    if (floatGuardDependentOut != nullptr) {
+        *floatGuardDependentOut = false;
     }
     if (geometryShaderEnabled) {
         return makeUnknown(Why::Gs);
@@ -5755,29 +6247,54 @@ ClassifyPicaPrimaryColorAlphaProvenance(
     // run our sound path-conservative static CFG abstract interpreter directly
     // on DecodedProgram for (semantic11Reg, semantic11Comp) and cache the result
     // on FlatVariant.
-    if (variant.CfgAlphaProvenanceValid &&
-        variant.CfgAlphaReg == semantic11Reg &&
-        variant.CfgAlphaComp == semantic11Comp) {
+    bool staticCacheHit = (variant.CfgAlphaProvenanceValid &&
+                           variant.CfgAlphaReg == semantic11Reg &&
+                           variant.CfgAlphaComp == semantic11Comp);
+    if (!staticCacheHit) {
+        bool cfgLoopIntDep = false;
+        const PicaOutputComponentProvenance cfgProv =
+            PicaVertexProgramCpuDetail::AnalyzePrimaryColorAlphaCfg(
+                prog, entryPoint, effBoolMask, intUniforms,
+                semantic11Reg, semantic11Comp, cfgLoopIntDep);
+        variant.CfgAlphaProvenanceValid = true;
+        variant.CfgAlphaLoopIntDependent = cfgLoopIntDep;
+        variant.CfgAlphaGuardedUnsolvable = false;
+        variant.CfgAlphaReg = semantic11Reg;
+        variant.CfgAlphaComp = semantic11Comp;
+        variant.CfgAlphaProvenance = cfgProv;
+    }
+    const PicaOutputComponentProvenance& staticProv = variant.CfgAlphaProvenance;
+    if (staticProv.Kind != PicaOutputComponentProvenanceKind::Unknown ||
+        floatUniforms == nullptr || variant.CfgAlphaGuardedUnsolvable ||
+        (staticProv.UnknownWhy != Why::Branch && staticProv.UnknownWhy != Why::Op)) {
         if (loopIntDependentOut != nullptr) {
             *loopIntDependentOut = variant.ExecutedLoop || variant.HitUnunrolledLoop ||
                                    variant.CfgAlphaLoopIntDependent;
         }
-        return variant.CfgAlphaProvenance;
+        return staticProv;
     }
-    bool cfgLoopIntDep = false;
-    const PicaOutputComponentProvenance cfgProv =
+    // Static float-agnostic CFG could not merge a multi-way uniform-dispatched
+    // branch (e.g. an uber-shader selecting 3+ color paths via float uniform
+    // CMP+IFC): re-run CFG resolving pure-uniform CMPs with recorded guards
+    // verified against live draw VertexUniformBytes at render time.
+    bool guardedLoopIntDep = false;
+    bool usedFloatGuards = false;
+    const PicaOutputComponentProvenance guardedProv =
         PicaVertexProgramCpuDetail::AnalyzePrimaryColorAlphaCfg(
             prog, entryPoint, effBoolMask, intUniforms,
-            semantic11Reg, semantic11Comp, cfgLoopIntDep);
-    variant.CfgAlphaProvenanceValid = true;
-    variant.CfgAlphaLoopIntDependent = cfgLoopIntDep;
-    variant.CfgAlphaReg = semantic11Reg;
-    variant.CfgAlphaComp = semantic11Comp;
-    variant.CfgAlphaProvenance = cfgProv;
-    if (loopIntDependentOut != nullptr) {
-        *loopIntDependentOut = variant.ExecutedLoop || variant.HitUnunrolledLoop || cfgLoopIntDep;
+            semantic11Reg, semantic11Comp, guardedLoopIntDep,
+            floatUniforms, &usedFloatGuards);
+    if (guardedProv.Kind == PicaOutputComponentProvenanceKind::Unknown && !usedFloatGuards) {
+        variant.CfgAlphaGuardedUnsolvable = true;
     }
-    return cfgProv;
+    if (loopIntDependentOut != nullptr) {
+        *loopIntDependentOut = variant.ExecutedLoop || variant.HitUnunrolledLoop ||
+                               variant.CfgAlphaLoopIntDependent || guardedLoopIntDep;
+    }
+    if (floatGuardDependentOut != nullptr) {
+        *floatGuardDependentOut = usedFloatGuards;
+    }
+    return guardedProv;
 }
 
 // inputs: the 16 shader input registers of one vertex.

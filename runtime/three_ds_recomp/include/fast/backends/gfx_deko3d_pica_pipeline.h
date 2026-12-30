@@ -790,6 +790,52 @@ struct PicaAlphaByteRange {
     }
 }
 
+// Evaluates all recorded pure-uniform CMP guards against the live draw
+// VertexUniformBytes. Returns false (fail-closed) if any guard fails, reads
+// out-of-range, or observes a non-finite float.
+[[nodiscard]] inline bool EvaluatePicaPrimaryColorAlphaGuards(
+    const Renderer3ds::PicaPrimaryColorAlphaProvenance& provenance,
+    std::span<const uint8_t> vertexUniformBytes) noexcept {
+    if (provenance.GuardCount == 0U) {
+        return true;
+    }
+    if (provenance.GuardCount > Renderer3ds::kPicaPrimaryColorAlphaMaxGuards) {
+        return false;
+    }
+    for (uint8_t i = 0U; i < provenance.GuardCount; ++i) {
+        const auto& g = provenance.Guards[i];
+        float a = 0.0F;
+        float b = 0.0F;
+        if (!ReadPicaVertexUniformFloat(vertexUniformBytes, g.RowA, g.CompA, a) ||
+            !ReadPicaVertexUniformFloat(vertexUniformBytes, g.RowB, g.CompB, b)) {
+            return false;
+        }
+        if ((g.Flags & 1U) != 0U) {
+            a = -a;
+        }
+        if ((g.Flags & 2U) != 0U) {
+            b = -b;
+        }
+        bool cmpResult = false;
+        switch (g.CmpOp) {
+            case 0U: cmpResult = (a == b); break;
+            case 1U: cmpResult = (a != b); break;
+            case 2U: cmpResult = (a < b); break;
+            case 3U: cmpResult = (a <= b); break;
+            case 4U: cmpResult = (a > b); break;
+            case 5U: cmpResult = (a >= b); break;
+            case 6U:
+            case 7U: cmpResult = true; break;
+            default: return false;
+        }
+        const bool expectTrue = (g.Flags & 4U) != 0U;
+        if (cmpResult != expectTrue) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Evaluates PrimaryColor.a byte range from static vertex-shader provenance,
 // exact draw VertexUniformBytes, and optional vertex-attribute minimum |value|.
 // Returns {254, 255} (safe against truncation int(a * 255.0)) when provably
@@ -887,6 +933,9 @@ struct PicaAlphaByteRange {
     if (provenance.Kind == Kind::Unknown) {
         return kUnknown;
     }
+    if (!EvaluatePicaPrimaryColorAlphaGuards(provenance, vertexUniformBytes)) {
+        return kUnknown;
+    }
     if (provenance.HasFloorUniform) {
         float uFloor = 0.0F;
         if (!ReadPicaVertexUniformFloat(vertexUniformBytes, provenance.FloorUniformRow,
@@ -901,6 +950,57 @@ struct PicaAlphaByteRange {
             uCeil < 0.999F) {
             return kUnknown;
         }
+    }
+    if (provenance.Kind == Kind::UniformSum || provenance.Kind == Kind::InputTimesUniformSum) {
+        if (provenance.SumTermCount == 0U ||
+            provenance.SumTermCount > Renderer3ds::kPicaPrimaryColorAlphaMaxSumTerms) {
+            return kUnknown;
+        }
+        double sum = 0.0;
+        for (uint8_t i = 0U; i < provenance.SumTermCount; ++i) {
+            const auto& term = provenance.SumTerms[i];
+            float u0 = 0.0F;
+            if (!ReadPicaVertexUniformFloat(vertexUniformBytes, term.Row0, term.Comp0, u0)) {
+                return kUnknown;
+            }
+            double termVal = static_cast<double>(u0);
+            if ((term.Comp1 & 0x80U) != 0U) {
+                float u1 = 0.0F;
+                if (!ReadPicaVertexUniformFloat(vertexUniformBytes, term.Row1,
+                                                static_cast<uint8_t>(term.Comp1 & 3U), u1)) {
+                    return kUnknown;
+                }
+                const float prodF = u0 * u1;
+                if (!std::isfinite(prodF)) {
+                    return kUnknown;
+                }
+                termVal = static_cast<double>(u0) * static_cast<double>(u1);
+            }
+            sum += termVal;
+            if (!std::isfinite(sum) || !std::isfinite(static_cast<float>(sum))) {
+                return kUnknown;
+            }
+        }
+        if (provenance.Kind == Kind::UniformSum) {
+            return (sum >= 0.999) ? kOpaquePrimary : kUnknown;
+        }
+        // InputTimesUniformSum: sum * v[InputReg][InputComp] (* c[UniformRow][UniformComp] if UniformRow < 96).
+        if (!hasVertexInputMinAbs || !std::isfinite(vertexInputMinAbs) ||
+            vertexInputMinAbs <= 0.0F || !vertexInputAllNonNegative || sum <= 0.0) {
+            return kUnknown;
+        }
+        double scale = sum;
+        if (provenance.UniformRow < 96U) {
+            float uScale = 0.0F;
+            if (!ReadPicaVertexUniformFloat(vertexUniformBytes, provenance.UniformRow,
+                                            provenance.UniformComp, uScale) ||
+                uScale <= 0.0F) {
+                return kUnknown;
+            }
+            scale *= static_cast<double>(uScale);
+        }
+        const double total = scale * static_cast<double>(vertexInputMinAbs);
+        return (std::isfinite(total) && total >= 0.999) ? kOpaquePrimary : kUnknown;
     }
     const bool reqPos =
         provenance.RequirePositive || provenance.HasFloorUniform || provenance.HasCeilUniform;

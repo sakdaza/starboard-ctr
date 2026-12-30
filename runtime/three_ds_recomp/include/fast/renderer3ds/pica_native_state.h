@@ -474,6 +474,8 @@ enum class PicaPrimaryColorAlphaKind : uint8_t {
     InputTimesTwoUniforms = 6, // v[InputReg][InputComp] * c[UniformRow][UniformComp] * c[Uniform2Row][Uniform2Comp]
     MinOfTwo = 7,              // min(Term0, Term1) over two product terms (with optional uniform floor)
     MaxOfTwo = 8,              // max(Term0, Term1) over two product terms (strictly positive & finite)
+    UniformSum = 9,            // Sum of up to 5 pure-uniform terms (c[r0][c0] or c[r0][c0]*c[r1][c1])
+    InputTimesUniformSum = 10, // UniformSum * v[InputReg][InputComp] (* c[UniformRow][UniformComp] if UniformRow < 96)
 };
 
 enum class PicaPrimaryColorAlphaUnknownWhy : uint8_t {
@@ -485,6 +487,36 @@ enum class PicaPrimaryColorAlphaUnknownWhy : uint8_t {
     Out = 5,
     NoFlat = 6,
 };
+
+// Pure-uniform PICA200 CMP predicate guard verified against live draw float
+// uniforms before trusting branch-specialized PrimaryColor.a provenance
+// (ensures 100% soundness across interpolated frames and uniform updates).
+struct PicaPrimaryColorAlphaGuard {
+    uint8_t RowA = 0U;   // 0..95
+    uint8_t CompA = 0U;  // 0..3
+    uint8_t RowB = 0U;   // 0..95
+    uint8_t CompB = 0U;  // 0..3
+    uint8_t CmpOp = 0U;  // PICA CMP op 0..7 (EQ, NE, LT, LE, GT, GE, T6, T7)
+    uint8_t Flags = 0U;  // bit0: NegA, bit1: NegB, bit2: ExpectTrue
+
+    [[nodiscard]] constexpr bool operator==(
+        const PicaPrimaryColorAlphaGuard&) const noexcept = default;
+};
+
+// One additive term of a pure-uniform sum: either c[Row0][Comp0] or
+// c[Row0][Comp0] * c[Row1][Comp1 & 3] when (Comp1 & 0x80) != 0.
+struct PicaPrimaryColorAlphaSumTerm {
+    uint8_t Row0 = 0U;
+    uint8_t Comp0 = 0U;
+    uint8_t Row1 = 0U;
+    uint8_t Comp1 = 0U; // bits 0..1 = comp1, bit 7 = HasSecondFactor
+
+    [[nodiscard]] constexpr bool operator==(
+        const PicaPrimaryColorAlphaSumTerm&) const noexcept = default;
+};
+
+inline constexpr uint8_t kPicaPrimaryColorAlphaMaxGuards = 8U;
+inline constexpr uint8_t kPicaPrimaryColorAlphaMaxSumTerms = 5U;
 
 struct PicaPrimaryColorAlphaProvenance {
     PicaPrimaryColorAlphaKind Kind = PicaPrimaryColorAlphaKind::Unknown;
@@ -510,6 +542,10 @@ struct PicaPrimaryColorAlphaProvenance {
     bool HasCeilUniform = false;
     bool RequirePositive = false;
     PicaPrimaryColorAlphaUnknownWhy UnknownWhy = PicaPrimaryColorAlphaUnknownWhy::None;
+    uint8_t GuardCount = 0U;
+    uint8_t SumTermCount = 0U;
+    std::array<PicaPrimaryColorAlphaGuard, kPicaPrimaryColorAlphaMaxGuards> Guards{};
+    std::array<PicaPrimaryColorAlphaSumTerm, kPicaPrimaryColorAlphaMaxSumTerms> SumTerms{};
 
     [[nodiscard]] constexpr bool operator==(
         const PicaPrimaryColorAlphaProvenance&) const noexcept = default;

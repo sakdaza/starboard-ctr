@@ -3084,8 +3084,9 @@ void TestEarlySubmitAlignedAndAdaptive() {
   // ---- the adaptive cap ----
   {
     static_assert(kEarlySubmitAdaptiveWindowFrames == 32U && kEarlySubmitAdaptiveSettleFrames == 4U);
-    static_assert(kEarlySubmitAdaptiveMinFrameDraws == 192U);
-    static_assert(kEarlySubmitAdaptiveRaiseIdleNs == 1'000'000U);
+    static_assert(kEarlySubmitAdaptiveMinFrameDraws == 96U);
+    static_assert(kEarlySubmitAdaptiveRaiseIdleNs == 500'000U);
+    static_assert(kEarlySubmitAdaptiveMinIdleGainNs == 200'000U);
     static_assert(kEarlySubmitAdaptiveHoldoffBaseFrames == 300U && kEarlySubmitAdaptiveHoldoffMaxShift == 5U);
     static_assert(kEarlySubmitAdaptiveStableWindows == 8U && kEarlySubmitAdaptiveLightResetFrames == 120U);
     // Usable in a constant expression (no state outside the object).
@@ -3126,9 +3127,9 @@ void TestEarlySubmitAlignedAndAdaptive() {
     // Below the threshold, or not sustained: no raise.
     {
       EarlySubmitAdaptiveController controller;
-      Require(FeedAdaptive(controller, 10U * kWindow, 320U, 999U, 13000U, 20U) == Event::None &&
+      Require(FeedAdaptive(controller, 10U * kWindow, 320U, 499U, 13000U, 20U) == Event::None &&
                   controller.MaxParts() == 1U,
-              "adaptive: mean idle of 0.999 ms does not raise");
+              "adaptive: mean idle of 0.499 ms does not raise");
       Require(FeedAdaptive(controller, 10U * kWindow, 320U, 0U, 9000U, 20U) == Event::None && controller.MaxParts() == 1U,
               "adaptive: a scene without idle time stays at 1 part");
     }
@@ -3141,25 +3142,25 @@ void TestEarlySubmitAlignedAndAdaptive() {
               "adaptive: one long wait in a window is not sustained idle");
     }
     {
-      // 16 of 32 frames at 2.0 ms (mean 1.0 ms): sustained; 15 of 32 at 2.2 ms (mean 1.03 ms): not.
+      // 16 of 32 frames at 1.0 ms (mean 0.50 ms): sustained; 15 of 32 at 1.1 ms (mean 0.515 ms): not.
       EarlySubmitAdaptiveController half;
       EarlySubmitAdaptiveController less;
       Event halfEvent = Event::None;
       Event lessEvent = Event::None;
       for (uint32_t i = 0U; i < kWindow; ++i) {
-        halfEvent = half.Observe(AdaptiveSample(320U, i % 2U == 0U ? 2000U : 0U, 13000U, 20U));
-        lessEvent = less.Observe(AdaptiveSample(320U, i < 15U ? 2200U : 0U, 13000U, 20U));
+        halfEvent = half.Observe(AdaptiveSample(320U, i % 2U == 0U ? 1000U : 0U, 13000U, 20U));
+        lessEvent = less.Observe(AdaptiveSample(320U, i < 15U ? 1100U : 0U, 13000U, 20U));
       }
-      Require(halfEvent == Event::Raised && half.MaxParts() == 2U, "adaptive: half the window idle >= 1 ms is sustained");
+      Require(halfEvent == Event::Raised && half.MaxParts() == 2U, "adaptive: half the window idle >= 0.50 ms is sustained");
       Require(lessEvent == Event::None && less.MaxParts() == 1U, "adaptive: fewer than half the frames idle is not");
     }
-    // Light frames (< 192 draws) and hitches (busy > 33.3 ms) are not counted.
+    // Light frames (< 96 draws) and hitches (busy > 33.3 ms) are not counted.
     {
       EarlySubmitAdaptiveController controller;
-      Require(FeedAdaptive(controller, 1000U, 191U, 3000U, 13000U, 20U) == Event::None && controller.MaxParts() == 1U,
-              "adaptive: frames below 192 draws never raise");
-      Require(FeedAdaptive(controller, kWindow, 192U, 3000U, 13000U, 20U) == Event::Raised,
-              "adaptive: frames of 192 draws do");
+      Require(FeedAdaptive(controller, 1000U, 95U, 3000U, 13000U, 20U) == Event::None && controller.MaxParts() == 1U,
+              "adaptive: frames below 96 draws never raise");
+      Require(FeedAdaptive(controller, kWindow, 96U, 3000U, 13000U, 20U) == Event::Raised,
+              "adaptive: frames of 96 draws do");
     }
     {
       EarlySubmitAdaptiveController controller;
@@ -17097,11 +17098,12 @@ int main() {
               "Wave 35D negative: TEV src 2 with secondary Fresnel stays Dynamic");
     }
 
-    // 35E: Balanced Part-2 floor (120 draws = 40 + 80) gated strictly on Auto mode raised to 2 parts.
+    // 35E: Balanced Part-2 floor (extended in Wave 38 to 72 draws / 32 stride for >= 96-draw scenes)
+    // gated strictly on Auto mode raised to 2 parts.
     {
-      Require(kEarlySubmitSecondPartBalancedMinFrameDraws == 120U &&
+      Require(kEarlySubmitSecondPartBalancedMinFrameDraws == 72U &&
                   kEarlySubmitSecondPartMinFrameDraws == 160U,
-              "Wave 35E: balanced floor is 120 while legacy floor remains 160");
+              "Wave 35E/38: balanced floor is 72 while legacy floor remains 160");
       // Heavy ~205-draw outdoor frame with 40-draw kickoff:
       // legacy floor waits until draw 160 (40 | 120 | 45);
       // balanced floor splits evenly at draw 122 (40 | 82 | 83)!
@@ -17118,8 +17120,8 @@ int main() {
                   PlanAlignedSecondScenePart(40U, 122U, 82U, 1U, 205U, true, false) ==
                       EarlySubmitAlignedStep::Early,
               "Wave 35E: ShouldSubmitEarlyScenePart and PlanAlignedSecondScenePart honor balancedFloor");
-      // Negative: non-heavy previous frames (< 180 draws), stride < 80, and Fixed/Aligned modes stay at legacy floor.
-      Require(PlanEarlySubmitSecondPartDraw(40U, 179U, true) == 160U &&
+      // Negative: light previous frames (< 96 draws), short strides, and Fixed/Aligned modes stay at legacy floor.
+      Require(PlanEarlySubmitSecondPartDraw(40U, 95U, true) == 160U &&
                   !ShouldSubmitSecondScenePart(119U, 79U, 205U, true) &&
                   PlanEarlySubmitFrameParts(ParseEarlySubmitPartsPolicy(true, "40 auto"), 1U, false) ==
                       (EarlySubmitFrameParts{1U, false, false}) &&
@@ -17127,7 +17129,7 @@ int main() {
                       (EarlySubmitFrameParts{2U, false, true}) &&
                   PlanEarlySubmitFrameParts(ParseEarlySubmitPartsPolicy(true, "40 2"), 2U, true) ==
                       (EarlySubmitFrameParts{2U, false, false}),
-              "Wave 35E negative: non-heavy frames, short strides, Auto cap 1, and Fixed mode stay on legacy floor");
+              "Wave 35E negative: light frames, short strides, Auto cap 1, and Fixed mode stay on legacy floor");
     }
     std::puts("sm3dl_deko3d_backend_tests: Wave 35 async UI + alpha ceil/sec + balanced Part-2: ok");
   }
@@ -17460,6 +17462,243 @@ int main() {
               "Wave 36D negative: single-byte mutation outside probe offsets must miss");
     }
     std::puts("sm3dl_deko3d_backend_tests: Wave 36 MSAA split guard + ZCULL fold + stream UBO probes: ok");
+  }
+
+  // ---- Wave 38: Medium-heavy Auto early-submit balancing + guarded PrimaryColor.a evaluation ----
+  {
+    using Fast::Deko3d::EarlySubmitAdaptiveController;
+    using Fast::Deko3d::EarlySubmitAdaptiveEvent;
+    using Fast::Deko3d::EarlySubmitAlignedStep;
+    using Fast::Deko3d::EarlySubmitFrameParts;
+    using Fast::Deko3d::EarlySubmitGpuSample;
+    using Fast::Deko3d::EarlySubmitPartsPolicy;
+    using Fast::Deko3d::EvaluatePicaPrimaryColorAlphaGuards;
+    using Fast::Deko3d::EvaluatePicaPrimaryColorAlphaRange;
+    using Fast::Deko3d::IsEarlySubmitSecondPartTailShort;
+    using Fast::Deko3d::kEarlySubmitAdaptiveSettleFrames;
+    using Fast::Deko3d::kEarlySubmitAdaptiveWindowFrames;
+    using Fast::Deko3d::ParseEarlySubmitPartsPolicy;
+    using Fast::Deko3d::PlanAlignedSecondScenePart;
+    using Fast::Deko3d::PlanEarlySubmitFrameParts;
+    using Fast::Deko3d::PlanEarlySubmitSecondPartDraw;
+    using Fast::Deko3d::ShouldSubmitEarlyScenePart;
+    using Fast::Renderer3ds::PicaPrimaryColorAlphaGuard;
+    using Fast::Renderer3ds::PicaPrimaryColorAlphaKind;
+    using Fast::Renderer3ds::PicaPrimaryColorAlphaProvenance;
+
+    // 38A: Balanced Auto part-2 schedule for 96..179-draw idle-starved scenes.
+    {
+      struct BalancedCase {
+        uint32_t FrameDraws;
+        uint32_t ExpectedPart2;
+      };
+      for (const BalancedCase& c : {BalancedCase{96U, 72U}, BalancedCase{107U, 73U},
+                                    BalancedCase{131U, 85U}, BalancedCase{155U, 97U},
+                                    BalancedCase{158U, 99U}, BalancedCase{205U, 122U}}) {
+        Require(PlanEarlySubmitSecondPartDraw(40U, c.FrameDraws, /*balancedFloor=*/true) == c.ExpectedPart2,
+                "Wave 38A: balanced Auto part 2 splits 96..205-draw frames symmetrically after 40-draw kickoff");
+        Require(!IsEarlySubmitSecondPartTailShort(c.ExpectedPart2, c.FrameDraws, /*balancedFloor=*/true),
+                "Wave 38A: balanced Auto part 2 leaves >= 24 tail draws");
+        Require(ShouldSubmitEarlyScenePart(40U, c.ExpectedPart2, c.ExpectedPart2 - 40U, 1U, c.FrameDraws,
+                                           false, 2U, /*balancedSecondPart=*/true) &&
+                    !ShouldSubmitEarlyScenePart(40U, c.ExpectedPart2 - 1U, c.ExpectedPart2 - 41U, 1U,
+                                                c.FrameDraws, false, 2U, /*balancedSecondPart=*/true),
+                "Wave 38A: balanced post-draw part 2 fires at exact planned midpoint");
+        // On single-RT frames without a drained boundary, aligned part 2 must reach Expired
+        // before the final draw so Auto can fall back to unaligned balanced part 2.
+        bool sawExpired = false;
+        for (uint32_t recorded = 40U; recorded < c.FrameDraws; ++recorded) {
+          const EarlySubmitAlignedStep step = PlanAlignedSecondScenePart(
+              40U, recorded, recorded - 40U, 1U, c.FrameDraws, /*boundaryDrained=*/false,
+              /*balancedFloor=*/true);
+          if (step == EarlySubmitAlignedStep::Expired) {
+            sawExpired = true;
+            break;
+          }
+        }
+        Require(sawExpired,
+                "Wave 38A: aligned balanced window expires cleanly on single-RT frames >= 96 draws");
+      }
+
+      // Negative: legacy Fixed and explicit Aligned schedules remain untouched (< 180 draws never split).
+      for (const uint32_t draws : {96U, 107U, 131U, 155U, 158U}) {
+        Require(PlanEarlySubmitSecondPartDraw(40U, draws, /*balancedFloor=*/false) == 160U &&
+                    !ShouldSubmitEarlyScenePart(40U, 97U, 57U, 1U, draws, false, 2U,
+                                                /*balancedSecondPart=*/false),
+                "Wave 38A negative: Fixed/Aligned schedules keep legacy >= 180-draw / 160-floor behavior");
+      }
+      // Negative: 83-draw scene stays below balanced floor even when balancedFloor is true.
+      Require(PlanEarlySubmitSecondPartDraw(40U, 83U, /*balancedFloor=*/true) == 160U &&
+                  !ShouldSubmitEarlyScenePart(40U, 72U, 32U, 1U, 83U, false, 2U, true),
+              "Wave 38A negative: < 96-draw scenes never trigger balanced part 2");
+
+      // Full 3-window Auto lifecycle on a 155-draw single-RT scene with 0.93 ms idle.
+      EarlySubmitAdaptiveController ctrl;
+      EarlySubmitAdaptiveEvent ev = EarlySubmitAdaptiveEvent::None;
+      for (uint32_t i = 0U; i < kEarlySubmitAdaptiveWindowFrames; ++i) {
+        ev = ctrl.Observe({155U, 933'000ULL, 14'480'000ULL, 20'000ULL, false});
+      }
+      Require(ev == EarlySubmitAdaptiveEvent::Raised && ctrl.MaxParts() == 2U && !ctrl.UnalignedFallback(),
+              "Wave 38A: 155-draw scene with 0.93 ms idle raises Auto to 2 parts");
+      for (uint32_t i = 0U; i < kEarlySubmitAdaptiveSettleFrames; ++i) {
+        (void)ctrl.Observe({155U, 933'000ULL, 14'480'000ULL, 20'000ULL, true});
+      }
+      for (uint32_t i = 0U; i < kEarlySubmitAdaptiveWindowFrames; ++i) {
+        ev = ctrl.Observe({155U, 933'000ULL, 14'480'000ULL, 20'000ULL, true});
+      }
+      Require(ev == EarlySubmitAdaptiveEvent::FallbackUnaligned && ctrl.UnalignedFallback(),
+              "Wave 38A: single-RT 155-draw scene with aligned misses falls back to balanced unaligned part 2");
+      const EarlySubmitPartsPolicy autoPol = ParseEarlySubmitPartsPolicy(true, "40 auto");
+      Require(PlanEarlySubmitFrameParts(autoPol, ctrl.MaxParts(), ctrl.UnalignedFallback()) ==
+                  (EarlySubmitFrameParts{2U, false, true}),
+              "Wave 38A: PlanEarlySubmitFrameParts enables balanced post-draw part 2 after fallback");
+      for (uint32_t i = 0U; i < kEarlySubmitAdaptiveSettleFrames; ++i) {
+        (void)ctrl.Observe({155U, 150'000ULL, 14'500'000ULL, 40'000ULL, false});
+      }
+      for (uint32_t i = 0U; i < kEarlySubmitAdaptiveWindowFrames; ++i) {
+        ev = ctrl.Observe({155U, 150'000ULL, 14'500'000ULL, 40'000ULL, false});
+      }
+      Require(ev == EarlySubmitAdaptiveEvent::Confirmed && ctrl.MaxParts() == 2U && ctrl.UnalignedFallback(),
+              "Wave 38A: 155-draw balanced part 2 confirms when idle drops 0.93 -> 0.15 ms");
+
+      // Low-baseline (0.50 ms) idle gain floor (0.20 ms): 0.50 -> 0.30 ms passes, 0.50 -> 0.301 ms rolls back.
+      {
+        EarlySubmitAdaptiveController lowPass;
+        EarlySubmitAdaptiveController lowFail;
+        for (uint32_t i = 0U; i < kEarlySubmitAdaptiveWindowFrames; ++i) {
+          (void)lowPass.Observe({107U, 500'000ULL, 11'270'000ULL, 20'000ULL, false});
+          (void)lowFail.Observe({107U, 500'000ULL, 11'270'000ULL, 20'000ULL, false});
+        }
+        for (uint32_t i = 0U; i < kEarlySubmitAdaptiveSettleFrames; ++i) {
+          (void)lowPass.Observe({107U, 300'000ULL, 11'270'000ULL, 20'000ULL, false});
+          (void)lowFail.Observe({107U, 301'000ULL, 11'270'000ULL, 20'000ULL, false});
+        }
+        EarlySubmitAdaptiveEvent evPass = EarlySubmitAdaptiveEvent::None;
+        EarlySubmitAdaptiveEvent evFail = EarlySubmitAdaptiveEvent::None;
+        for (uint32_t i = 0U; i < kEarlySubmitAdaptiveWindowFrames; ++i) {
+          evPass = lowPass.Observe({107U, 300'000ULL, 11'270'000ULL, 20'000ULL, false});
+          evFail = lowFail.Observe({107U, 301'000ULL, 11'270'000ULL, 20'000ULL, false});
+        }
+        Require(evPass == EarlySubmitAdaptiveEvent::Confirmed &&
+                    evFail == EarlySubmitAdaptiveEvent::RollbackIdle,
+                "Wave 38A: 0.50 ms baseline enforces 0.20 ms minimum idle gain");
+      }
+      // Negative: 83-draw zero-idle scene never raises.
+      {
+        EarlySubmitAdaptiveController quiet;
+        for (uint32_t i = 0U; i < 4U * kEarlySubmitAdaptiveWindowFrames; ++i) {
+          Require(quiet.Observe({83U, 27'000ULL, 12'430'000ULL, 20'000ULL, false}) ==
+                      EarlySubmitAdaptiveEvent::None &&
+                      quiet.MaxParts() == 1U,
+                  "Wave 38A negative: 83-draw low-idle scene stays permanently at 1 part");
+        }
+      }
+    }
+
+    // 38B: Live-uniform CMP guard verification + UniformSum / InputTimesUniformSum evaluation.
+    {
+      std::vector<uint8_t> uBuf(
+          Fast::Sm3dl::kPicaPackedVertexFloatOffset + 96U * Fast::Sm3dl::kPicaPackedVec4Bytes, 0U);
+      const auto setUniform = [&](uint32_t row, uint32_t comp, float val) {
+        const size_t off = Fast::Sm3dl::kPicaPackedVertexFloatOffset +
+                           row * Fast::Sm3dl::kPicaPackedVec4Bytes + comp * sizeof(float);
+        std::memcpy(uBuf.data() + off, &val, sizeof(float));
+      };
+      setUniform(8U, 3U, 1.0F);
+      setUniform(75U, 0U, 1.0F);
+      setUniform(75U, 1U, 1.0F);
+      setUniform(78U, 3U, 0.6F);
+      setUniform(81U, 3U, 0.5F);
+      setUniform(89U, 3U, 0.0F);
+      setUniform(90U, 2U, 1.0F);
+      setUniform(93U, 0U, 0.0F);
+      setUniform(93U, 1U, 1.0F);
+      const auto uBytes = std::span<const uint8_t>(uBuf.data(), uBuf.size());
+
+      // Guarded InputTimesUniform (c93.x == c89.w -> expect true).
+      PicaPrimaryColorAlphaProvenance guarded{};
+      guarded.Kind = PicaPrimaryColorAlphaKind::InputTimesUniform;
+      guarded.InputReg = 3U;
+      guarded.InputComp = 3U;
+      guarded.UniformRow = 90U;
+      guarded.UniformComp = 2U;
+      guarded.GuardCount = 1U;
+      guarded.Guards[0] = {93U, 0U, 89U, 3U, 0U /*EQ*/, 4U /*ExpectTrue*/};
+      Require(EvaluatePicaPrimaryColorAlphaGuards(guarded, uBytes) &&
+                  EvaluatePicaPrimaryColorAlphaRange(guarded, uBytes, true, 1.0F, true).MinByte == 254,
+              "Wave 38B: matching live uniform guard proves opaque PrimaryColor.a");
+
+      // Negative (interpolation soundness): live c89.w changes to 0.5 -> guard fails closed!
+      setUniform(89U, 3U, 0.5F);
+      Require(!EvaluatePicaPrimaryColorAlphaGuards(guarded, uBytes) &&
+                  EvaluatePicaPrimaryColorAlphaRange(guarded, uBytes, true, 1.0F, true).MinByte == 0,
+              "Wave 38B negative: mutated/interpolated uniform fails guard closed to {0, 255}");
+
+      // Negative: NaN uniform in guard fails closed.
+      setUniform(89U, 3U, std::numeric_limits<float>::quiet_NaN());
+      Require(!EvaluatePicaPrimaryColorAlphaGuards(guarded, uBytes) &&
+                  EvaluatePicaPrimaryColorAlphaRange(guarded, uBytes, true, 1.0F, true).MinByte == 0,
+              "Wave 38B negative: NaN uniform fails guard closed");
+      setUniform(89U, 3U, 0.0F);
+
+      // Negated guard flags (NegA: -(-1.0) == 1.0 passes; -(1.0) == 1.0 fails).
+      setUniform(10U, 0U, -1.0F);
+      PicaPrimaryColorAlphaProvenance negGuard = guarded;
+      negGuard.Guards[0] = {10U, 0U, 93U, 1U, 0U /*EQ*/, 1U /*NegA*/ | 4U /*ExpectTrue*/};
+      Require(EvaluatePicaPrimaryColorAlphaGuards(negGuard, uBytes),
+              "Wave 38B: NegA guard matches -(-1.0) == 1.0");
+      setUniform(10U, 0U, 1.0F);
+      Require(!EvaluatePicaPrimaryColorAlphaGuards(negGuard, uBytes),
+              "Wave 38B negative: NegA guard rejects -(1.0) == 1.0");
+
+      // GuardCount out of bounds fails closed.
+      PicaPrimaryColorAlphaProvenance badCount = guarded;
+      badCount.GuardCount = 99U;
+      Require(!EvaluatePicaPrimaryColorAlphaGuards(badCount, uBytes),
+              "Wave 38B negative: invalid GuardCount fails closed");
+
+      // UniformSum: c93.x (0.0) + c78.w*c8.w (0.6) + c81.w*c8.w (0.5) = 1.1 >= 0.999 -> opaque.
+      PicaPrimaryColorAlphaProvenance sumProv{};
+      sumProv.Kind = PicaPrimaryColorAlphaKind::UniformSum;
+      sumProv.SumTermCount = 3U;
+      sumProv.SumTerms[0] = {93U, 0U, 0U, 0U};
+      sumProv.SumTerms[1] = {78U, 3U, 8U, static_cast<uint8_t>(3U | 0x80U)};
+      sumProv.SumTerms[2] = {81U, 3U, 8U, static_cast<uint8_t>(3U | 0x80U)};
+      Require(EvaluatePicaPrimaryColorAlphaRange(sumProv, uBytes, false, 0.0F, true).MinByte == 254,
+              "Wave 38B: UniformSum >= 0.999 proves opaque");
+
+      // Negative: UniformSum < 0.999, negative sum, or NaN term fails closed.
+      setUniform(81U, 3U, 0.2F); // sum = 0.8
+      Require(EvaluatePicaPrimaryColorAlphaRange(sumProv, uBytes, false, 0.0F, true).MinByte == 0,
+              "Wave 38B negative: UniformSum < 0.999 fails closed");
+      setUniform(78U, 3U, -2.0F); // sum = -1.8 (PICA clamps negative alpha to 0!)
+      Require(EvaluatePicaPrimaryColorAlphaRange(sumProv, uBytes, false, 0.0F, true).MinByte == 0,
+              "Wave 38B negative: negative UniformSum fails closed");
+      setUniform(78U, 3U, std::numeric_limits<float>::quiet_NaN());
+      Require(EvaluatePicaPrimaryColorAlphaRange(sumProv, uBytes, false, 0.0F, true).MinByte == 0,
+              "Wave 38B negative: NaN in UniformSum fails closed");
+      setUniform(78U, 3U, 0.6F);
+      setUniform(81U, 3U, 0.5F);
+
+      // InputTimesUniformSum: (0.0 + 0.6 + 0.5) * v3.w * c90.z.
+      PicaPrimaryColorAlphaProvenance inSumProv = sumProv;
+      inSumProv.Kind = PicaPrimaryColorAlphaKind::InputTimesUniformSum;
+      inSumProv.InputReg = 3U;
+      inSumProv.InputComp = 3U;
+      inSumProv.UniformRow = 90U;
+      inSumProv.UniformComp = 2U;
+      Require(EvaluatePicaPrimaryColorAlphaRange(inSumProv, uBytes, true, 1.0F, true).MinByte == 254 &&
+                  EvaluatePicaPrimaryColorAlphaRange(inSumProv, uBytes, true, 0.5F, true).MinByte == 0 &&
+                  EvaluatePicaPrimaryColorAlphaRange(inSumProv, uBytes, true, 1.0F, false).MinByte == 0 &&
+                  EvaluatePicaPrimaryColorAlphaRange(inSumProv, uBytes, false, 1.0F, true).MinByte == 0,
+              "Wave 38B: InputTimesUniformSum requires positive opaque sum, non-negative input, and product >= 0.999");
+
+      // InputTimesUniformSum with UniformRow == 0xFF (no extra uniform scale).
+      inSumProv.UniformRow = 0xFFU;
+      Require(EvaluatePicaPrimaryColorAlphaRange(inSumProv, uBytes, true, 1.0F, true).MinByte == 254,
+              "Wave 38B: InputTimesUniformSum without extra uniform scale proves opaque");
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Wave 38 balanced Auto early-submit + guarded alpha provenance: ok");
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;

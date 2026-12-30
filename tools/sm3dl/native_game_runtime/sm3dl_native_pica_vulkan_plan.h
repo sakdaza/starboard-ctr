@@ -1117,12 +1117,14 @@ struct Sm3dlPicaVulkanCachedVertexStructuralState {
     struct PrimaryAlphaCacheEntry {
         uint16_t BoolMask = 0U;
         std::array<std::array<uint8_t, 4>, 4> IntUniforms{};
+        bool FloatDependent = false;
         Fast::Renderer3ds::PicaPrimaryColorAlphaProvenance Provenance{};
     };
-    static constexpr uint8_t kPrimaryAlphaCacheCapacity = 8U;
+    static constexpr uint8_t kPrimaryAlphaCacheCapacity = 16U;
     bool PrimaryAlphaCached = false;
     bool PrimaryAlphaBoolDependent = false;
     bool PrimaryAlphaLoopIntDependent = false;
+    bool PrimaryAlphaFloatGuarded = false;
     uint8_t PrimaryAlphaCacheCount = 0U;
     uint8_t PrimaryAlphaCacheNext = 0U;
     std::array<PrimaryAlphaCacheEntry, kPrimaryAlphaCacheCapacity> PrimaryAlphaCache{};
