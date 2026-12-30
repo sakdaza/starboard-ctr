@@ -1127,6 +1127,7 @@ void GfxRenderingAPIDeko3d::BeginScenePartFrame() {
     mShadedDrawsPreviousFrame = mShadedDrawsThisFrame;
     mShadedDrawsThisFrame = 0U;
     mShadedDrawsSincePart = 0U;
+    mDepthOnlyDrawsSincePart = 0U;
     mPartsSubmittedThisFrame = 0U;
     mAlignedPartSettled = false;
 }
@@ -1139,6 +1140,8 @@ void GfxRenderingAPIDeko3d::MaybeSubmitScenePart(bool depthOnly) {
     if (countSteady) {
         ++mShadedDrawsThisFrame;
         ++mShadedDrawsSincePart;
+    } else {
+        ++mDepthOnlyDrawsSincePart;
     }
     mDevice.NoteSceneDraws(mShadedDrawsThisFrame); // adaptive cap matches steady-state part 2 draws
     if (mDevice.SyncCheck()) {
@@ -1165,6 +1168,7 @@ void GfxRenderingAPIDeko3d::MaybeSubmitScenePart(bool depthOnly) {
                                 commandPressureHigh)) {
         mDrawsSincePart = 0U;
         mShadedDrawsSincePart = 0U;
+        mDepthOnlyDrawsSincePart = 0U;
         ++mPartsSubmittedThisFrame;
     }
 }
@@ -1174,17 +1178,31 @@ void GfxRenderingAPIDeko3d::MaybeSubmitScenePart(bool depthOnly) {
 // anything of it that writes a render target. When a DkBarrier_Full is the
 // last render-target event recorded (Device::RenderTargetDirty() is false),
 // Device::Submit() adds no barrier of its own, so the part costs one
-// dkQueueFlush and no WFI drain in the middle of a pass. The window is the
-// kEarlySubmitAlignedWindowDraws (24) draws from the draw the unaligned
-// schedule would have used; without a drained boundary in it the frame has no
-// part 2 (Deko3d::PlanAlignedSecondScenePart). The window counts shaded draws,
-// but the boundary in front of a depth-only prepass copy is looked at as well
-// (Deko3d::EarlySubmitAlignedBoundaryChecksDraw).
+// dkQueueFlush and no WFI drain in the middle of a pass. Also flushes a
+// completed depth prepass (>= 16 DepthOnly draws) as part 1 right before the
+// first shaded draw begins, starting GM20B ~2.5 ms earlier with zero idle hole.
 void GfxRenderingAPIDeko3d::MaybeSubmitAlignedScenePart(bool depthOnly) {
+    BeginScenePartFrame();
+    if (!mDevice.SyncCheck()) {
+        const uint32_t perPartPrepass =
+            Deko3d::EarlySubmitPartDraws(mFrameEffectiveEarlySubmitDraws, mShadedDrawsPreviousFrame);
+        if (Deko3d::ShouldSubmitPrepassEndPart(perPartPrepass, depthOnly, mDepthOnlyDrawsSincePart,
+                                               mShadedDrawsThisFrame, mPartsSubmittedThisFrame,
+                                               mFrameEarlySubmitParts.PostDrawMaxParts)) {
+            if (mDevice.SubmitScenePart(mDrawRunStencil ? Deko3d::Device::GpuMark::Stencil
+                                                        : Deko3d::Device::GpuMark::Draws,
+                                        /*commandPressureHigh=*/false)) {
+                mDrawsSincePart = 0U;
+                mShadedDrawsSincePart = 0U;
+                mDepthOnlyDrawsSincePart = 0U;
+                ++mPartsSubmittedThisFrame;
+                return;
+            }
+        }
+    }
     if (!mFrameEarlySubmitParts.AlignedSecondPart || !Deko3d::EarlySubmitAlignedBoundaryChecksDraw(depthOnly)) [[likely]] {
         return;
     }
-    BeginScenePartFrame();
     if (mAlignedPartSettled || mDevice.SyncCheck()) {
         return;
     }
@@ -1206,6 +1224,7 @@ void GfxRenderingAPIDeko3d::MaybeSubmitAlignedScenePart(bool depthOnly) {
                                 /*commandPressureHigh=*/false)) {
         mDrawsSincePart = 0U;
         mShadedDrawsSincePart = 0U;
+        mDepthOnlyDrawsSincePart = 0U;
         ++mPartsSubmittedThisFrame;
         mAlignedPartSettled = true;
         mDevice.NoteAlignedScenePart(true);

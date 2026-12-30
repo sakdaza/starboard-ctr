@@ -896,8 +896,13 @@ struct Deko3dGpuFrame {
     uint8_t Kind = 0;
     // How the frame was drawn (the caller's tag; 1 = with the depth-only pass).
     uint8_t Variant = 0;
-    // True when GPU work had not finished before dkQueuePresentImage (early_tail_late).
+    // True when GPU work had not finished before dkQueuePresentImage and total
+    // busy+idle span exceeded the light-frame filter (late_scene_frames).
     bool TailLate = false;
+    // True whenever the armed early-tail fence had not signaled before swap
+    // without a compositor display-release acquire stall (raw early_tail_late),
+    // even if busy span was 11-15.4 ms (e.g. late GPU kickoff or CPU/prepass delay).
+    bool RawTailMissedSwap = false;
     double Milliseconds = 0.0;
     double CpuMilliseconds = 0.0;
 };

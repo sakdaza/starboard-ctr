@@ -28,10 +28,10 @@ namespace Sm3dlNativeGame {
 //    a clean, refresh-conserving return to (1, 1, 1, 1) at mid-bucket phase 0.5.
 class NativePairCadenceController {
 public:
-    static constexpr double kDefaultFastStepMs = 16.5;
-    static constexpr uint32_t kDefaultFastStreakToExit = 15U;
+    static constexpr double kDefaultFastStepMs = 14.0;
+    static constexpr uint32_t kDefaultFastStreakToExit = 30U;
     static constexpr double kDefaultSlowStepMs = 20.5;
-    static constexpr double kDefaultSlowSingleRefreshMs = 16.0;
+    static constexpr double kDefaultSlowSingleRefreshMs = 14.5;
     static constexpr uint32_t kDefaultSlowStreakToEnter = 3U;
     static constexpr double kMidBucketPhase = 0.5;
     static constexpr double kCatchUpThreshold = 1.85;

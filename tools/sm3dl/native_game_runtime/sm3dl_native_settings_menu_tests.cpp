@@ -6641,6 +6641,97 @@ int main() {
                         resetCtrl.Reset();
                         Require(resetCtrl.ConsecutiveGpuOutlierFrames() == 0U, "Reset() clears the outlier run");
                     }
+
+                    // 6. Wave 28Q: RawTailMissedSwap blocks RAM/GPU step-down and
+                    //    escalates RAM 1331 -> 1600 MHz after 8 misses in 150 frames at >= 0.68 util.
+                    {
+                        // 6A. HandheldGpuDrainBatch preserves AnyRawTailMissedSwap across
+                        //     trailing Dropped repeat-scanout frames.
+                        HandheldGpuDrainBatch rawBatch;
+                        rawBatch.Observe(1U, 12.2, false, 3U, /*rawTailMissedSwap=*/true);
+                        rawBatch.Observe(3U, 0.7, false, 3U, /*rawTailMissedSwap=*/false);
+                        Require(rawBatch.HasActive && !rawBatch.AnyTailLate &&
+                                    rawBatch.AnyRawTailMissedSwap && rawBatch.AnyDropped &&
+                                    std::fabs(rawBatch.ActiveGpuMs - 12.2) < 1e-6,
+                                "HandheldGpuDrainBatch preserves RawTailMissedSwap across Dropped frames");
+
+                        // 6B. At 460/1331 after warmup: below 0.68 util (10.5 ms = 0.63)
+                        //     does not escalate RAM even after 12 raw misses.
+                        HandheldClockController ramRawCtrl;
+                        for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                            (void)ramRawCtrl.Update(false, 11.8, kBudget, false, false,
+                                                    HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        for (uint32_t i = 0U; i < 12U; ++i) {
+                            Require(ramRawCtrl.Update(false, 10.5, kBudget, false, false,
+                                                      HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                      false, false, false, /*rawTailMissedSwap=*/true) ==
+                                        kApmHandheldGpu460Ram1331,
+                                    "RawTailMissedSwap below 0.68 util does not escalate RAM");
+                        }
+
+                        // 6C. At >= 0.68 util (11.8 ms = 0.708): 7 misses hold 1331 MHz,
+                        //     8th miss within 150 frames escalates RAM 1331 -> 1600 MHz!
+                        for (uint32_t i = 0U; i < HandheldClockController::kRamRawTailMissStepUpCount - 1U; ++i) {
+                            Require(ramRawCtrl.Update(false, 11.8, kBudget, false, false,
+                                                      HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                      false, false, false, /*rawTailMissedSwap=*/true) ==
+                                        kApmHandheldGpu460Ram1331,
+                                    "First 7 RawTailMissedSwap frames at >= 0.68 util hold 1331 MHz RAM");
+                        }
+                        Require(ramRawCtrl.Update(false, 11.8, kBudget, false, false,
+                                                  HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                  false, false, false, /*rawTailMissedSwap=*/true) ==
+                                    kApmHandheldGpu460Ram1600 &&
+                                    ramRawCtrl.RamStepUpGraceFramesRemaining() ==
+                                        HandheldClockController::kRamStepUpDrsGraceFrames,
+                                "8th RawTailMissedSwap at >= 0.68 util escalates RAM 1331 -> 1600 MHz");
+
+                        // 6D. Once at 460/1600, calm 11.5 ms frames (< 0.73 util) with
+                        //     occasional RawTailMissedSwap (1 every 15 frames) must NEVER
+                        //     step RAM back down to 1331 MHz over 300 frames.
+                        for (uint32_t i = 0U; i < 300U; ++i) {
+                            const bool miss = (i % 15U == 14U);
+                            Require(ramRawCtrl.Update(false, 11.5, kBudget, false, false,
+                                                      HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                      false, false, false, miss) ==
+                                        kApmHandheldGpu460Ram1600,
+                                    "Intermittent RawTailMissedSwap blocks RAM 1600 -> 1331 step-down");
+                        }
+
+                        // 6E. At 384/1331, RawTailMissedSwap blocks GPU step-down to 307 MHz
+                        //     and escalates GPU 384 -> 460 MHz after 8 frames at >= 0.55 util,
+                        //     while outlier (> 3.0x budget) raw misses are ignored.
+                        HandheldClockController gpuRawCtrl;
+                        for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                            (void)gpuRawCtrl.Update(false, 6.0, kBudget, false, false,
+                                                    HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        for (uint32_t i = 0U; i < HandheldClockController::kGpuStepDownFrames; ++i) {
+                            (void)gpuRawCtrl.Update(false, 6.0, kBudget, false, false,
+                                                    HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        Require(gpuRawCtrl.CurrentConfig() == kApmHandheldGpu384Ram1331,
+                                "Precondition: GPU stepped down to 384 MHz");
+                        // Outlier with rawTailMissedSwap is discarded.
+                        Require(gpuRawCtrl.Update(false, 250.0, kBudget, false, false,
+                                                  HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                  false, false, false, /*rawTailMissedSwap=*/true) ==
+                                    kApmHandheldGpu384Ram1331,
+                                "Outlier frame discards RawTailMissedSwap");
+                        for (uint32_t i = 0U; i < HandheldClockController::kGpuRawTailMissStepUpFrames - 1U; ++i) {
+                            Require(gpuRawCtrl.Update(false, 10.0, kBudget, false, false,
+                                                      HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                      false, false, false, /*rawTailMissedSwap=*/true) ==
+                                        kApmHandheldGpu384Ram1331,
+                                    "First 7 RawTailMissedSwap frames at 384 MHz hold 384 MHz");
+                        }
+                        Require(gpuRawCtrl.Update(false, 10.0, kBudget, false, false,
+                                                  HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                  false, false, false, /*rawTailMissedSwap=*/true) ==
+                                    kApmHandheldGpu460Ram1331,
+                                "8th RawTailMissedSwap at 384 MHz (>= 0.55 util) escalates GPU 384 -> 460 MHz");
+                    }
                 }
             }
 

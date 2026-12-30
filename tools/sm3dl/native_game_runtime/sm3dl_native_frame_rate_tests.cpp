@@ -1091,13 +1091,18 @@ void RunNativeFrameRateTests() {
             if (!pairPlan.Active || pairPlan.Due != 2U || pairPlan.NextPhase != 0.5) {
                 throw std::runtime_error("proactive pair mode must immediately plan due=2 at phase 0.5");
             }
-            // Stay in pair mode while heavy, then cleanly exit after 15 fast steps
-            // including medium stages whose 2-refresh sum is 15.5 ms (<= 16.5 ms).
+            // Stay in pair mode while heavy or mid-weight (15.5 ms > 14.0 ms exit
+            // hysteresis prevents W1-1 / 8-Castle pair <-> single thrashing), then
+            // cleanly exit after 30 fast steps (<= 14.0 ms).
             if (!slowCtrl.DecidePairPass(true, 2U, true, 1U, true, 20.5) || !slowCtrl.InPairMode()) {
                 throw std::runtime_error("heavy pair step must stay in pair mode");
             }
+            if (!slowCtrl.DecidePairPass(true, 2U, true, 1U, true, 15.5) || !slowCtrl.InPairMode() ||
+                slowCtrl.ExitPending()) {
+                throw std::runtime_error("mid-weight 15.5 ms pair step must hold pair mode without thrashing");
+            }
             for (uint32_t i = 0U; i < Sm3dlNativeGame::NativePairCadenceController::kDefaultFastStreakToExit; ++i) {
-                const bool paired = slowCtrl.DecidePairPass(true, 2U, true, 1U, true, 15.5);
+                const bool paired = slowCtrl.DecidePairPass(true, 2U, true, 1U, true, 13.5);
                 if (i + 1U < Sm3dlNativeGame::NativePairCadenceController::kDefaultFastStreakToExit) {
                     if (!paired || slowCtrl.ExitPending()) {
                         throw std::runtime_error("proactive pair mode exited prematurely");

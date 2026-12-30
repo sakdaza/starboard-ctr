@@ -213,12 +213,13 @@ struct SwitchThreadLayoutConfig {
         // Async visual transition worker (Resolve + Prepare + Sample): runs at
         // 0x2E -- strictly below Audio (0x2B), Game/Render (0x2C), and
         // PicaFrontend (0x2D), and strictly above PicaPlan (0x2F) and Service
-        // (0x3B). Ideal core 2 with mask 0|1|2 lets it land on Core 2 during
-        // Render's idle pacer wait instead of competing with Audio+GX on Core 1,
-        // and BoostSwitchStepPrePreparePriority pins it to idle Core 2 at 0x2C
+        // (0x3B). Ideal core 1 with mask 0|1|2 runs concurrently with Render on
+        // Core 2 (preventing 4-6 ms Core-2 preemption spikes during paired
+        // 60 FPS passes while Core 1 sits ~75% idle), and
+        // BoostSwitchStepPrePreparePriority pins it to idle Core 2 at 0x2C
         // if Render ever waits on it.
         placement = legacy ? SwitchThreadPlacement{kSwitchGamePriority, -2, 0U}
-                           : SwitchThreadPlacement{kSwitchStepPrePreparePriority, 2, 0x7U};
+                           : SwitchThreadPlacement{kSwitchStepPrePreparePriority, 1, 0x7U};
         break;
     case SwitchThreadRole::HostAudio:
         placement = {kSwitchAudioPriority, 1, 0x2U};

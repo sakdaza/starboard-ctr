@@ -2317,13 +2317,29 @@ EarlySubmitFrame SimulateEarlySubmitFrame(uint32_t perPart, uint32_t draws, uint
 // submitted parts left out.
 void TestEarlySubmit() {
   using namespace Fast::Deko3d;
-  Require(kEarlySubmitDefaultDraws == 64U, "default early submit part size is 64 draws");
+  Require(kEarlySubmitDefaultDraws == 24U, "default early submit part size is 24 draws");
   Require(ParseEarlySubmitDraws(false, "") == kEarlySubmitDefaultDraws &&
               ResolveDeko3dEarlySubmitDraws(false, "") == kEarlySubmitDefaultDraws,
-          "no file: early submit defaults ON at 64 draws now that pre-submit WFI and GPU-only post-FX barriers are safe");
+          "no file: early submit defaults ON at 24 draws for prompt GPU kickoff on heavy scenes");
   Require(ParseEarlySubmitDraws(false, "0") == kEarlySubmitDefaultDraws &&
               ResolveDeko3dEarlySubmitDraws(false, "0") == kEarlySubmitDefaultDraws,
-          "no file: ignores text and uses default 64 draws");
+          "no file: ignores text and uses default 24 draws");
+  // Prepass-end kickoff: flush completed depth prepass (>= 16 DepthOnly draws)
+  // right before the first shaded draw starts so GM20B starts ~2.5 ms earlier
+  // with zero mid-prepass break and zero GPU idle hole.
+  Require(kEarlySubmitPrepassMinDraws == 16U, "prepass-end kickoff requires at least 16 depth-only draws");
+  Require(!ShouldSubmitPrepassEndPart(24U, true, 80U, 0U, 0U, 1U),
+          "prepass-end kickoff never fires on a depth-only draw");
+  Require(!ShouldSubmitPrepassEndPart(24U, false, 15U, 0U, 0U, 1U),
+          "prepass-end kickoff holds below 16 depth-only draws");
+  Require(ShouldSubmitPrepassEndPart(24U, false, 16U, 0U, 0U, 1U) &&
+              ShouldSubmitPrepassEndPart(24U, false, 96U, 0U, 0U, 1U),
+          "prepass-end kickoff fires right before the first shaded draw after >= 16 depth-only draws");
+  Require(!ShouldSubmitPrepassEndPart(0U, false, 96U, 0U, 0U, 1U) &&
+              !ShouldSubmitPrepassEndPart(24U, false, 96U, 1U, 0U, 1U) &&
+              !ShouldSubmitPrepassEndPart(24U, false, 96U, 0U, 1U, 1U) &&
+              !ShouldSubmitPrepassEndPart(24U, false, 96U, 0U, 0U, 0U),
+          "prepass-end kickoff respects early-submit off, shaded draws already started, part already sent, and cap=0");
   Require(ParseEarlySubmitDraws(true, "") == kEarlySubmitDefaultDraws, "empty file: default part size");
   Require(ParseEarlySubmitDraws(true, "1") == kEarlySubmitDefaultDraws, "1 (the menu's on): default part size");
   Require(ParseEarlySubmitDraws(true, "0") == 0U, "0: off");
@@ -2849,9 +2865,10 @@ void TestEarlySubmitAlignedAndAdaptive() {
                 ParseEarlySubmitPartsPolicy(true, "64 aut") == kAuto && ParseEarlySubmitPartsPolicy(true, "64 -2") == kAuto,
             "policy: other text leaves the default");
     Require(ParseEarlySubmitDraws(true, "64 auto") == 64U && ParseEarlySubmitDraws(true, "48 aligned") == 48U &&
-                ParseEarlySubmitDraws(true, "48,auto") == 48U && ParseEarlySubmitDraws(true, "auto") == 64U &&
-                ParseEarlySubmitDraws(true, "aligned") == 64U,
-            "policy: the keywords leave the draws per part alone (a keyword alone is on, 64 draws)");
+                ParseEarlySubmitDraws(true, "48,auto") == 48U &&
+                ParseEarlySubmitDraws(true, "auto") == kEarlySubmitDefaultDraws &&
+                ParseEarlySubmitDraws(true, "aligned") == kEarlySubmitDefaultDraws,
+            "policy: the keywords leave the draws per part alone (a keyword alone is on, default draws)");
     Require(ParseEarlySubmitMaxParts(true, "64 auto") == 1U && ParseEarlySubmitMaxParts(true, "64 aligned") == 1U,
             "policy: the numeric cap of a keyword line is the kickoff");
     Require(ParseEarlySubmitPartsPolicy(true, "64 2", 0U) == EarlySubmitPartsPolicy{Mode::Fixed, 0U} &&

@@ -198,13 +198,16 @@ struct HandheldGpuDrainBatch {
     bool SawAny = false;
     bool HasActive = false;
     bool AnyTailLate = false;
+    bool AnyRawTailMissedSwap = false;
     bool AnyDropped = false;
     double ActiveGpuMs = 0.0;
     uint8_t ActiveKind = 0U;
 
-    void Observe(uint8_t kind, double gpuMs, bool tailLate, uint8_t droppedKind) noexcept {
+    void Observe(uint8_t kind, double gpuMs, bool tailLate, uint8_t droppedKind,
+                 bool rawTailMissedSwap = false) noexcept {
         SawAny = true;
         AnyTailLate = AnyTailLate || tailLate;
+        AnyRawTailMissedSwap = AnyRawTailMissedSwap || rawTailMissedSwap;
         if (kind == droppedKind) {
             AnyDropped = true;
             return;
@@ -238,6 +241,7 @@ class HandheldClockController {
     static constexpr uint32_t kWarmupFrames = 120U;
     static constexpr uint32_t kGpuStepUpFrames = 2U;
     static constexpr uint32_t kGpuTailLateStepUpFrames = 4U;
+    static constexpr uint32_t kGpuRawTailMissStepUpFrames = 8U;
     static constexpr uint32_t kGpuStepDownFrames = 120U;
     static constexpr uint32_t kGpuStepDownMaxHoldFrames = 960U;
     static constexpr uint32_t kGpuLowFrameTransientPenalty = 32U;
@@ -253,6 +257,7 @@ class HandheldClockController {
     static constexpr uint32_t kRamDrsStepUpFrames = 10U;
     static constexpr uint32_t kRamTailLateWindowFrames = 150U;
     static constexpr uint32_t kRamTailLateStepUpCount = 2U;
+    static constexpr uint32_t kRamRawTailMissStepUpCount = 8U;
     static constexpr uint32_t kRamInterpDropStepUpFrames = 4U;
     static constexpr uint32_t kRamStepDownFrames = 180U;
     static constexpr uint32_t kRamDrsStepDownFrames = kRamStepDownFrames * 2U;
@@ -286,6 +291,7 @@ class HandheldClockController {
     static constexpr double kRamFastStepUpFraction = 1.02;
     static constexpr double kRamDrsStepUpMinUtil = 0.80;
     static constexpr double kRamTailLateStepUpMinUtil = 0.72;
+    static constexpr double kRamRawTailMissStepUpMinUtil = 0.68;
     static constexpr double kRamInterpDropMinUtil = 0.65;
     // Keep RAM at 1600 MHz until steady GPU utilization drops below 73%
     // (~12.17 ms at 60 Hz, ~13.3 ms projected at 1331 MHz) so borderline
@@ -308,7 +314,8 @@ class HandheldClockController {
                                   HandheldRamMode ramMode,
                                   bool isInterpFrame = false,
                                   bool tailLate = false,
-                                  bool interpDropped = false) noexcept {
+                                  bool interpDropped = false,
+                                  bool rawTailMissedSwap = false) noexcept {
         if (docked) {
             mGpuStepUpGraceFrames = 0U;
             mRamStepUpGraceFrames = 0U;
@@ -343,6 +350,7 @@ class HandheldClockController {
         }
         const bool hasGpuSample = gpuSampleValid && !gpuOutlier;
         const bool effectiveTailLate = gpuOutlier ? false : tailLate;
+        const bool effectiveRawTailMiss = gpuOutlier ? false : (rawTailMissedSwap || tailLate);
         const double util = hasGpuSample ? (gpuMs / budget) : 0.0;
 
         // Manual 1600 MHz RAM requires Horizon's official 460/1600 profile.
@@ -450,7 +458,8 @@ class HandheldClockController {
             mGpuHighFrames = 0U;
             mGpuLowFrames = 0U;
             StepAutoRam(hasGpuSample, util, peakSample, pairActive, isInterpFrame,
-                        drsDropped, opaqueBlackout, effectiveTailLate, interpDropped);
+                        drsDropped, opaqueBlackout, effectiveTailLate, interpDropped,
+                        effectiveRawTailMiss);
             return CurrentConfig();
         }
 
@@ -498,7 +507,8 @@ class HandheldClockController {
             }
             if (ramMode == HandheldRamMode::Auto) {
                 StepAutoRam(hasGpuSample, util, peakSample, pairActive, isInterpFrame,
-                            drsDropped, opaqueBlackout, effectiveTailLate, interpDropped);
+                            drsDropped, opaqueBlackout, effectiveTailLate, interpDropped,
+                            effectiveRawTailMiss);
             }
             return CurrentConfig();
         }
@@ -537,7 +547,8 @@ class HandheldClockController {
             }
             if (ramMode == HandheldRamMode::Auto) {
                 StepAutoRam(hasGpuSample, util, peakSample, pairActive, isInterpFrame,
-                            drsDropped, opaqueBlackout, effectiveTailLate, interpDropped);
+                            drsDropped, opaqueBlackout, effectiveTailLate, interpDropped,
+                            effectiveRawTailMiss);
             }
             return CurrentConfig();
         }
@@ -600,8 +611,23 @@ class HandheldClockController {
                 }
                 return CurrentConfig();
             }
+            if (effectiveRawTailMiss && hasGpuSample && util >= kGpuTailLateStepUpMinUtil) {
+                ++mGpuRawTailMissFrames;
+                mGpuLowFrames = 0U;
+                if (mGpuRawTailMissFrames >= kGpuRawTailMissStepUpFrames) {
+                    ++mGpuTier;
+                    OnGpuStepUp(/*causedByGpuLoad=*/true);
+                    ResetCounters();
+                    ResetSmoothedUtil();
+                    ResetPairWindow();
+                }
+                return CurrentConfig();
+            }
             if (!gpuOutlier && !effectiveTailLate && mGpuTailLateFrames > 0U) {
                 --mGpuTailLateFrames;
+            }
+            if (!gpuOutlier && !effectiveRawTailMiss && mGpuRawTailMissFrames > 0U) {
+                --mGpuRawTailMissFrames;
             }
             if (pairActive && isInterpFrame && peakSample >= kGpuStepUpFraction) {
                 // Cheap interp companion frame right after a heavy step frame:
@@ -613,12 +639,14 @@ class HandheldClockController {
         } else {
             mGpuHighFrames = 0U;
             mGpuTailLateFrames = 0U;
+            mGpuRawTailMissFrames = 0U;
         }
 
         // Auto RAM step-UP (1331 -> 1600): only when ALREADY at 460 MHz GPU.
         if (wasAt460 && ramMode == HandheldRamMode::Auto) {
             StepAutoRam(hasGpuSample, util, peakSample, pairActive, isInterpFrame,
-                        drsDropped, opaqueBlackout, effectiveTailLate, interpDropped);
+                        drsDropped, opaqueBlackout, effectiveTailLate, interpDropped,
+                        effectiveRawTailMiss);
             if (mRam1600) {
                 mGpuLowFrames = 0U;
                 CancelPendingRatioMeasurement();
@@ -640,14 +668,14 @@ class HandheldClockController {
             if (!hasGpuSample) {
                 if (drsDropped) {
                     mGpuLowFrames = 0U;
-                } else if (effectiveTailLate || interpDropped) {
+                } else if (effectiveTailLate || effectiveRawTailMiss || interpDropped) {
                     mGpuLowFrames = (mGpuLowFrames > kGpuLowFrameTransientPenalty)
                                         ? (mGpuLowFrames - kGpuLowFrameTransientPenalty)
                                         : 0U;
                 }
             } else if (mHasSmoothedUtil && !drsDropped &&
                        mSmoothedUtil < downThreshold && peakSafeAtLowerClock) {
-                if (!effectiveTailLate && !interpDropped) {
+                if (!effectiveTailLate && !effectiveRawTailMiss && !interpDropped) {
                     ++mGpuLowFrames;
                     if (mGpuLowFrames >= mGpuStepDownHoldFrames) {
                         const uint8_t prevTier = mGpuTier;
@@ -798,6 +826,8 @@ class HandheldClockController {
         mRamDrsHighFrames = 0U;
         mRamTailLateWindowFrames = 0U;
         mRamTailLateWindowCount = 0U;
+        mRamRawTailMissWindowFrames = 0U;
+        mRamRawTailMissWindowCount = 0U;
         mRamInterpDropFrames = 0U;
     }
 
@@ -813,6 +843,7 @@ class HandheldClockController {
     void ResetCounters() noexcept {
         mGpuHighFrames = 0U;
         mGpuTailLateFrames = 0U;
+        mGpuRawTailMissFrames = 0U;
         mGpuLowFrames = 0U;
         ResetRamStepUpCounters();
         mRamLowFrames = 0U;
@@ -916,13 +947,20 @@ class HandheldClockController {
                      bool pairActive, bool isInterpFrame,
                      bool drsDropped, bool opaqueBlackout,
                      bool tailLate = false,
-                     bool interpDropped = false) noexcept {
+                     bool interpDropped = false,
+                     bool rawTailMissedSwap = false) noexcept {
         if (!mRam1600) {
             mRamLowFrames = 0U;
             if (mRamTailLateWindowCount > 0U) {
                 if (++mRamTailLateWindowFrames >= kRamTailLateWindowFrames) {
                     mRamTailLateWindowFrames = 0U;
                     mRamTailLateWindowCount = 0U;
+                }
+            }
+            if (mRamRawTailMissWindowCount > 0U) {
+                if (++mRamRawTailMissWindowFrames >= kRamTailLateWindowFrames) {
+                    mRamRawTailMissWindowFrames = 0U;
+                    mRamRawTailMissWindowCount = 0U;
                 }
             }
             // On pipelined 0-drain frames when GPU timestamps are active
@@ -991,12 +1029,25 @@ class HandheldClockController {
                     return;
                 }
             }
+            // Escalate RAM to 1600 MHz on sustained raw early-tail scanout misses
+            // (>= 68% util = >= 11.3 ms at 60 Hz, 8 misses within 150 frames) so
+            // active gameplay with repeated scanout misses never stays at 1331 MHz.
+            if (rawTailMissedSwap && hasGpuSample && peakSample >= kRamRawTailMissStepUpMinUtil) {
+                if (mRamRawTailMissWindowCount == 0U) {
+                    mRamRawTailMissWindowFrames = 0U;
+                }
+                ++mRamRawTailMissWindowCount;
+                if (mRamRawTailMissWindowCount >= kRamRawTailMissStepUpCount) {
+                    EngageRam1600();
+                    return;
+                }
+            }
             return;
         }
 
         // Currently at 1600 MHz RAM: step back down to 1331 MHz after
-        // >= 180 consecutive frames (~3s) with smoothed utilization < 78% when
-        // DRS is at MaxScale, OR >= 360 consecutive frames (~6s) under < 76%
+        // >= 180 consecutive frames (~3s) with smoothed utilization < 73% when
+        // DRS is at MaxScale, OR >= 360 consecutive frames (~6s) under < 70%
         // even while drsDropped is true (breaking permanent RAM 1600 <-> DRS
         // deadlock during backoff/hysteresis), OR during an invisible
         // opaqueBlackout curtain under < 82% (never on missing GPU timing).
@@ -1022,7 +1073,7 @@ class HandheldClockController {
         const bool canStepDownWhileDrs =
             drsDropped && downUtil < kRamDrsStepDownFraction && peakSafeWhileDrs;
         if (canStepDownNormal || canStepDownWhileDrs) {
-            if (!tailLate && !interpDropped) {
+            if (!tailLate && !rawTailMissedSwap && !interpDropped) {
                 ++mRamLowFrames;
                 const uint32_t requiredFrames =
                     drsDropped ? kRamDrsStepDownFrames : kRamStepDownFrames;
@@ -1053,6 +1104,7 @@ class HandheldClockController {
     uint32_t mPostBlackoutBoostHoldFrames = 0U;
     uint32_t mGpuHighFrames = 0U;
     uint32_t mGpuTailLateFrames = 0U;
+    uint32_t mGpuRawTailMissFrames = 0U;
     uint32_t mGpuLowFrames = 0U;
     uint32_t mGpuOutlierStreak = 0U;
     uint32_t mRamHighFrames = 0U;
@@ -1060,6 +1112,8 @@ class HandheldClockController {
     uint32_t mRamDrsHighFrames = 0U;
     uint32_t mRamTailLateWindowFrames = 0U;
     uint32_t mRamTailLateWindowCount = 0U;
+    uint32_t mRamRawTailMissWindowFrames = 0U;
+    uint32_t mRamRawTailMissWindowCount = 0U;
     uint32_t mRamInterpDropFrames = 0U;
     uint32_t mRamLowFrames = 0U;
     bool mHasSmoothedUtil = false;

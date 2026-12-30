@@ -36,6 +36,7 @@ namespace Sm3dlA32Window {
 // FinishRenderFrameCost(), read by UpdateSwitchHandheldClocks() so pipelined
 // 60 Hz triple-buffered frames do not falsely pin handheld GPU clocks at 461 MHz.
 std::atomic<bool> gLatestFilteredGpuTailLate{false};
+std::atomic<bool> gLatestRawTailMissedSwap{false};
 
 // Seamless overworld area transitions change only a compact grid-tile suffix
 // after '_' on the same world prefix (e.g. "FieldLight_A15" -> "FieldLight_A16").
@@ -558,13 +559,15 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
 #endif
   Sm3dlNativeGame::HandheldGpuDrainBatch handheldDrain{};
   const auto onGpuResult = [&](const Sm3dlNativeGame::NativeGpuFrameTime &result,
-                               bool tailLate, bool suppressDrsSample) {
+                               bool tailLate, bool suppressDrsSample,
+                               bool rawTailMissedSwap = false) {
     if (result.Kind >= gpuMs.size()) return;
     spikeGpuMs = result.Milliseconds; // newest GPU result (logs/spikes.txt)
     spikeGpuKind = result.Kind;
     handheldDrain.Observe(
         result.Kind, result.Milliseconds, tailLate,
-        static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Dropped));
+        static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Dropped),
+        rawTailMissedSwap);
     gpuMs[result.Kind] += result.Milliseconds;
     ++gpuFrames[result.Kind];
     // Dynamic resolution learns the GPU side only (a smaller image saves
@@ -598,7 +601,7 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
           pairMs,
           shedding &&
               pairMs + dynamicResolution.Config().HiddenGpuMs >= busyPairMs,
-          tailLate, false, freezeDrsDown);
+          tailLate, false, freezeDrsDown, rawTailMissedSwap);
     } else if (dynamicResolutionActive && suppressDrsSample &&
                result.Kind ==
                    static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Step)) {
@@ -641,7 +644,7 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
         hitchPendingTailLateGpuMs = frame.Milliseconds;
       }
     }
-    onGpuResult(result, frame.TailLate, frameSuppressDrs);
+    onGpuResult(result, frame.TailLate, frameSuppressDrs, frame.RawTailMissedSwap);
   }
   handheldDrain.ApplyToSample(
       handheldClockSampleValid, handheldClockSampleDropped,
@@ -649,6 +652,9 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
       handheldClockSampleKind);
   gLatestFilteredGpuTailLate.store(
       handheldDrain.SawAny ? handheldDrain.AnyTailLate : false,
+      std::memory_order_release);
+  gLatestRawTailMissedSwap.store(
+      handheldDrain.SawAny ? handheldDrain.AnyRawTailMissedSwap : false,
       std::memory_order_release);
   if (!gpuAvailable) {
     // No GPU clock (yet): render-thread time only. The swap is left out:

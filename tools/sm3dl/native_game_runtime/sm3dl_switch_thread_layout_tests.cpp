@@ -114,8 +114,8 @@ void TestInvariants() {
             Require(preprep.Priority == kSwitchStepPrePreparePriority &&
                         preprep.Priority == 0x2E,
                     "StepPrePrepare runs at 0x2E, strictly below audio/game/render/gx and above plan/service");
-            Require(preprep.CoreMask == 0x7U && preprep.IdealCore == 2,
-                    "StepPrePrepare floats across cores 0|1|2 with ideal core 2");
+            Require(preprep.CoreMask == 0x7U && preprep.IdealCore == 1,
+                    "StepPrePrepare floats across cores 0|1|2 with ideal core 1");
             Require(service.Priority == kSwitchServicePriority &&
                         plan.Priority < kSwitchPredecodePriority &&
                         kSwitchPredecodePriority < service.Priority &&
@@ -140,8 +140,8 @@ void TestLayouts() {
     Require(gx.CoreMask == 0x6U && gx.IdealCore == 1 && gx.Priority == 0x2D,
             "fixed: GX worker on cores 1|2, ideal 1 at 0x2D");
     const auto preprep = Place(SwitchThreadLayout::Fixed, SwitchThreadRole::StepPrePrepare);
-    Require(preprep.CoreMask == 0x7U && preprep.IdealCore == 2 && preprep.Priority == 0x2E,
-            "fixed: StepPrePrepare on cores 0|1|2, ideal 2 at 0x2E");
+    Require(preprep.CoreMask == 0x7U && preprep.IdealCore == 1 && preprep.Priority == 0x2E,
+            "fixed: StepPrePrepare on cores 0|1|2, ideal 1 at 0x2E");
     for (const auto role :
          {SwitchThreadRole::Game, SwitchThreadRole::Render,
           SwitchThreadRole::StepPrePrepare, SwitchThreadRole::PicaFrontend,
@@ -188,9 +188,9 @@ void TestProcessMask() {
     const auto planNoCore0 = Place(SwitchThreadLayout::PlanCore0, SwitchThreadRole::PicaPlan, 0x6U);
     Require(planNoCore0.CoreMask == 0x6U && planNoCore0.IdealCore == 1,
             "plan0 without core 0 falls back to cores 1|2 with ideal core 1");
-    const auto preprepNoCore2 = Place(SwitchThreadLayout::Fixed, SwitchThreadRole::StepPrePrepare, 0x3U);
-    Require(preprepNoCore2.CoreMask == 0x3U && preprepNoCore2.IdealCore == 0,
-            "StepPrePrepare without core 2 falls back to cores 0|1 with ideal core 0");
+    const auto preprepNoCore1 = Place(SwitchThreadLayout::Fixed, SwitchThreadRole::StepPrePrepare, 0x5U);
+    Require(preprepNoCore1.CoreMask == 0x5U && preprepNoCore1.IdealCore == 0,
+            "StepPrePrepare without core 1 falls back to cores 0|2 with ideal core 0");
 }
 
 void TestAbCyclePlan0() {

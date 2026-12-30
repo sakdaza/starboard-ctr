@@ -145,6 +145,13 @@ inline constexpr uint32_t kDrsMaxConsecutiveShaderCompileSuppressFrames = 240U;
 // discarded as a stall (capture, screenshot, OS hitch). The next sample in
 // the same run is a sustained GPU overload and is observed.
 inline constexpr uint32_t kDrsMaxConsecutiveOutlierDiscards = 3U;
+// Sustained raw early-tail scanout misses (TailFence missed swap without
+// compositor acquire wait, even when GPU busy alone is 13-15.3 ms) trigger a
+// clean 1-step DRS fallback once clocks are maxed so persistent scanout misses
+// (e.g. 150/150 early_tail_late at 3.00x) cannot persist in live gameplay.
+inline constexpr uint32_t kDrsSustainedRawTailMissWindowSteps = 30U;
+inline constexpr uint32_t kDrsSustainedRawTailMissDownCount = 12U;
+inline constexpr double kDrsSustainedRawTailMissGpuFloorFraction = 0.78;
 
 [[nodiscard]] constexpr bool IsDynamicResolutionUploadBurst(
     uint64_t texturesNew, uint64_t programsNew, uint64_t textureCreateDeltaNs,
@@ -458,7 +465,8 @@ public:
   //   mAverageMs and allowing upward resolution recovery cleanly.
   bool ObservePair(double pairMs, bool governorShedding = false,
                    bool tailLate = false, bool freezeUp = false,
-                   bool freezeDown = false) noexcept {
+                   bool freezeDown = false,
+                   bool rawTailMissedSwap = false) noexcept {
     // The exponent bits, not std::isfinite: the Switch build (GCC, -ffast-math, so
     // -ffinite-math-only) folds isfinite to true and `!(x > 0)` to `x <= 0`, which let a
     // NaN or infinite sample through (sm3dl_native_dynamic_resolution_tests, built the same way).
@@ -492,6 +500,9 @@ public:
             ? (totalPairMs >= mConfig.TailLateGpuFloorFraction * mBudgetMs)
             : gpuBound;
     const bool tailLateOver = tailLate && tailLateGpuEligible;
+    const bool rawTailMissEligible =
+        (rawTailMissedSwap || tailLate) &&
+        (totalPairMs >= kDrsSustainedRawTailMissGpuFloorFraction * mBudgetMs);
     pairMs = totalPairMs;
     ++mStats.Steps;
     if (mLastWasUp && mSinceUp < mConfig.BounceWindow &&
@@ -513,12 +524,27 @@ public:
         mTailLateWindowCount = 0U;
       }
     }
+    if (mRawTailMissWindowCount > 0U) {
+      if (++mRawTailMissWindowSteps >= kDrsSustainedRawTailMissWindowSteps) {
+        mRawTailMissWindowSteps = 0U;
+        mRawTailMissWindowCount = 0U;
+      }
+    }
     if (tailLateOver) {
       if (mTailLateWindowCount == 0U) {
         mTailLateWindowSteps = 0U;
       }
       ++mTailLateWindowCount;
       mTailLateHoldUp = mConfig.TailLateHoldUpSteps;
+    }
+    if (rawTailMissEligible) {
+      if (mRawTailMissWindowCount == 0U) {
+        mRawTailMissWindowSteps = 0U;
+      }
+      ++mRawTailMissWindowCount;
+      if (mRawTailMissWindowCount >= 4U) {
+        mTailLateHoldUp = std::max(mTailLateHoldUp, mConfig.TailLateHoldUpSteps);
+      }
     }
     const bool freezeDownJustReleased = mWasFreezeDown && !freezeDown;
     mWasFreezeDown = freezeDown;
@@ -536,10 +562,15 @@ public:
       mEmergencyOver = 0U;
       mTailLateWindowSteps = 0U;
       mTailLateWindowCount = 0U;
+      mRawTailMissWindowSteps = 0U;
+      mRawTailMissWindowCount = 0U;
     } else {
       const bool sporadicTailDown =
           tailLateOver && mConfig.TailLateDownCount > 0U &&
           mTailLateWindowCount >= mConfig.TailLateDownCount;
+      const bool sustainedRawTailDown =
+          rawTailMissEligible &&
+          mRawTailMissWindowCount >= kDrsSustainedRawTailMissDownCount;
       const bool severeDown =
           gpuBound && mConfig.SevereDownFraction > 0.0 &&
           pairMs >= mConfig.SevereDownFraction * mBudgetMs;
@@ -557,13 +588,14 @@ public:
       const bool tailLateImmediate =
           mConfig.TailLateImmediateAboveDown && tailLateOver &&
           pairMs >= mConfig.DownFraction * mBudgetMs;
-      if (shedOver || tailLateOver)
+      if (shedOver || tailLateOver || sustainedRawTailDown)
         ++mStats.Shedding;
       if (mAverageMs > mConfig.DownFraction * mBudgetMs || shedOver ||
-          sporadicTailDown || emergencyDown || severeDown || tailLateImmediate) {
+          sporadicTailDown || sustainedRawTailDown || emergencyDown || severeDown ||
+          tailLateImmediate) {
         mUnder = 0U;
         const bool immediateDown =
-            sporadicTailDown || emergencyTriggered || tailLateImmediate;
+            sporadicTailDown || sustainedRawTailDown || emergencyTriggered || tailLateImmediate;
         if (mLevel < mLevels &&
             (immediateDown || ++mOver >= std::max<uint32_t>(1U, mConfig.DownAfter))) {
           if (mLastWasUp && mSinceUp < mConfig.BounceWindow) {
@@ -637,6 +669,8 @@ private:
     mUnder = 0U;
     mTailLateWindowSteps = 0U;
     mTailLateWindowCount = 0U;
+    mRawTailMissWindowSteps = 0U;
+    mRawTailMissWindowCount = 0U;
   }
 
   DynamicResolutionConfig mConfig{};
@@ -652,6 +686,8 @@ private:
   bool mLastWasUp = false;
   uint32_t mTailLateWindowSteps = 0U;
   uint32_t mTailLateWindowCount = 0U;
+  uint32_t mRawTailMissWindowSteps = 0U;
+  uint32_t mRawTailMissWindowCount = 0U;
   uint32_t mTailLateHoldUp = 0U;
   bool mWasFreezeDown = false;
   uint32_t mOutlierStreak = 0U;

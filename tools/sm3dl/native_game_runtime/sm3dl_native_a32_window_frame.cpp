@@ -82,6 +82,7 @@ extern size_t __malloc_max_sbrked_mem __attribute__((weak));
 namespace Sm3dlA32Window {
 
 extern std::atomic<bool> gLatestFilteredGpuTailLate;
+extern std::atomic<bool> gLatestRawTailMissedSwap;
 bool IsSameSeamlessWorldTileTransition(std::string_view prev,
                                        std::string_view next) noexcept;
 bool IsAutoSavePreMaterializePending(
@@ -4464,13 +4465,9 @@ bool NativeA32WindowSession::RunFrame() {
         bool ReleaseSlot;
         bool PrePrepare;
       } ctx{this, presentationSerial, earlyFrameSlot, allowStepPrePrepare};
-      const bool stepPictureNow =
-          presentedKind ==
-          static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Step);
       const bool resyncLateRefresh =
           thirtyStep ||
-          (!guestInterpolationEnabled && realtimePacer.TargetRateHz() >= 60U) ||
-          (stepPictureNow && lastStepPrePrepareWaitMs > 2.0);
+          (!guestInterpolationEnabled && realtimePacer.TargetRateHz() >= 60U);
       realtimePacer.WaitForNextRefresh(
           thirtyStep ? 2U : 1U, resyncLateRefresh,
           [](void* user, std::chrono::steady_clock::time_point deadline) {
@@ -4951,6 +4948,9 @@ void NativeA32WindowSession::UpdateSwitchHandheldClocks(bool switchDockedNow) no
   const bool tailLateNow =
       Fast::Deko3dRendererSelected() &&
       gLatestFilteredGpuTailLate.load(std::memory_order_acquire);
+  const bool rawTailMissedSwapNow =
+      Fast::Deko3dRendererSelected() &&
+      gLatestRawTailMissedSwap.load(std::memory_order_acquire);
   const bool interpDroppedNow =
       handheldClockSampleDropped ||
       (visualInterpolationEnabled && cadenceGovernor.DropsInBetween());
@@ -4958,7 +4958,7 @@ void NativeA32WindowSession::UpdateSwitchHandheldClocks(bool switchDockedNow) no
       switchDockedNow, clockGpuMs, frameBudgetMs, drsDroppedNow, blackoutNow,
       Sm3dlNativeGame::SettingsMenuRuntime::HandheldGpuModeSetting(),
       Sm3dlNativeGame::SettingsMenuRuntime::HandheldRamModeSetting(),
-      isInterpGpuSample, tailLateNow, interpDroppedNow);
+      isInterpGpuSample, tailLateNow, interpDroppedNow, rawTailMissedSwapNow);
   if (desiredCfg == 0U) {
     return;
   }

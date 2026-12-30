@@ -1406,6 +1406,83 @@ void TestSustainedOutlierCap() {
   }
 }
 
+void TestSustainedRawTailMissedSwapFallback() {
+  using Sm3dlNativeGame::kDrsSustainedRawTailMissDownCount;
+  using Sm3dlNativeGame::kDrsSustainedRawTailMissWindowSteps;
+  DynamicResolutionConfig cfg;
+  cfg.MaxScale = 3.0F;
+  cfg.MinScale = 2.0F;
+  ApplyDynamicResolutionBackendProfile(cfg, /*interpolated=*/false, /*deko3d=*/true);
+  constexpr double kBudget60 = 1000.0 / 60.0;
+  const auto warm = [&](DynamicResolutionController& c) {
+    c.Configure(cfg, kBudget60);
+    for (uint32_t i = 0U; i < cfg.SettleSteps + 4U; ++i) {
+      CHECK(!c.ObservePair(10.0));
+    }
+  };
+
+  // 1) Below kDrsSustainedRawTailMissGpuFloorFraction (0.78 -> 13.0 ms):
+  //    even 15 raw tail misses do NOT drop DRS.
+  {
+    DynamicResolutionController c;
+    warm(c);
+    for (uint32_t i = 0U; i < 15U; ++i) {
+      CHECK(!c.ObservePair(12.0, false, false, false, false, /*rawTailMissedSwap=*/true));
+    }
+    CHECK(Near(c.Scale(), 3.0));
+    CHECK(c.Stats().Downs == 0U);
+  }
+
+  // 2) At >= 0.78 budget (13.5 ms = 0.81, well below DownFraction 0.88):
+  //    11 misses hold 3.00x; 12th miss within 30 steps cleanly drops 1 step to 2.75x.
+  {
+    DynamicResolutionController c;
+    warm(c);
+    for (uint32_t i = 0U; i < kDrsSustainedRawTailMissDownCount - 1U; ++i) {
+      CHECK(!c.ObservePair(13.5, false, false, false, false, /*rawTailMissedSwap=*/true));
+    }
+    CHECK(Near(c.Scale(), 3.0));
+    CHECK(c.Stats().Downs == 0U);
+    CHECK(c.ObservePair(13.5, false, false, false, false, /*rawTailMissedSwap=*/true));
+    CHECK(Near(c.Scale(), 2.75));
+    CHECK(c.Stats().Downs == 1U);
+    CHECK(c.Stats().Shedding == 1U);
+  }
+
+  // 3) freezeDown=true blocks sustained raw-tail-miss drops and resets the window
+  //    while handheld clocks are still ramping.
+  {
+    DynamicResolutionController c;
+    warm(c);
+    for (uint32_t i = 0U; i < 20U; ++i) {
+      CHECK(!c.ObservePair(13.5, false, false, false, /*freezeDown=*/true,
+                           /*rawTailMissedSwap=*/true));
+    }
+    CHECK(Near(c.Scale(), 3.0));
+    CHECK(c.Stats().Downs == 0U);
+    // Releasing freezeDown starts fresh: 1 single miss does not immediately drop.
+    CHECK(!c.ObservePair(13.5, false, false, false, /*freezeDown=*/false,
+                         /*rawTailMissedSwap=*/true));
+    CHECK(Near(c.Scale(), 3.0));
+  }
+
+  // 4) Window expiry: 11 misses followed by enough clean frames to expire the
+  //    30-step window resets the count so a new miss does not drop DRS.
+  {
+    DynamicResolutionController c;
+    warm(c);
+    for (uint32_t i = 0U; i < kDrsSustainedRawTailMissDownCount - 1U; ++i) {
+      CHECK(!c.ObservePair(13.5, false, false, false, false, /*rawTailMissedSwap=*/true));
+    }
+    for (uint32_t i = 0U; i < kDrsSustainedRawTailMissWindowSteps; ++i) {
+      CHECK(!c.ObservePair(12.0, false, false, false, false, /*rawTailMissedSwap=*/false));
+    }
+    CHECK(!c.ObservePair(13.5, false, false, false, false, /*rawTailMissedSwap=*/true));
+    CHECK(Near(c.Scale(), 3.0));
+    CHECK(c.Stats().Downs == 0U);
+  }
+}
+
 int main() {
   TestTour19WaterTempleHiddenGpu();
   TestTour19FittingAreasStay();
@@ -1420,6 +1497,7 @@ int main() {
   TestDeko3dNative60HzBackendProfile();
   TestDeko3dInterpolatedBackendProfile();
   TestSustainedOutlierCap();
+  TestSustainedRawTailMissedSwapFallback();
   TestUploadBurstAndWarmupSuppression();
   TestBackendAppliesAtFirstDraw();
   TestParser();

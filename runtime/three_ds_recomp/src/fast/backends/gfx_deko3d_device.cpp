@@ -2410,6 +2410,9 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
                                                       gpuAcquireWaitNs, tail,
                                                       effectiveSpanNs)
                               : (t[2] < t[1] || t[2] - t[1] < kLateSceneGapTicks);
+    const bool rawTailMissedSwap =
+        slot.TailFenceArmed && !slot.TailFinishedBeforeSwap &&
+        gpuAcquireWaitNs < kEarlyTailDisplayReleaseWaitNs;
     if (tailLate) {
         gPerfLateSceneFrames.fetch_add(1, std::memory_order_relaxed);
     }
@@ -2446,6 +2449,7 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
         frame.Kind = slot.Tag.Kind;
         frame.Variant = slot.Tag.Variant;
         frame.TailLate = tailLate;
+        frame.RawTailMissedSwap = rawTailMissedSwap;
         frame.Milliseconds = static_cast<double>(actualBusyNs) / 1.0e6;
         frame.CpuMilliseconds = slot.Tag.CpuMilliseconds;
         gGpuFrames[(gGpuFrameHead + gGpuFrameCount) % kGpuFrameRing] = frame;
