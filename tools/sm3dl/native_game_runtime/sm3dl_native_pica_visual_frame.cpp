@@ -446,6 +446,15 @@ struct Dp4CameraUniformRows {
 // 3-row DP4 model/world matrix (c[modelRow..modelRow+2]) feeding it.
 Dp4CameraUniformRows FindDp4CameraUniformRows(const Sm3dlPicaTemporalVertexProgram& program) noexcept {
     Dp4CameraUniformRows result{};
+    if (program.Dp4LayoutComputed) [[likely]] {
+        result.ProjectionFirstRow = program.Dp4ProjectionFirstRow;
+        result.ViewFirstRow = program.Dp4ViewFirstRow;
+        result.ModelFirstRow = program.Dp4ModelFirstRow;
+        result.HasProjection = program.HasDp4Projection;
+        result.HasView = program.HasDp4View;
+        result.HasModel = program.HasDp4Model;
+        return result;
+    }
     if (!program.ProgramWords || program.ProgramWords->size() < 4U) {
         return result;
     }
@@ -7920,6 +7929,20 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
         std::array<std::array<float, 4>, 4> PrevProj{}, CurProj{};
         std::optional<Fast::Renderer3ds::PicaCameraTemporalDelta> Result;
     } staticViewMemo;
+    struct NonNw4cCameraDeltaMemoEntry {
+        bool Valid = false;
+        uint8_t ProjRow = 0U;
+        uint8_t ViewRow = 0U;
+        uint8_t ViewRows = 0U;
+        uint64_t Hash = 0ULL;
+        std::array<std::array<float, 4>, 4> PrevProj{}, CurProj{};
+        std::array<std::array<float, 4>, 3> PrevView{}, CurView{};
+        std::optional<Fast::Renderer3ds::PicaCameraTemporalDelta> Result;
+    };
+    NonNw4cCameraDeltaMemoEntry nonNw4cCamLast{};
+    std::array<NonNw4cCameraDeltaMemoEntry, 16> nonNw4cCamTable{};
+    size_t nonNw4cCamTableCount = 0U;
+    size_t nonNw4cCamTableNext = 0U;
     const auto isUniformScaledRigid3x4 = [](const std::array<float, 4>* rows) noexcept -> bool {
         double d00 = 0.0, d11 = 0.0, d22 = 0.0, d01 = 0.0, d02 = 0.0, d12 = 0.0;
         for (size_t r = 0; r < 3U; ++r) {
@@ -8131,6 +8154,27 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
         checkCameraRow(0x58U);
         checkCameraRow(0x56U);
         checkCameraRow(0x57U);
+        if (!nw4cView && !result.Differ &&
+            currentDraw.VertexShader.TemporalProgram &&
+            currentDraw.VertexShader.TemporalProgram->HasDp4CameraRows) {
+            const auto& prog = *currentDraw.VertexShader.TemporalProgram;
+            const auto probeCamRows = [&](size_t start, size_t count) noexcept {
+                const size_t end = std::min(start + count, limit);
+                for (size_t row = start; row < end; ++row) {
+                    if ((activePages & (uint32_t{1U} << (row >> 2U))) == 0U) {
+                        continue;
+                    }
+                    if (!SameFloatRowBits(before[row], after[row]) && before[row] != after[row]) {
+                        result.Differ = true;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (!probeCamRows(prog.Dp4CameraViewStart, prog.Dp4CameraViewRowCount)) {
+                (void)probeCamRows(prog.Dp4CameraProjStart, 4U);
+            }
+        }
 
         for (uint32_t pages = activePages & 0x001FFFFFU; pages != 0U;
              pages &= pages - 1U) {
@@ -8657,7 +8701,7 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                     ++stats.CameraMatchedDraws;
                     if (camera->Discontinuous()) ++stats.CameraDiscontinuousDraws;
                 }
-            } else if (!gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) &&
+            } else if (!nw4cView &&
                        currentProgram && previousProgram &&
                        !skinned(currentDraw) && !skinned(previousDraw) &&
                        !currentProgram->UsesAddressRegister && !previousProgram->UsesAddressRegister &&
@@ -8679,8 +8723,54 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                     std::optional<Fast::Renderer3ds::PicaCameraTemporalDelta> camera;
                     if (currentProgram->Hooks.Transform.Available() &&
                         currentProgram->Hooks.Transform == previousProgram->Hooks.Transform) {
-                        camera = Fast::Renderer3ds::MeasurePicaRigidViewTemporalDelta(
-                            currentProgram->Hooks.Transform, prevFloats, curFloats);
+                        const auto& layout = currentProgram->Hooks.Transform;
+                        const bool inBounds =
+                            layout.ViewFirstUniform + 3U <= prevFloats.size() &&
+                            layout.ModelFirstUniform + 3U <= prevFloats.size() &&
+                            layout.ProjectionFirstUniform + 4U <= prevFloats.size();
+                        const bool staticRigidModel =
+                            inBounds &&
+                            Sm3dlPicaBytesEqualFixed16<48U>(&prevFloats[layout.ModelFirstUniform],
+                                                            &curFloats[layout.ModelFirstUniform]) &&
+                            isUniformScaledRigid3x4(&prevFloats[layout.ModelFirstUniform]);
+                        if (staticRigidModel && staticViewMemo.Valid && staticViewMemo.Layout == layout &&
+                            Sm3dlPicaBytesEqualFixed16<48U>(staticViewMemo.PrevView.data(), &prevFloats[layout.ViewFirstUniform]) &&
+                            Sm3dlPicaBytesEqualFixed16<48U>(staticViewMemo.CurView.data(), &curFloats[layout.ViewFirstUniform]) &&
+                            Sm3dlPicaBytesEqualFixed16<64U>(staticViewMemo.PrevProj.data(), &prevFloats[layout.ProjectionFirstUniform]) &&
+                            Sm3dlPicaBytesEqualFixed16<64U>(staticViewMemo.CurProj.data(), &curFloats[layout.ProjectionFirstUniform])) {
+                            camera = staticViewMemo.Result;
+                        } else if (inBounds && cameraMemo.Valid && cameraMemo.Layout == layout &&
+                            Sm3dlPicaBytesEqualFixed16<48U>(cameraMemo.PrevView.data(), &prevFloats[layout.ViewFirstUniform]) &&
+                            Sm3dlPicaBytesEqualFixed16<48U>(cameraMemo.PrevModel.data(), &prevFloats[layout.ModelFirstUniform]) &&
+                            Sm3dlPicaBytesEqualFixed16<48U>(cameraMemo.CurView.data(), &curFloats[layout.ViewFirstUniform]) &&
+                            Sm3dlPicaBytesEqualFixed16<48U>(cameraMemo.CurModel.data(), &curFloats[layout.ModelFirstUniform]) &&
+                            Sm3dlPicaBytesEqualFixed16<64U>(cameraMemo.PrevProj.data(), &prevFloats[layout.ProjectionFirstUniform]) &&
+                            Sm3dlPicaBytesEqualFixed16<64U>(cameraMemo.CurProj.data(), &curFloats[layout.ProjectionFirstUniform])) {
+                            camera = cameraMemo.Result;
+                        } else {
+                            camera = Fast::Renderer3ds::MeasurePicaRigidViewTemporalDelta(
+                                layout, prevFloats, curFloats);
+                            if (staticRigidModel) {
+                                staticViewMemo.Valid = true;
+                                staticViewMemo.Layout = layout;
+                                std::memcpy(staticViewMemo.PrevView.data(), &prevFloats[layout.ViewFirstUniform], 3U * 16U);
+                                std::memcpy(staticViewMemo.CurView.data(), &curFloats[layout.ViewFirstUniform], 3U * 16U);
+                                std::memcpy(staticViewMemo.PrevProj.data(), &prevFloats[layout.ProjectionFirstUniform], 4U * 16U);
+                                std::memcpy(staticViewMemo.CurProj.data(), &curFloats[layout.ProjectionFirstUniform], 4U * 16U);
+                                staticViewMemo.Result = camera;
+                            }
+                            if (inBounds) {
+                                cameraMemo.Valid = true;
+                                cameraMemo.Layout = layout;
+                                std::memcpy(cameraMemo.PrevView.data(), &prevFloats[layout.ViewFirstUniform], 3U * 16U);
+                                std::memcpy(cameraMemo.PrevModel.data(), &prevFloats[layout.ModelFirstUniform], 3U * 16U);
+                                std::memcpy(cameraMemo.CurView.data(), &curFloats[layout.ViewFirstUniform], 3U * 16U);
+                                std::memcpy(cameraMemo.CurModel.data(), &curFloats[layout.ModelFirstUniform], 3U * 16U);
+                                std::memcpy(cameraMemo.PrevProj.data(), &prevFloats[layout.ProjectionFirstUniform], 4U * 16U);
+                                std::memcpy(cameraMemo.CurProj.data(), &curFloats[layout.ProjectionFirstUniform], 4U * 16U);
+                                cameraMemo.Result = camera;
+                            }
+                        }
                     } else if (currentDraw.VertexShader.StateKey == previousDraw.VertexShader.StateKey) {
                         const Dp4CameraUniformRows dp4Rows = FindDp4CameraUniformRows(*currentProgram);
                         size_t projRow = 0U;
@@ -8701,17 +8791,74 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                             viewRow = 4U;
                             hasPair = true;
                         }
-                        if (hasPair && projRow + 4U <= prevFloats.size() && viewRow + 3U <= prevFloats.size() &&
-                            HasPerspectiveProjectionAt(prevFloats, projRow) &&
-                            HasPerspectiveProjectionAt(curFloats, projRow) &&
-                            isUniformScaledRigid3x4(&prevFloats[viewRow]) &&
-                            isUniformScaledRigid3x4(&curFloats[viewRow])) {
-                            using Fast::Renderer3ds::PicaCameraTemporalDetail::RowSlice;
-                            camera = Fast::Renderer3ds::PicaCameraTemporalDetail::MeasurePicaCameraTemporalDeltaRows(
-                                RowSlice<decltype(prevFloats)>{prevFloats, viewRow},
-                                RowSlice<decltype(curFloats)>{curFloats, viewRow},
-                                RowSlice<decltype(prevFloats)>{prevFloats, projRow},
-                                RowSlice<decltype(curFloats)>{curFloats, projRow});
+                        if (hasPair && projRow + 4U <= prevFloats.size() && viewRow + 3U <= prevFloats.size()) {
+                            const auto matchesCam = [&](const NonNw4cCameraDeltaMemoEntry& e) noexcept {
+                                return e.Valid && e.ProjRow == projRow && e.ViewRow == viewRow && e.ViewRows == 3U &&
+                                       Sm3dlPicaBytesEqualFixed16<64U>(e.PrevProj.data(), &prevFloats[projRow]) &&
+                                       Sm3dlPicaBytesEqualFixed16<64U>(e.CurProj.data(), &curFloats[projRow]) &&
+                                       Sm3dlPicaBytesEqualFixed16<48U>(e.PrevView.data(), &prevFloats[viewRow]) &&
+                                       Sm3dlPicaBytesEqualFixed16<48U>(e.CurView.data(), &curFloats[viewRow]);
+                            };
+                            if (matchesCam(nonNw4cCamLast)) {
+                                camera = nonNw4cCamLast.Result;
+                            } else {
+                                uint64_t h = 14695981039346656037ULL;
+                                const auto mixWords = [&](const void* ptr, size_t bytes) noexcept {
+                                    const auto* p = static_cast<const uint8_t*>(ptr);
+                                    for (size_t off = 0U; off < bytes; off += 8U) {
+                                        uint64_t w = 0ULL;
+                                        std::memcpy(&w, p + off, 8U);
+                                        h = (h ^ w) * 1099511628211ULL;
+                                    }
+                                };
+                                h = (h ^ (static_cast<uint64_t>(projRow) |
+                                          (static_cast<uint64_t>(viewRow) << 8U) |
+                                          (uint64_t{3U} << 16U))) * 1099511628211ULL;
+                                mixWords(&prevFloats[projRow], 64U);
+                                mixWords(&curFloats[projRow], 64U);
+                                mixWords(&prevFloats[viewRow], 48U);
+                                mixWords(&curFloats[viewRow], 48U);
+                                bool tableHit = false;
+                                for (size_t i = 0U; i < nonNw4cCamTableCount; ++i) {
+                                    const auto& e = nonNw4cCamTable[i];
+                                    if (e.Hash == h && matchesCam(e)) {
+                                        camera = e.Result;
+                                        nonNw4cCamLast = e;
+                                        tableHit = true;
+                                        break;
+                                    }
+                                }
+                                if (!tableHit) {
+                                    if (HasPerspectiveProjectionAt(prevFloats, projRow) &&
+                                        HasPerspectiveProjectionAt(curFloats, projRow) &&
+                                        isUniformScaledRigid3x4(&prevFloats[viewRow]) &&
+                                        isUniformScaledRigid3x4(&curFloats[viewRow])) {
+                                        using Fast::Renderer3ds::PicaCameraTemporalDetail::RowSlice;
+                                        camera = Fast::Renderer3ds::PicaCameraTemporalDetail::MeasurePicaCameraTemporalDeltaRows(
+                                            RowSlice<decltype(prevFloats)>{prevFloats, viewRow},
+                                            RowSlice<decltype(curFloats)>{curFloats, viewRow},
+                                            RowSlice<decltype(prevFloats)>{prevFloats, projRow},
+                                            RowSlice<decltype(curFloats)>{curFloats, projRow});
+                                    }
+                                    NonNw4cCameraDeltaMemoEntry entry{};
+                                    entry.Valid = true;
+                                    entry.ProjRow = static_cast<uint8_t>(projRow);
+                                    entry.ViewRow = static_cast<uint8_t>(viewRow);
+                                    entry.ViewRows = 3U;
+                                    entry.Hash = h;
+                                    std::memcpy(entry.PrevProj.data(), &prevFloats[projRow], 64U);
+                                    std::memcpy(entry.CurProj.data(), &curFloats[projRow], 64U);
+                                    std::memcpy(entry.PrevView.data(), &prevFloats[viewRow], 48U);
+                                    std::memcpy(entry.CurView.data(), &curFloats[viewRow], 48U);
+                                    entry.Result = camera;
+                                    nonNw4cCamLast = entry;
+                                    const size_t slot =
+                                        nonNw4cCamTableCount < nonNw4cCamTable.size()
+                                            ? nonNw4cCamTableCount++
+                                            : (nonNw4cCamTableNext++ & (nonNw4cCamTable.size() - 1U));
+                                    nonNw4cCamTable[slot] = entry;
+                                }
+                            }
                         }
                     }
                     if (camera) {
@@ -14272,6 +14419,57 @@ void InterpolateVisualVertexUniforms(
                 return;
             }
         }
+    } else if (!nw4cView && changedRows != nullptr && currentProgram && previousProgram &&
+               currentProgram->HasDp4CameraRows && !currentProgram->UsesWorldProjectionRows &&
+               !CmbAffineLayouts(previous, current) &&
+               !(currentProgram->CmbTextureCoordinates[0] || currentProgram->CmbTextureCoordinates[1] ||
+                 currentProgram->CmbTextureCoordinates[2]) &&
+               ((*changedRows)[0] & ~currentProgram->Dp4CameraRowMask[0]) == 0ULL &&
+               ((*changedRows)[1] & ~currentProgram->Dp4CameraRowMask[1]) == 0ULL) {
+        // Fast-out for non-NW4C static 3D draws where only the cached DP4
+        // projection/view camera rows changed: linear interpolation above already
+        // updated projection rows, so apply only the rigid 3x4 view blend (via
+        // cameraMemo) and skip both the texture-unwrap taint probe and full
+        // rigid/palette matrix scans.
+        const size_t projFirst = currentProgram->Dp4CameraProjStart;
+        const size_t viewFirst = currentProgram->Dp4CameraViewStart;
+        const bool disjointCam =
+            (projFirst + 4U <= viewFirst) || (viewFirst + 3U <= projFirst);
+        if (disjointCam) {
+            if (!RigidMatrixBlendEnabled() || NonNw4cFlatOrthoDraw(current) ||
+                projFirst + 4U > before.size() || viewFirst + 3U > before.size() ||
+                !HasPerspectiveProjectionAt(before, projFirst) ||
+                !HasPerspectiveProjectionAt(after, projFirst)) {
+                return;
+            }
+            if (Rows3Equal(&before[viewFirst], &after[viewFirst])) {
+                return;
+            }
+            if (cameraMemo != nullptr && cameraMemo->HasDp4View &&
+                Sm3dlPicaBytesEqualFixed16<48U>(cameraMemo->Dp4ViewPrev.data(), &before[viewFirst]) &&
+                Sm3dlPicaBytesEqualFixed16<48U>(cameraMemo->Dp4ViewCur.data(), &after[viewFirst])) {
+                if (cameraMemo->Dp4ViewUsedRigid) {
+                    std::memcpy(&vertexUniforms.Floats[viewFirst],
+                                cameraMemo->Dp4ViewBlended.data(), 48U);
+                    markModifiedRange(viewFirst, 3U);
+                    return;
+                }
+            } else if (InterpolateRigidTransform3x4Cached(
+                           &before[viewFirst], &after[viewFirst], alpha,
+                           std::bit_cast<uint32_t>(alpha),
+                           &vertexUniforms.Floats[viewFirst])) {
+                if (cameraMemo != nullptr) {
+                    std::memcpy(cameraMemo->Dp4ViewPrev.data(), &before[viewFirst], 48U);
+                    std::memcpy(cameraMemo->Dp4ViewCur.data(), &after[viewFirst], 48U);
+                    std::memcpy(cameraMemo->Dp4ViewBlended.data(),
+                                &vertexUniforms.Floats[viewFirst], 48U);
+                    cameraMemo->Dp4ViewUsedRigid = true;
+                    cameraMemo->HasDp4View = true;
+                }
+                markModifiedRange(viewFirst, 3U);
+                return;
+            }
+        }
     }
     if (previousProgram && currentProgram) {
         if (currentProgram->CmbTextureCoordinates[0] || currentProgram->CmbTextureCoordinates[1] ||
@@ -16469,6 +16667,8 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
     output.TopTransfer = current.TopTransfer;
     output.MemoryFills = current.MemoryFills;
     output.DisplayTransfers = current.DisplayTransfers;
+    output.HasDrawCopyReferences =
+        previous.HasAnyDrawCopyReferences() || current.HasAnyDrawCopyReferences();
     output.MatchedDraws = matching.StrictUniqueMatches + matching.StrictOrdinalMatches +
                           matching.StructuralOrdinalMatches + matching.PipelineOrdinalMatches;
     output.StrictUniqueMatchedDraws = matching.StrictUniqueMatches;
@@ -19787,6 +19987,9 @@ void ApplyVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         const uint32_t dstDirtyMask = reused ? view.VertexUniformNonZeroPageMask : 0x00FFFFFFU;
         CopyVertexUniformsSparse(vu, draw.VertexShader.Uniforms, srcMask, dstDirtyMask);
         view.VertexUniformNonZeroPageMask = 0x00FFFFFFU;
+        view.VerbatimSerial = 0U;
+        view.VerbatimIndex = 0U;
+        view.VerbatimPages = 0U;
     };
     size_t particleIdx = 0U;
     for (size_t c = 0; c < carry.CarryCurrent.size() && c < output.Draws.size(); ++c) {
@@ -19924,7 +20127,15 @@ void ApplyVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
             }
             ++output.InterpolatedDraws;
         }
-        if (--write != c) std::swap(output.Draws[write], output.Draws[c]);
+        if (--write != c) {
+            std::swap(output.Draws[write], output.Draws[c]);
+            output.Draws[write].VerbatimSerial = 0U;
+            output.Draws[write].VerbatimIndex = 0U;
+            output.Draws[write].VerbatimPages = 0U;
+            output.Draws[c].VerbatimSerial = 0U;
+            output.Draws[c].VerbatimIndex = 0U;
+            output.Draws[c].VerbatimPages = 0U;
+        }
     }
 }
 
@@ -20572,6 +20783,39 @@ void Sm3dlPicaPreparedVisualTransition::SyncTemporalHistoryFrom(
     mImpl->CarryScratch.CurParticleCache = other.mImpl->CarryScratch.CurParticleCache;
     mImpl->CarryScratch.CurWorldSlotCache = other.mImpl->CarryScratch.CurWorldSlotCache;
     mImpl->HistoryEpoch = other.mImpl->HistoryEpoch;
+}
+
+void Sm3dlPicaPreparedVisualTransition::SwapTemporalHistoryWith(
+    Sm3dlPicaPreparedVisualTransition& other) noexcept {
+    if (this == &other) {
+        return;
+    }
+    if (mImpl == nullptr && other.mImpl == nullptr) {
+        return;
+    }
+    if (mImpl == nullptr) {
+        mImpl = std::make_unique<Impl>();
+    }
+    if (other.mImpl == nullptr) {
+        other.mImpl = std::make_unique<Impl>();
+    }
+    std::swap(mImpl->HistoryPreviousSequence, other.mImpl->HistoryPreviousSequence);
+    std::swap(mImpl->HistoryCurrentSequence, other.mImpl->HistoryCurrentSequence);
+    std::swap(mImpl->HistoryPreviousView, other.mImpl->HistoryPreviousView);
+    std::swap(mImpl->HistoryCurrentView, other.mImpl->HistoryCurrentView);
+    std::swap(mImpl->BlinkHistory, other.mImpl->BlinkHistory);
+    std::swap(mImpl->MoveHistoryState.History, other.mImpl->MoveHistoryState.History);
+    mImpl->MoveHistoryState.BuildingPrepared = false;
+    other.mImpl->MoveHistoryState.BuildingPrepared = false;
+    std::swap(mImpl->MatchingScratch.CurrentStructural,
+              other.mImpl->MatchingScratch.CurrentStructural);
+    std::swap(mImpl->MatchingScratch.CurrentPipeline,
+              other.mImpl->MatchingScratch.CurrentPipeline);
+    std::swap(mImpl->CarryScratch.CurParticleCache,
+              other.mImpl->CarryScratch.CurParticleCache);
+    std::swap(mImpl->CarryScratch.CurWorldSlotCache,
+              other.mImpl->CarryScratch.CurWorldSlotCache);
+    std::swap(mImpl->HistoryEpoch, other.mImpl->HistoryEpoch);
 }
 
 void Sm3dlPicaPreparedVisualTransition::SetOptions(

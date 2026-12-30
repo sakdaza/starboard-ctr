@@ -96,6 +96,16 @@ struct Sm3dlPicaVisualFrame {
     // Render target namespace where DependencyExecutedThroughDraw executed
     // on the GPU (0 = unknown/unset).
     uint64_t DependencyExecutedNamespace = 0U;
+    // Cached copy references collected once when the frame is finalized or
+    // resolved, so PinGpuCopyResources skips scanning hundreds of ~16 KiB
+    // draw plans per frame when draws have zero copy references.
+    bool CopyReferencesCached = false;
+    bool HasDrawCopyReferences = false;
+    std::vector<Fast::Renderer3ds::PicaTextureCopyReference> CachedCopyReferences;
+
+    [[nodiscard]] bool HasAnyDrawCopyReferences() const noexcept {
+        return !CopyReferencesCached || HasDrawCopyReferences;
+    }
 
     [[nodiscard]] bool HasDependencyPrefixInNamespace(
         uint64_t renderTargetNamespace) const noexcept {
@@ -118,6 +128,8 @@ struct Sm3dlPicaVisualFrameSample {
     size_t InterpolatedDraws = 0;
     size_t InterpolatedPerInstanceVertexDraws = 0;
     size_t InterpolatedPerVertexDraws = 0;
+    // True unless proven false from resolved frames with zero draw copy refs.
+    bool HasDrawCopyReferences = true;
 };
 
 struct Sm3dlPicaVisualDrawView {
@@ -156,6 +168,8 @@ struct Sm3dlPicaVisualFrameViewSample {
     size_t InterpolatedDraws = 0;
     size_t InterpolatedPerInstanceVertexDraws = 0;
     size_t InterpolatedPerVertexDraws = 0;
+    // True unless proven false from resolved frames with zero draw copy refs.
+    bool HasDrawCopyReferences = true;
 };
 
 struct Sm3dlPicaVisualFrameAccumulatorState {
@@ -321,6 +335,8 @@ void CollectSm3dlPicaFrameCopyReferences(
     const Sm3dlPicaVisualFrame& frame,
     std::vector<Fast::Renderer3ds::PicaTextureCopyReference>& out);
 
+void CacheSm3dlPicaFrameCopyReferences(Sm3dlPicaVisualFrame& frame);
+
 // Draws that exist in only one of the two guest frames of a transition: the
 // game culled them, swapped a level of detail or spawned/removed them. While
 // the camera turns fast, every step adds and removes many of them at the
@@ -390,6 +406,9 @@ class Sm3dlPicaPreparedVisualTransition final {
     // history, and per-draw world-space motion history) from another prepared
     // transition so async StepPrePrepare <-> Render handoffs never lose history.
     void SyncTemporalHistoryFrom(const Sm3dlPicaPreparedVisualTransition& other);
+    // O(1) pointer swap of temporal history fields between Core 1 and Core 2
+    // so preprep hits avoid deep-copying 6 history vectors on Core 2.
+    void SwapTemporalHistoryWith(Sm3dlPicaPreparedVisualTransition& other) noexcept;
     // Monotonic epoch bumped on every Prepare() and propagated by
     // SyncTemporalHistoryFrom(), so callers can skip redundant syncs.
     [[nodiscard]] uint64_t TemporalHistoryEpoch() const noexcept;

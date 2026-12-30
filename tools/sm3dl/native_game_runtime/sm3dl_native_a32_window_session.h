@@ -658,6 +658,8 @@ private:
   std::condition_variable prePrepareDoneCv;
   bool prePrepareClosed = false;
   bool asyncPrePrepareRunning = false;
+  bool asyncPrePrepareSampling = false;
+  bool sampleScratchInUse = false;
   std::atomic<bool> interpolationBypassForPrePrepare{false};
   std::atomic<uint32_t> asyncPrePrepareThreadHandle{0U};
   double lastStepPrePrepareWaitMs = 0.0;
@@ -667,8 +669,35 @@ private:
   std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame> pendingPrePrepareFrame;
   std::shared_ptr<const Sm3dlNativeGame::Sm3dlPicaVisualFrame> asyncPrePrepareLatestFrame;
   Sm3dlNativeGame::Sm3dlPicaPreparedVisualTransition asyncPreparedTransition;
-  Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample asyncSampleScratch;
   Sm3dlNativeGame::Sm3dlPicaVisualInterpolationTiming asyncInterpolationTiming{};
+  struct SampleScratchUseGuard {
+    NativeA32WindowSession* Session = nullptr;
+    bool Active = false;
+    void Adopt() noexcept { Active = (Session != nullptr); }
+    void AcquireForWrite(bool needed) noexcept {
+      if (!needed || Active || Session == nullptr) return;
+      {
+        std::unique_lock lock(Session->prePrepareMutex);
+        Session->prePrepareDoneCv.wait(lock, [&] {
+          return !Session->asyncPrePrepareSampling || Session->prePrepareClosed;
+        });
+        Session->asyncCompletedStep.Sampled = false;
+        Session->asyncCompletedStep.SampleReady = false;
+        Session->sampleScratchInUse = true;
+      }
+      Active = true;
+    }
+    void Release() noexcept {
+      if (!Active || Session == nullptr) return;
+      {
+        std::lock_guard lock(Session->prePrepareMutex);
+        Session->sampleScratchInUse = false;
+      }
+      Session->prePrepareCv.notify_all();
+      Active = false;
+    }
+    ~SampleScratchUseGuard() { Release(); }
+  };
   Sm3dlNativeGame::VisualStepPrePreparePolicy prePreparePolicy;
   struct PrePreparedStepState {
     std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame> Frame;

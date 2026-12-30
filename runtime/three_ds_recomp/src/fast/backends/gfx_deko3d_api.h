@@ -738,6 +738,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     uint32_t mShadedDrawsSincePart = 0;     // non-DepthOnly draws since last part (steady-state early submit)
     uint32_t mShadedDrawsThisFrame = 0;     // non-DepthOnly draws of frame mPartFrame
     uint32_t mShadedDrawsPreviousFrame = 0; // previous frame non-DepthOnly draws
+    uint32_t mPrepassDrawsThisFrame = 0;    // DepthOnly prepass draws of frame mPartFrame
     uint64_t mPartFrame = ~uint64_t{0};
     void BeginScenePartFrame();
     void MaybeSubmitScenePart(bool depthOnly);

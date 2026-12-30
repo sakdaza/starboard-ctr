@@ -1185,6 +1185,7 @@ void GfxRenderingAPIDeko3d::BeginScenePartFrame() {
     mShadedDrawsPreviousFrame = mShadedDrawsThisFrame;
     mShadedDrawsThisFrame = 0U;
     mShadedDrawsSincePart = 0U;
+    mPrepassDrawsThisFrame = 0U;
     mPartsSubmittedThisFrame = 0U;
     mAlignedPartSettled = false;
 }
@@ -1197,6 +1198,8 @@ void GfxRenderingAPIDeko3d::MaybeSubmitScenePart(bool depthOnly) {
     if (countSteady) {
         ++mShadedDrawsThisFrame;
         ++mShadedDrawsSincePart;
+    } else {
+        ++mPrepassDrawsThisFrame;
     }
     mDevice.NoteSceneDraws(mShadedDrawsThisFrame); // adaptive cap matches steady-state part 2 draws
     if (mDevice.SyncCheck()) {
@@ -1211,10 +1214,14 @@ void GfxRenderingAPIDeko3d::MaybeSubmitScenePart(bool depthOnly) {
     if (!commandPressureHigh && !countSteady) {
         return; // never kick off mid-prepass on a depth-only draw
     }
+    const uint32_t effectivePerPart =
+        (!commandPressureHigh && mPartsSubmittedThisFrame == 0U)
+            ? Deko3d::AdjustEarlySubmitPart1ForPrepass(perPart, mPrepassDrawsThisFrame)
+            : perPart;
     const uint32_t evalDraws = commandPressureHigh ? mDrawsThisFrame : mShadedDrawsThisFrame;
     const uint32_t evalSince = commandPressureHigh ? mDrawsSincePart : mShadedDrawsSincePart;
     const uint32_t evalPrev = commandPressureHigh ? mDrawsPreviousFrame : mShadedDrawsPreviousFrame;
-    if (!Deko3d::ShouldSubmitEarlyScenePart(perPart, evalDraws, evalSince, mPartsSubmittedThisFrame, evalPrev,
+    if (!Deko3d::ShouldSubmitEarlyScenePart(effectivePerPart, evalDraws, evalSince, mPartsSubmittedThisFrame, evalPrev,
                                             commandPressureHigh, mFrameEarlySubmitParts.PostDrawMaxParts)) {
         return;
     }

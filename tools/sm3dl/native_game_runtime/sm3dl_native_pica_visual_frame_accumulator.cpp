@@ -19,6 +19,7 @@ bool ViewSm3dlPicaVisualFrame(
     output.TopTransfer = frame.TopTransfer;
     output.MemoryFills = frame.MemoryFills;
     output.DisplayTransfers = frame.DisplayTransfers;
+    output.HasDrawCopyReferences = frame.HasAnyDrawCopyReferences();
     size_t firstDraw = 0U;
     if (skipCompletedDependencies && frame.DependencyExecutedThroughDraw) {
         const auto lastDraw = *frame.DependencyExecutedThroughDraw;
@@ -70,6 +71,7 @@ bool ViewSm3dlPicaVisualFrameForHudPreview(
     output.TopTransfer = frame.TopTransfer;
     output.MemoryFills = frame.MemoryFills;
     output.DisplayTransfers = frame.DisplayTransfers;
+    output.HasDrawCopyReferences = frame.HasAnyDrawCopyReferences();
     output.MatchedDraws = 0;
     output.StrictUniqueMatchedDraws = 0;
     output.StrictOrdinalMatchedDraws = 0;
@@ -141,9 +143,37 @@ void CollectSm3dlPicaPlanCopyReferences(
     }
 }
 
+void CacheSm3dlPicaFrameCopyReferences(Sm3dlPicaVisualFrame& frame) {
+    frame.CachedCopyReferences.clear();
+    frame.HasDrawCopyReferences = false;
+    for (const auto& plan : frame.Draws) {
+        const size_t before = frame.CachedCopyReferences.size();
+        CollectSm3dlPicaPlanCopyReferences(plan, frame.CachedCopyReferences);
+        if (frame.CachedCopyReferences.size() != before) {
+            frame.HasDrawCopyReferences = true;
+        }
+    }
+    for (const auto& transfer : frame.DisplayTransfers) {
+        if (!transfer.InputCopyReferences.empty()) {
+            frame.CachedCopyReferences.insert(
+                frame.CachedCopyReferences.end(),
+                transfer.InputCopyReferences.begin(),
+                transfer.InputCopyReferences.end());
+        }
+    }
+    frame.CopyReferencesCached = true;
+}
+
 void CollectSm3dlPicaFrameCopyReferences(
     const Sm3dlPicaVisualFrame& frame,
     std::vector<Fast::Renderer3ds::PicaTextureCopyReference>& out) {
+    if (frame.CopyReferencesCached) [[likely]] {
+        if (!frame.CachedCopyReferences.empty()) {
+            out.insert(out.end(), frame.CachedCopyReferences.begin(),
+                       frame.CachedCopyReferences.end());
+        }
+        return;
+    }
     for (const auto& plan : frame.Draws) {
         CollectSm3dlPicaPlanCopyReferences(plan, out);
     }
@@ -530,6 +560,9 @@ std::vector<Sm3dlPicaVisualFrame> Sm3dlPicaVisualFrameAccumulator::FinishFrames(
                mPendingDisplayTransfers[transfer].AfterDrawSubmissionId <= end) ++transfer;
         frame.DisplayTransfers.assign(mPendingDisplayTransfers.begin() + firstTransfer,
                                       mPendingDisplayTransfers.begin() + transfer);
+        if (!deferredDraws) {
+            CacheSm3dlPicaFrameCopyReferences(frame);
+        }
         frame.DependencyExecutedThroughDraw = executedThroughDraw;
         frame.DependencyExecutedNamespace =
             executedThroughDraw.has_value() ? mDependencyExecutedNamespace : 0U;
@@ -602,12 +635,26 @@ bool Sm3dlPicaVisualFrameAccumulator::ViewDependencyWork(
 
     output.TopTransfer = {};
     output.Draws.clear();
+    bool hasDrawCopyRefs = false;
     for (const auto& draw : mPendingDraws) {
         if ((!completedDraw || draw.SubmissionId > *completedDraw) &&
             draw.SubmissionId <= lastDraw) {
+            if (!hasDrawCopyRefs) {
+                if (draw.Deferred != nullptr) {
+                    hasDrawCopyRefs = !draw.Deferred->CopyReferences.empty();
+                } else {
+                    for (const auto& tex : draw.Textures) {
+                        if (!tex.CopyReferences.empty()) {
+                            hasDrawCopyRefs = true;
+                            break;
+                        }
+                    }
+                }
+            }
             output.Draws.push_back({.BasePlan = &draw});
         }
     }
+    output.HasDrawCopyReferences = hasDrawCopyRefs;
     const auto firstFill = std::find_if(
         mPendingMemoryFills.begin(), mPendingMemoryFills.end(),
         [completedDraw](const auto& fill) {
@@ -657,12 +704,26 @@ bool Sm3dlPicaVisualFrameAccumulator::ViewUnexecutedRawCopyWork(
     const uint64_t lastDraw = mPendingDisplayTransfers[*targetIndex].AfterDrawSubmissionId;
     output.TopTransfer = {};
     output.Draws.clear();
+    bool hasDrawCopyRefs = false;
     for (const auto& draw : mPendingDraws) {
         if ((!executedDraw || draw.SubmissionId > *executedDraw) &&
             draw.SubmissionId <= lastDraw) {
+            if (!hasDrawCopyRefs) {
+                if (draw.Deferred != nullptr) {
+                    hasDrawCopyRefs = !draw.Deferred->CopyReferences.empty();
+                } else {
+                    for (const auto& tex : draw.Textures) {
+                        if (!tex.CopyReferences.empty()) {
+                            hasDrawCopyRefs = true;
+                            break;
+                        }
+                    }
+                }
+            }
             output.Draws.push_back({.BasePlan = &draw});
         }
     }
+    output.HasDrawCopyReferences = hasDrawCopyRefs;
     const auto firstFill = std::find_if(
         mPendingMemoryFills.begin(), mPendingMemoryFills.end(),
         [executedDraw](const auto& fill) {

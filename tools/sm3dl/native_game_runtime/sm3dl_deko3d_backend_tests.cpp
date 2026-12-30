@@ -16232,6 +16232,46 @@ int main() {
     }
     std::puts("sm3dl_deko3d_backend_tests: Wave 32C-Part2 slab recycle/cap + Min/Max Early-Z: ok");
   }
+  // Wave 32D: Earlier Part-1 GPU kickoff after depth prepass.
+  {
+    using Fast::Deko3d::AdjustEarlySubmitPart1ForPrepass;
+    using Fast::Deko3d::EarlySubmitCountsDrawInSteadyState;
+    using Fast::Deko3d::kEarlySubmitPrepassMinShadedDraws;
+    using Fast::Deko3d::ShouldSubmitEarlyScenePart;
+
+    Require(kEarlySubmitPrepassMinShadedDraws == 12U,
+            "Wave 32D: prepass Part-1 floor is 12 shaded draws");
+    // Depth-only draws NEVER count toward steady-state early submit and NEVER trigger a kick.
+    Require(!EarlySubmitCountsDrawInSteadyState(/*depthOnly=*/true) &&
+                EarlySubmitCountsDrawInSteadyState(/*depthOnly=*/false),
+            "Wave 32D: depth-only prepass draws do not count toward early submit");
+
+    // Zero prepass draws leaves threshold completely unchanged.
+    Require(AdjustEarlySubmitPart1ForPrepass(40U, 0U) == 40U &&
+                AdjustEarlySubmitPart1ForPrepass(0U, 50U) == 0U,
+            "Wave 32D: zero prepass draws (or disabled perPart=0) keeps threshold unchanged");
+
+    // Positive prepass draws lower Part-1 shaded threshold to max(12, perPart - prepass/2).
+    Require(AdjustEarlySubmitPart1ForPrepass(40U, 20U) == 30U &&
+                AdjustEarlySubmitPart1ForPrepass(40U, 40U) == 20U &&
+                AdjustEarlySubmitPart1ForPrepass(40U, 56U) == 12U &&
+                AdjustEarlySubmitPart1ForPrepass(40U, 57U) == 12U &&
+                AdjustEarlySubmitPart1ForPrepass(40U, 200U) == 12U,
+            "Wave 32D: prepass draws lower Part-1 threshold cleanly and clamp at 12");
+
+    // Explicit small perPart (< 12) is never inflated above perPart.
+    Require(AdjustEarlySubmitPart1ForPrepass(8U, 40U) == 8U &&
+                AdjustEarlySubmitPart1ForPrepass(12U, 40U) == 12U,
+            "Wave 32D: small explicit perPart (< 12) is preserved");
+
+    // End-to-end check with ShouldSubmitEarlyScenePart after 40 prepass draws (40 -> 20 shaded draws).
+    const uint32_t effPart1 = AdjustEarlySubmitPart1ForPrepass(40U, 40U);
+    Require(effPart1 == 20U &&
+                !ShouldSubmitEarlyScenePart(effPart1, 19U, 19U, 0U, 200U, false, 1U) &&
+                ShouldSubmitEarlyScenePart(effPart1, 20U, 20U, 0U, 200U, false, 1U),
+            "Wave 32D: Part 1 kicks on shaded draw 20 after 40 prepass draws");
+    std::puts("sm3dl_deko3d_backend_tests: Wave 32D prepass Part-1 kickoff: ok");
+  }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;
 }

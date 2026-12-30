@@ -408,9 +408,12 @@ bool NativeA32WindowSession::PresentInBetweenVisualSample(
     const float sampleAlpha =
         visualSampleCadence.Resolve(
             false, visualInterpolationAlpha);
-    auto &sample = preparedVisualTransition.SampleViewsWholeFrame(sampleAlpha)
-                       ? visualFrameStepViewScratch
-                       : visualFrameSampleScratch;
+    const bool usesSampleScratch =
+        !preparedVisualTransition.SampleViewsWholeFrame(sampleAlpha);
+    SampleScratchUseGuard sampleScratchGuard{this};
+    sampleScratchGuard.AcquireForWrite(usesSampleScratch);
+    auto &sample = usesSampleScratch ? visualFrameSampleScratch
+                                     : visualFrameStepViewScratch;
     if (preparedVisualTransition.Sample(
             *previousVisualFrame, *latestVisualFrame, sampleAlpha,
             sample, &visualInterpolationTiming)) {
@@ -439,6 +442,7 @@ bool NativeA32WindowSession::PresentInBetweenVisualSample(
           Sm3dlNativeGame::
               Sm3dlPicaPresentationExecutionKind::RepeatedFrame,
           true, temporalSample, sampleNamespace);
+      sampleScratchGuard.Release();
       renderFrameKind = static_cast<uint8_t>(
           Sm3dlNativeGame::RenderFrameKindOf(level));
       ++visualStats.SamplesPresented;
@@ -1007,6 +1011,7 @@ void NativeA32WindowSession::PresentVisualFrame(
                                                  std::memory_order_release);
         }
         PrePreparedStepState activePrePrep{};
+        SampleScratchUseGuard stepSampleScratchGuard{this};
         bool prePrepHit = false;
         if (asyncPrePrepareThread.joinable()) {
           const bool allowConsume =
@@ -1017,6 +1022,9 @@ void NativeA32WindowSession::PresentVisualFrame(
               latestVisualFrame != nullptr;
           prePrepHit = ConsumeAsyncPrePreparedStep(
               completedFrame, allowConsume, activePrePrep);
+          if (prePrepHit && activePrePrep.Sampled) {
+            stepSampleScratchGuard.Adopt();
+          }
         } else {
           prePrepHit =
               !dropInBetweenThisStep &&
@@ -1263,6 +1271,12 @@ void NativeA32WindowSession::PresentVisualFrame(
                 droppedInterpolationOnLatestStep = false;
               }
               if (!dropInBetweenThisStep && latestVisualFrame != nullptr) {
+                if (!prePrepHit &&
+                    asyncPreparedTransition.TemporalHistoryEpoch() >
+                        preparedVisualTransition.TemporalHistoryEpoch()) {
+                  preparedVisualTransition.SyncTemporalHistoryFrom(
+                      asyncPreparedTransition);
+                }
                 const bool transitionPrepared =
                     prePrepHit
                         ? activePrePrep.TransitionPrepared
@@ -1288,6 +1302,11 @@ void NativeA32WindowSession::PresentVisualFrame(
                     activePrePrep.SampleAlpha == sampleAlpha &&
                     currentVisualFrame->Draws.data() ==
                         activePrePrep.SampleDrawsBase;
+                if (viewsWholeFrame) {
+                  stepSampleScratchGuard.Release();
+                } else if (!preSampleHit) {
+                  stepSampleScratchGuard.AcquireForWrite(true);
+                }
                 const bool visualSampleReady =
                     transitionPrepared &&
                     (preSampleHit
@@ -1421,6 +1440,7 @@ void NativeA32WindowSession::PresentVisualFrame(
                           Sm3dlPicaPresentationExecutionKind::
                               InterpolatedFrame,
                       true, temporalSample);
+                  stepSampleScratchGuard.Release();
                   ++visualStats.SamplesPresented;
                   visualStats.SampleDrawCount += transitionSample.Draws.size();
                   visualStats.InterpolatedDrawCount +=
@@ -1431,6 +1451,7 @@ void NativeA32WindowSession::PresentVisualFrame(
                       transitionSample.InterpolatedPerVertexDraws;
                   presentedVisualSample = true;
                 } else {
+                  stepSampleScratchGuard.Release();
                   resynchronizeVisualNamespace = true;
                 }
               }
@@ -2431,10 +2452,12 @@ void NativeA32WindowSession::PinGpuCopyResources(const Sm3dlNativeGame::Sm3dlPic
   }
   // The active sample may already have left the accumulator, or may be
   // the new frame before it replaces latestVisualFrame.
-  for (const auto& draw : sample.Draws) {
-    if (draw.BasePlan != nullptr) {
-      Sm3dlNativeGame::CollectSm3dlPicaPlanCopyReferences(
-          *draw.BasePlan, pinnedCopyReferences);
+  if (sample.HasDrawCopyReferences) {
+    for (const auto& draw : sample.Draws) {
+      if (draw.BasePlan != nullptr) {
+        Sm3dlNativeGame::CollectSm3dlPicaPlanCopyReferences(
+            *draw.BasePlan, pinnedCopyReferences);
+      }
     }
   }
   for (const auto& transfer : sample.DisplayTransfers) {

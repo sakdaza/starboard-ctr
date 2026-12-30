@@ -1165,6 +1165,7 @@ bool ResolveSm3dlPicaDeferredVisualFrame(Sm3dlPicaVisualFrame& frame,
     if (DeferredPlanResolver::TryResolveLeadingBatch(frame, needIdentities,
                                                      startIndex)) {
         if (startIndex == frame.Draws.size()) {
+            CacheSm3dlPicaFrameCopyReferences(frame);
             return true;
         }
         resolved = true;
@@ -1236,6 +1237,7 @@ bool ResolveSm3dlPicaDeferredVisualFrame(Sm3dlPicaVisualFrame& frame,
             resolved = true;
         }
     }
+    CacheSm3dlPicaFrameCopyReferences(frame);
     return true;
 }
 

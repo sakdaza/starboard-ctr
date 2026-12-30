@@ -28,10 +28,12 @@
 
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -9880,6 +9882,431 @@ int main() {
                           u.SkippedStencilTest >= 1U && u.SkippedNoLayout >= 1U &&
                           u.SkippedNonWorld >= 1U,
                       "Wave 32A (d): all 5 uncarried skip-reason counters populated");
+            }
+
+            // Wave 32D: (a) DP4 camera layout caching + !nw4cView 2-tier camera-delta memo +
+            // camera-only sample fast-out bit-identicalness; (b) cached copy-references +
+            // O(1) SwapTemporalHistoryWith; (c) carry.Inserts VerbatimSerial invalidation +
+            // multi-threaded Half-Lead sampleScratchInUse handshake & VerbatimSerial retention.
+            {
+                // (a) DP4 layout cache + !nw4cView camera-delta memo + camera-only fast-out.
+                SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
+                SetSm3dlPicaVisualRigidMatrixBlendOverride(1);
+                SetSm3dlPicaVisualWeakPairPolicy(1);
+
+                const auto encDp4 = [](uint32_t dest, uint32_t cRow, uint32_t src2) -> uint32_t {
+                    return (0x02U << 26U) | ((dest & 0x1FU) << 21U) |
+                           (((0x20U + cRow) & 0x7FU) << 12U) | ((src2 & 0x1FU) << 7U);
+                };
+                auto progWords = std::make_shared<std::vector<uint32_t>>(std::vector<uint32_t>{
+                    // Model c8..c10: r1 = M * v0
+                    encDp4(0x11U, 8U, 0x00U), encDp4(0x11U, 9U, 0x00U), encDp4(0x11U, 10U, 0x00U),
+                    // View c4..c6: r2 = V * r1
+                    encDp4(0x12U, 4U, 0x11U), encDp4(0x12U, 5U, 0x11U), encDp4(0x12U, 6U, 0x11U),
+                    // Proj c0..c3: o0 = P * r2
+                    encDp4(0x00U, 0U, 0x12U), encDp4(0x00U, 1U, 0x12U),
+                    encDp4(0x00U, 2U, 0x12U), encDp4(0x00U, 3U, 0x12U),
+                    0x22000000U, // END
+                });
+                auto swizWords = std::make_shared<std::vector<uint32_t>>(16U, 0U);
+                auto cachedProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+                cachedProg->ProgramWords = progWords;
+                cachedProg->SwizzleWords = swizWords;
+                for (uint8_t c = 0U; c < 4U; ++c) {
+                    cachedProg->OutputSemantics[c] = {0U, c};
+                }
+                PopulateSm3dlPicaDp4CameraLayout(*cachedProg);
+                Check(cachedProg->Dp4LayoutComputed &&
+                          cachedProg->HasDp4Projection && cachedProg->HasDp4View &&
+                          cachedProg->HasDp4Model && cachedProg->HasDp4CameraRows &&
+                          cachedProg->Dp4CameraProjStart == 0U &&
+                          cachedProg->Dp4CameraViewStart == 4U &&
+                          cachedProg->Dp4CameraViewRowCount == 3U &&
+                          cachedProg->Dp4CameraRowMask[0] == ((0xFULL << 0U) | (0x7ULL << 4U)) &&
+                          cachedProg->Dp4CameraRowMask[1] == 0ULL,
+                      "Wave 32D (a): PopulateSm3dlPicaDp4CameraLayout caches proj/view/model + bitmask");
+
+                auto uncachedProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>(*cachedProg);
+                uncachedProg->Dp4LayoutComputed = false;
+                uncachedProg->HasDp4CameraRows = false;
+                uncachedProg->Dp4CameraRowMask = {};
+
+                const auto makeNonNw4cFrame = [&](uint64_t seq,
+                                                  const std::shared_ptr<Sm3dlPicaTemporalVertexProgram>& prog,
+                                                  float yawA, float txA, float yawB, float txB,
+                                                  bool shearLast) {
+                    Sm3dlPicaVisualFrame f;
+                    f.Sequence = seq;
+                    f.Serial = seq;
+                    f.TopTransfer.InputPhysicalAddress = kTopW32;
+                    for (uint32_t i = 0U; i < 20U; ++i) {
+                        Sm3dlPicaVulkanDrawPlan d{};
+                        d.SubmissionId = seq * 100U + i + 1U;
+                        d.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+                        d.Composition.Layer = Sm3dlPicaCompositionLayer::Unknown;
+                        d.VertexShader.StateKey = 0x32D00001ULL;
+                        d.FragmentShader.StateKey = 0x32D00100ULL + i;
+                        d.VertexShader.TemporalProgram = prog;
+                        d.State.Framebuffer.ColorPhysicalAddress = kTopW32;
+                        d.State.Framebuffer.DepthPhysicalAddress = kTopW32 + 0x100000U;
+                        d.State.Framebuffer.Width = 240U;
+                        d.State.Framebuffer.Height = 400U;
+                        d.State.Viewport.HalfWidth = 120.0F;
+                        d.State.Viewport.HalfHeight = 200.0F;
+                        d.State.Viewport.DepthRange = 1.0F;
+                        d.State.OutputMerger.ColorWriteMask = 0xFU;
+                        d.State.OutputMerger.Depth.TestEnabled = true;
+                        d.State.OutputMerger.Depth.WriteEnabled = true;
+                        d.State.OutputMerger.Depth.Compare = Sm3dlPicaCompareFunction::LessOrEqual;
+                        d.VertexCount = 36U + i * 3U;
+                        auto& fl = d.VertexShader.Uniforms.Floats;
+                        // Perspective projection in c0..c3.
+                        fl[0] = {0.0F, 2.4142F, 0.0F, 0.0F};
+                        fl[1] = {-1.4485F, 0.0F, 0.0F, 0.0F};
+                        fl[2] = {0.0F, 0.0F, -1.001F, -0.2F};
+                        fl[3] = {0.0F, 0.0F, -1.0F, 0.0F};
+                        const bool useB = (i >= 10U && i < 18U);
+                        const float yaw = useB ? yawB : yawA;
+                        const float tx = useB ? txB : txA;
+                        const float cs = std::cos(yaw);
+                        const float sn = std::sin(yaw);
+                        fl[4] = {cs, 0.0F, sn, tx};
+                        fl[5] = {0.0F, 1.0F, 0.0F, 0.0F};
+                        fl[6] = {-sn, 0.0F, cs, -100.0F};
+                        if (shearLast && i == 19U) {
+                            fl[4][1] = 0.65F; // non-rigid shear exercises fallback path cleanly
+                        }
+                        // Static model matrix in c8..c10.
+                        fl[8] = {1.0F, 0.0F, 0.0F, static_cast<float>(i) * 4.0F};
+                        fl[9] = {0.0F, 1.0F, 0.0F, 0.0F};
+                        fl[10] = {0.0F, 0.0F, 1.0F, 0.0F};
+                        d.DeferredMetaValid.Value = true;
+                        d.VertexFloatUniformNonZeroPageMask = 0x7U; // pages 0, 1, 2
+                        f.Draws.push_back(std::move(d));
+                    }
+                    CacheSm3dlPicaFrameCopyReferences(f);
+                    return f;
+                };
+
+                const auto fPrevCached = makeNonNw4cFrame(32400U, cachedProg, 0.05F, 0.0F, 0.15F, 10.0F, true);
+                const auto fCurCached = makeNonNw4cFrame(32401U, cachedProg, 0.25F, 2.0F, 0.35F, 12.0F, true);
+                const auto fPrevUncached = makeNonNw4cFrame(32400U, uncachedProg, 0.05F, 0.0F, 0.15F, 10.0F, true);
+                const auto fCurUncached = makeNonNw4cFrame(32401U, uncachedProg, 0.25F, 2.0F, 0.35F, 12.0F, true);
+
+                Sm3dlPicaPreparedVisualTransition trCached, trUncached;
+                Check(trCached.Prepare(fPrevCached, fCurCached) &&
+                          trUncached.Prepare(fPrevUncached, fCurUncached),
+                      "Wave 32D (a): cached and uncached !nw4cView transitions prepare");
+                Check(trCached.Stats().CameraMatchedDraws == trUncached.Stats().CameraMatchedDraws &&
+                          trCached.Stats().CameraMatchedDraws >= 18U &&
+                          trCached.Stats().CameraDiscontinuousDraws == trUncached.Stats().CameraDiscontinuousDraws,
+                      "Wave 32D (a): !nw4cView 2-tier camera-delta memo matches uncached stats exactly");
+
+                Sm3dlPicaVisualFrameViewSample sCached, sUncached;
+                for (float alpha : {0.0F, 0.5F, 1.0F}) {
+                    Check(trCached.Sample(fPrevCached, fCurCached, alpha, sCached) &&
+                              trUncached.Sample(fPrevUncached, fCurUncached, alpha, sUncached),
+                          "Wave 32D (a): cached and uncached !nw4cView samples succeed");
+                    Check(sCached.Draws.size() == sUncached.Draws.size() &&
+                              !sCached.HasDrawCopyReferences,
+                          "Wave 32D (a): sample draw count matches and HasDrawCopyReferences=false");
+                    for (size_t i = 0U; i < sCached.Draws.size(); ++i) {
+                        Check(sCached.Draws[i].VertexUniforms.has_value() ==
+                                  sUncached.Draws[i].VertexUniforms.has_value(),
+                              "Wave 32D (a): VertexUniforms presence matches bit-for-bit");
+                        if (sCached.Draws[i].VertexUniforms.has_value()) {
+                            Check(std::memcmp(sCached.Draws[i].VertexUniforms->Floats.data(),
+                                              sUncached.Draws[i].VertexUniforms->Floats.data(),
+                                              sizeof(sCached.Draws[i].VertexUniforms->Floats)) == 0,
+                                  "Wave 32D (a): !nw4cView camera-only fast-out is bit-identical to full path");
+                        }
+                    }
+                }
+
+                // (b) CacheSm3dlPicaFrameCopyReferences + HasDrawCopyReferences + SwapTemporalHistoryWith.
+                {
+                    auto fWithCopy = fCurCached;
+                    fWithCopy.CopyReferencesCached = false;
+                    fWithCopy.HasDrawCopyReferences = false;
+                    fWithCopy.CachedCopyReferences.clear();
+                    Fast::Renderer3ds::PicaTextureCopyReference ref{};
+                    ref.CompletionId = 99U;
+                    fWithCopy.Draws[3].Textures.emplace_back();
+                    fWithCopy.Draws[3].Textures[0].CopyReferences.push_back(ref);
+                    CacheSm3dlPicaFrameCopyReferences(fWithCopy);
+                    Check(fWithCopy.CopyReferencesCached && fWithCopy.HasDrawCopyReferences &&
+                              fWithCopy.CachedCopyReferences.size() == 1U &&
+                              fWithCopy.CachedCopyReferences[0].CompletionId == 99U,
+                          "Wave 32D (b): CacheSm3dlPicaFrameCopyReferences caches draw copy refs");
+                    Sm3dlPicaVisualFrameViewSample viewWithCopy;
+                    Check(ViewSm3dlPicaVisualFrame(fWithCopy, viewWithCopy) &&
+                              viewWithCopy.HasDrawCopyReferences,
+                          "Wave 32D (b): ViewSm3dlPicaVisualFrame propagates HasDrawCopyReferences=true");
+                    Sm3dlPicaVisualFrameViewSample viewNoCopy;
+                    Check(ViewSm3dlPicaVisualFrame(fCurCached, viewNoCopy) &&
+                              !viewNoCopy.HasDrawCopyReferences,
+                          "Wave 32D (b): ViewSm3dlPicaVisualFrame propagates HasDrawCopyReferences=false");
+
+                    const uint64_t epochBefore = trCached.TemporalHistoryEpoch();
+                    Check(epochBefore > 0U, "Wave 32D (b): Prepare advances TemporalHistoryEpoch");
+                    Sm3dlPicaPreparedVisualTransition trOther;
+                    Check(trOther.TemporalHistoryEpoch() == 0U, "Wave 32D (b): fresh transition epoch starts at 0");
+                    trOther.SwapTemporalHistoryWith(trCached);
+                    Check(trOther.TemporalHistoryEpoch() == epochBefore &&
+                              trCached.TemporalHistoryEpoch() == 0U,
+                          "Wave 32D (b): SwapTemporalHistoryWith transfers epoch in O(1)");
+                    const auto fNextCached = makeNonNw4cFrame(32402U, cachedProg, 0.45F, 4.0F, 0.55F, 14.0F, true);
+                    Check(trOther.Prepare(fCurCached, fNextCached) &&
+                              trOther.TemporalHistoryEpoch() > epochBefore,
+                          "Wave 32D (b): swapped transition prepares next step cleanly");
+                }
+
+                // (c1) ApplyVisualUnmatchedCarry clears VerbatimSerial on inserted & shifted slots.
+                {
+                    SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+                    auto nwProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+                    nwProg->UsesWorldProjectionRows = true;
+                    nwProg->Hooks.Transform.Operation =
+                        Sm3dl::Renderer::PicaVertexTransformOperation::ModelViewProjection3x4;
+                    nwProg->Hooks.Transform.ProjectionFirstUniform = 0x56U;
+                    nwProg->Hooks.Transform.ProjectionRowCount = 4U;
+                    nwProg->Hooks.Transform.ViewFirstUniform = 0x5AU;
+                    nwProg->Hooks.Transform.ViewRowCount = 3U;
+                    nwProg->Hooks.Transform.ModelFirstUniform = 0U;
+                    nwProg->Hooks.Transform.ModelRowCount = 3U;
+                    nwProg->Hooks.Transform.PositionInputRegister = 0U;
+                    nwProg->Hooks.Transform.NormalInputRegister = 1U;
+
+                    const auto makeCarryDraw = [&](uint64_t subId, uint64_t fkey, float camX, float objX) {
+                        Sm3dlPicaVulkanDrawPlan d{};
+                        d.SubmissionId = subId;
+                        d.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+                        d.Composition.Layer = Sm3dlPicaCompositionLayer::OpaqueWorld;
+                        d.VertexShader.StateKey = 0x32D10001ULL;
+                        d.FragmentShader.StateKey = fkey;
+                        d.VertexShader.TemporalProgram = nwProg;
+                        d.State.Framebuffer.ColorPhysicalAddress = kTopW32;
+                        d.State.Framebuffer.DepthPhysicalAddress = kTopW32 + 0x100000U;
+                        d.State.Framebuffer.Width = 240U;
+                        d.State.Framebuffer.Height = 400U;
+                        d.State.Viewport.HalfWidth = 120.0F;
+                        d.State.Viewport.HalfHeight = 200.0F;
+                        d.State.Viewport.DepthRange = 1.0F;
+                        d.State.OutputMerger.ColorWriteMask = 0xFU;
+                        d.State.OutputMerger.Depth.TestEnabled = true;
+                        d.State.OutputMerger.Depth.WriteEnabled = true;
+                        d.VertexCount = 36U;
+                        auto& fl = d.VertexShader.Uniforms.Floats;
+                        fl[0] = {1.0F, 0.0F, 0.0F, objX};
+                        fl[1] = {0.0F, 1.0F, 0.0F, 0.0F};
+                        fl[2] = {0.0F, 0.0F, 1.0F, 0.0F};
+                        fl[0x56U] = {0.0F, 2.4142F, 0.0F, 0.0F};
+                        fl[0x57U] = {-1.4485F, 0.0F, 0.0F, 0.0F};
+                        fl[0x58U] = {0.0F, 0.0F, -1.001F, -0.2F};
+                        fl[0x59U] = {0.0F, 0.0F, -1.0F, 0.0F};
+                        fl[0x5AU] = {1.0F, 0.0F, 0.0F, -camX};
+                        fl[0x5BU] = {0.0F, 1.0F, 0.0F, 0.0F};
+                        fl[0x5CU] = {0.0F, 0.0F, 1.0F, -200.0F};
+                        return d;
+                    };
+
+                    Sm3dlPicaVisualFrame cf0, cf1;
+                    cf0.Sequence = 32500U; cf0.Serial = 32500U; cf0.TopTransfer.InputPhysicalAddress = kTopW32;
+                    cf1.Sequence = 32501U; cf1.Serial = 32501U; cf1.TopTransfer.InputPhysicalAddress = kTopW32;
+                    cf0.Draws.push_back(makeCarryDraw(1U, 0x101U, 0.0F, 0.0F));
+                    cf0.Draws.push_back(makeCarryDraw(2U, 0x102U, 0.0F, 5.0F)); // vanishes -> carry.Inserts after draw 0
+                    cf0.Draws.push_back(makeCarryDraw(3U, 0x103U, 0.0F, 10.0F));
+
+                    cf1.Draws.push_back(makeCarryDraw(4U, 0x101U, 2.0F, 0.0F));
+                    cf1.Draws.push_back(makeCarryDraw(5U, 0x103U, 2.0F, 10.0F));
+
+                    Sm3dlPicaVisualTransitionOptions opts{};
+                    opts.ExactStep = true;
+                    opts.CarryUnmatched = true;
+                    Sm3dlPicaPreparedVisualTransition trCarry;
+                    trCarry.SetOptions(opts);
+                    Sm3dlPicaVisualFrameViewSample carrySample;
+                    Check(trCarry.Prepare(cf0, cf1) && trCarry.Sample(cf0, cf1, 0.5F, carrySample),
+                          "Wave 32D (c1): unmatched previous draw carry prepares and samples");
+                    Check(carrySample.Draws.size() == 3U &&
+                              carrySample.Draws[1].VerbatimSerial == 0U &&
+                              carrySample.Draws[2].VerbatimSerial == 0U,
+                          "Wave 32D (c1): inserted and shifted slots clear VerbatimSerial to 0");
+                }
+
+                // (c2) Multi-threaded Half-Lead sampleScratchInUse / asyncPrePrepareSampling
+                // protocol: verifies zero deadlock on rapid step/in-between/teardown AND 100%
+                // VerbatimSerial alignment across consecutive Half-Lead steps without swap.
+                {
+                    SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
+                    std::vector<Sm3dlPicaVisualFrame> frames;
+                    frames.reserve(24U);
+                    for (uint64_t k = 0U; k < 24U; ++k) {
+                        const float yaw = 0.05F + static_cast<float>(k) * 0.04F;
+                        const float tx = static_cast<float>(k) * 1.5F;
+                        frames.push_back(makeNonNw4cFrame(32600U + k, cachedProg, yaw, tx, yaw + 0.1F, tx + 5.0F, false));
+                    }
+
+                    std::mutex mtx;
+                    std::condition_variable cvWork;
+                    std::condition_variable cvDone;
+                    bool closed = false;
+                    bool running = false;
+                    bool sampling = false;
+                    bool scratchInUse = false;
+                    size_t pendingIdx = 0U;
+                    size_t completedIdx = 0U;
+                    bool completedSampled = false;
+                    Sm3dlPicaPreparedVisualTransition workerTr;
+                    Sm3dlPicaPreparedVisualTransition renderTr;
+                    Sm3dlPicaVisualFrameViewSample sharedScratch;
+
+                    std::thread worker([&] {
+                        for (;;) {
+                            size_t idx = 0U;
+                            {
+                                std::unique_lock lock(mtx);
+                                cvWork.wait(lock, [&] { return closed || pendingIdx > completedIdx; });
+                                if (closed) break;
+                                idx = pendingIdx;
+                                running = true;
+                            }
+                            const bool prepOk = workerTr.Prepare(frames[idx - 1U], frames[idx]);
+                            bool didSample = false;
+                            if (prepOk) {
+                                bool canSample = false;
+                                {
+                                    std::unique_lock lock(mtx);
+                                    cvWork.wait(lock, [&] { return !scratchInUse || closed; });
+                                    if (!closed) {
+                                        sampling = true;
+                                        canSample = true;
+                                    }
+                                }
+                                if (canSample) {
+                                    (void)workerTr.Sample(frames[idx - 1U], frames[idx], 0.0F, sharedScratch);
+                                    didSample = true;
+                                    {
+                                        std::lock_guard lock(mtx);
+                                        sampling = false;
+                                    }
+                                    cvDone.notify_all();
+                                }
+                            }
+                            {
+                                std::lock_guard lock(mtx);
+                                running = false;
+                                if (!closed && prepOk) {
+                                    completedIdx = idx;
+                                    completedSampled = didSample;
+                                }
+                            }
+                            cvDone.notify_all();
+                        }
+                    });
+
+                    uint64_t verbatimHits = 0U;
+                    uint64_t verbatimChecks = 0U;
+                    for (size_t step = 1U; step + 1U < frames.size(); ++step) {
+                        // Queue step on worker if not already queued.
+                        {
+                            std::lock_guard lock(mtx);
+                            if (pendingIdx < step) pendingIdx = step;
+                        }
+                        cvWork.notify_one();
+
+                        // Wait for step completion, adopt sharedScratch, swap transitions + O(1) history.
+                        {
+                            std::unique_lock lock(mtx);
+                            cvDone.wait(lock, [&] { return (!running && completedIdx >= step) || closed; });
+                            Check(completedSampled, "Wave 32D (c2): Half-Lead Stage 2 sampled directly into shared scratch");
+                            std::swap(renderTr, workerTr);
+                            renderTr.SwapTemporalHistoryWith(workerTr);
+                            scratchInUse = true;
+                        }
+
+                        // Verify VerbatimSerial alignment and bit-exactness on the step sample (alpha=0.0).
+                        Sm3dlPicaPreparedVisualTransition refTr;
+                        Sm3dlPicaVisualFrameViewSample refStep;
+                        Check(refTr.Prepare(frames[step - 1U], frames[step]) &&
+                                  refTr.Sample(frames[step - 1U], frames[step], 0.0F, refStep),
+                              "Wave 32D (c2): reference step sample succeeds");
+                        Check(sharedScratch.Draws.size() == refStep.Draws.size(),
+                              "Wave 32D (c2): shared scratch draw count matches reference");
+                        for (size_t i = 0U; i < sharedScratch.Draws.size(); ++i) {
+                            ++verbatimChecks;
+                            if (sharedScratch.Draws[i].VerbatimSerial == frames[step - 1U].Serial &&
+                                sharedScratch.Draws[i].VerbatimIndex == i) {
+                                ++verbatimHits;
+                            }
+                            if (sharedScratch.Draws[i].VertexUniforms.has_value()) {
+                                Check(refStep.Draws[i].VertexUniforms.has_value() &&
+                                          std::memcmp(sharedScratch.Draws[i].VertexUniforms->Floats.data(),
+                                                      refStep.Draws[i].VertexUniforms->Floats.data(),
+                                                      sizeof(refStep.Draws[i].VertexUniforms->Floats)) == 0,
+                                      "Wave 32D (c2): Half-Lead step sample bit-identical to reference");
+                            }
+                        }
+
+                        // Release step read, then acquire for in-between alpha=0.5 write while
+                        // kicking the next step's Stage 1 (Prepare) in parallel on the worker!
+                        {
+                            std::lock_guard lock(mtx);
+                            scratchInUse = false;
+                        }
+                        cvWork.notify_all();
+
+                        {
+                            std::unique_lock lock(mtx);
+                            cvDone.wait(lock, [&] { return !sampling || closed; });
+                            completedSampled = false;
+                            scratchInUse = true;
+                            // Kick next step Stage 1 while Core 2 holds scratchInUse for alpha=0.5:
+                            // Stage 1 runs in parallel; Stage 2 waits on !scratchInUse until Release().
+                            pendingIdx = step + 1U;
+                        }
+                        cvWork.notify_one();
+                        Check(renderTr.Sample(frames[step - 1U], frames[step], 0.5F, sharedScratch),
+                              "Wave 32D (c2): Half-Lead in-between sample succeeds");
+                        Sm3dlPicaVisualFrameViewSample refMid;
+                        Check(refTr.Sample(frames[step - 1U], frames[step], 0.5F, refMid),
+                              "Wave 32D (c2): reference mid sample succeeds");
+                        for (size_t i = 0U; i < sharedScratch.Draws.size(); ++i) {
+                            Check(sharedScratch.Draws[i].VerbatimSerial == frames[step].Serial &&
+                                      sharedScratch.Draws[i].VerbatimIndex == i,
+                                  "Wave 32D (c2): in-between alpha=0.5 aligns VerbatimSerial to F_N");
+                            if (sharedScratch.Draws[i].VertexUniforms.has_value()) {
+                                Check(refMid.Draws[i].VertexUniforms.has_value() &&
+                                          std::memcmp(sharedScratch.Draws[i].VertexUniforms->Floats.data(),
+                                                      refMid.Draws[i].VertexUniforms->Floats.data(),
+                                                      sizeof(refMid.Draws[i].VertexUniforms->Floats)) == 0,
+                                      "Wave 32D (c2): Half-Lead in-between sample bit-identical to reference");
+                            }
+                        }
+                        {
+                            std::lock_guard lock(mtx);
+                            scratchInUse = false;
+                        }
+                        cvWork.notify_all();
+                    }
+                    // Verify shutdown while worker is gated on sampleScratchInUse == true never deadlocks.
+                    {
+                        std::lock_guard lock(mtx);
+                        scratchInUse = true;
+                        pendingIdx = frames.size() - 1U;
+                    }
+                    cvWork.notify_one();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    {
+                        std::lock_guard lock(mtx);
+                        closed = true;
+                    }
+                    cvWork.notify_all();
+                    cvDone.notify_all();
+                    worker.join();
+                    Check(verbatimChecks > 0U && verbatimHits == verbatimChecks,
+                          "Wave 32D (c2): 100% VerbatimSerial alignment across consecutive Half-Lead steps");
+                }
             }
         }
 

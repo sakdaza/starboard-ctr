@@ -1151,11 +1151,34 @@ void NativeA32WindowSession::AsyncPrePrepareWorkerLoop() {
       prepMs = FastSecondsSince(prepStart) * 1000.0;
       if (stage2 && transitionPrepared &&
           !asyncPreparedTransition.SampleViewsWholeFrame(0.0F)) {
-        const auto sampleStart = FastClockNow();
-        sampleReady = asyncPreparedTransition.Sample(
-            *prev, *cur, 0.0F, asyncSampleScratch, &asyncInterpolationTiming);
-        sampleMs = FastSecondsSince(sampleStart) * 1000.0;
-        sampled = true;
+        // Stage 1 (Resolve + Prepare) already ran in parallel with Core 2's
+        // ExecuteVisualSample; wait only until Core 2 finishes reading
+        // visualFrameSampleScratch so Stage 2 samples directly into it (no
+        // double-buffer swap), keeping VerbatimSerial aligned with F_N.
+        bool canRunStage2 = false;
+        {
+          std::unique_lock lock(prePrepareMutex);
+          prePrepareCv.wait(lock, [&] {
+            return !sampleScratchInUse || prePrepareClosed;
+          });
+          if (!prePrepareClosed) {
+            asyncPrePrepareSampling = true;
+            canRunStage2 = true;
+          }
+        }
+        if (canRunStage2) {
+          const auto sampleStart = FastClockNow();
+          sampleReady = asyncPreparedTransition.Sample(
+              *prev, *cur, 0.0F, visualFrameSampleScratch,
+              &asyncInterpolationTiming);
+          sampleMs = FastSecondsSince(sampleStart) * 1000.0;
+          sampled = true;
+          {
+            std::lock_guard lock(prePrepareMutex);
+            asyncPrePrepareSampling = false;
+          }
+          prePrepareDoneCv.notify_all();
+        }
       }
     }
     Sm3dlNativeGame::NoteSwitchThreadCore();
@@ -1195,7 +1218,7 @@ void NativeA32WindowSession::PublishAsyncLatestFrame(
     asyncPrePrepareLatestFrame = frame;
     if (!asyncPrePrepareRunning) {
       const uint64_t currentEpoch = preparedVisualTransition.TemporalHistoryEpoch();
-      if (currentEpoch == 0U || historySyncEpoch != currentEpoch) {
+      if (currentEpoch > historySyncEpoch) {
         asyncPreparedTransition.SyncTemporalHistoryFrom(preparedVisualTransition);
         historySyncEpoch = currentEpoch;
       }
@@ -1281,10 +1304,14 @@ bool NativeA32WindowSession::ConsumeAsyncPrePreparedStep(
     asyncCompletedStep = {};
     outStep.Frame.reset();
     std::swap(preparedVisualTransition, asyncPreparedTransition);
-    asyncPreparedTransition.SyncTemporalHistoryFrom(preparedVisualTransition);
-    historySyncEpoch = preparedVisualTransition.TemporalHistoryEpoch();
+    // O(1) pointer swap keeps the newest temporal history on Core 1's
+    // asyncPreparedTransition with zero deep vector copies on Core 2; if Core 2
+    // ever falls back to synchronous Prepare(), it syncs lazily from
+    // asyncPreparedTransition first.
+    preparedVisualTransition.SwapTemporalHistoryWith(asyncPreparedTransition);
+    historySyncEpoch = asyncPreparedTransition.TemporalHistoryEpoch();
     if (outStep.Sampled) {
-      std::swap(visualFrameSampleScratch, asyncSampleScratch);
+      sampleScratchInUse = true;
     }
     visualInterpolationTiming.MatchingNanoseconds +=
         asyncInterpolationTiming.MatchingNanoseconds;
@@ -1320,6 +1347,8 @@ void NativeA32WindowSession::CancelPendingPrePrepare() noexcept {
   if (asyncPrePrepareThread.joinable()) {
     asyncPrePrepareThread.join();
   }
+  asyncPrePrepareSampling = false;
+  sampleScratchInUse = false;
   asyncCompletedStep = {};
   asyncPreparedTransition.Reset();
   historySyncEpoch = 0U;

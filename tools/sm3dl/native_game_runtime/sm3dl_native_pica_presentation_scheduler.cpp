@@ -2786,6 +2786,24 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     if (skipBottomScreen || mBottomSkipTracker.HasSkipped())
       mBottomSkipTracker.Drawn(renderTargetNamespace,
                                draw.State.Framebuffer.ColorPhysicalAddress);
+#if !defined(_MSC_VER)
+    if (drawIndex + 2U < sample.Draws.size()) {
+      const auto &aheadView = sample.Draws[drawIndex + 2U];
+      if (aheadView.VertexUniforms.has_value()) {
+        const auto *vuBytes =
+            reinterpret_cast<const char *>(aheadView.VertexUniforms->Floats.data());
+        __builtin_prefetch(vuBytes, 0, 1);
+        __builtin_prefetch(vuBytes + 64U, 0, 1);
+        __builtin_prefetch(vuBytes + 128U, 0, 1);
+        __builtin_prefetch(vuBytes + 192U, 0, 1);
+      } else if (aheadView.BasePlan != nullptr) {
+        const auto *vuBytes = reinterpret_cast<const char *>(
+            aheadView.BasePlan->VertexShader.Uniforms.Floats.data());
+        __builtin_prefetch(vuBytes, 0, 1);
+        __builtin_prefetch(vuBytes + 64U, 0, 1);
+      }
+    }
+#endif
     auto overrides = drawView.Overrides();
     overrides.FrameStableVertexUniforms = true;
     {

@@ -1894,6 +1894,7 @@ bool GenerateSm3dlPicaVertexShader(
                     semantics[s].Register, semantics[s].Component};
             }
         }
+        PopulateSm3dlPicaDp4CameraLayout(*temporalProgram);
         if (semantics[18U].Present && semantics[19U].Present &&
             semantics[20U].Present) {
             hooks.Semantics |=

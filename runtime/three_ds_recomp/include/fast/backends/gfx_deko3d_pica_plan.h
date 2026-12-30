@@ -3053,11 +3053,30 @@ constexpr uint32_t kEarlySubmitSlicePressureDenominator = 4U; // > 75% of slice
 }
 
 // Draws before the early kickoff: returns the configured draw count (default
-// 64) when enabled so the GPU wakes up promptly at start of frame, and 0 when
+// 40) when enabled so the GPU wakes up promptly at start of frame, and 0 when
 // disabled.
 [[nodiscard]] constexpr uint32_t EarlySubmitPartDraws(uint32_t configured,
                                                       [[maybe_unused]] uint32_t previousFrameDraws) noexcept {
     return configured;
+}
+
+// Minimum shaded draws before Part 1 kickoff after a depth prepass has already
+// accumulated substantial GPU command-list work.
+constexpr uint32_t kEarlySubmitPrepassMinShadedDraws = 12U;
+
+// Credits recorded depth-only prepass draws toward Part 1's wakeup threshold so
+// GM20B starts executing the prepass + leading shaded draws earlier instead of
+// sitting idle through both prepass AND a full 40 shaded draws. Unchanged when
+// prepassDrawsThisFrame == 0.
+[[nodiscard]] constexpr uint32_t AdjustEarlySubmitPart1ForPrepass(
+    uint32_t perPart, uint32_t prepassDrawsThisFrame) noexcept {
+    if (perPart == 0U || prepassDrawsThisFrame == 0U) {
+        return perPart;
+    }
+    const uint32_t credit = prepassDrawsThisFrame / 2U;
+    const uint32_t reduced = credit >= perPart ? 0U : (perPart - credit);
+    const uint32_t floorDraws = std::min<uint32_t>(perPart, kEarlySubmitPrepassMinShadedDraws);
+    return std::max<uint32_t>(floorDraws, reduced);
 }
 
 // The draw of the frame (1-based count of recorded draws) from which part 2

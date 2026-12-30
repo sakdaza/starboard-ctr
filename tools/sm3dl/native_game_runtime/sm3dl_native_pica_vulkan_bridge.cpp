@@ -535,7 +535,7 @@ struct VertexSpecializationCache {
 };
 
 struct PackedUniformScratch {
-    static constexpr size_t kCompactFragmentSlotCount = 32U;
+    static constexpr size_t kCompactFragmentSlotCount = 256U;
     static constexpr size_t kLegacyFragmentSlotCount = 32U;
 
     struct FogHashMemoEntry {
