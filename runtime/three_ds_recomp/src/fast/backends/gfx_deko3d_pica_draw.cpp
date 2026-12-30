@@ -3199,7 +3199,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         (draw.Stencil.WriteMask & Deko3d::kPicaCutoutStencilTagBit) != 0U &&
         (draw.Stencil.Fail != Renderer3ds::PicaStencilAction::Keep ||
          draw.Stencil.DepthFail != Renderer3ds::PicaStencilAction::Keep ||
-         draw.Stencil.DepthPass != Renderer3ds::PicaStencilAction::Keep)) {
+         draw.Stencil.Pass != Renderer3ds::PicaStencilAction::Keep)) {
         depth->StencilHighBitClean = false;
     }
     if (bindDepthOnlyForDraw) {
