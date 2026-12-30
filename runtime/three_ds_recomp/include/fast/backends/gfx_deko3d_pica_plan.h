@@ -2664,13 +2664,11 @@ struct PicaRopAlphaTestPlan {
 // ---- early submit and the scene's GPU marks -------------------------------
 
 // config/deko3d_early_submit (and config/deko3d_early_submit_draws):
-// Enabled by default (24U) so the GPU starts early (~0.8 ms CPU recording) and
-// finishes well ahead of the 16.67 ms VBlank even on heavy 14+ ms scenes, while
-// Device::Submit() drains dirty 3D ROP writes with DkBarrier_Full(0U) before
-// dkQueueFlush() and GPU-only post-FX barriers never emit un-WFI'd L2Cache
-// invalidation.
-// Explicit config files remain supported ("0" off; empty/"1"/"on" -> 24; N -> 4..512).
-constexpr uint32_t kEarlySubmitDefaultDraws = 24U;
+// Enabled by default (40U) so Part 1 starts GM20B early while carrying enough
+// shaded work to avoid mid-frame GPU idle holes on prepass and non-prepass
+// scenes alike (and still kicks on ~75-draw courses where 40 + 32 <= 75).
+// Explicit config files remain supported ("0" off; empty/"1"/"on" -> 40; N -> 4..512).
+constexpr uint32_t kEarlySubmitDefaultDraws = 40U;
 constexpr uint32_t kEarlySubmitMinDraws = 4U;
 constexpr uint32_t kEarlySubmitMaxDraws = 512U;
 
@@ -3015,22 +3013,6 @@ struct EarlySubmitPartsPolicy {
 // command-buffer pressure safety still tracks every recorded draw.
 [[nodiscard]] constexpr bool EarlySubmitCountsDrawInSteadyState(bool depthOnly) noexcept {
     return !depthOnly;
-}
-
-// Minimum accumulated depth-only prepass draws before flushing the completed
-// prepass as early-submit part 1 right before the first shaded draw starts.
-// Recording a full depth prepass takes ~0.8 ms CPU and gives GM20B ~2.5-3.5 ms
-// of uninterrupted depth-only raster work with zero mid-prepass break and zero
-// GPU idle hole, starting the GPU ~2.5 ms earlier than waiting for shaded draws.
-constexpr uint32_t kEarlySubmitPrepassMinDraws = 16U;
-
-[[nodiscard]] constexpr bool ShouldSubmitPrepassEndPart(
-    uint32_t perPart, bool drawIsDepthOnly, uint32_t depthOnlyDrawsSincePart,
-    uint32_t shadedDrawsThisFrame, uint32_t partsSubmittedThisFrame,
-    uint32_t maxParts = kEarlySubmitDefaultMaxPartsPerFrame) noexcept {
-    return perPart != 0U && !drawIsDepthOnly && partsSubmittedThisFrame == 0U &&
-           maxParts > 0U && shadedDrawsThisFrame == 0U &&
-           depthOnlyDrawsSincePart >= kEarlySubmitPrepassMinDraws;
 }
 
 // Wave D2b: the aligned part 2 is asked at the START of a draw and flushes only

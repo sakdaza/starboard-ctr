@@ -2317,29 +2317,13 @@ EarlySubmitFrame SimulateEarlySubmitFrame(uint32_t perPart, uint32_t draws, uint
 // submitted parts left out.
 void TestEarlySubmit() {
   using namespace Fast::Deko3d;
-  Require(kEarlySubmitDefaultDraws == 24U, "default early submit part size is 24 draws");
+  Require(kEarlySubmitDefaultDraws == 40U, "default early submit part size is 40 draws");
   Require(ParseEarlySubmitDraws(false, "") == kEarlySubmitDefaultDraws &&
               ResolveDeko3dEarlySubmitDraws(false, "") == kEarlySubmitDefaultDraws,
-          "no file: early submit defaults ON at 24 draws for prompt GPU kickoff on heavy scenes");
+          "no file: early submit defaults ON at 40 draws for prompt GPU kickoff without mid-frame idle holes");
   Require(ParseEarlySubmitDraws(false, "0") == kEarlySubmitDefaultDraws &&
               ResolveDeko3dEarlySubmitDraws(false, "0") == kEarlySubmitDefaultDraws,
-          "no file: ignores text and uses default 24 draws");
-  // Prepass-end kickoff: flush completed depth prepass (>= 16 DepthOnly draws)
-  // right before the first shaded draw starts so GM20B starts ~2.5 ms earlier
-  // with zero mid-prepass break and zero GPU idle hole.
-  Require(kEarlySubmitPrepassMinDraws == 16U, "prepass-end kickoff requires at least 16 depth-only draws");
-  Require(!ShouldSubmitPrepassEndPart(24U, true, 80U, 0U, 0U, 1U),
-          "prepass-end kickoff never fires on a depth-only draw");
-  Require(!ShouldSubmitPrepassEndPart(24U, false, 15U, 0U, 0U, 1U),
-          "prepass-end kickoff holds below 16 depth-only draws");
-  Require(ShouldSubmitPrepassEndPart(24U, false, 16U, 0U, 0U, 1U) &&
-              ShouldSubmitPrepassEndPart(24U, false, 96U, 0U, 0U, 1U),
-          "prepass-end kickoff fires right before the first shaded draw after >= 16 depth-only draws");
-  Require(!ShouldSubmitPrepassEndPart(0U, false, 96U, 0U, 0U, 1U) &&
-              !ShouldSubmitPrepassEndPart(24U, false, 96U, 1U, 0U, 1U) &&
-              !ShouldSubmitPrepassEndPart(24U, false, 96U, 0U, 1U, 1U) &&
-              !ShouldSubmitPrepassEndPart(24U, false, 96U, 0U, 0U, 0U),
-          "prepass-end kickoff respects early-submit off, shaded draws already started, part already sent, and cap=0");
+          "no file: ignores text and uses default 40 draws");
   Require(ParseEarlySubmitDraws(true, "") == kEarlySubmitDefaultDraws, "empty file: default part size");
   Require(ParseEarlySubmitDraws(true, "1") == kEarlySubmitDefaultDraws, "1 (the menu's on): default part size");
   Require(ParseEarlySubmitDraws(true, "0") == 0U, "0: off");
