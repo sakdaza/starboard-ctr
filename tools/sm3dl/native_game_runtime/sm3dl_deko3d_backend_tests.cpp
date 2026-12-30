@@ -7849,6 +7849,22 @@ void TestSuperWave3VisualParityAndShaderBytecodeAudit() {
     Require(leanGprs > 0U && leanGprs <= 28U,
             "kScanoutPostMsaaLeanFragmentDksh must stay <= 28 GPRs for 100% Maxwell SM occupancy");
   }
+#if defined(SM3DL_HAS_MSAA_POST_FAST_NOGI_VIB)
+  auditDksh(kScanoutPostMsaaFastNoGiVibFragmentDksh, sizeof(kScanoutPostMsaaFastNoGiVibFragmentDksh), 1U,
+            "kScanoutPostMsaaFastNoGiVibFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  {
+    uint32_t fastCodeSz = 0U;
+    uint32_t fastProgOff = 0U;
+    uint32_t fastGprs = 0U;
+    std::memcpy(&fastCodeSz, kScanoutPostMsaaFastNoGiVibFragmentDksh + 12U, sizeof(fastCodeSz));
+    std::memcpy(&fastProgOff, kScanoutPostMsaaFastNoGiVibFragmentDksh + 16U, sizeof(fastProgOff));
+    std::memcpy(&fastGprs, kScanoutPostMsaaFastNoGiVibFragmentDksh + fastProgOff + 8U, sizeof(fastGprs));
+    Require(fastCodeSz <= 3072U,
+            "kScanoutPostMsaaFastNoGiVibFragmentDksh code section must stay <= 3 KB");
+    Require(fastGprs > 0U && fastGprs <= 28U,
+            "kScanoutPostMsaaFastNoGiVibFragmentDksh must stay <= 28 GPRs for 100% Maxwell SM occupancy");
+  }
+#endif
   auditDksh(kScanoutSmaaEdgeFragmentDksh, sizeof(kScanoutSmaaEdgeFragmentDksh), 1U,
             "kScanoutSmaaEdgeFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
   auditDksh(kScanoutSmaaWeightFragmentDksh, sizeof(kScanoutSmaaWeightFragmentDksh), 1U,
@@ -10159,6 +10175,11 @@ int main() {
                 12288U, 48U, "kScanoutPostMsaaFragmentDksh limits");
       checkDksh(Fast::Deko3d::kScanoutPostMsaaLeanFragmentDksh, sizeof(Fast::Deko3d::kScanoutPostMsaaLeanFragmentDksh),
                 6144U, 28U, "kScanoutPostMsaaLeanFragmentDksh limits");
+#if defined(SM3DL_HAS_MSAA_POST_FAST_NOGI_VIB)
+      checkDksh(Fast::Deko3d::kScanoutPostMsaaFastNoGiVibFragmentDksh,
+                sizeof(Fast::Deko3d::kScanoutPostMsaaFastNoGiVibFragmentDksh),
+                4096U, 24U, "kScanoutPostMsaaFastNoGiVibFragmentDksh limits");
+#endif
       checkDksh(Fast::Deko3d::kScanoutBloomDownMsaaFragmentDksh,
                 sizeof(Fast::Deko3d::kScanoutBloomDownMsaaFragmentDksh),
                 8192U, 32U, "kScanoutBloomDownMsaaFragmentDksh limits");
@@ -18316,6 +18337,199 @@ int main() {
               "Wave 42C: scanout_bloom_down_msaa_fsh.glsl must fetch sample 0 only (no sample 1), 0 early returns, 0 textureGather");
     }
     std::puts("sm3dl_deko3d_backend_tests: Wave 42 MSAA fetch cuts + bloom grade bypass + lean bloom barriers: ok");
+  }
+
+  // ---- Wave 43A: Low-GPR MSAA NoGI+VibOnly post permutation & stencil-tagged strict-depth cutout two-pass ----
+  {
+    using Fast::Deko3d::CanUseFastMsaa2xNoGiVibPostPass;
+    using Fast::Deko3d::ClassifyPicaCutoutTwoPassDryRun;
+    using Fast::Deko3d::kPicaCutoutStencilTagBit;
+    using Fast::Deko3d::PicaCutoutTwoPassInfo;
+    using Fast::Deko3d::PicaCutoutTwoPassPlan;
+    using Fast::Deko3d::PicaCutoutTwoPassReason;
+    using Fast::Deko3d::PicaScanoutPostParams;
+    using Fast::Deko3d::PicaZcullDrawInfo;
+    using Fast::Deko3d::PicaZcullTracker;
+    using Fast::Deko3d::PlanPicaCutoutTwoPass;
+    using C = Fast::Renderer3ds::PicaCompareFunction;
+
+    // 43A-1: CanUseFastMsaa2xNoGiVibPostPass selector positive + negative cases.
+    {
+      PicaScanoutPostParams neutral{};
+      neutral.Grade = 1.0F;
+      neutral.Exposure = 1.0F;
+      neutral.Gamma = 1.0F;
+      neutral.Saturation = 0.0F;
+      neutral.Vibrance = 0.02F;
+      neutral.Lift = 1.0F;
+      neutral.SharpenStrength = 0.22F;
+      neutral.BloomMix = 0.05F;
+      Require(CanUseFastMsaa2xNoGiVibPostPass(neutral, 2U, true),
+              "Wave 43A: neutral 2x MSAA CAS+Bloom+VibOnly selects fast NoGI+VibOnly shader");
+      Require(!CanUseFastMsaa2xNoGiVibPostPass(neutral, 2U, false),
+              "Wave 43A: missing fast shader falls back cleanly");
+      Require(!CanUseFastMsaa2xNoGiVibPostPass(neutral, 1U, true) &&
+                  !CanUseFastMsaa2xNoGiVibPostPass(neutral, 4U, true),
+              "Wave 43A: non-2x MSAA rejects 2x fast NoGI+VibOnly shader");
+
+      PicaScanoutPostParams gradeOffCas = neutral;
+      gradeOffCas.Grade = 0.0F;
+      gradeOffCas.Exposure = 1.25F;
+      gradeOffCas.Gamma = 0.90F;
+      Require(CanUseFastMsaa2xNoGiVibPostPass(gradeOffCas, 2U, true),
+              "Wave 43A: Grade==0 with CAS+Bloom selects fast NoGI+VibOnly regardless of unused grade uniforms");
+
+      PicaScanoutPostParams withGi = neutral;
+      withGi.GiStrength = 0.10F;
+      Require(!CanUseFastMsaa2xNoGiVibPostPass(withGi, 2U, true),
+              "Wave 43A: non-zero GiStrength rejects NoGI+VibOnly shader");
+
+      PicaScanoutPostParams withGiCon = neutral;
+      withGiCon.GiContrast = 0.12F;
+      Require(!CanUseFastMsaa2xNoGiVibPostPass(withGiCon, 2U, true),
+              "Wave 43A: non-zero GiContrast rejects NoGI+VibOnly shader");
+
+      PicaScanoutPostParams withGamma = neutral;
+      withGamma.Gamma = 0.95F;
+      Require(!CanUseFastMsaa2xNoGiVibPostPass(withGamma, 2U, true),
+              "Wave 43A: non-identity Gamma rejects VibOnly shader");
+
+      PicaScanoutPostParams withEv = neutral;
+      withEv.Exposure = 1.05F;
+      Require(!CanUseFastMsaa2xNoGiVibPostPass(withEv, 2U, true),
+              "Wave 43A: non-identity Exposure rejects VibOnly shader");
+
+      PicaScanoutPostParams withSat = neutral;
+      withSat.Saturation = 0.08F;
+      Require(!CanUseFastMsaa2xNoGiVibPostPass(withSat, 2U, true),
+              "Wave 43A: non-zero Saturation rejects VibOnly shader");
+
+      PicaScanoutPostParams withLift = neutral;
+      withLift.Lift = 1.08F;
+      Require(!CanUseFastMsaa2xNoGiVibPostPass(withLift, 2U, true),
+              "Wave 43A: non-identity Lift rejects VibOnly shader");
+
+      PicaScanoutPostParams withAo = neutral;
+      withAo.AoStrength = 0.50F;
+      Require(!CanUseFastMsaa2xNoGiVibPostPass(withAo, 2U, true),
+              "Wave 43A: active AO rejects lean/fast NoGI+VibOnly shader");
+
+      PicaScanoutPostParams gradeOnly = neutral;
+      gradeOnly.SharpenStrength = 0.0F;
+      gradeOnly.BloomMix = 0.0F;
+      Require(!CanUseFastMsaa2xNoGiVibPostPass(gradeOnly, 2U, true),
+              "Wave 43A: Grade-only 2x MSAA defers to 9-GPR resolve+grade fast path");
+
+      // Source & generator invariants for the specialized permutation.
+      const std::filesystem::path scanoutDir =
+          std::filesystem::path(__FILE__).parent_path().parent_path() / "deko3d_scanout";
+      const auto readFile = [](const std::filesystem::path& p) -> std::string {
+        std::ifstream f(p);
+        Require(static_cast<bool>(f), "Wave 43A: scanout source file must be readable");
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+      };
+      const std::string leanSrc = readFile(scanoutDir / "scanout_post_msaa_lean_fsh.glsl");
+      const std::string genSrc = readFile(scanoutDir / "gen.py");
+      Require(leanSrc.find("#ifndef POST_MSAA_ENABLE_GI") != std::string::npos &&
+                  leanSrc.find("#ifndef POST_MSAA_GRADE_VIB_ONLY") != std::string::npos &&
+                  leanSrc.find("#if POST_MSAA_GRADE_VIB_ONLY") != std::string::npos &&
+                  leanSrc.find("#if POST_MSAA_ENABLE_GI") != std::string::npos,
+              "Wave 43A: scanout_post_msaa_lean_fsh.glsl must guard GI and VibOnly permutations");
+      Require(genSrc.find("scanout_post_msaa_fast_nogi_vib_fsh") != std::string::npos &&
+                  genSrc.find("SM3DL_HAS_MSAA_POST_FAST_NOGI_VIB") != std::string::npos &&
+                  genSrc.find("kScanoutPostMsaaFastNoGiVibFragmentDksh") != std::string::npos,
+              "Wave 43A: gen.py must compile and emit kScanoutPostMsaaFastNoGiVibFragmentDksh");
+    }
+
+    // 43A-2: Stencil-tagged strict Less/Greater support in PlanPicaCutoutTwoPass + ZCULL invariant.
+    {
+      PicaCutoutTwoPassInfo base{};
+      base.Enabled = true;
+      base.HasDepth = true;
+      base.DepthTestEnabled = true;
+      base.DepthWriteEnabled = true;
+      base.DepthCompare = C::Less;
+      base.AlphaTestEnabled = true;
+      base.AlphaCompare = C::Greater;
+      base.AlphaReference = 127U;
+      base.FragmentLightingEnabled = true;
+      base.ProgramSpecialized = true;
+      base.ShaderHasDiscard = true;
+      base.LogicOpIsCopy = true;
+      base.ColorMask = 0xFU;
+      base.AllowStrictDepthStencilTag = true;
+      base.AlphaOnlyStageReady = true;
+      base.ColorStageReady = true;
+
+      const PicaCutoutTwoPassPlan lessPlan = PlanPicaCutoutTwoPass(base);
+      Require(lessPlan.Use && lessPlan.UseStencilTag &&
+                  lessPlan.Reason == PicaCutoutTwoPassReason::TwoPass &&
+                  lessPlan.Pass1DkDepthCompareOp == 2U /* Less */ &&
+                  lessPlan.Pass2DkDepthCompareOp == 3U /* Equal */ &&
+                  lessPlan.Pass2DkAlphaCompareOp == 7U /* Gequal */,
+              "Wave 43A: strict Less with clean stencil bit 0x80 plans stencil-tagged two-pass cutout");
+
+      PicaCutoutTwoPassInfo greaterInfo = base;
+      greaterInfo.DepthCompare = C::Greater;
+      const PicaCutoutTwoPassPlan greaterPlan = PlanPicaCutoutTwoPass(greaterInfo);
+      Require(greaterPlan.Use && greaterPlan.UseStencilTag &&
+                  greaterPlan.Reason == PicaCutoutTwoPassReason::TwoPass &&
+                  greaterPlan.Pass1DkDepthCompareOp == 5U /* Greater */ &&
+                  greaterPlan.Pass2DkDepthCompareOp == 3U /* Equal */,
+              "Wave 43A: strict Greater with clean stencil bit 0x80 plans stencil-tagged two-pass cutout");
+
+      PicaCutoutTwoPassInfo lequalInfo = base;
+      lequalInfo.DepthCompare = C::LessOrEqual;
+      const PicaCutoutTwoPassPlan lequalPlan = PlanPicaCutoutTwoPass(lequalInfo);
+      Require(lequalPlan.Use && !lequalPlan.UseStencilTag &&
+                  lequalPlan.Pass1DkDepthCompareOp == 4U /* Lequal */,
+              "Wave 43A: inclusive LessOrEqual keeps zero-stencil two-pass without tagging");
+
+      PicaCutoutTwoPassInfo dirtyStencil = base;
+      dirtyStencil.AllowStrictDepthStencilTag = false;
+      const PicaCutoutTwoPassPlan dirtyPlan = PlanPicaCutoutTwoPass(dirtyStencil);
+      Require(!dirtyPlan.Use && !dirtyPlan.UseStencilTag &&
+                  dirtyPlan.Reason == PicaCutoutTwoPassReason::SkippedDepthFunc &&
+                  ClassifyPicaCutoutTwoPassDryRun(dirtyStencil) == PicaCutoutTwoPassReason::SkippedDepthFunc,
+              "Wave 43A negative: strict Less must fall back to SkippedDepthFunc when stencil bit 0x80 is dirty");
+
+      PicaCutoutTwoPassInfo withStencil = base;
+      withStencil.StencilEnabled = true;
+      const PicaCutoutTwoPassPlan stencilPlan = PlanPicaCutoutTwoPass(withStencil);
+      Require(!stencilPlan.Use && stencilPlan.Reason == PicaCutoutTwoPassReason::SkippedState,
+              "Wave 43A negative: active guest stencil test must still reject two-pass cutout");
+
+      PicaCutoutTwoPassInfo dryOff = base;
+      dryOff.Enabled = false;
+      Require(PlanPicaCutoutTwoPass(dryOff).Reason == PicaCutoutTwoPassReason::SkippedOff &&
+                  ClassifyPicaCutoutTwoPassDryRun(dryOff) == PicaCutoutTwoPassReason::TwoPass,
+              "Wave 43A: dry-run eligibility counts strict Less draws when stencil bit 0x80 is clean");
+
+      // ZCULL invariant: Pass 1 (Less, write=true, stencil Replace 0x80, Fail/DepthFail=Keep)
+      // followed by Pass 2 (Equal, write=false, stencil Zero 0x80, Fail/DepthFail=Keep) must
+      // emit ZERO ZCULL invalidation barriers between Pass 1 and Pass 2.
+      PicaZcullTracker zcull;
+      (void)zcull.OnDepthClear(true, 1U, true, true, 1.0F);
+      PicaZcullDrawInfo p1{};
+      p1.ZcullEnabled = true;
+      p1.HasBoundDepth = true;
+      p1.DepthImageId = 1U;
+      p1.DepthIsMsaa = true;
+      p1.DepthTestEnabled = true;
+      p1.DepthWriteEnabled = true;
+      p1.DkDepthCompareOp = lessPlan.Pass1DkDepthCompareOp;
+      p1.StencilEnabled = true;
+      p1.StencilWriteMask = kPicaCutoutStencilTagBit;
+      p1.StencilFailOrDepthFailModifies = false;
+      const auto a1 = zcull.PrepareDraw(p1);
+      PicaZcullDrawInfo p2 = p1;
+      p2.DepthWriteEnabled = false;
+      p2.DkDepthCompareOp = lessPlan.Pass2DkDepthCompareOp;
+      const auto a2 = zcull.PrepareDraw(p2);
+      Require(!a1.InvalidateBefore && !a2.InvalidateBefore,
+              "Wave 43A: stencil-tagged cutout pass 1 -> pass 2 with Fail/DepthFail=Keep incurs zero ZCULL barriers");
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Wave 43A fast MSAA NoGI+VibOnly + stencil-tagged cutout two-pass: ok");
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;

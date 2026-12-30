@@ -1333,6 +1333,15 @@ void TestNonNw4cCameraCutDetection() {
     });
     auto skinnedProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>(*generic3dProg);
     skinnedProg->UsesAddressRegister = true;
+    const auto dp4Indexed = [](uint32_t dest, uint32_t idxReg, uint32_t cRow, uint32_t src2) -> uint32_t {
+        return (0x02U << 26U) | ((dest & 0x1FU) << 21U) | ((idxReg & 0x3U) << 19U) |
+               (((0x20U + cRow) & 0x7FU) << 12U) | ((src2 & 0x1FU) << 7U);
+    };
+    skinnedProg->ProgramWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+        dp4Indexed(0x10U, 1U, 4U, 0U), dp4Indexed(0x10U, 1U, 5U, 0U), dp4Indexed(0x10U, 1U, 6U, 0U),
+        dp4(0U, 0U, 0x10U), dp4(0U, 1U, 0x10U), dp4(0U, 2U, 0x10U), dp4(0U, 3U, 0x10U),
+        0x22U << 26U,
+    });
 
     const auto make3dDraw = [&](uint64_t subId, uint64_t vkey, float yawRad, float eyeX,
                                 bool uiDomain, bool blendEnabled, bool depthWrite,
@@ -1676,6 +1685,501 @@ void TestNonNw4cParticleCameraCarry() {
     SetSm3dlPicaVisualCarryCameraRowsOverride(-1);
     SetSm3dlPicaVisualCarryParticlesOverride(-1);
     SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+}
+
+void TestWave43bMultiUnitPeriodicUvUnwrap() {
+    SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
+    constexpr uint32_t kTopColor = 0x18660000U;
+    const auto f1 = [](uint32_t op, uint32_t dst, uint32_t src1, uint32_t src2, uint32_t desc) -> uint32_t {
+        return (op << 26U) | ((dst & 0x1FU) << 21U) | ((src1 & 0x7FU) << 12U) |
+               ((src2 & 0x1FU) << 7U) | (desc & 0x7FU);
+    };
+    const auto swizDesc = [](uint32_t mask) -> uint32_t {
+        return (mask & 0xFU) | (0x1BU << 5U) | (0x1BU << 14U) | (0x1BU << 23U);
+    };
+    const auto makeUvProg = [&](uint32_t unit1Row) {
+        auto prog = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+        prog->UsesWorldProjectionRows = false;
+        prog->OutputSemantics[0] = {0U, 0U};
+        prog->OutputSemantics[1] = {0U, 1U};
+        prog->OutputSemantics[2] = {0U, 2U};
+        prog->OutputSemantics[3] = {0U, 3U};
+        prog->OutputSemantics[12] = {2U, 0U};
+        prog->OutputSemantics[13] = {2U, 1U};
+        prog->OutputSemantics[14] = {3U, 0U};
+        prog->OutputSemantics[15] = {3U, 1U};
+        prog->ProgramWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            f1(0x02U, 0U, 32U + 0U, 0U, 1U),
+            f1(0x02U, 0U, 32U + 1U, 0U, 2U),
+            f1(0x02U, 0U, 32U + 2U, 0U, 3U),
+            f1(0x02U, 0U, 32U + 3U, 0U, 4U),
+            f1(0x00U, 2U, 32U + 10U, 1U, 0U),
+            f1(0x00U, 3U, 32U + unit1Row, 2U, 0U),
+            0x22U << 26U,
+        });
+        prog->SwizzleWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            swizDesc(0xFU),
+            swizDesc(0x8U),
+            swizDesc(0x4U),
+            swizDesc(0x2U),
+            swizDesc(0x1U),
+        });
+        return prog;
+    };
+    const auto makeDraw = [&](uint64_t subId, uint64_t vkey,
+                              std::shared_ptr<Sm3dlPicaTemporalVertexProgram> prog,
+                              float uScroll) {
+        Sm3dlPicaVulkanDrawPlan plan;
+        plan.SubmissionId = subId;
+        plan.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+        plan.Composition.Layer = Sm3dlPicaCompositionLayer::OpaqueWorld;
+        plan.VertexShader.StateKey = vkey;
+        plan.FragmentShader.StateKey = 0x7100U + vkey;
+        plan.VertexShader.TemporalProgram = std::move(prog);
+        plan.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+        plan.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+        plan.State.Framebuffer.Width = 240U;
+        plan.State.Framebuffer.Height = 400U;
+        plan.State.Viewport.HalfWidth = 120.0F;
+        plan.State.Viewport.HalfHeight = 200.0F;
+        plan.State.Viewport.DepthRange = 1.0F;
+        plan.State.OutputMerger.ColorWriteMask = 0x0FU;
+        plan.State.OutputMerger.Depth.TestEnabled = true;
+        plan.State.OutputMerger.Depth.WriteEnabled = true;
+        plan.State.OutputMerger.Depth.Compare = Sm3dlPicaCompareFunction::Less;
+        // Unit 0: 2D Repeat scrolling surface; Unit 1: Cube/Projection non-2D sampler.
+        plan.State.Textures[0].Enabled = true;
+        plan.State.Textures[0].Type = 0U;
+        plan.State.Textures[0].WrapS = 2U;
+        plan.State.Textures[0].WrapT = 2U;
+        plan.State.Textures[0].Width = 128U;
+        plan.State.Textures[0].Height = 128U;
+        plan.State.Textures[0].PhysicalAddress = 0x18100000U;
+        plan.State.Textures[1].Enabled = true;
+        plan.State.Textures[1].Type = 1U;
+        plan.State.Textures[1].WrapS = 0U;
+        plan.State.Textures[1].WrapT = 0U;
+        plan.State.Textures[1].Width = 64U;
+        plan.State.Textures[1].Height = 64U;
+        plan.State.Textures[1].PhysicalAddress = 0x18200000U;
+        plan.VertexCount = 3U;
+        struct Vert {
+            float pos[3];
+            float uv0[2];
+            float uv1[2];
+        };
+        Sm3dlPicaVulkanVertexBinding vb;
+        vb.Binding = 0U;
+        vb.ByteStride = sizeof(Vert);
+        vb.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+        vb.Bytes.resize(3U * sizeof(Vert));
+        const Vert verts[3] = {
+            {{0.0F, 0.0F, -10.0F}, {0.0F, 0.0F}, {0.1F, 0.2F}},
+            {{1.0F, 0.0F, -10.0F}, {1.0F, 0.0F}, {0.3F, 0.4F}},
+            {{0.0F, 1.0F, -10.0F}, {0.0F, 1.0F}, {0.5F, 0.6F}},
+        };
+        std::memcpy(vb.Bytes.data(), verts, sizeof(verts));
+        plan.VertexBindings.push_back(std::move(vb));
+        plan.VertexAttributes.push_back({0U, 0U, Sm3dlPicaVertexFormat::Float, 3U, 0U});
+        plan.VertexAttributes.push_back({1U, 0U, Sm3dlPicaVertexFormat::Float, 2U, 12U});
+        plan.VertexAttributes.push_back({2U, 0U, Sm3dlPicaVertexFormat::Float, 2U, 20U});
+        auto& fl = plan.VertexShader.Uniforms.Floats;
+        fl[0U] = {1.2F, 0.0F, 0.0F, 0.0F};
+        fl[1U] = {0.0F, 2.0F, 0.0F, 0.0F};
+        fl[2U] = {0.0F, 0.0F, -1.002F, -2.002F};
+        fl[3U] = {0.0F, 0.0F, -1.0F, 0.0F};
+        fl[10U] = {uScroll, 0.25F, 0.0F, 0.0F};
+        fl[11U] = {0.10F, 0.20F, 0.0F, 0.0F};
+        return plan;
+    };
+
+    // Case A: Independent c10 (2D Repeat unit 0) + non-2D unit 1 (c11) must unwrap 0.95 -> 0.05 to 1.00.
+    {
+        auto progIndep = makeUvProg(11U);
+        Sm3dlPicaVisualFrame prev, cur;
+        prev.Sequence = 43001U;
+        cur.Sequence = 43002U;
+        prev.TopTransfer.InputPhysicalAddress = kTopColor;
+        cur.TopTransfer.InputPhysicalAddress = kTopColor;
+        prev.Draws.push_back(makeDraw(1U, 9101U, progIndep, 0.95F));
+        cur.Draws.push_back(makeDraw(11U, 9101U, progIndep, 0.05F));
+
+        Sm3dlPicaPreparedVisualTransition tr;
+        Sm3dlPicaVisualFrameViewSample sample;
+        Require(tr.Prepare(prev, cur) && tr.Sample(prev, cur, 0.5F, sample),
+                "Wave 43B: multi-unit 2D+non2D UV unwrap Prepare/Sample failed");
+        const auto& dv = sample.Draws[0U];
+        const float midU = dv.VertexUniforms.has_value()
+                               ? dv.VertexUniforms->Floats[10U][0]
+                               : dv.BasePlan->VertexShader.Uniforms.Floats[10U][0];
+        const float wrapDist = std::fabs(midU - std::round(midU));
+        Require(wrapDist < 0.02F,
+                "Wave 43B: 2D Repeat unit 0 must unwrap across 0.95->0.05 even when unit 1 is non-2D");
+    }
+
+    // Case B: Shared c10 feeding BOTH 2D unit 0 and non-2D unit 1 must NOT unwrap (stays linear 0.50).
+    {
+        auto progShared = makeUvProg(10U);
+        Sm3dlPicaVisualFrame prev, cur;
+        prev.Sequence = 43003U;
+        cur.Sequence = 43004U;
+        prev.TopTransfer.InputPhysicalAddress = kTopColor;
+        cur.TopTransfer.InputPhysicalAddress = kTopColor;
+        prev.Draws.push_back(makeDraw(1U, 9102U, progShared, 0.95F));
+        cur.Draws.push_back(makeDraw(11U, 9102U, progShared, 0.05F));
+
+        Sm3dlPicaPreparedVisualTransition tr;
+        Sm3dlPicaVisualFrameViewSample sample;
+        Require(tr.Prepare(prev, cur) && tr.Sample(prev, cur, 0.5F, sample),
+                "Wave 43B: shared 2D+non2D UV guard Prepare/Sample failed");
+        const auto& dv = sample.Draws[0U];
+        const float midU = dv.VertexUniforms.has_value()
+                               ? dv.VertexUniforms->Floats[10U][0]
+                               : dv.BasePlan->VertexShader.Uniforms.Floats[10U][0];
+        Require(std::fabs(midU - 0.50F) < 0.02F,
+                "Wave 43B: uniform shared with non-2D unit 1 must not unwrap");
+    }
+
+    SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+    std::puts("sm3dl_native_pica_visual_frame_equivalence_tests: Wave 43B multi-unit UV unwrap: ok");
+}
+
+void TestWave43bUberShaderCameraCutAndPureViewVoting() {
+    SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
+    SetSm3dlPicaVisualCarryCameraRowsOverride(1);
+    SetSm3dlPicaVisualCarryParticlesOverride(1);
+    constexpr uint32_t kTopColor = 0x18670000U;
+    const auto dp4 = [](uint32_t dest, uint32_t idxReg, uint32_t cRow, uint32_t src2) -> uint32_t {
+        return (0x02U << 26U) | ((dest & 0x1FU) << 21U) | ((idxReg & 0x3U) << 19U) |
+               (((0x20U + cRow) & 0x7FU) << 12U) | ((src2 & 0x1FU) << 7U);
+    };
+    const auto ifu = [](uint32_t boolIdx, uint32_t elseOff, uint32_t elseCnt) -> uint32_t {
+        return (0x27U << 26U) | ((boolIdx & 0xFU) << 22U) | ((elseOff & 0xFFFU) << 10U) |
+               (elseCnt & 0xFFU);
+    };
+
+    // Unified uber shader with MOVA/indexed bone branch gated by b0=1, rigid c20..c22 at b0=0,
+    // separate View (c4..c6), and Projection (c0..c3).
+    auto uberProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+    uberProg->UsesWorldProjectionRows = false;
+    uberProg->UsesAddressRegister = true;
+    uberProg->Hooks.Skeleton.EnableBooleanUniform = 0U;
+    uberProg->OutputSemantics[0] = {0U, 0U};
+    uberProg->OutputSemantics[1] = {0U, 1U};
+    uberProg->OutputSemantics[2] = {0U, 2U};
+    uberProg->OutputSemantics[3] = {0U, 3U};
+    uberProg->ProgramWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+        ifu(0U, 4U, 3U),             // [0] if (b0) [1..3] else [4..6]
+        dp4(0x11U, 1U, 20U, 0U),     // [1] indexed bone0
+        dp4(0x11U, 1U, 21U, 0U),     // [2]
+        dp4(0x11U, 1U, 22U, 0U),     // [3]
+        dp4(0x11U, 0U, 20U, 0U),     // [4] rigid model c20..c22 -> r17
+        dp4(0x11U, 0U, 21U, 0U),     // [5]
+        dp4(0x11U, 0U, 22U, 0U),     // [6]
+        dp4(0x12U, 0U, 4U, 0x11U),   // [7] pure View c4..c6 -> r18
+        dp4(0x12U, 0U, 5U, 0x11U),   // [8]
+        dp4(0x12U, 0U, 6U, 0x11U),   // [9]
+        dp4(0U, 0U, 0U, 0x12U),      // [10] Projection c0..c3 -> o0
+        dp4(0U, 0U, 1U, 0x12U),      // [11]
+        dp4(0U, 0U, 2U, 0x12U),      // [12]
+        dp4(0U, 0U, 3U, 0x12U),      // [13]
+        0x22U << 26U,                // [14] END
+    });
+
+    const auto makeUberDraw = [&](uint64_t subId, uint64_t vkey, float yawRad, float eyeX,
+                                  uint32_t boolMask, Sm3dlPicaCompositionLayer layer,
+                                  bool blendEnabled, bool depthWrite, uint32_t vertCount = 12U) {
+        Sm3dlPicaVulkanDrawPlan plan;
+        plan.SubmissionId = subId;
+        plan.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+        plan.Composition.Layer = layer;
+        plan.VertexShader.StateKey = vkey;
+        plan.FragmentShader.StateKey = 0x7200U + vkey;
+        plan.VertexShader.TemporalProgram = uberProg;
+        plan.VertexShader.Uniforms.BooleanMask = boolMask;
+        plan.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+        plan.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+        plan.State.Framebuffer.Width = 240U;
+        plan.State.Framebuffer.Height = 400U;
+        plan.State.Viewport.HalfWidth = 120.0F;
+        plan.State.Viewport.HalfHeight = 200.0F;
+        plan.State.Viewport.DepthRange = 1.0F;
+        plan.State.OutputMerger.ColorWriteMask = 0x0FU;
+        plan.State.OutputMerger.Blend.Enabled = blendEnabled;
+        plan.State.OutputMerger.Depth.TestEnabled = true;
+        plan.State.OutputMerger.Depth.WriteEnabled = depthWrite;
+        plan.State.OutputMerger.Depth.Compare = Sm3dlPicaCompareFunction::Less;
+        plan.VertexCount = vertCount;
+        auto& fl = plan.VertexShader.Uniforms.Floats;
+        fl[0U] = {1.2F, 0.0F, 0.0F, 0.0F};
+        fl[1U] = {0.0F, 2.0F, 0.0F, 0.0F};
+        fl[2U] = {0.0F, 0.0F, -1.002F, -2.002F};
+        fl[3U] = {0.0F, 0.0F, -1.0F, 0.0F};
+        const float c = std::cos(yawRad);
+        const float s = std::sin(yawRad);
+        fl[4U] = {c, 0.0F, s, -(c * eyeX)};
+        fl[5U] = {0.0F, 1.0F, 0.0F, 0.0F};
+        fl[6U] = {-s, 0.0F, c, s * eyeX};
+        fl[20U] = {1.0F, 0.0F, 0.0F, 0.0F};
+        fl[21U] = {0.0F, 1.0F, 0.0F, 0.0F};
+        fl[22U] = {0.0F, 0.0F, 1.0F, -40.0F};
+        return plan;
+    };
+
+    // Case A: Unreachable-MOVA rigid uber draw (b0=0) detects camera cut; active-MOVA (b0=1) is excluded.
+    {
+        Sm3dlPicaVisualFrame prev, cur;
+        prev.Sequence = 43101U;
+        cur.Sequence = 43102U;
+        prev.TopTransfer.InputPhysicalAddress = kTopColor;
+        cur.TopTransfer.InputPhysicalAddress = kTopColor;
+        prev.Draws.push_back(makeUberDraw(1U, 9201U, 0.0F, 0.0F, 0U,
+                                          Sm3dlPicaCompositionLayer::OpaqueWorld, false, true));
+        cur.Draws.push_back(makeUberDraw(11U, 9201U, 1.4F, 120.0F, 0U,
+                                         Sm3dlPicaCompositionLayer::OpaqueWorld, false, true));
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameSample sample;
+        Require(AnalyzeAndSampleSm3dlPicaVisualFrame(prev, cur, 0.5F, stats, sample),
+                "Wave 43B: unreachable-MOVA camera cut failed");
+        Require(stats.CameraMatchedDraws == 1U && stats.CameraDiscontinuousDraws == 1U,
+                "Wave 43B: rigid draw on unified uber shader must participate in camera-cut detection");
+    }
+    {
+        Sm3dlPicaVisualFrame prev, cur;
+        prev.Sequence = 43103U;
+        cur.Sequence = 43104U;
+        prev.TopTransfer.InputPhysicalAddress = kTopColor;
+        cur.TopTransfer.InputPhysicalAddress = kTopColor;
+        prev.Draws.push_back(makeUberDraw(1U, 9202U, 0.0F, 0.0F, 1U,
+                                          Sm3dlPicaCompositionLayer::OpaqueWorld, false, true));
+        cur.Draws.push_back(makeUberDraw(11U, 9202U, 1.4F, 120.0F, 1U,
+                                         Sm3dlPicaCompositionLayer::OpaqueWorld, false, true));
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameSample sample;
+        Require(AnalyzeAndSampleSm3dlPicaVisualFrame(prev, cur, 0.5F, stats, sample),
+                "Wave 43B: active-MOVA exclusion check failed");
+        Require(stats.CameraMatchedDraws == 0U,
+                "Wave 43B: active-MOVA skinned draw must remain excluded from camera-cut detection");
+    }
+
+    // Case B: Pure-View DP4 voting from TransparentWorld + CarrySkinned donors (separated Model+View+Proj).
+    {
+        Sm3dlPicaVisualFrame prev, cur;
+        prev.Sequence = 43105U;
+        cur.Sequence = 43106U;
+        prev.TopTransfer.InputPhysicalAddress = kTopColor;
+        cur.TopTransfer.InputPhysicalAddress = kTopColor;
+        // Donor 0: TransparentWorld; Donor 1: Skinned (b0=1) with separated Model+View+Proj.
+        prev.Draws.push_back(makeUberDraw(1U, 9210U, 0.0F, 0.0F, 0U,
+                                          Sm3dlPicaCompositionLayer::TransparentWorld, true, false));
+        prev.Draws.push_back(makeUberDraw(2U, 9211U, 0.0F, 0.0F, 1U,
+                                          Sm3dlPicaCompositionLayer::OpaqueWorld, false, true));
+        cur.Draws.push_back(makeUberDraw(11U, 9210U, 0.0F, 20.0F, 0U,
+                                         Sm3dlPicaCompositionLayer::TransparentWorld, true, false));
+        cur.Draws.push_back(makeUberDraw(12U, 9211U, 0.0F, 20.0F, 1U,
+                                         Sm3dlPicaCompositionLayer::OpaqueWorld, false, true));
+        // Unpaired transparent world draw that needs camera carry (no_cam must be 0).
+        cur.Draws.push_back(makeUberDraw(13U, 9212U, 0.0F, 20.0F, 0U,
+                                         Sm3dlPicaCompositionLayer::TransparentWorld, true, false, 18U));
+
+        Sm3dlPicaPreparedVisualTransition tr;
+        tr.SetOptions({false, true});
+        Sm3dlPicaVisualFrameViewSample sample;
+        Require(tr.Prepare(prev, cur) && tr.Sample(prev, cur, 0.5F, sample),
+                "Wave 43B: pure-View DP4 donor voting Prepare/Sample failed");
+        const auto& carried = sample.Draws[2U];
+        const float midViewTx = carried.VertexUniforms.has_value()
+                                    ? carried.VertexUniforms->Floats[4U][3]
+                                    : carried.BasePlan->VertexShader.Uniforms.Floats[4U][3];
+        Require(std::fabs(midViewTx - (-10.0F)) < 0.1F,
+                "Wave 43B: TransparentWorld + separated-Model CarrySkinned donors must vote pure View delta");
+    }
+
+    // Case C: Non-NW4C BlinkHistory skips transparent non-depth-writing particle while guarding opaque draw.
+    {
+        Sm3dlPicaVisualFrame f1, f2, f3;
+        f1.Sequence = 43110U;
+        f2.Sequence = 43111U;
+        f3.Sequence = 43112U;
+        f1.TopTransfer.InputPhysicalAddress = kTopColor;
+        f2.TopTransfer.InputPhysicalAddress = kTopColor;
+        f3.TopTransfer.InputPhysicalAddress = kTopColor;
+        const auto addDonors = [&](Sm3dlPicaVisualFrame& f, uint64_t baseSub, float eyeX) {
+            f.Draws.push_back(makeUberDraw(baseSub + 1U, 9220U, 0.0F, eyeX, 0U,
+                                           Sm3dlPicaCompositionLayer::OpaqueWorld, false, true));
+            f.Draws.push_back(makeUberDraw(baseSub + 2U, 9221U, 0.0F, eyeX, 0U,
+                                           Sm3dlPicaCompositionLayer::OpaqueWorld, false, true));
+        };
+        addDonors(f1, 10U, 0.0F);
+        f1.Draws.push_back(makeUberDraw(13U, 9222U, 0.0F, 0.0F, 0U,
+                                        Sm3dlPicaCompositionLayer::TransparentWorld, true, false, 18U));
+        f1.Draws.push_back(makeUberDraw(14U, 9223U, 0.0F, 0.0F, 0U,
+                                        Sm3dlPicaCompositionLayer::OpaqueWorld, false, true, 24U));
+        // F2: both transient draws vanish (BlinkHistory records both).
+        addDonors(f2, 20U, 10.0F);
+        // F3: both reappear with camera moved from eyeX=10 -> 30.
+        addDonors(f3, 30U, 30.0F);
+        f3.Draws.push_back(makeUberDraw(33U, 9222U, 0.0F, 30.0F, 0U,
+                                        Sm3dlPicaCompositionLayer::TransparentWorld, true, false, 18U));
+        f3.Draws.push_back(makeUberDraw(34U, 9223U, 0.0F, 30.0F, 0U,
+                                        Sm3dlPicaCompositionLayer::OpaqueWorld, false, true, 24U));
+
+        Sm3dlPicaPreparedVisualTransition tr;
+        tr.SetOptions({false, true});
+        Sm3dlPicaVisualFrameViewSample s12, s23;
+        Require(tr.Prepare(f1, f2) && tr.Sample(f1, f2, 0.5F, s12),
+                "Wave 43B: BlinkHistory F1->F2 failed");
+        Require(tr.Prepare(f2, f3) && tr.Sample(f2, f3, 0.5F, s23),
+                "Wave 43B: BlinkHistory F2->F3 failed");
+        const auto viewTxOf = [](const Sm3dlPicaVisualDrawView& dv) {
+            return dv.VertexUniforms.has_value()
+                       ? dv.VertexUniforms->Floats[4U][3]
+                       : dv.BasePlan->VertexShader.Uniforms.Floats[4U][3];
+        };
+        Require(std::fabs(viewTxOf(s23.Draws[2U]) - (-20.0F)) < 0.1F,
+                "Wave 43B: transparent non-depth-writing particle must bypass BlinkHistory and camera-carry");
+        Require(std::fabs(viewTxOf(s23.Draws[3U]) - (-30.0F)) < 0.1F,
+                "Wave 43B: opaque depth-writing blinking draw must remain guarded by BlinkHistory");
+    }
+
+    SetSm3dlPicaVisualCarryCameraRowsOverride(-1);
+    SetSm3dlPicaVisualCarryParticlesOverride(-1);
+    SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+    std::puts("sm3dl_native_pica_visual_frame_equivalence_tests: Wave 43B uber camera-cut + pure-view + blink: ok");
+}
+
+void TestWave43bLowerScreenDynamicFlatUi() {
+    SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
+    SetSm3dlPicaVisualWeakPairPolicy(1);
+    constexpr uint32_t kLowerColor = 0x18550000U;
+    constexpr uint32_t kTopColor = 0x18680000U;
+    constexpr uint32_t kVertCount = 72U; // > 54U maxUniqueFontVerts!
+    const auto makeUiBatch = [&](uint64_t subId, uint32_t vboAddr, uint32_t fbAddr, uint32_t fbH,
+                                 float posShiftX, float uvShiftU) {
+        Sm3dlPicaVulkanDrawPlan plan;
+        plan.SubmissionId = subId;
+        plan.CompositionDomain = Sm3dlPicaCompositionDomain::Ui;
+        plan.Composition.Layer = Sm3dlPicaCompositionLayer::Ui;
+        plan.VertexShader.StateKey = 0x9301U;
+        plan.FragmentShader.StateKey = 0x9302U;
+        plan.State.Framebuffer.ColorPhysicalAddress = fbAddr;
+        plan.State.Framebuffer.Width = 240U;
+        plan.State.Framebuffer.Height = fbH;
+        plan.State.Viewport.HalfWidth = 120.0F;
+        plan.State.Viewport.HalfHeight = static_cast<float>(fbH) * 0.5F;
+        plan.State.Viewport.DepthRange = 1.0F;
+        plan.State.Viewport.WidePlacement = 2U;
+        plan.State.OutputMerger.ColorWriteMask = 0x0FU;
+        plan.State.OutputMerger.Depth.TestEnabled = false;
+        plan.State.OutputMerger.Depth.Compare = Sm3dlPicaCompareFunction::Always;
+        plan.State.Textures[0].Enabled = true;
+        plan.State.Textures[0].Width = 256U;
+        plan.State.Textures[0].Height = 256U;
+        plan.State.Textures[0].PhysicalAddress = 0x18300000U;
+        Sm3dlPicaVulkanTextureBinding tb{};
+        tb.Slot = 0U;
+        tb.State = plan.State.Textures[0];
+        plan.Textures.push_back(tb);
+        plan.VertexCount = kVertCount;
+
+        struct UiVert {
+            float x, y, z;
+            float u, v;
+        };
+        Sm3dlPicaVulkanVertexBinding vb;
+        vb.Binding = 0U;
+        vb.SourcePhysicalAddress = vboAddr;
+        vb.ByteStride = sizeof(UiVert);
+        vb.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+        vb.Bytes.resize(kVertCount * sizeof(UiVert));
+        for (uint32_t i = 0U; i < kVertCount; ++i) {
+            const uint32_t q = i / 6U;
+            const uint32_t corner = i % 6U;
+            const float dx = (corner == 1U || corner == 2U || corner == 4U) ? 8.0F : 0.0F;
+            const float dy = (corner == 2U || corner == 4U || corner == 5U) ? 8.0F : 0.0F;
+            UiVert v{40.0F + static_cast<float>(q) * 4.0F + dx + posShiftX,
+                     60.0F + dy, 0.0F,
+                     0.10F + uvShiftU + dx * 0.01F, 0.20F + dy * 0.01F};
+            std::memcpy(vb.Bytes.data() + i * sizeof(UiVert), &v, sizeof(UiVert));
+        }
+        plan.State.VertexInput.PhysicalBaseAddress = vboAddr;
+        plan.VertexBindings.push_back(std::move(vb));
+        plan.VertexAttributes.push_back({0U, 0U, Sm3dlPicaVertexFormat::Float, 3U, 0U});
+        plan.VertexAttributes.push_back({1U, 0U, Sm3dlPicaVertexFormat::Float, 2U, 12U});
+        return plan;
+    };
+    const auto readVert0 = [](const Sm3dlPicaVisualFrameViewSample& sample, float& outX, float& outU) {
+        const auto& dv = sample.Draws[0U];
+        const auto bytes = (dv.HasVertexBindingOverrides && !dv.VertexBindings.empty())
+                               ? dv.VertexBindings[0U].ResolvedBytes()
+                               : dv.BasePlan->VertexBindings[0U].ResolvedBytes();
+        std::memcpy(&outX, bytes.data() + 0U, sizeof(float));
+        std::memcpy(&outU, bytes.data() + 12U, sizeof(float));
+    };
+
+    // Case A: 240x320 lower-screen 256x256 72-vert dynamic VBO with byte-identical UVs must interpolate.
+    {
+        Sm3dlPicaVisualFrame prev, cur;
+        prev.Sequence = 43201U;
+        cur.Sequence = 43202U;
+        prev.TopTransfer.InputPhysicalAddress = kTopColor;
+        cur.TopTransfer.InputPhysicalAddress = kTopColor;
+        prev.Draws.push_back(makeUiBatch(1U, 0x20100000U, kLowerColor, 320U, 0.0F, 0.0F));
+        cur.Draws.push_back(makeUiBatch(11U, 0x20200000U, kLowerColor, 320U, 4.0F, 0.0F));
+
+        Sm3dlPicaPreparedVisualTransition tr;
+        Sm3dlPicaVisualFrameViewSample sample;
+        Require(tr.Prepare(prev, cur) && tr.Sample(prev, cur, 0.5F, sample),
+                "Wave 43B: lower-screen 240x320 dynamic UI Prepare/Sample failed");
+        float midX = 0.0F, midU = 0.0F;
+        readVert0(sample, midX, midU);
+        Require(std::fabs(midX - 42.0F) < 1.0e-3F && std::fabs(midU - 0.10F) < 1.0e-4F,
+                "Wave 43B: 240x320 >54-vert position-only dynamic UI must interpolate smoothly at 60 FPS");
+    }
+
+    // Case B: Same 240x320 256x256 72-vert batch with UV/glyph change must NOT interpolate.
+    {
+        Sm3dlPicaVisualFrame prev, cur;
+        prev.Sequence = 43203U;
+        cur.Sequence = 43204U;
+        prev.TopTransfer.InputPhysicalAddress = kTopColor;
+        cur.TopTransfer.InputPhysicalAddress = kTopColor;
+        prev.Draws.push_back(makeUiBatch(1U, 0x20100000U, kLowerColor, 320U, 0.0F, 0.0F));
+        cur.Draws.push_back(makeUiBatch(11U, 0x20200000U, kLowerColor, 320U, 4.0F, 0.25F));
+
+        Sm3dlPicaPreparedVisualTransition tr;
+        Sm3dlPicaVisualFrameViewSample sample;
+        Require(tr.Prepare(prev, cur) && tr.Sample(prev, cur, 0.5F, sample),
+                "Wave 43B: lower-screen UV-swap guard Prepare/Sample failed");
+        float midX = 0.0F, midU = 0.0F;
+        readVert0(sample, midX, midU);
+        Require(std::fabs(midX - 44.0F) < 1.0e-3F && std::fabs(midU - 0.35F) < 1.0e-4F,
+                "Wave 43B: 240x320 font glyph UV swap must remain unblended");
+    }
+
+    // Case C: Upper-screen 240x400 256x256 72-vert dynamic font batch stays guarded by maxUniqueFontVerts.
+    {
+        Sm3dlPicaVisualFrame prev, cur;
+        prev.Sequence = 43205U;
+        cur.Sequence = 43206U;
+        prev.TopTransfer.InputPhysicalAddress = kTopColor;
+        cur.TopTransfer.InputPhysicalAddress = kTopColor;
+        prev.Draws.push_back(makeUiBatch(1U, 0x20100000U, kTopColor, 400U, 0.0F, 0.0F));
+        cur.Draws.push_back(makeUiBatch(11U, 0x20200000U, kTopColor, 400U, 4.0F, 0.0F));
+
+        Sm3dlPicaPreparedVisualTransition tr;
+        Sm3dlPicaVisualFrameViewSample sample;
+        Require(tr.Prepare(prev, cur) && tr.Sample(prev, cur, 0.5F, sample),
+                "Wave 43B: upper-screen font cap Prepare/Sample failed");
+        float midX = 0.0F, midU = 0.0F;
+        readVert0(sample, midX, midU);
+        Require(std::fabs(midX - 44.0F) < 1.0e-3F,
+                "Wave 43B: upper-screen 240x400 >54-vert font batch must stay guarded by maxUniqueFontVerts");
+    }
+
+    SetSm3dlPicaVisualWeakPairPolicy(-1);
+    SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+    std::puts("sm3dl_native_pica_visual_frame_equivalence_tests: Wave 43B lower-screen dynamic UI: ok");
 }
 
 void TestWarmShaderStateMapPlanLookup() {
@@ -2053,6 +2557,9 @@ int main(int argc, char** argv) {
     TestNonNw4cFlatOrthoUvGuard();
     TestNonNw4cCameraCutDetection();
     TestNonNw4cParticleCameraCarry();
+    TestWave43bMultiUnitPeriodicUvUnwrap();
+    TestWave43bUberShaderCameraCutAndPureViewVoting();
+    TestWave43bLowerScreenDynamicFlatUi();
     TestWarmShaderStateMapPlanLookup();
     // Wave 31B: Camera-row memoization bit-exact equivalence across shared-camera
     // and mid-frame camera-switch draws (both NW4C 0x56..0x5C and non-NW4C DP4 rigid view).

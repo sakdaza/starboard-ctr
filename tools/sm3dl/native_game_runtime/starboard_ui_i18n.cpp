@@ -4883,13 +4883,16 @@ std::string LocalizeEnglishMonthDayTail(std::string_view tail, std::string_view 
 } // namespace
 
 const char* TranslateUiText(std::string_view enText, std::string_view langCode) noexcept {
-    if (enText.empty() || langCode.empty() || langCode == "en") {
+    if (enText.empty() || langCode.empty()) {
         return nullptr;
     }
     if (const auto titleFn = StarboardCtr::GetTitleHooks().Settings.TranslateText; titleFn != nullptr) {
         if (const char* titleHit = titleFn(enText, langCode); titleHit != nullptr && titleHit[0] != '\0') {
             return titleHit;
         }
+    }
+    if (langCode == "en") {
+        return nullptr;
     }
     const TextMap* table = TableForLang(langCode);
     if (table == nullptr) {
@@ -4951,11 +4954,14 @@ std::string CollectUiGlyphCorpus(std::string_view langCode) {
 }
 
 std::string TranslateUiDynamic(std::string_view enText, std::string_view langCode) {
-    if (enText.empty() || langCode.empty() || langCode == "en") {
+    if (enText.empty() || langCode.empty()) {
         return std::string(enText);
     }
     if (const char* exact = TranslateUiText(enText, langCode); exact != nullptr) {
         return std::string(exact);
+    }
+    if (langCode == "en") {
+        return std::string(enText);
     }
     // Dynamic patterns:
     // 1. "Follow Switch system language (active: <Label>)"

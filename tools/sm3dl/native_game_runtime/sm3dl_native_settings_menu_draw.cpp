@@ -2324,11 +2324,23 @@ void DrawMenuImpl(State& state, float width, float height) {
                 const float thumbR = (selected && !disabled) ? (baseThumbR * 1.10F) : baseThumbR;
                 const float thumbSpan = std::max(0.0F, trackW - baseThumbR);
                 const float thumbX = tMin.x + baseThumbR * 0.5F + thumbSpan * frac;
-                const float fillW = isDownloading
-                                        ? (trackW * frac)
-                                        : (frac > 0.0F ? std::max(0.0F, thumbX - tMin.x) : 0.0F);
-                if (fillW > 0.5F) {
-                    list->PushClipRect(tMin, ImVec2(std::min(tMax.x, tMin.x + fillW), tMax.y), true);
+                const std::optional<float> zeroFrac =
+                    isDownloading ? std::nullopt : SettingsMenu::SliderZeroAnchorFraction(row);
+                if (zeroFrac.has_value()) {
+                    const float zeroX = std::round(tMin.x + baseThumbR * 0.5F + thumbSpan * (*zeroFrac));
+                    const float tickHalfH = trackH * 0.5F + 2.0F;
+                    list->AddRectFilled(
+                        ImVec2(zeroX - 1.0F, std::round(midY - tickHalfH)),
+                        ImVec2(zeroX + 1.0F, std::round(midY + tickHalfH)),
+                        ScaleAlpha(selected && !disabled ? WithAlpha(kSelectRim, 160) : kDivider, rowAlpha),
+                        1.0F);
+                }
+                const auto [fillL, fillR] =
+                    isDownloading
+                        ? std::pair<float, float>{tMin.x, std::min(tMax.x, tMin.x + trackW * frac)}
+                        : SettingsMenu::ComputeSliderFillSpan(tMin.x, tMax.x, thumbX, frac, zeroFrac, baseThumbR);
+                if (fillR - fillL > 0.5F) {
+                    list->PushClipRect(ImVec2(fillL, tMin.y), ImVec2(fillR, tMax.y), true);
                     list->AddRectFilled(tMin, tMax, fillCol, tRad);
                     list->PopClipRect();
                 }
@@ -2783,7 +2795,17 @@ void DrawMenuImpl(State& state, float width, float height) {
         }
 #endif
         if (note != nullptr) {
-            const std::string translatedNote = TranslateUiDynamic(note, uiLang);
+            std::string translatedNote;
+            if (rows[selected].Key == "code_patch_enabled" &&
+                (uiLang.empty() || uiLang == "en") &&
+                TranslateUiText(note, uiLang) == nullptr) {
+                const std::string_view patchLabel =
+                    !rows[selected].Label.empty() ? std::string_view(rows[selected].Label)
+                                                  : std::string_view(state.CodePatchLabel);
+                translatedNote = SettingsMenu::FormatEnglishCodePatchSettingNote(note, patchLabel);
+            } else {
+                translatedNote = TranslateUiDynamic(note, uiLang);
+            }
             const char* drawNote = translatedNote.c_str();
             const float accentW = std::max(3.0F, std::round(height * 0.0032F));
             const float accentH = std::round(noteSize * 0.92F);

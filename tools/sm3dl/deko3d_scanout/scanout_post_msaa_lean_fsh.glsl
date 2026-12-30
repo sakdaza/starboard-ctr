@@ -13,6 +13,12 @@
 // uam safety invariants:
 // - Zero early return statements inside main() (single pica_color write + single EXIT).
 // - No TLD4S / textureGather, 0 B scratch, <= 28 GPRs, < 6,144 B code size.
+#ifndef POST_MSAA_ENABLE_GI
+#define POST_MSAA_ENABLE_GI 1
+#endif
+#ifndef POST_MSAA_GRADE_VIB_ONLY
+#define POST_MSAA_GRADE_VIB_ONLY 0
+#endif
 layout(binding = 0) uniform sampler2DMS pica_color_ms;
 layout(binding = 1) uniform sampler2D pica_bloom;
 layout(std140, binding = 0) uniform ScanoutParams {
@@ -56,6 +62,17 @@ float Luma(vec3 rgb) {
     return dot(rgb, vec3(0.299, 0.587, 0.114));
 }
 
+#if POST_MSAA_GRADE_VIB_ONLY
+vec3 Grade(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    if (pica_post1.w != 0.0) {
+        float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+        float luma = Luma(c);
+        c = clamp(c + (c - vec3(luma)) * (pica_post1.w * (1.0 - sat)), 0.0, 1.0);
+    }
+    return c;
+}
+#else
 vec3 Grade(vec3 c) {
     c = clamp(c * pica_post1.x, 0.0, 1.0);
     if (pica_post1.y != 1.0) {
@@ -76,6 +93,7 @@ vec3 Grade(vec3 c) {
     }
     return c;
 }
+#endif
 
 void main() {
     ivec2 maxCoord = ivec2(pica_post10.zw);
@@ -112,6 +130,7 @@ void main() {
         color = Grade(color);
     }
 
+#if POST_MSAA_ENABLE_GI
     bool wantGi = pica_post3.x > 0.0 || pica_post9.x > 0.0;
     if (pica_post2.y > 0.0 || wantGi) {
         vec2 bUv = pica_uv;
@@ -146,6 +165,16 @@ void main() {
             color += (bloom.rgb * pica_post2.y) * (vec3(1.0) - color);
         }
     }
+#else
+    if (pica_post2.y > 0.0) {
+        vec2 bUv = pica_uv;
+        if (pica_params.x != 0.0) bUv.y = 1.0 - bUv.y;
+        vec2 bloomMin = pica_post7.xy - pica_post7.zw;
+        vec2 bloomUv = clamp(bUv * pica_post7.xy, bloomMin, pica_post7.zw);
+        vec4 bloom = texture(pica_bloom, bloomUv);
+        color += (bloom.rgb * pica_post2.y) * (vec3(1.0) - color);
+    }
+#endif
 
     pica_color = vec4(color, rgbaM.a);
 }

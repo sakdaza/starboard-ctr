@@ -3088,4 +3088,74 @@ struct RewindFilmstripLayout {
            row.Current != row.Configured;
 }
 
+// Normalized [0, 1] zero-anchor fraction for signed sliders (such as "-20%"..
+// "0%".."+20%" brightness) whose neutral origin sits inside the track rather
+// than at the left edge. Returns nullopt for unsigned sliders (0%..100%).
+[[nodiscard]] inline std::optional<float> SliderZeroAnchorFraction(const Row& row) noexcept {
+    if (!row.IsSlider || row.Values.size() < 3U) {
+        return std::nullopt;
+    }
+    const std::string& first = row.Values.front().Name;
+    const std::string& last = row.Values.back().Name;
+    if (first.empty() || first.front() != '-' || last.empty() || last.front() == '-') {
+        return std::nullopt;
+    }
+    for (size_t i = 1U; i + 1U < row.Values.size(); ++i) {
+        const std::string& label = row.Values[i].Name;
+        if (label == "0%" || label == "0") {
+            return static_cast<float>(i) / static_cast<float>(row.Values.size() - 1U);
+        }
+    }
+    return std::nullopt;
+}
+
+// Computes the [leftX, rightX] horizontal fill span of a slider track.
+// Unsigned sliders (zeroFrac == nullopt) fill rightward from trackLeft.
+// Signed sliders (zeroFrac has a value) fill outward from the neutral zero
+// anchor, producing an empty span when the thumb rests on zero.
+[[nodiscard]] inline std::pair<float, float> ComputeSliderFillSpan(
+    float trackLeft, float trackRight, float thumbX, float frac,
+    std::optional<float> zeroFrac, float baseThumbR) noexcept {
+    const float clampedThumbX = std::clamp(thumbX, trackLeft, trackRight);
+    if (!zeroFrac.has_value()) {
+        return {trackLeft, frac > 0.0F ? clampedThumbX : trackLeft};
+    }
+    const float trackW = std::max(0.0F, trackRight - trackLeft);
+    const float thumbSpan = std::max(0.0F, trackW - baseThumbR);
+    const float zeroX =
+        std::clamp(trackLeft + baseThumbR * 0.5F + thumbSpan * std::clamp(*zeroFrac, 0.0F, 1.0F),
+                   trackLeft, trackRight);
+    if (std::fabs(clampedThumbX - zeroX) < 0.5F) {
+        return {zeroX, zeroX};
+    }
+    return {std::min(zeroX, clampedThumbX), std::max(zeroX, clampedThumbX)};
+}
+
+// Substitutes a title-customized code-patch display label into canonical
+// English code_patch_enabled descriptions and restart prompts when no explicit
+// title translation overrides them. Non-English languages keep the canonical
+// keys so per-language i18n tables match verbatim.
+[[nodiscard]] inline std::string FormatEnglishCodePatchSettingNote(
+    std::string_view canonicalKey, std::string_view codePatchLabel) {
+    if (codePatchLabel.empty() || codePatchLabel == "Code Patch" || codePatchLabel == "Code patch") {
+        return std::string(canonicalKey);
+    }
+    if (canonicalKey == "Use installed code patch (requires restart)") {
+        return "Use " + std::string(codePatchLabel) + " (requires restart)";
+    }
+    if (canonicalKey == "Installed code patch is active (restart required to change)") {
+        return std::string(codePatchLabel) + " is active (restart required to change)";
+    }
+    if (canonicalKey == "Press X to restart now and apply code patch change") {
+        return "Press X to restart now and apply " + std::string(codePatchLabel) + " change";
+    }
+    if (canonicalKey == "Restart the game manually to apply code patch change") {
+        return "Restart the game manually to apply " + std::string(codePatchLabel) + " change";
+    }
+    if (canonicalKey == "Restart the game to apply code patch change") {
+        return "Restart the game to apply " + std::string(codePatchLabel) + " change";
+    }
+    return std::string(canonicalKey);
+}
+
 } // namespace Sm3dlNativeGame::SettingsMenu

@@ -96,6 +96,9 @@ struct Deko3dBackendCounters {
     uint64_t PicaAlphaPromoWhyUniformLt1 = 0;      // tex_op_no_ez: uniform factor(s) < 1.0
     uint64_t PicaAlphaPromoWhyInputNoAttr = 0;     // tex_op_no_ez: vertex attribute missing/unscanned
     uint64_t PicaAlphaPromoWhyInputLt1 = 0;        // tex_op_no_ez: vertex attribute min |a| < 1.0
+    uint64_t PicaAlphaPromoWhyTevConst = 0;        // tex_op_no_ez: primOpaque & texOpaque, TEV reads constant alpha
+    uint64_t PicaAlphaPromoWhyFragLit = 0;         // tex_op_no_ez: primOpaque & texOpaque, TEV reads frag lighting alpha
+    uint64_t PicaAlphaPromoWhyTevOther = 0;        // tex_op_no_ez: primOpaque & texOpaque, other TEV op/src/ref
     uint64_t PicaAlphaPromoUnkGs = 0;              // unknown sub-reason: geometry shader active
     uint64_t PicaAlphaPromoUnkLoop = 0;            // unknown sub-reason: ununrolled LOOP
     uint64_t PicaAlphaPromoUnkBranch = 0;          // unknown sub-reason: dynamic conditional branch
@@ -124,6 +127,7 @@ struct Deko3dBackendCounters {
     uint64_t PicaAoPasses = 0;    // remaster passes with the depth crease AO on
     uint64_t PicaFusedMsaaPostPasses = 0; // fused 2x MSAA resolve + post passes into 1x Color
     uint64_t PicaLeanMsaaPostPasses = 0;  // lean 100%-SM-occupancy 2x MSAA Bloom+CAS+Grade post passes
+    uint64_t PicaFastMsaaNoGiVibPasses = 0; // specialized low-GPR 2x MSAA NoGI+VibOnly post passes
     uint64_t PicaResolveGradeMsaaPasses = 0; // fast 9-GPR 2x MSAA resolve + grade passes
     uint64_t PicaDirectMsaaAoPasses = 0;  // direct half-res AO passes sampling 2DMS depth
     uint64_t PicaMsaaReenters = 0;       // MSAA re-entries preserving authoritative DepthMsaaView
@@ -506,6 +510,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mScanoutAoMsaaFragment = nullptr;   // direct half-res MSAA depth AO
     const DkShader* mScanoutPostMsaaFragment = nullptr; // fused 2x MSAA resolve + post
     const DkShader* mScanoutPostMsaaLeanFragment = nullptr; // lean 24-GPR 2x MSAA Bloom+CAS+Grade post
+    const DkShader* mScanoutPostMsaaFastNoGiVibFragment = nullptr; // low-GPR 2x MSAA NoGI+VibOnly post
     const DkShader* mScanoutResolveGradeMsaaFragment = nullptr; // fast 9-GPR 2x MSAA resolve + grade
     const DkShader* mScanoutSmaaEdgeFragment = nullptr;   // clean-room SMAA 1x pass 1 (edges)
     const DkShader* mScanoutSmaaWeightFragment = nullptr; // clean-room SMAA 1x pass 2 (weights)

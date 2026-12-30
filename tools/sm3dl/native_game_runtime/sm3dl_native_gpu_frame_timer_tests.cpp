@@ -419,7 +419,7 @@ void TestDepthPrepassDockAwareTuner() {
   const auto handheldCfg = MakeDepthPrepassTunerConfig(false);
   const auto dockedCfg = MakeDepthPrepassTunerConfig(true);
   const auto dockedStartB = MakeDepthPrepassTunerConfig(true, true);
-  CHECK(handheldCfg.EnterMs == 12.5 && handheldCfg.MinGain == 0.06 &&
+  CHECK(handheldCfg.EnterMs == 12.5 && handheldCfg.MinGain == 0.04 &&
         !handheldCfg.StartWithB);
   CHECK(dockedCfg.EnterMs == 11.0 && dockedCfg.MinGain == 0.04 &&
         !dockedCfg.StartWithB);
@@ -452,15 +452,27 @@ void TestDepthPrepassDockAwareTuner() {
           dk.Trials() == 1U);
   }
 
-  // At 13.0 ms -> 12.4 ms (4.6% gain): handheld rejects (< 6% MinGain), docked
-  // accepts (>= 4% MinGain).
+  // At 13.01 ms -> 12.28 ms (5.6% / -0.73 ms real win): both handheld and
+  // docked accept (>= 4% MinGain), while a tiny 2.5% gain (13.0 -> 12.68 ms)
+  // is still rejected by both so noise does not toggle prepass.
   {
-    GpuVariantTuner hh(handheldCfg);
-    GpuVariantTuner dk(dockedCfg);
-    runWithLag(hh, 13.0, 12.4, 120);
-    runWithLag(dk, 13.0, 12.4, 120);
-    CHECK(hh.CurrentState() == GpuVariantTuner::State::Hold && !hh.ChosenB());
-    CHECK(dk.CurrentState() == GpuVariantTuner::State::Hold && dk.ChosenB());
+    GpuVariantTuner hhWin(handheldCfg);
+    GpuVariantTuner dkWin(dockedCfg);
+    runWithLag(hhWin, 13.01, 12.28, 120);
+    runWithLag(dkWin, 13.01, 12.28, 120);
+    CHECK(hhWin.CurrentState() == GpuVariantTuner::State::Hold &&
+          hhWin.ChosenB());
+    CHECK(dkWin.CurrentState() == GpuVariantTuner::State::Hold &&
+          dkWin.ChosenB());
+
+    GpuVariantTuner hhNoise(handheldCfg);
+    GpuVariantTuner dkNoise(dockedCfg);
+    runWithLag(hhNoise, 13.0, 12.68, 120);
+    runWithLag(dkNoise, 13.0, 12.68, 120);
+    CHECK(hhNoise.CurrentState() == GpuVariantTuner::State::Hold &&
+          !hhNoise.ChosenB());
+    CHECK(dkNoise.CurrentState() == GpuVariantTuner::State::Hold &&
+          !dkNoise.ChosenB());
   }
 
   // Dock-mode change clears an active 1,800-picture Hold(off) immediately so

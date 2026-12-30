@@ -236,6 +236,11 @@ struct PicaDepthTarget {
     // True once DepthMsaaView holds the authoritative 3D depth/stencil contents
     // for this surface (cleared/written in MSAA and not yet reset by a 1x clear).
     bool MsaaAuthoritative = false;
+    // True while stencil bit 0x80 is provably 0 across the active depth buffer
+    // (freshly zero-cleared or depth-filled with bit 0x80 == 0, and no guest
+    // stencil draw has written bit 0x80 since). Enables exact stencil-tagged
+    // two-pass cutout prepass on strict Less/Greater depth compares.
+    bool StencilHighBitClean = true;
 };
 
 struct PicaDisplayCopy {

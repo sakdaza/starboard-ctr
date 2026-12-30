@@ -1607,10 +1607,12 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 mResources.SmallImageSlabCount(), mResources.LargeImageSlabCount(),
                 mResources.GeometrySlabCount(), static_cast<unsigned long long>(mResources.SlabBytes() >> 20),
                 mTargets.LiveCopySurfaces(), mTargets.LiveDerivedCopies(), mTargets.RetiredBlocks());
-    if (mCounters.PicaMsaaReenters != 0U || mCounters.PicaMsaaPostSplitDeferrals != 0U) {
-        Deko3d::Log("pica msaa (%s): reenters=%llu deferrals=%llu", when,
+    if (mCounters.PicaMsaaReenters != 0U || mCounters.PicaMsaaPostSplitDeferrals != 0U ||
+        mCounters.PicaFastMsaaNoGiVibPasses != 0U) {
+        Deko3d::Log("pica msaa (%s): reenters=%llu deferrals=%llu fast_nogi_vib=%llu", when,
                     static_cast<unsigned long long>(mCounters.PicaMsaaReenters),
-                    static_cast<unsigned long long>(mCounters.PicaMsaaPostSplitDeferrals));
+                    static_cast<unsigned long long>(mCounters.PicaMsaaPostSplitDeferrals),
+                    static_cast<unsigned long long>(mCounters.PicaFastMsaaNoGiVibPasses));
     }
     if (mCounters.PicaDepthProbeFrames != 0U) {
         Deko3d::Log("pica depth probes (%s): frames=%llu draws=%llu", when,
@@ -1628,7 +1630,7 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
     Deko3d::Log("pica census (%s): alpha_zero_drop=%llu(v=%llu) alpha_zero_skipped=%llu(v=%llu) "
                 "alpha_always_pass=%llu(triv=%llu,tex=%llu,v=%llu) alpha_fail_skipped=%llu(v=%llu) "
                 "alpha_promo(tex_op_no_ez=%llu,prim_op=%llu,no_key=%llu,no_stage=%llu) "
-                "alpha_promo_why(no_read=%llu,unknown=%llu,uniform_lt1=%llu,input_no_attr=%llu,input_lt1=%llu) "
+                "alpha_promo_why(no_read=%llu,unknown=%llu,uniform_lt1=%llu,input_no_attr=%llu,input_lt1=%llu,tev_const=%llu,frag_lit=%llu,tev_other=%llu) "
                 "alpha_promo_unk(gs=%llu,loop=%llu,branch=%llu,op=%llu,out=%llu,no_flat=%llu) "
                 "no_earlyz_alpha=%llu(v=%llu) "
                 "no_earlyz_depth=%llu(v=%llu wbuf=%llu shadow=%llu oor=%llu in_range=%llu) "
@@ -1659,6 +1661,9 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(mCounters.PicaAlphaPromoWhyUniformLt1),
                 static_cast<unsigned long long>(mCounters.PicaAlphaPromoWhyInputNoAttr),
                 static_cast<unsigned long long>(mCounters.PicaAlphaPromoWhyInputLt1),
+                static_cast<unsigned long long>(mCounters.PicaAlphaPromoWhyTevConst),
+                static_cast<unsigned long long>(mCounters.PicaAlphaPromoWhyFragLit),
+                static_cast<unsigned long long>(mCounters.PicaAlphaPromoWhyTevOther),
                 static_cast<unsigned long long>(mCounters.PicaAlphaPromoUnkGs),
                 static_cast<unsigned long long>(mCounters.PicaAlphaPromoUnkLoop),
                 static_cast<unsigned long long>(mCounters.PicaAlphaPromoUnkBranch),

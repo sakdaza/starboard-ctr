@@ -4179,6 +4179,25 @@ inline void SetPicaScanoutPostMsaaMaxCoord(PicaScanoutPostParams& params, uint32
         /*hasFastShader=*/true);
 }
 
+// Pure selector for the specialized low-GPR 2x MSAA post permutation
+// (POST_MSAA_ENABLE_GI=0, POST_MSAA_GRADE_VIB_ONLY=1) that strips fake GI and
+// pow()/Exposure/Saturation/Lift at compile time while keeping full 2x MSAA
+// center resolve, 4x sample-0 CAS, optional vibrance, and bloom add.
+[[nodiscard]] constexpr bool CanUseFastMsaa2xNoGiVibPostPass(
+    const PicaScanoutPostParams& params, uint32_t msaaSamples, bool hasFastShader) noexcept {
+    if (!CanUseLeanMsaa2xPostPass(params, msaaSamples, hasFastShader)) {
+        return false;
+    }
+    if (params.GiStrength != 0.0F || params.GiContrast != 0.0F) {
+        return false;
+    }
+    if (params.Grade == 0.0F) {
+        return true;
+    }
+    return params.Exposure == 1.0F && params.Gamma == 1.0F &&
+           params.Saturation == 0.0F && params.Lift == 1.0F;
+}
+
 // CPU reference of BilateralAo in scanout_post_fsh.glsl.
 // occs / signedEs follow GLSL textureGather order:
 //   [0]=(i0, j0+1), [1]=(i0+1, j0+1), [2]=(i0+1, j0), [3]=(i0, j0).

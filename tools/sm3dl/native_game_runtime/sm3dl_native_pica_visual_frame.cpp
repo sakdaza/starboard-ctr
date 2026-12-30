@@ -3591,11 +3591,18 @@ bool IsDynamicFlatUiPair(const Sm3dlPicaVulkanDrawPlan& previous,
     if (IsPictureFont20Texture(current)) {
         return false;
     }
+    const bool lowerScreenPosOnly =
+        !gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) &&
+        current.State.Framebuffer.Width == 240U &&
+        current.State.Framebuffer.Height == 320U &&
+        previous.State.Framebuffer.Width == 240U &&
+        previous.State.Framebuffer.Height == 320U;
     const uint32_t maxUniqueFontVerts =
         gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) ? 6U : 54U;
     if (match.Unique && IsHudFontSheetTexture(current) &&
         current.VertexCount > maxUniqueFontVerts) {
-        return false;
+        return lowerScreenPosOnly &&
+               FlatPerVertexPositionOnly(previous, current, nullptr, nullptr, match.Unique);
     }
     return FlatSameGeometryOrColorOnly(previous, current) ||
            FlatPerVertexPositionOnly(previous, current, nullptr, nullptr, match.Unique);
@@ -8653,6 +8660,7 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
             if (currentProgram && previousProgram && !skinned(currentDraw) && !skinned(previousDraw) &&
                 currentDraw.Composition.Layer == Sm3dlPicaCompositionLayer::OpaqueWorld &&
                 previousDraw.Composition.Layer == Sm3dlPicaCompositionLayer::OpaqueWorld &&
+                currentProgram->Hooks.Transform.Available() &&
                 currentProgram->Hooks.Transform == previousProgram->Hooks.Transform) {
                 const auto& layout = currentProgram->Hooks.Transform;
                 const auto& prevFloats = previousDraw.VertexShader.Uniforms.Floats;
@@ -8711,7 +8719,8 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
             } else if (!nw4cView &&
                        currentProgram && previousProgram &&
                        !skinned(currentDraw) && !skinned(previousDraw) &&
-                       !currentProgram->UsesAddressRegister && !previousProgram->UsesAddressRegister &&
+                       (!currentProgram->UsesAddressRegister || !DrawExecutesIndexedReads(currentDraw)) &&
+                       (!previousProgram->UsesAddressRegister || !DrawExecutesIndexedReads(previousDraw)) &&
                        currentDraw.CompositionDomain != Sm3dlPicaCompositionDomain::Ui &&
                        previousDraw.CompositionDomain != Sm3dlPicaCompositionDomain::Ui &&
                        (currentDraw.Composition.Layer == Sm3dlPicaCompositionLayer::OpaqueWorld ||
@@ -14600,16 +14609,35 @@ void InterpolateVisualVertexUniforms(
             // branch dependence), and only changed rows are probed at two
             // distinct vertices with +/-delta to prove a constant vertex-
             // independent UV translation derivative (unit or non-unit scale).
-            const auto hasPeriodicTexture = [](const Sm3dlPicaDecodedDrawState& s) noexcept {
-                bool periodic = false;
-                for (const auto& tex : s.Textures) {
-                    if (!tex.Enabled) continue;
-                    if (tex.Type != 0U) return false;
-                    if (tex.WrapS == 2U || tex.WrapS == 3U || tex.WrapT == 2U || tex.WrapT == 3U) {
-                        periodic = true;
+            const auto computeNon2dCoords = [](const Sm3dlPicaDecodedDrawState& s) noexcept {
+                std::array<bool, 3> non2d{};
+                for (uint8_t unit = 0U; unit < s.Textures.size(); ++unit) {
+                    const auto& tex = s.Textures[unit];
+                    if (tex.Enabled && tex.Type != 0U) {
+                        const uint8_t coordSet = (unit == 2U && s.Texture2UsesCoordinate1) ? 1U : unit;
+                        non2d[coordSet] = true;
                     }
                 }
-                return periodic;
+                return non2d;
+            };
+            const auto prevNon2dCoords = computeNon2dCoords(previous.State);
+            const auto curNon2dCoords = computeNon2dCoords(current.State);
+            const std::array<bool, 3> non2dCoords{
+                prevNon2dCoords[0] || curNon2dCoords[0],
+                prevNon2dCoords[1] || curNon2dCoords[1],
+                prevNon2dCoords[2] || curNon2dCoords[2],
+            };
+            const auto hasPeriodicTexture = [&](const Sm3dlPicaDecodedDrawState& s) noexcept {
+                for (uint8_t unit = 0U; unit < s.Textures.size(); ++unit) {
+                    const auto& tex = s.Textures[unit];
+                    if (!tex.Enabled || tex.Type != 0U) continue;
+                    const uint8_t coordSet = (unit == 2U && s.Texture2UsesCoordinate1) ? 1U : unit;
+                    if (non2dCoords[coordSet]) continue;
+                    if (tex.WrapS == 2U || tex.WrapS == 3U || tex.WrapT == 2U || tex.WrapT == 3U) {
+                        return true;
+                    }
+                }
+                return false;
             };
             const bool sameProgram =
                 previousProgram.get() == currentProgram.get() ||
@@ -15746,13 +15774,17 @@ void InterpolateVisualVertexUniforms(
                                 for (size_t idx = 0; idx < provenCount; ++idx) {
                                     const auto& p = proven[idx];
                                     bool ownsAny = false;
+                                    bool touchesNon2d = false;
                                     for (size_t tc = 0; tc < 6U; ++tc) {
-                                        if (ownerOfTc[tc] == static_cast<int>(idx)) {
-                                            ownsAny = true;
+                                        if (p.Slopes[tc] != 0.0F && non2dCoords[tc / 2U]) {
+                                            touchesNon2d = true;
                                             break;
                                         }
+                                        if (ownerOfTc[tc] == static_cast<int>(idx)) {
+                                            ownsAny = true;
+                                        }
                                     }
-                                    if (!ownsAny) continue;
+                                    if (!ownsAny || touchesNon2d) continue;
                                     Fast::Renderer3ds::PicaTextureTranslations beforeT{}, afterT{};
                                     bool populated = false;
                                     for (uint8_t unit = 0; unit < 3U; ++unit) {
@@ -15761,9 +15793,10 @@ void InterpolateVisualVertexUniforms(
                                                                           const std::array<std::array<float, 4>, 96>& fl,
                                                                           Fast::Renderer3ds::PicaTextureTranslation& dst) {
                                                 const auto& tex = st.Textures[unit];
-                                                if (!tex.Enabled) return;
+                                                if (!tex.Enabled || tex.Type != 0U) return;
                                                 const uint8_t coordSet =
                                                     (unit == 2U && st.Texture2UsesCoordinate1) ? 1U : unit;
+                                                if (non2dCoords[coordSet]) return;
                                                 const size_t tc = size_t(coordSet) * 2U + axis;
                                                 if (p.Slopes[tc] == 0.0F) return;
                                                 const double sign = axis == 0U ? 1.0 : -1.0;
@@ -18602,7 +18635,8 @@ bool IsMatchedParticleCarryCandidate(const Sm3dlPicaVulkanDrawPlan& draw, uint32
         return false;
     }
     const auto& program = draw.VertexShader.TemporalProgram;
-    if (!program || program->UsesWorldProjectionRows || !program->UsesAddressRegister) {
+    if (!program || program->UsesWorldProjectionRows || !program->UsesAddressRegister ||
+        !DrawExecutesIndexedReads(draw)) {
         return false;
     }
     const bool knownWorld = CarryWorldLayer(draw);
@@ -18927,14 +18961,21 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         if (layout == nullptr && previousLayout == nullptr && cameraFromNonNw4cDp4 &&
             cur.State.Framebuffer.ColorPhysicalAddress == topInput &&
             (cur.Composition.Layer == Sm3dlPicaCompositionLayer::OpaqueWorld ||
+             cur.Composition.Layer == Sm3dlPicaCompositionLayer::TransparentWorld ||
              (CarryUnknownWorldLayer(cur) && !NonNw4cFlatOrthoDraw(cur))) &&
             (prev.Composition.Layer == Sm3dlPicaCompositionLayer::OpaqueWorld ||
-             (CarryUnknownWorldLayer(prev) && !NonNw4cFlatOrthoDraw(prev))) &&
-            !CarrySkinned(cur) && !CarrySkinned(prev)) {
+             prev.Composition.Layer == Sm3dlPicaCompositionLayer::TransparentWorld ||
+             (CarryUnknownWorldLayer(prev) && !NonNw4cFlatOrthoDraw(prev)))) {
             const Dp4CameraUniformRows curDp4 = lookupNonNw4cDp4(cur);
             const Dp4CameraUniformRows prevDp4 = lookupNonNw4cDp4(prev);
+            const bool pureViewSeparated = curDp4.HasModel && prevDp4.HasModel;
+            const bool layerNeedsPureView =
+                cur.Composition.Layer == Sm3dlPicaCompositionLayer::TransparentWorld ||
+                prev.Composition.Layer == Sm3dlPicaCompositionLayer::TransparentWorld;
             if (curDp4.HasProjection && curDp4.HasView &&
                 prevDp4.HasProjection && prevDp4.HasView &&
+                (!layerNeedsPureView || pureViewSeparated) &&
+                ((!CarrySkinned(cur) && !CarrySkinned(prev)) || pureViewSeparated) &&
                 curDp4.ViewFirstRow == prevDp4.ViewFirstRow &&
                 curDp4.ProjectionFirstRow + 4U <= 96U && curDp4.ViewFirstRow + 3U <= 96U) {
                 const auto& prevFloats = prev.VertexShader.Uniforms.Floats;
@@ -19205,7 +19246,11 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
             unmatchedParticleProjPerm =
                 MatchParticleSceneProjection(draw.VertexShader.Uniforms.Floats, carry.ProjectionCurrent);
         }
-        if (!unmatchedParticleProjPerm.has_value() && blinkHistory != nullptr &&
+        const auto& om = draw.State.OutputMerger;
+        const bool nonNw4cTransparentParticle =
+            !nw4cCarry && om.Blend.Enabled && !om.Depth.WriteEnabled;
+        if (!unmatchedParticleProjPerm.has_value() && !nonNw4cTransparentParticle &&
+            blinkHistory != nullptr &&
             blinkHistory->RecentlyVanished(CarryBlinkSignature(draw))) {
             ++carry.Stats.SkippedBlink;
             continue;

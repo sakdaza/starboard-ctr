@@ -64,6 +64,14 @@ def main():
         ao_msaa = compile_stage(args.uam, "frag", HERE / "scanout_ao_msaa_fsh.glsl", workdir)
         post_msaa = compile_stage(args.uam, "frag", HERE / "scanout_post_msaa_fsh.glsl", workdir)
         post_msaa_lean = compile_stage(args.uam, "frag", HERE / "scanout_post_msaa_lean_fsh.glsl", workdir)
+        post_msaa_fast_nogi_vib = compile_stage(
+            args.uam, "frag", HERE / "scanout_post_msaa_lean_fsh.glsl", workdir,
+            out_name="scanout_post_msaa_fast_nogi_vib_fsh",
+            defines={
+                "POST_MSAA_ENABLE_GI": 0,
+                "POST_MSAA_GRADE_VIB_ONLY": 1,
+            },
+        )
         resolve_grade_msaa = compile_stage(args.uam, "frag", HERE / "scanout_resolve_grade_msaa_fsh.glsl", workdir)
         smaa_edge = compile_stage(args.uam, "frag", HERE / "scanout_smaa_edge_fsh.glsl", workdir)
         smaa_weight = compile_stage(args.uam, "frag", HERE / "scanout_smaa_weight_fsh.glsl", workdir)
@@ -147,6 +155,7 @@ def main():
         "",
         "#define SM3DL_HAS_FUSED_SMAA_POST_PERMUTATIONS 1",
         "#define SM3DL_HAS_FUSED_SMAA_POST_VIB_ONLY 1",
+        "#define SM3DL_HAS_MSAA_POST_FAST_NOGI_VIB 1",
         "",
         "namespace Fast::Deko3d {",
         array("kScanoutVertexDksh", vsh),
@@ -166,6 +175,7 @@ def main():
         array("kScanoutAoMsaaFragmentDksh", ao_msaa),
         array("kScanoutPostMsaaFragmentDksh", post_msaa),
         array("kScanoutPostMsaaLeanFragmentDksh", post_msaa_lean),
+        array("kScanoutPostMsaaFastNoGiVibFragmentDksh", post_msaa_fast_nogi_vib),
         array("kScanoutResolveGradeMsaaFragmentDksh", resolve_grade_msaa),
         array("kScanoutSmaaEdgeFragmentDksh", smaa_edge),
         array("kScanoutSmaaWeightFragmentDksh", smaa_weight),
@@ -188,7 +198,8 @@ def main():
           f"bloom blur {len(bloom_blur)} B, "
           f"xbrz freescale {len(xbrz_freescale)} B, art upscale {len(art_upscale)} B, depth resolve {len(depth_resolve)} B, "
           f"color resolve {len(color_resolve)} B, ao msaa {len(ao_msaa)} B, "
-          f"post msaa {len(post_msaa)} B, post msaa lean {len(post_msaa_lean)} B, resolve grade msaa {len(resolve_grade_msaa)} B, smaa edge {len(smaa_edge)} B, "
+          f"post msaa {len(post_msaa)} B, post msaa lean {len(post_msaa_lean)} B, "
+          f"post msaa fast_nogi_vib {len(post_msaa_fast_nogi_vib)} B, resolve grade msaa {len(resolve_grade_msaa)} B, smaa edge {len(smaa_edge)} B, "
           f"smaa weight {len(smaa_weight)} B, smaa blend {len(smaa_blend)} B, post smaa {len(post_smaa)} B, post smaa lean {len(post_smaa_lean)} B, "
           f"post smaa fast_gi1 {len(post_smaa_fast_gi1)} B, post smaa fast_gi1_vib {len(post_smaa_fast_gi1_vib)} B, post smaa fast_gi2 {len(post_smaa_fast_gi2)} B, "
           f"post smaa fast_nogi {len(post_smaa_fast_nogi)} B, post smaa no_ao {len(post_smaa_no_ao)} B, "

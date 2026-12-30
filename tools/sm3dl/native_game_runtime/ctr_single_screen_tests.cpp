@@ -12885,6 +12885,46 @@ int main() {
                     finishLowerPass();
                 }
 
+                // Wave 43A: A bright/colored pre-3D fullscreen sky/backdrop quad
+                // drawn BEFORE 3D world geometry must NOT leave UpperOpaqueFullscreenFadeActive
+                // or UpperDimScrimActive stuck true once 3D world draws render on top
+                // (otherwise DRS, depth_prepass=auto, and swapchain drain freeze on
+                // sky-quad outdoor zones). A pure-2D colored fade (no 3D draws) and a
+                // post-3D opaque fade must still report UpperOpaqueFullscreenFadeActive.
+                {
+                    (void)q.TakePendingDraws();
+                    auto brightSkyQuad = makePerspUpperFullQuad(true, 255U);
+                    setTevConstantOnly(brightSkyQuad, 0xFFE8A0B8U, true); // opaque bright sky (non-dark)
+                    Require(wf.SubmitDrawPacket(brightSkyQuad, &err), err);
+                    Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(!wf.UpperOpaqueFullscreenFadeActive() &&
+                                !wf.UpperFullscreenFadeActive() &&
+                                !wf.UpperDimScrimActive() &&
+                                wf.UpperFadeAlpha() == 0.0F,
+                            "Wave 43A: pre-3D bright sky quad covered by 3D draws must clear opaque-fade/dim-scrim state");
+                    finishLowerPass();
+
+                    // Negative 1: same bright opaque quad with NO 3D draws following (pure-2D white/color flash).
+                    (void)q.TakePendingDraws();
+                    Require(wf.SubmitDrawPacket(brightSkyQuad, &err), err);
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(wf.UpperOpaqueFullscreenFadeActive() &&
+                                std::fabs(wf.UpperFadeAlpha() - 1.0F) < 0.001F,
+                            "Wave 43A: pure-2D opaque bright fade without 3D draws must remain UpperOpaqueFullscreenFadeActive");
+                    finishLowerPass();
+
+                    // Negative 2: post-3D bright opaque fade (3D draws first, then white/color flash on top).
+                    (void)q.TakePendingDraws();
+                    Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(wf.SubmitDrawPacket(brightSkyQuad, &err), err);
+                    Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(wf.UpperOpaqueFullscreenFadeActive() &&
+                                std::fabs(wf.UpperFadeAlpha() - 1.0F) < 0.001F,
+                            "Wave 43A: post-3D opaque bright fade must remain UpperOpaqueFullscreenFadeActive");
+                    finishLowerPass();
+                }
+
                 // Dynamic LowerMenuLifts: transparent 2D menu draw lifting (drops
                 // fullscreen backdrops > MaxDrawWidth x MaxDrawHeight, runs on 2D
                 // upper scenes independently of HideHud / HudScale / LowerHudSuppressed,

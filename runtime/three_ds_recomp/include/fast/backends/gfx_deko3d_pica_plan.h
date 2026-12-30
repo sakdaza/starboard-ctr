@@ -8516,14 +8516,17 @@ struct PicaCutoutTwoPassInfo {
     uint8_t FragmentOperationMode = 0U;
     bool GlyphOutlineActive = false;
     bool AlphaToCoverage = false;
+    bool AllowStrictDepthStencilTag = false; // depth target stencil bit 0x80 is known clean (0)
     bool AlphaOnlyStageReady = false; // pass 1 stage loaded and compatible with the prepared draw resources
     bool ColorStageReady = false;     // pass 2 stage loaded, alpha-preserving and compatible
 };
 
 inline constexpr uint8_t kPicaCutoutPass2DkDepthCompareOp = 3U; // DkCompareOp_Equal
+inline constexpr uint8_t kPicaCutoutStencilTagBit = 0x80U;
 
 struct PicaCutoutTwoPassPlan {
     bool Use = false;
+    bool UseStencilTag = false; // strict Less/Greater: pass 1 tags stencil bit 0x80, pass 2 requires & clears it
     PicaCutoutTwoPassReason Reason = PicaCutoutTwoPassReason::None;
     // Pass 1: color mask 0, depth test + write with the draw's own compare.
     uint8_t Pass1DkDepthCompareOp = 8U; // DkCompareOp_Always
@@ -8578,10 +8581,24 @@ struct PicaCutoutTwoPassPlan {
         return skipped(R::SkippedState);
     }
     uint8_t pass1DepthCompare = 8U;
+    bool useStencilTag = false;
     if (info.DepthTestEnabled && info.DepthCompare == C::LessOrEqual) {
         pass1DepthCompare = 4U; // DkCompareOp_Lequal
     } else if (info.DepthTestEnabled && info.DepthCompare == C::GreaterOrEqual) {
         pass1DepthCompare = 7U; // DkCompareOp_Gequal
+    } else if (info.DepthTestEnabled && info.AllowStrictDepthStencilTag &&
+               info.DepthCompare == C::Less) {
+        // Strict Less with clean stencil bit 0x80: pass 1 writes depth + sets
+        // stencil bit 0x80 (Fail/DepthFail=Keep -> zero ZCULL hazard), and
+        // pass 2 tests Depth=Equal + StencilEqual(0x80) with StencilPassOp=Zero
+        // so prior-draw Z-ties are rejected and intra-draw coplanar ties match
+        // single-pass Less while leaving stencil bit 0x80 cleared to 0.
+        pass1DepthCompare = 2U; // DkCompareOp_Less
+        useStencilTag = true;
+    } else if (info.DepthTestEnabled && info.AllowStrictDepthStencilTag &&
+               info.DepthCompare == C::Greater) {
+        pass1DepthCompare = 5U; // DkCompareOp_Greater
+        useStencilTag = true;
     } else {
         return skipped(R::SkippedDepthFunc);
     }
@@ -8599,6 +8616,7 @@ struct PicaCutoutTwoPassPlan {
     }
     PicaCutoutTwoPassPlan plan;
     plan.Use = true;
+    plan.UseStencilTag = useStencilTag;
     plan.Reason = R::TwoPass;
     plan.Pass1DkDepthCompareOp = pass1DepthCompare;
     plan.Pass2DkDepthCompareOp = kPicaCutoutPass2DkDepthCompareOp;

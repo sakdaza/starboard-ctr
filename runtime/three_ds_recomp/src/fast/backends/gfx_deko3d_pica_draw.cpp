@@ -88,6 +88,9 @@ constexpr uint64_t kScanoutPostSmaaFastNoGiFragmentKey = 0xDE0C3D5CA000001CULL;
 constexpr uint64_t kScanoutPostSmaaNoAoFragmentKey = 0xDE0C3D5CA000001DULL;
 constexpr uint64_t kPicaNormquatAlignGeometryKey = 0xDE0C3D5CA000001EULL;
 constexpr uint64_t kScanoutPostSmaaFastGi1VibFragmentKey = 0xDE0C3D5CA000001FULL;
+#if defined(SM3DL_HAS_MSAA_POST_FAST_NOGI_VIB)
+constexpr uint64_t kScanoutPostMsaaFastNoGiVibFragmentKey = 0xDE0C3D5CA0000020ULL;
+#endif
 
 std::atomic<uint64_t> gLeanSmaaPostPasses{0U};
 
@@ -429,6 +432,11 @@ void GfxRenderingAPIDeko3d::InitPica() {
         kScanoutPostMsaaFragmentKey, std::span<const uint8_t>(kScanoutPostMsaaFragmentDksh));
     mScanoutPostMsaaLeanFragment = mShaders.Embedded(
         kScanoutPostMsaaLeanFragmentKey, std::span<const uint8_t>(kScanoutPostMsaaLeanFragmentDksh));
+#if defined(SM3DL_HAS_MSAA_POST_FAST_NOGI_VIB)
+    mScanoutPostMsaaFastNoGiVibFragment = mShaders.Embedded(
+        kScanoutPostMsaaFastNoGiVibFragmentKey,
+        std::span<const uint8_t>(kScanoutPostMsaaFastNoGiVibFragmentDksh));
+#endif
     mScanoutResolveGradeMsaaFragment = mShaders.Embedded(
         kScanoutResolveGradeMsaaFragmentKey, std::span<const uint8_t>(kScanoutResolveGradeMsaaFragmentDksh));
     mScanoutSmaaEdgeFragment = mShaders.Embedded(
@@ -556,7 +564,7 @@ void GfxRenderingAPIDeko3d::InitPica() {
                 scaleForceReady ? "ready" : "MISSING",
                 artUpscaleFrag != nullptr ? "ready" : "MISSING");
     Deko3d::Log("pica: scanout shaders %s (fxaa %s, smaa %s, fused_smaa_post %s, lean_smaa_post %s, "
-                "smaa_perms[gi1=%d gi2=%d nogi=%d noao=%d], lean_msaa_post %s, resolve_grade_msaa %s, post_aa %s; "
+                "smaa_perms[gi1=%d gi2=%d nogi=%d noao=%d], lean_msaa_post %s, fast_msaa_nogi_vib %s, resolve_grade_msaa %s, post_aa %s; "
                 "post grade %s, configured %d), cull invert %d, flip y %d, lean %d",
                 mScanoutVertex != nullptr && mScanoutFragment != nullptr ? "ready" : "MISSING",
                 mScanoutFxaaFragment != nullptr ? "ready" : "MISSING",
@@ -568,6 +576,7 @@ void GfxRenderingAPIDeko3d::InitPica() {
                 mScanoutPostSmaaFastNoGiFragment != nullptr ? 1 : 0,
                 mScanoutPostSmaaNoAoFragment != nullptr ? 1 : 0,
                 mScanoutPostMsaaLeanFragment != nullptr ? "ready" : "MISSING",
+                mScanoutPostMsaaFastNoGiVibFragment != nullptr ? "ready" : "MISSING",
                 mScanoutResolveGradeMsaaFragment != nullptr ? "ready" : "MISSING",
                 mPostAaMode == Deko3d::kDeko3dPostAaModeSmaa
                     ? "smaa"
@@ -779,6 +788,10 @@ void GfxRenderingAPIDeko3d::ActivatePicaTargetMsaa(PicaTarget& target, PicaDepth
             depth->DepthClearDepth = depth->PendingMsaaClearDepth;
             depth->DepthClearStencilMask = depth->PendingMsaaClearStencilMask;
             depth->DepthClearStencil = depth->PendingMsaaClearStencil;
+            if ((depth->PendingMsaaClearStencilMask & Deko3d::kPicaCutoutStencilTagBit) != 0U) {
+                depth->StencilHighBitClean =
+                    (depth->PendingMsaaClearStencil & Deko3d::kPicaCutoutStencilTagBit) == 0U;
+            }
             depth->DepthClearWidth = static_cast<uint32_t>(depthRect.Width);
             depth->DepthClearHeight = static_cast<uint32_t>(depthRect.Height);
         }
@@ -1084,6 +1097,10 @@ void GfxRenderingAPIDeko3d::MaterializePendingPicaDepthClear(PicaDepthTarget& de
         if (depth.MsaaHwCompressed) {
             mDevice.NoteCompressedTargetWrite();
         }
+        if ((depth.PendingMsaaClearStencilMask & Deko3d::kPicaCutoutStencilTagBit) != 0U) {
+            depth.StencilHighBitClean =
+                (depth.PendingMsaaClearStencil & Deko3d::kPicaCutoutStencilTagBit) == 0U;
+        }
         depth.DepthClearWidth = static_cast<uint32_t>(clearRect.Width);
         depth.DepthClearHeight = static_cast<uint32_t>(clearRect.Height);
         mBoundTarget = nullptr;
@@ -1120,6 +1137,10 @@ void GfxRenderingAPIDeko3d::MaterializePendingPicaDepthClear(PicaDepthTarget& de
         mDevice.NoteRenderTargetWrite();
         if (depth.HwCompressed) {
             mDevice.NoteCompressedTargetWrite();
+        }
+        if ((depth.Pending1xClearStencilMask & Deko3d::kPicaCutoutStencilTagBit) != 0U) {
+            depth.StencilHighBitClean =
+                (depth.Pending1xClearStencil & Deko3d::kPicaCutoutStencilTagBit) == 0U;
         }
         depth.DepthClearWidth = static_cast<uint32_t>(clearRect.Width);
         depth.DepthClearHeight = static_cast<uint32_t>(clearRect.Height);
@@ -1609,6 +1630,9 @@ void GfxRenderingAPIDeko3d::ApplyPicaDepthFill(const GfxNativePicaMemoryFillView
         depth.DepthClearDepth = depthValue;
         depth.DepthClearStencilMask = stencilMask;
         depth.DepthClearStencil = stencil;
+        if ((stencilMask & Deko3d::kPicaCutoutStencilTagBit) != 0U) {
+            depth.StencilHighBitClean = (stencil & Deko3d::kPicaCutoutStencilTagBit) == 0U;
+        }
         depth.DepthClearWidth = clearW;
         depth.DepthClearHeight = clearH;
         rearmPairedTargetsOnDepthClear();
@@ -2564,6 +2588,13 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
                 ++mCounters.PicaAlphaPromoWhyInputLt1;
             } else if (!primOpaque) {
                 ++mCounters.PicaAlphaPromoWhyUniformLt1;
+            } else if (Deko3d::PicaTevAlphaReadsSource(*draw.TevProgram, 14U)) {
+                ++mCounters.PicaAlphaPromoWhyTevConst;
+            } else if (Deko3d::PicaTevAlphaReadsSource(*draw.TevProgram, 1U) ||
+                       Deko3d::PicaTevAlphaReadsSource(*draw.TevProgram, 2U)) {
+                ++mCounters.PicaAlphaPromoWhyFragLit;
+            } else {
+                ++mCounters.PicaAlphaPromoWhyTevOther;
             }
         }
     }
@@ -2580,6 +2611,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         Deko3d::PicaCutoutTwoPassInfo probe = MakePicaCutoutTwoPassInfo(
             draw, program, merger, noColorShader, alphaEval.Outcome == Deko3d::PicaAlphaTestOutcome::AlwaysPass);
         probe.HasDepth = depth != nullptr;
+        probe.AllowStrictDepthStencilTag = depth != nullptr && depth->StencilHighBitClean;
         probe.AlphaOnlyStageReady = true;
         probe.ColorStageReady = true;
         if (Deko3d::PlanPicaCutoutTwoPass(probe).Use) {
@@ -3153,6 +3185,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         draw, program, merger, noColorShader, alphaEval.Outcome == Deko3d::PicaAlphaTestOutcome::AlwaysPass);
     cutoutInfo.HasDepth = depth != nullptr && !bindDepthless;
     cutoutInfo.AlphaToCoverage = wantAlphaToCoverage;
+    cutoutInfo.AllowStrictDepthStencilTag = depth != nullptr && !bindDepthless && depth->StencilHighBitClean;
     cutoutInfo.AlphaOnlyStageReady = cutoutStages.AlphaOnly != nullptr;
     cutoutInfo.ColorStageReady = cutoutStages.Color != nullptr;
     const Deko3d::PicaCutoutTwoPassPlan cutoutPlan = Deko3d::PlanPicaCutoutTwoPass(cutoutInfo);
@@ -3160,6 +3193,14 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         cutoutPlan.Reason == Deko3d::PicaCutoutTwoPassReason::SkippedOff &&
         Deko3d::ClassifyPicaCutoutTwoPassDryRun(cutoutInfo) == Deko3d::PicaCutoutTwoPassReason::TwoPass;
     mCounters.PicaCutoutTwoPass.NoteDraw(cutoutPlan.Reason, draw.VertexCount, cutoutDryRunEligible);
+    if (depth != nullptr && !bindDepthless && !cutoutPlan.Use &&
+        draw.Stencil.Enabled &&
+        (draw.Stencil.WriteMask & Deko3d::kPicaCutoutStencilTagBit) != 0U &&
+        (draw.Stencil.Fail != Renderer3ds::PicaStencilAction::Keep ||
+         draw.Stencil.DepthFail != Renderer3ds::PicaStencilAction::Keep ||
+         draw.Stencil.DepthPass != Renderer3ds::PicaStencilAction::Keep)) {
+        depth->StencilHighBitClean = false;
+    }
     if (bindDepthOnlyForDraw) {
         const bool depthUseMsaa =
             (effectiveDrawSamples > 1U || shouldActivateAuthoritativeMsaaDepth ||
@@ -3598,11 +3639,17 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     zcullInfo.DkDepthCompareOp = depthCompare;
     zcullInfo.ShaderWritesFragDepth =
         shaderWritesFragDepth || (mDepthBiasFoldMode == 2U && depthViewport.UseDepthBias);
-    zcullInfo.StencilEnabled = draw.Stencil.Enabled;
-    zcullInfo.StencilWriteMask = draw.Stencil.WriteMask;
-    zcullInfo.StencilFailOrDepthFailModifies =
-        draw.Stencil.Fail != Renderer3ds::PicaStencilAction::Keep ||
-        draw.Stencil.DepthFail != Renderer3ds::PicaStencilAction::Keep;
+    if (cutoutPlan.Use && cutoutPlan.UseStencilTag) {
+        zcullInfo.StencilEnabled = true;
+        zcullInfo.StencilWriteMask = Deko3d::kPicaCutoutStencilTagBit;
+        zcullInfo.StencilFailOrDepthFailModifies = false;
+    } else {
+        zcullInfo.StencilEnabled = draw.Stencil.Enabled;
+        zcullInfo.StencilWriteMask = draw.Stencil.WriteMask;
+        zcullInfo.StencilFailOrDepthFailModifies =
+            draw.Stencil.Fail != Renderer3ds::PicaStencilAction::Keep ||
+            draw.Stencil.DepthFail != Renderer3ds::PicaStencilAction::Keep;
+    }
     zcullInfo.AllowReadOnlyFlipSkip = mZcullFlipRoSkip;
     const Deko3d::PicaZcullDrawActions zcullActions = mZcullTracker.PrepareDraw(zcullInfo);
     if (zcullActions.InvalidateBefore) {
@@ -3624,19 +3671,39 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         }
         // config/deko3d_cutout_prepass, pass 1: depth only. Everything bound
         // above is the single-pass state of the draw (its depth test and depth
-        // write, no blending, ROP alpha test off); only the fragment stage and
-        // the color mask change. The AlphaOnlyDiscard stage kills the
-        // fragments the draw's own stage kills, without lighting them.
+        // write, no blending, ROP alpha test off); only the fragment stage, the
+        // color mask, and (for strict Less/Greater) the stencil tag change.
+        // The AlphaOnlyDiscard stage kills the fragments the draw's own stage
+        // kills, without lighting them.
         dkCmdBufBindShaders(cmd, DkStageFlag_Fragment, &cutoutStages.AlphaOnly, 1);
         DkColorWriteState cutoutWrite;
         dkColorWriteStateDefaults(&cutoutWrite);
         dkColorWriteStateSetMask(&cutoutWrite, 0, 0U);
         dkCmdBufBindColorWriteState(cmd, &cutoutWrite);
+        if (cutoutPlan.UseStencilTag) {
+            DkDepthStencilState pass1Depth;
+            dkDepthStencilStateDefaults(&pass1Depth);
+            pass1Depth.depthTestEnable = true;
+            pass1Depth.depthWriteEnable = true;
+            pass1Depth.depthCompareOp = static_cast<DkCompareOp>(cutoutPlan.Pass1DkDepthCompareOp);
+            pass1Depth.stencilTestEnable = true;
+            pass1Depth.stencilFrontCompareOp = DkCompareOp_Always;
+            pass1Depth.stencilFrontFailOp = DkStencilOp_Keep;
+            pass1Depth.stencilFrontDepthFailOp = DkStencilOp_Keep;
+            pass1Depth.stencilFrontPassOp = DkStencilOp_Replace;
+            pass1Depth.stencilBackCompareOp = DkCompareOp_Always;
+            pass1Depth.stencilBackFailOp = DkStencilOp_Keep;
+            pass1Depth.stencilBackDepthFailOp = DkStencilOp_Keep;
+            pass1Depth.stencilBackPassOp = DkStencilOp_Replace;
+            dkCmdBufBindDepthStencilState(cmd, &pass1Depth);
+            dkCmdBufSetStencil(cmd, DkFace_FrontAndBack, Deko3d::kPicaCutoutStencilTagBit,
+                               Deko3d::kPicaCutoutStencilTagBit, Deko3d::kPicaCutoutStencilTagBit);
+        }
         issueSinglePass();
         // Pass 2: the no-discard early-Z color stage on the depth of pass 1
         // (EQUAL, no depth write), with the exact ROP alpha test in place of
-        // the discard. Same vertex/geometry stages, viewport and depth bias,
-        // so the depth is bit-identical.
+        // the discard. For strict Less/Greater, stencil Equal(0x80) -> Zero
+        // rejects prior-draw Z-ties and clears bit 0x80 back to 0 immediately.
         dkCmdBufBindShaders(cmd, DkStageFlag_Fragment, &cutoutStages.Color, 1);
         dkColorWriteStateSetMask(&cutoutWrite, 0, merger.ColorMask);
         dkCmdBufBindColorWriteState(cmd, &cutoutWrite);
@@ -3645,7 +3712,19 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         cutoutDepth.depthTestEnable = true;
         cutoutDepth.depthWriteEnable = false;
         cutoutDepth.depthCompareOp = static_cast<DkCompareOp>(cutoutPlan.Pass2DkDepthCompareOp);
-        cutoutDepth.stencilTestEnable = false;
+        if (cutoutPlan.UseStencilTag) {
+            cutoutDepth.stencilTestEnable = true;
+            cutoutDepth.stencilFrontCompareOp = DkCompareOp_Equal;
+            cutoutDepth.stencilFrontFailOp = DkStencilOp_Keep;
+            cutoutDepth.stencilFrontDepthFailOp = DkStencilOp_Keep;
+            cutoutDepth.stencilFrontPassOp = DkStencilOp_Zero;
+            cutoutDepth.stencilBackCompareOp = DkCompareOp_Equal;
+            cutoutDepth.stencilBackFailOp = DkStencilOp_Keep;
+            cutoutDepth.stencilBackDepthFailOp = DkStencilOp_Keep;
+            cutoutDepth.stencilBackPassOp = DkStencilOp_Zero;
+        } else {
+            cutoutDepth.stencilTestEnable = false;
+        }
         dkCmdBufBindDepthStencilState(cmd, &cutoutDepth);
         DkColorState cutoutColor;
         dkColorStateDefaults(&cutoutColor);
@@ -3673,10 +3752,15 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         // What is bound now, for the next draw's redundant-state checks.
         mDrawState.FragmentShader = cutoutStages.Color;
         mDrawState.ColorMask = merger.ColorMask;
-        Deko3d::PicaDepthStencilStateInfo cutoutDepthInfo{};
-        cutoutDepthInfo.DepthTestEnable = true;
-        cutoutDepthInfo.DkDepthCompareOp = cutoutPlan.Pass2DkDepthCompareOp;
-        mDrawState.DepthStencilKey = Deko3d::PlanPicaDepthStencilState(cutoutDepthInfo).Key;
+        if (cutoutPlan.UseStencilTag) {
+            mDrawState.DepthStencilValid = false;
+            mDrawState.StencilDynamicValid = false;
+        } else {
+            Deko3d::PicaDepthStencilStateInfo cutoutDepthInfo{};
+            cutoutDepthInfo.DepthTestEnable = true;
+            cutoutDepthInfo.DkDepthCompareOp = cutoutPlan.Pass2DkDepthCompareOp;
+            mDrawState.DepthStencilKey = Deko3d::PlanPicaDepthStencilState(cutoutDepthInfo).Key;
+        }
         mDrawState.ColorStateKey =
             Deko3d::PackPicaColorStateKey(false, merger.LogicOp, cutoutPlan.Pass2DkAlphaCompareOp);
     };
@@ -6315,12 +6399,20 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
             /*useFusedMsaa2x=*/true, post.Grade != 0.0F, post.SharpenStrength > 0.0F, postHasBloomOrGi,
             aoRendered, wantEdgeAa, wantDepthCas, post.Lightroom != 0.0F,
             mScanoutResolveGradeMsaaFragment != nullptr);
+        const bool useFastMsaaNoGiVib =
+            !useFastResolveGrade &&
+            Deko3d::CanUseFastMsaa2xNoGiVibPostPass(post, target.MsaaSamples,
+                                                    mScanoutPostMsaaFastNoGiVibFragment != nullptr);
         const bool useLeanMsaaPost =
             !useFastResolveGrade &&
-            Deko3d::CanUseLeanMsaa2xPostPass(post, target.MsaaSamples, mScanoutPostMsaaLeanFragment != nullptr);
+            (useFastMsaaNoGiVib ||
+             Deko3d::CanUseLeanMsaa2xPostPass(post, target.MsaaSamples, mScanoutPostMsaaLeanFragment != nullptr));
         const DkShader* postMsaaFrag =
-            useFastResolveGrade ? mScanoutResolveGradeMsaaFragment
-                                : (useLeanMsaaPost ? mScanoutPostMsaaLeanFragment : mScanoutPostMsaaFragment);
+            useFastResolveGrade
+                ? mScanoutResolveGradeMsaaFragment
+                : (useFastMsaaNoGiVib
+                       ? mScanoutPostMsaaFastNoGiVibFragment
+                       : (useLeanMsaaPost ? mScanoutPostMsaaLeanFragment : mScanoutPostMsaaFragment));
         UnbindPicaGeometryShaderIfActive(cmd);
         const DkShader* shaders[] = {
             mScanoutVertex,
@@ -6365,11 +6457,17 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         ++mCounters.PicaFusedMsaaPostPasses;
         if (useFastResolveGrade) {
             ++mCounters.PicaResolveGradeMsaaPasses;
+        } else if (useFastMsaaNoGiVib) {
+            ++mCounters.PicaLeanMsaaPostPasses;
+            ++mCounters.PicaFastMsaaNoGiVibPasses;
         } else if (useLeanMsaaPost) {
             ++mCounters.PicaLeanMsaaPostPasses;
         }
-        mDevice.Checkpoint(useFastResolveGrade ? "msaa.resolve.grade"
-                                               : (useLeanMsaaPost ? "msaa.lean.post" : "msaa.fused.post"),
+        mDevice.Checkpoint(useFastResolveGrade
+                               ? "msaa.resolve.grade"
+                               : (useFastMsaaNoGiVib
+                                      ? "msaa.fast_nogi_vib.post"
+                                      : (useLeanMsaaPost ? "msaa.lean.post" : "msaa.fused.post")),
                            contentW, contentH);
 
         const bool swizzleSet = mDrawState.ViewportSwizzleSet;

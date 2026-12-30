@@ -7621,6 +7621,127 @@ int main() {
                 "Wave 30B: unrelated NextStart rows must not trigger code-patch quick restart");
     }
 
+    // Wave 43A: Centered-zero signed slider math (Brightness -20%..+20%) vs unsigned sliders (0%..100%).
+    {
+        Row brightness = BuildDisplayBrightnessRow(std::nullopt);
+        const std::optional<float> zeroFrac = SliderZeroAnchorFraction(brightness);
+        Require(zeroFrac.has_value() && std::fabs(*zeroFrac - 0.5F) < 1e-4F,
+                "Wave 43A: Brightness signed slider (-20%..0%..+20%) must anchor zero at 0.5");
+
+        const float trackL = 100.0F;
+        const float trackR = 300.0F;
+        const float thumbR = 10.0F;
+        const float span = trackR - trackL - thumbR; // 190.0
+        const float zeroX = trackL + thumbR * 0.5F + span * 0.5F; // 200.0
+
+        const auto [atZeroL, atZeroR] = ComputeSliderFillSpan(trackL, trackR, zeroX, 0.5F, zeroFrac, thumbR);
+        Require(std::fabs(atZeroL - zeroX) < 1e-3F && std::fabs(atZeroR - zeroX) < 1e-3F,
+                "Wave 43A: signed slider at 0% must produce empty fill span at midpoint");
+
+        const float posThumbX = trackL + thumbR * 0.5F + span * 0.75F; // +10%
+        const auto [posL, posR] = ComputeSliderFillSpan(trackL, trackR, posThumbX, 0.75F, zeroFrac, thumbR);
+        Require(std::fabs(posL - zeroX) < 1e-3F && std::fabs(posR - posThumbX) < 1e-3F && posR > posL,
+                "Wave 43A: positive signed slider fills rightward from zero anchor");
+
+        const float negThumbX = trackL + thumbR * 0.5F + span * 0.25F; // -10%
+        const auto [negL, negR] = ComputeSliderFillSpan(trackL, trackR, negThumbX, 0.25F, zeroFrac, thumbR);
+        Require(std::fabs(negL - negThumbX) < 1e-3F && std::fabs(negR - zeroX) < 1e-3F && negR > negL,
+                "Wave 43A: negative signed slider fills leftward from zero anchor");
+
+        // Asymmetric signed slider (-10%..0%..+30% -> zero at 0.25).
+        Row asym;
+        asym.IsSlider = true;
+        asym.Values = {{"-10%", std::string("-10"), 0},
+                       {"0%", std::nullopt, 0},
+                       {"+10%", std::string("10"), 0},
+                       {"+20%", std::string("20"), 0},
+                       {"+30%", std::string("30"), 0}};
+        const std::optional<float> asymZero = SliderZeroAnchorFraction(asym);
+        Require(asymZero.has_value() && std::fabs(*asymZero - 0.25F) < 1e-4F,
+                "Wave 43A: asymmetric signed slider computes exact interior zero fraction");
+
+        // Unsigned slider (0%..100%) must NOT get a center anchor and keeps filling from trackLeft.
+        Row volume;
+        volume.IsSlider = true;
+        volume.Values = {{"0%", std::string("0"), 0},
+                         {"50%", std::string("50"), 0},
+                         {"100%", std::nullopt, 0}};
+        Require(!SliderZeroAnchorFraction(volume).has_value(),
+                "Wave 43A: unsigned 0%..100% slider must not report a signed zero anchor");
+        const auto [uZeroL, uZeroR] = ComputeSliderFillSpan(trackL, trackR, trackL + 5.0F, 0.0F, std::nullopt, thumbR);
+        Require(std::fabs(uZeroL - trackL) < 1e-3F && std::fabs(uZeroR - trackL) < 1e-3F,
+                "Wave 43A: unsigned slider at 0% has empty fill at trackLeft");
+        const auto [uMidL, uMidR] = ComputeSliderFillSpan(trackL, trackR, zeroX, 0.5F, std::nullopt, thumbR);
+        Require(std::fabs(uMidL - trackL) < 1e-3F && std::fabs(uMidR - zeroX) < 1e-3F,
+                "Wave 43A: unsigned slider at 50% fills from trackLeft to thumbX");
+
+        // Non-slider row with signed labels must return nullopt.
+        Row nonSlider = brightness;
+        nonSlider.IsSlider = false;
+        Require(!SliderZeroAnchorFraction(nonSlider).has_value(),
+                "Wave 43A: non-slider rows must return nullopt from SliderZeroAnchorFraction");
+    }
+
+    // Wave 43A: English Settings > System custom code-patch label prompt formatting
+    // and TitleSettingsProvider::TranslateText consultation for "en".
+    {
+        Require(FormatEnglishCodePatchSettingNote("Use installed code patch (requires restart)", "Custom Patch") ==
+                    "Use Custom Patch (requires restart)",
+                "Wave 43A: English off-state prompt substitutes custom code-patch label");
+        Require(FormatEnglishCodePatchSettingNote("Installed code patch is active (restart required to change)",
+                                                  "Custom Patch") ==
+                    "Custom Patch is active (restart required to change)",
+                "Wave 43A: English active-state prompt substitutes custom code-patch label");
+        Require(FormatEnglishCodePatchSettingNote("Press X to restart now and apply code patch change",
+                                                  "Custom Patch") ==
+                    "Press X to restart now and apply Custom Patch change",
+                "Wave 43A: English Switch quick-restart prompt substitutes custom code-patch label");
+        Require(FormatEnglishCodePatchSettingNote("Restart the game manually to apply code patch change",
+                                                  "Custom Patch") ==
+                    "Restart the game manually to apply Custom Patch change",
+                "Wave 43A: English manual-restart prompt substitutes custom code-patch label");
+        Require(FormatEnglishCodePatchSettingNote("Restart the game to apply code patch change",
+                                                  "Custom Patch") ==
+                    "Restart the game to apply Custom Patch change",
+                "Wave 43A: English desktop restart prompt substitutes custom code-patch label");
+        // Default / empty label keeps generic canonical text unchanged.
+        Require(FormatEnglishCodePatchSettingNote("Use installed code patch (requires restart)", "Code Patch") ==
+                    "Use installed code patch (requires restart)" &&
+                    FormatEnglishCodePatchSettingNote("Use installed code patch (requires restart)", "") ==
+                        "Use installed code patch (requires restart)",
+                "Wave 43A: default or empty code-patch label keeps canonical English text");
+
+        // TitleSettingsProvider::TranslateText must be consulted for "en" in both
+        // TranslateUiText and TranslateUiDynamic while non-English tables keep working.
+        const auto savedHooks = StarboardCtr::GetTitleHooks();
+        auto customHooks = savedHooks;
+        customHooks.Settings.TranslateText = [](std::string_view enText, std::string_view langCode) noexcept -> const char* {
+            if (langCode == "en" && enText == "Use installed code patch (requires restart)") {
+                return "Enable Enhanced Patch (requires restart)";
+            }
+            if (langCode == "de" && enText == "Use installed code patch (requires restart)") {
+                return "Enhanced Patch verwenden (Neustart erforderlich)";
+            }
+            return nullptr;
+        };
+        StarboardCtr::SetTitleHooks(customHooks);
+        Require(Sm3dlNativeGame::TranslateUiText("Use installed code patch (requires restart)", "en") != nullptr &&
+                    std::string_view(Sm3dlNativeGame::TranslateUiText("Use installed code patch (requires restart)", "en")) ==
+                        "Enable Enhanced Patch (requires restart)",
+                "Wave 43A: TranslateUiText consults title TranslateText hook for 'en'");
+        Require(Sm3dlNativeGame::TranslateUiDynamic("Use installed code patch (requires restart)", "en") ==
+                    "Enable Enhanced Patch (requires restart)",
+                "Wave 43A: TranslateUiDynamic consults title TranslateText hook for 'en'");
+        Require(Sm3dlNativeGame::TranslateUiDynamic("Graphics", "en") == "Graphics",
+                "Wave 43A: unmapped English strings stay untouched when title hook returns nullptr");
+        Require(Sm3dlNativeGame::TranslateUiDynamic("Use installed code patch (requires restart)", "de") ==
+                    "Enhanced Patch verwenden (Neustart erforderlich)",
+                "Wave 43A: non-English title TranslateText override still works");
+        Require(Sm3dlNativeGame::TranslateUiDynamic("Graphics", "de") == "Grafik",
+                "Wave 43A: built-in non-English i18n tables still work");
+        StarboardCtr::SetTitleHooks(savedHooks);
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");
     return gFailures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
