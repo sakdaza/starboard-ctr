@@ -342,7 +342,9 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
             settingsText = "Settings";
         }
     }
-    const ImVec2 settingsSz = font->CalcTextSizeA(textSize, FLT_MAX, 0.0F, settingsText);
+    std::string settingsThaiScratch;
+    const std::string_view settingsView = Detail::TranslateThaiUiView(std::string_view(settingsText), settingsThaiScratch);
+    const ImVec2 settingsSz(Detail::MeasureThaiAwareTextWidth(font, textSize, settingsView), textSize);
 
     const float plusSz = std::max(12.0F, std::round(textSize * 0.82F));
     const ImVec2 plusTxtSz = font->CalcTextSizeA(plusSz, FLT_MAX, 0.0F, "+");
@@ -588,8 +590,8 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
 
     const float sx = std::round(x);
     const float textY = std::round(midY - textSize * 0.50F);
-    list->AddText(font, textSize, ImVec2(sx + 1.0F, textY + 1.0F), shadowCol, settingsText);
-    list->AddText(font, textSize, ImVec2(sx, textY), labelCol, settingsText);
+    Detail::AddThaiAwareText(list, font, textSize, ImVec2(sx + 1.0F, textY + 1.0F), shadowCol, settingsView, 0.0F);
+    Detail::AddThaiAwareText(list, font, textSize, ImVec2(sx, textY), labelCol, settingsView, 0.0F);
 }
 
 
@@ -643,10 +645,13 @@ class ImGuiTitleOverlayCanvas final : public StarboardCtr::TitleOverlayCanvas {
 
     [[nodiscard]] StarboardCtr::TitleOverlaySize MeasureText(StarboardCtr::TitleOverlayFont font, float size,
                                                              std::string_view text) override {
-        ImFont* used = Font(font, size, text);
-        if (used == nullptr || text.empty()) return {0.0F, size};
-        const ImVec2 measured = used->CalcTextSizeA(size, 1.0e9F, 0.0F, text.data(), text.data() + text.size());
-        return {measured.x + (HeadingInBodyFont(font, text) ? HeadingShift(size) : 0.0F), measured.y};
+        if (text.empty()) return {0.0F, size};
+        std::string scratch;
+        const std::string_view tr = Detail::TranslateThaiUiView(text, scratch);
+        ImFont* used = Font(font, size, tr);
+        if (used == nullptr) return {0.0F, size};
+        const float w = Detail::MeasureThaiAwareTextWidth(used, size, tr);
+        return {w + (HeadingInBodyFont(font, tr) ? HeadingShift(size) : 0.0F), size};
     }
     [[nodiscard]] StarboardCtr::TitleOverlayInkBounds MeasureTextInkBounds(
         StarboardCtr::TitleOverlayFont font, float size, std::string_view text) const override {
@@ -659,24 +664,33 @@ class ImGuiTitleOverlayCanvas final : public StarboardCtr::TitleOverlayCanvas {
     }
     void Text(StarboardCtr::TitleOverlayFont font, float size, float x, float y, uint32_t colour,
               std::string_view text, float wrapWidth) override {
-        ImFont* used = Font(font, size, text);
-        if (used == nullptr || text.empty()) return;
-        const bool fauxBold = HeadingInBodyFont(font, text);
+        if (text.empty()) return;
+        std::string scratch;
+        const std::string_view tr = Detail::TranslateThaiUiView(text, scratch);
+        ImFont* used = Font(font, size, tr);
+        if (used == nullptr) return;
+        const bool fauxBold = HeadingInBodyFont(font, tr);
         const float shiftX = fauxBold ? HeadingShift(size) : 0.0F;
-        if (wrapWidth > 0.0F) {
-            const ImVec2 snapped(std::round(x), std::round(y));
-            mList->AddText(used, size, snapped, colour, text.data(), text.data() + text.size(), wrapWidth);
+        if (Detail::ThaiMenuFontLoaded() && Detail::ContainsThaiUtf8(tr)) {
+            const float w = wrapWidth > 0.0F ? wrapWidth : 0.0F;
+            Detail::AddThaiAwareText(mList, used, size, ImVec2(std::round(x), std::round(y)), colour, tr, w);
             if (fauxBold) {
-                // The body face has one weight: a second pass makes the heading.
-                mList->AddText(used, size, ImVec2(snapped.x + shiftX, snapped.y), colour,
-                               text.data(), text.data() + text.size(), wrapWidth);
+                Detail::AddThaiAwareText(mList, used, size, ImVec2(std::round(x) + shiftX, std::round(y)), colour, tr, w);
             }
             return;
         }
-        Detail::DrawImFontTextExact(mList, used, size, ImVec2(x, y), colour, text);
+        if (wrapWidth > 0.0F) {
+            const ImVec2 snapped(std::round(x), std::round(y));
+            mList->AddText(used, size, snapped, colour, tr.data(), tr.data() + tr.size(), wrapWidth);
+            if (fauxBold) {
+                mList->AddText(used, size, ImVec2(snapped.x + shiftX, snapped.y), colour,
+                               tr.data(), tr.data() + tr.size(), wrapWidth);
+            }
+            return;
+        }
+        Detail::DrawImFontTextExact(mList, used, size, ImVec2(x, y), colour, tr);
         if (fauxBold) {
-            // The body face has one weight: a second pass makes the heading.
-            Detail::DrawImFontTextExact(mList, used, size, ImVec2(x + shiftX, y), colour, text);
+            Detail::DrawImFontTextExact(mList, used, size, ImVec2(x + shiftX, y), colour, tr);
         }
     }
 
