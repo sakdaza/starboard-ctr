@@ -162,6 +162,9 @@ struct PicaTarget {
     std::array<float, 4> ColorClearRgba{0.0F, 0.0F, 0.0F, 0.0F};
     uint32_t ColorClearWidth = 0U;
     uint32_t ColorClearHeight = 0U;
+    // Self-calibrating guard preventing mid-scene depthless draws from splitting
+    // the 3D MSAA / post-FX pass prematurely before remaining 3D draws run.
+    PicaTargetPostSplitGuard PostSplitGuard{};
 };
 
 // Re-arms a colour target's 3D-only post pass (FXAA / remaster grade) and
@@ -170,6 +173,7 @@ struct PicaTarget {
 // target (covering it with full-screen background layers every frame)
 // otherwise got the pass on their first frame only.
 inline void RearmPicaTargetPostPass(PicaTarget& target) noexcept {
+    target.PostSplitGuard.OnFrameRearm();
     target.Saw3dDrawSinceClear = false;
     target.FxaaAppliedSinceClear = false;
     target.PostArmedByComposite = false;
@@ -492,7 +496,8 @@ class PicaTargets {
     // when target.MsaaColorDirty is set, or materializes a deferred 1x color clear
     // when Pending1xColorClear is set without any MSAA writes. Sets
     // *targetRebound = true if 1x clear bound RTs.
-    bool ResolveMsaaIfDirty(PicaTarget& target, bool fullExtent = false, bool* targetRebound = nullptr);
+    bool ResolveMsaaIfDirty(PicaTarget& target, bool fullExtent = false, bool* targetRebound = nullptr,
+                            bool foldZcull = false);
     // Retires MSAA surfaces on a target reclassified as secondary lower-screen.
     void ReleaseTargetMsaa(PicaTarget& target);
     // Lazily allocates hardware MSAA surfaces on an eligible primary top-screen

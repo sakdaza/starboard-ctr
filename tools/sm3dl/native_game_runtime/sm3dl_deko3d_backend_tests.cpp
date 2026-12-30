@@ -17131,6 +17131,336 @@ int main() {
     }
     std::puts("sm3dl_deko3d_backend_tests: Wave 35 async UI + alpha ceil/sec + balanced Part-2: ok");
   }
+  // Wave 36: Eliminate premature mid-scene MSAA/post splits (static perspective
+  //          3D classification + self-calibrating PicaTargetPostSplitGuard),
+  //          end-of-3D MSAA ZCULL barrier folding, and probe-accelerated stream UBO reuse.
+  {
+    using Compare = Fast::Renderer3ds::PicaCompareFunction;
+    using Domain = Fast::Renderer3ds::PicaCompositionDomain;
+    using Layer = Fast::Renderer3ds::PicaCompositionLayer;
+    using Fast::Deko3d::FoldPicaZcullIntoEndOf3dPostBarrier;
+    using Fast::Deko3d::IsPica2dUiOrArtworkDrawPlan;
+    using Fast::Deko3d::kDekoBarrierFragments;
+    using Fast::Deko3d::kDekoBarrierFull;
+    using Fast::Deko3d::kDekoInvalidateImage;
+    using Fast::Deko3d::kDekoInvalidateZcull;
+    using Fast::Deko3d::PicaPostFxBarrierPlan;
+    using Fast::Deko3d::PicaTargetPostSplitGuard;
+    using Fast::Deko3d::PicaUniformStreamReuseCache;
+    using Fast::Deko3d::PicaZcullBarrierReason;
+    using Fast::Deko3d::PicaZcullDrawInfo;
+    using Fast::Deko3d::PicaZcullTracker;
+    using Fast::Deko3d::PlanPicaPostFxBarrier;
+
+    // 36A: Depthless 3D perspective sky/cloud/atmosphere draws stay 3D (not 2D UI),
+    // and perspective c0..c3 paired with affine modelview c4..c7 stays 3D.
+    {
+      const std::array<float, 16> perspRows = {
+          0.0F,  1.8F, 0.0F, 0.0F,
+          -1.1F, 0.0F, 0.0F, 0.0F,
+          0.0F,  0.0F, -1.01F, -2.0F,
+          0.0F,  0.0F, -1.0F, 0.0F,
+      };
+      const std::array<float, 16> affineRows = {
+          1.0F, 0.0F, 0.0F, 0.0F,
+          0.0F, 1.0F, 0.0F, 0.0F,
+          0.0F, 0.0F, 1.0F, -5.0F,
+          0.0F, 0.0F, 0.0F, 1.0F,
+      };
+      const std::array<float, 16> orthoRows = {
+          0.0F,  2.0F / 240.0F, 0.0F, -1.0F,
+          -2.0F / 400.0F, 0.0F, 0.0F, 1.0F,
+          0.0F,  0.0F, -1.0F, 0.0F,
+          0.0F,  0.0F, 0.0F, 1.0F,
+      };
+      std::array<uint8_t, Fast::Sm3dl::kPicaPackedVertexFloatOffset + 8U * Fast::Sm3dl::kPicaPackedVec4Bytes>
+          perspAndAffineUbo{};
+      std::memcpy(perspAndAffineUbo.data() + Fast::Sm3dl::kPicaPackedVertexFloatOffset,
+                  perspRows.data(), sizeof(perspRows));
+      std::memcpy(perspAndAffineUbo.data() + Fast::Sm3dl::kPicaPackedVertexFloatOffset +
+                      4U * Fast::Sm3dl::kPicaPackedVec4Bytes,
+                  affineRows.data(), sizeof(affineRows));
+      std::array<uint8_t, Fast::Sm3dl::kPicaPackedVertexFloatOffset + 8U * Fast::Sm3dl::kPicaPackedVec4Bytes>
+          orthoUbo{};
+      std::memcpy(orthoUbo.data() + Fast::Sm3dl::kPicaPackedVertexFloatOffset,
+                  orthoRows.data(), sizeof(orthoRows));
+
+      Fast::Renderer3ds::PicaDrawView d{};
+      d.FramebufferWidth = 240U;
+      d.FramebufferHeight = 400U;
+      d.CompositionDomain = Domain::Scene;
+      d.Composition.Layer = Layer::Unknown;
+      d.DepthTestEnabled = false;
+      d.DepthWriteEnabled = false;
+      d.WidescreenPlacement = 1U;
+      d.VertexUniformBytes = perspAndAffineUbo;
+      Require(!IsPica2dUiOrArtworkDrawPlan(d),
+              "Wave 36A: placement 1 depthless draw with perspective c0..c3 stays 3D (sky/cloud/VFX)");
+
+      d.DepthTestEnabled = true;
+      d.DepthCompare = Compare::Always;
+      Require(!IsPica2dUiOrArtworkDrawPlan(d),
+              "Wave 36A: placement 1 DepthCompare=Always draw with perspective c0..c3 stays 3D");
+
+      d.WidescreenPlacement = 0U;
+      Require(!IsPica2dUiOrArtworkDrawPlan(d),
+              "Wave 36A: placement 0 draw with perspective c0..c3 and affine modelview c4..c7 stays 3D");
+      d.DepthCompare = Compare::Less;
+      Require(!IsPica2dUiOrArtworkDrawPlan(d),
+              "Wave 36A: placement 0 depth-tested draw with perspective c0..c3 and affine c4..c7 stays 3D");
+
+      // Negative guards: explicit UI domain/layer, placement 2, and orthographic HUD still classify as 2D UI.
+      d.DepthTestEnabled = false;
+      d.WidescreenPlacement = 2U;
+      Require(IsPica2dUiOrArtworkDrawPlan(d),
+              "Wave 36A negative: placement 2 native UI canvas stays 2D UI even with perspective uniforms");
+      d.WidescreenPlacement = 1U;
+      d.CompositionDomain = Domain::Ui;
+      Require(IsPica2dUiOrArtworkDrawPlan(d),
+              "Wave 36A negative: explicit Ui domain stays 2D UI");
+      d.CompositionDomain = Domain::Scene;
+      d.Composition.Layer = Layer::Ui;
+      Require(IsPica2dUiOrArtworkDrawPlan(d),
+              "Wave 36A negative: explicit Ui layer stays 2D UI");
+      d.Composition.Layer = Layer::Unknown;
+      d.VertexUniformBytes = orthoUbo;
+      Require(IsPica2dUiOrArtworkDrawPlan(d),
+              "Wave 36A negative: placement 1 depthless orthographic HUD stays 2D UI");
+      d.WidescreenPlacement = 0U;
+      Require(IsPica2dUiOrArtworkDrawPlan(d),
+              "Wave 36A negative: placement 0 orthographic HUD stays 2D UI");
+    }
+
+    // 36B: Self-calibrating PicaTargetPostSplitGuard eliminates repeated mid-scene
+    // MSAA resolve+reenter and self-heals on scene transitions and trailing overlays.
+    {
+      PicaTargetPostSplitGuard guard{};
+      // Frame 1: 2 early 3D draws, then premature non-UI depthless split, then 140 3D draws.
+      guard.Note3dDraw(true, true, false);
+      guard.Note3dDraw(true, true, false);
+      Require(!guard.ShouldDeferSplit(false), "Wave 36B: uncalibrated guard allows Frame 1 split");
+      guard.NoteDrawSplit(false);
+      // Mix of Note3dDraw (MSAA re-entered) and NotePostSplitDepth3dDraw (SMAA needFxaaClass==false).
+      guard.NotePostSplitDepth3dDraw(true, false);
+      for (uint32_t i = 0U; i < 139U; ++i) {
+        guard.Note3dDraw(true, true, false);
+      }
+      guard.OnFrameRearm();
+      Require(guard.GuardMin3dDraws == 3U,
+              "Wave 36B: Frame 1 premature split at 2 draws calibrates GuardMin3dDraws = 3");
+
+      // Frame 2: mid-scene draw at 2 is deferred; real end-of-frame HUD at 142 splits once cleanly!
+      guard.Note3dDraw(true, true, false);
+      guard.Note3dDraw(true, true, false);
+      Require(guard.ShouldDeferSplit(false),
+              "Wave 36B: Frame 2 defers mid-scene depthless draw at 2 < 3 (stays in MSAA, 0 reenters)");
+      for (uint32_t i = 0U; i < 140U; ++i) {
+        guard.Note3dDraw(true, true, false);
+      }
+      Require(!guard.ShouldDeferSplit(false),
+              "Wave 36B: Frame 2 real end-of-frame HUD at 142 >= 3 splits cleanly once");
+      guard.NoteDrawSplit(false);
+      guard.OnFrameRearm();
+      Require(guard.GuardMin3dDraws == 3U && guard.UnusedFrames == 0U,
+              "Wave 36B: steady-state frame keeps calibrated GuardMin3dDraws == 3");
+
+      // Two-cluster scene: second mid-scene draw at 30 advances GuardMin3dDraws to 31.
+      guard.Note3dDraw(true, true, false);
+      guard.Note3dDraw(true, true, false);
+      Require(guard.ShouldDeferSplit(false), "Wave 36B: first mid-scene cluster at 2 still deferred");
+      for (uint32_t i = 0U; i < 28U; ++i) {
+        guard.Note3dDraw(true, true, false);
+      }
+      Require(!guard.ShouldDeferSplit(false), "Wave 36B: second mid-scene cluster at 30 splits on calibration frame");
+      guard.NoteDrawSplit(false);
+      for (uint32_t i = 0U; i < 100U; ++i) {
+        guard.Note3dDraw(true, true, false);
+      }
+      guard.OnFrameRearm();
+      Require(guard.GuardMin3dDraws == 31U,
+              "Wave 36B: second mid-scene cluster advances GuardMin3dDraws to 31");
+
+      // HUD-less scene with mid-scene draw at 2 followed by 100 3D draws (no HUD split) keeps guard active.
+      guard.Note3dDraw(true, true, false);
+      guard.Note3dDraw(true, true, false);
+      Require(guard.ShouldDeferSplit(false), "Wave 36B: HUD-less mid-scene draw deferred");
+      for (uint32_t i = 0U; i < 100U; ++i) {
+        guard.Note3dDraw(true, true, false);
+      }
+      guard.OnFrameRearm();
+      Require(guard.GuardMin3dDraws == 31U,
+              "Wave 36B: HUD-less scene with 100 3D draws after defer preserves guard");
+
+      // Negative 1: Explicit UI always splits even below GuardMin3dDraws and never arms the guard.
+      guard.Note3dDraw(true, true, false);
+      Require(!guard.ShouldDeferSplit(/*explicitUi=*/true),
+              "Wave 36B negative: explicit Ui/Screen domain or Ui layer always splits immediately");
+      guard.ResetAll();
+      guard.Note3dDraw(true, true, false);
+      guard.NoteDrawSplit(/*explicitUi=*/true);
+      for (uint32_t i = 0U; i < 50U; ++i) {
+        guard.Note3dDraw(true, true, false);
+      }
+      guard.OnFrameRearm();
+      Require(guard.GuardMin3dDraws == 0U,
+              "Wave 36B negative: explicit UI split never arms GuardMin3dDraws");
+
+      // Negative 2: Sub-viewport 3D HUD model or single trailing 3D draw after HUD never arms guard.
+      guard.ResetAll();
+      for (uint32_t i = 0U; i < 50U; ++i) {
+        guard.Note3dDraw(true, true, false);
+      }
+      guard.NoteDrawSplit(false);
+      guard.Note3dDraw(/*primaryTopViewport=*/false, true, false);
+      guard.Note3dDraw(/*primaryTopViewport=*/false, true, false);
+      guard.Note3dDraw(/*primaryTopViewport=*/true, true, false); // only 1 primary-viewport draw (< 2)
+      guard.OnFrameRearm();
+      Require(guard.GuardMin3dDraws == 0U,
+              "Wave 36B negative: sub-viewport 3D HUD widgets and <2 trailing 3D draws never arm guard");
+
+      // Negative 3: Scene transition overshoot (tiny 2-draw room while GuardMin3dDraws == 10) resets immediately.
+      guard.ResetAll();
+      guard.GuardMin3dDraws = 10U;
+      guard.Note3dDraw(true, true, false);
+      guard.Note3dDraw(true, true, false);
+      Require(guard.ShouldDeferSplit(false), "Wave 36B negative: overshoot frame defers real HUD once");
+      guard.OnFrameRearm();
+      Require(guard.GuardMin3dDraws == 0U,
+              "Wave 36B negative: overshoot with 0 post-defer 3D draws resets GuardMin3dDraws immediately");
+
+      // Negative 4: Multi-draw HUD deferred before tiny trailing 3D overlay resets immediately.
+      guard.ResetAll();
+      guard.GuardMin3dDraws = 50U;
+      for (uint32_t i = 0U; i < 40U; ++i) {
+        guard.Note3dDraw(true, true, false);
+      }
+      for (uint32_t h = 0U; h < 12U; ++h) {
+        Require(guard.ShouldDeferSplit(false), "Wave 36B negative: defers multi-draw HUD on overshoot");
+      }
+      guard.Note3dDraw(true, true, false);
+      guard.Note3dDraw(true, true, false); // 2 trailing 3D draws < 12 deferred HUD draws
+      guard.OnFrameRearm();
+      Require(guard.GuardMin3dDraws == 0U,
+              "Wave 36B negative: fewer post-defer 3D draws than deferred HUD draws resets guard");
+
+      // Negative 5: Leaving zone (8 active frames with no deferrals) decays GuardMin3dDraws to 0.
+      guard.ResetAll();
+      guard.GuardMin3dDraws = 3U;
+      for (uint8_t f = 0U; f < PicaTargetPostSplitGuard::kUnusedDecayFrames; ++f) {
+        for (uint32_t i = 0U; i < 20U; ++i) {
+          guard.Note3dDraw(true, true, false);
+        }
+        guard.NoteDrawSplit(false);
+        guard.OnFrameRearm();
+      }
+      Require(guard.GuardMin3dDraws == 0U,
+              "Wave 36B negative: unused guard decays back to 0 after 8 frames");
+    }
+
+    // 36C: End-of-3D MSAA ZCULL barrier folding preserves CleanSinceInvalidate across
+    // OnFrameBoundary(), eliminating redundant Target(unb) barriers (2/frame -> 1/frame).
+    {
+      constexpr uint64_t kDepthMsaa = 0x5001ULL;
+      const auto makeMsaaDraw = [&](bool depthTest, bool depthWrite, uint8_t op) {
+        PicaZcullDrawInfo d{};
+        d.ZcullEnabled = true;
+        d.HasBoundDepth = true;
+        d.DepthImageId = kDepthMsaa;
+        d.DepthIsMsaa = true;
+        d.DepthTestEnabled = depthTest;
+        d.DepthWriteEnabled = depthWrite;
+        d.DkDepthCompareOp = op;
+        return d;
+      };
+      const PicaZcullDrawInfo skyAlways = makeMsaaDraw(true, true, 8U /*Always*/);
+      const PicaZcullDrawInfo worldLess = makeMsaaDraw(true, true, 2U /*Less*/);
+
+      PicaZcullTracker tracker;
+      tracker.ResetFrame();
+      uint32_t emittedTargetUnb = 0U;
+      uint32_t elidedTargetUnb = 0U;
+      uint32_t emittedPending = 0U;
+      for (uint32_t f = 0U; f < 5U; ++f) {
+        const auto aSky = tracker.PrepareDraw(skyAlways);
+        if (aSky.InvalidateBefore && aSky.Reason == PicaZcullBarrierReason::Target && aSky.TargetFromUnbound) {
+          ++emittedTargetUnb;
+        }
+        if (aSky.Elided && aSky.Reason == PicaZcullBarrierReason::Target && aSky.TargetFromUnbound) {
+          ++elidedTargetUnb;
+        }
+        const auto aWorld = tracker.PrepareDraw(worldLess);
+        if (aWorld.InvalidateBefore && aWorld.Reason == PicaZcullBarrierReason::Pending) {
+          ++emittedPending;
+        }
+        // Fused 2x MSAA end-of-3D post pass emits prePost (DkBarrier_Full) with folded ZCULL.
+        PicaPostFxBarrierPlan prePost = PlanPicaPostFxBarrier(false, false);
+        Require(FoldPicaZcullIntoEndOf3dPostBarrier(prePost, true, tracker.PendingInvalidate,
+                                                    tracker.CleanSinceInvalidate) &&
+                    (prePost.Flags & kDekoInvalidateZcull) != 0U,
+                "Wave 36C: fused MSAA end-of-3D prePost folds kDekoInvalidateZcull into DkBarrier_Full");
+        tracker.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/true);
+        tracker.OnFrameBoundary();
+      }
+      Require(emittedTargetUnb == 1U && elidedTargetUnb == 4U && emittedPending == 5U,
+              "Wave 36C: 5-frame outdoor 2x MSAA loop elides 4/5 Target(unb) barriers (2/frame -> 1/frame)");
+
+      // Negative guards: ZCULL disabled, non-draining Fragments barrier, and already-clean ZCULL.
+      PicaPostFxBarrierPlan fullPlan = PlanPicaPostFxBarrier(false, false);
+      PicaPostFxBarrierPlan fragPlan{false, kDekoBarrierFragments, kDekoInvalidateImage};
+      Require(!FoldPicaZcullIntoEndOf3dPostBarrier(fullPlan, /*zcullEnabled=*/false, false, false) &&
+                  (fullPlan.Flags & kDekoInvalidateZcull) == 0U &&
+                  !FoldPicaZcullIntoEndOf3dPostBarrier(fragPlan, true, true, false) &&
+                  (fragPlan.Flags & kDekoInvalidateZcull) == 0U &&
+                  !FoldPicaZcullIntoEndOf3dPostBarrier(fullPlan, true, /*pending=*/false, /*clean=*/true) &&
+                  (fullPlan.Flags & kDekoInvalidateZcull) == 0U,
+              "Wave 36C negative: never folds ZCULL when disabled, non-draining, or already clean");
+
+      // Negative safety: if a 0x1F40 HUD draw writes depth AFTER ApplyTargetFxaa,
+      // CleanSinceInvalidate is cleared so the next frame's Target(unb) is NOT unsoundly elided.
+      tracker.ResetFrame();
+      tracker.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/true);
+      const auto aHudWrite = tracker.PrepareDraw(skyAlways);
+      Require(aHudWrite.Elided && !tracker.CleanSinceInvalidate && tracker.PendingInvalidate,
+              "Wave 36C negative: post-FX 0x1F40 depth write clears CleanSinceInvalidate");
+      tracker.OnFrameBoundary();
+      const auto aNextFrame = tracker.PrepareDraw(skyAlways);
+      Require(aNextFrame.InvalidateBefore && !aNextFrame.Elided &&
+                  aNextFrame.Reason == PicaZcullBarrierReason::Target && aNextFrame.TargetFromUnbound,
+              "Wave 36C negative: next frame after post-FX depth write safely emits Target(unb)");
+    }
+
+    // 36D: Probe-accelerated 8-way PicaUniformStreamReuseCache with shared projection prefix.
+    {
+      PicaUniformStreamReuseCache<1664U, 8U> cache{};
+      std::array<std::array<uint8_t, 1664U>, 8U> blocks{};
+      for (size_t i = 0U; i < 8U; ++i) {
+        // Identical 144-byte header + projection matrix across all 8 draws; differs in modelview/bone tail.
+        for (size_t b = 0U; b < 144U; ++b) {
+          blocks[i][b] = static_cast<uint8_t>(b ^ 0x5AU);
+        }
+        for (size_t b = 144U; b < 1664U; ++b) {
+          blocks[i][b] = static_cast<uint8_t>(b ^ 0xA5U);
+        }
+        blocks[i][160U] = static_cast<uint8_t>(i + 1U);
+        blocks[i][1500U] = static_cast<uint8_t>(0x80U + i);
+        PicaUniformStreamReuseCache<1664U, 8U>::ProbeWords probes{};
+        Require(!cache.Find(1U, 1664U, blocks[i], 1664U, 1792U, &probes).Found && probes.Valid,
+                "Wave 36D: unique shared-prefix vertex UBO misses cleanly and populates probes");
+        cache.Remember(1U, 0x10000U + i * 0x1000U, 1792U, 1664U, blocks[i], 1664U, &probes);
+      }
+      for (size_t i = 0U; i < 8U; ++i) {
+        const auto hit = cache.Find(1U, 1664U, blocks[i], 1664U, 1792U);
+        Require(hit.Found && hit.Address == 0x10000U + i * 0x1000U,
+                "Wave 36D: all 8 shared-prefix vertex UBOs hit without thrashing");
+      }
+      // Single-byte mutation in unprobed middle byte must still miss (100% bit-exact!).
+      auto mutated = blocks[3];
+      mutated[700U] ^= 0x01U;
+      Require(!cache.Find(1U, 1664U, mutated, 1664U, 1792U).Found,
+              "Wave 36D negative: single-byte mutation outside probe offsets must miss");
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Wave 36 MSAA split guard + ZCULL fold + stream UBO probes: ok");
+  }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;
 }

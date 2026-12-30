@@ -8452,7 +8452,7 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
         // storage) is compared, byte for byte, with the owned copies of the
         // last such blocks streamed this frame.
         if (!borrowExternalPtr) {
-            if (const auto hit = mLastStreamedVertexUniforms.Find(mFrame, bytes.size(), bytes, send, size);
+            if (const auto hit = mLastStreamedVertexUniforms.Find(mFrame, bytes.size(), bytes, send, size, &probes);
                 hit.Found) {
                 out.VertexUniforms = hit.Address;
                 out.VertexUniformBytes = hit.BoundSize;
@@ -8479,7 +8479,7 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
                                     bytes.size(), static_cast<uint32_t>(copy), size};
             }
         } else if (copy == send) {
-            mLastStreamedVertexUniforms.Remember(mFrame, stream.Gpu, size, bytes.size(), bytes, copy);
+            mLastStreamedVertexUniforms.Remember(mFrame, stream.Gpu, size, bytes.size(), bytes, copy, &probes);
         }
         ++mStats.UniformUploads;
         mStats.UniformBytes += copy;

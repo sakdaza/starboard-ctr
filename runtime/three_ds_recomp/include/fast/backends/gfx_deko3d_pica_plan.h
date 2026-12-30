@@ -2252,6 +2252,21 @@ struct PicaPostBetweenPassesInputs {
     return true;
 }
 
+// End-of-3D post pass (fused MSAA resolve+post, standalone MSAA exit resolve,
+// or non-SMAA post pass): fold kDekoInvalidateZcull into an already-scheduled
+// draining barrier when ZCULL is enabled and either PendingInvalidate is armed
+// or ZCULL is currently populated (!CleanSinceInvalidate). Preserves
+// CleanSinceInvalidate = true across OnFrameBoundary() so the next frame's
+// first depth bind from unbound elides its redundant Target(unb) barrier.
+[[nodiscard]] constexpr bool FoldPicaZcullIntoEndOf3dPostBarrier(
+    PicaPostFxBarrierPlan& plan, bool zcullEnabled,
+    bool pendingInvalidate, bool cleanSinceInvalidate) noexcept {
+    if (!pendingInvalidate && cleanSinceInvalidate) {
+        return false;
+    }
+    return FoldPicaZcullIntoPostBarrier(plan, zcullEnabled);
+}
+
 // Whenever an L2Cache invalidation (Subch-6 MemOpB) is issued while 3D ROP
 // writes are still dirty, emit a standalone DkBarrier_Full(0U) WFI first so
 // dirty GPU-only L2 cache lines drain before sysmem invalidation runs.
@@ -5232,35 +5247,62 @@ constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
     if (draw.Stencil.Enabled) {
         return false;
     }
-    const bool effectiveDepthTest =
-        draw.DepthTestEnabled && draw.DepthCompare != Renderer3ds::PicaCompareFunction::Always;
-    if (draw.WidescreenPlacement == 2U) {
-        return true;
-    }
-    if (draw.WidescreenPlacement == 1U) {
-        return !effectiveDepthTest;
-    }
-    const auto hasOrthoAt = [&](size_t rowOffset) noexcept -> bool {
+    const auto hasProjectionShapeAt = [&](size_t rowOffset, Sm3dl::GlProjectionShape wanted) noexcept -> bool {
         const size_t byteOffset = Sm3dl::kPicaPackedVertexFloatOffset + rowOffset * Sm3dl::kPicaPackedVec4Bytes;
         if (draw.VertexUniformBytes.size() < byteOffset + 4U * Sm3dl::kPicaPackedVec4Bytes) {
             return false;
         }
         const uint8_t* matPtr = draw.VertexUniformBytes.data() + byteOffset;
         // Fast reject on row 3 (w-row) before copying all 64 bytes or calling std::hypot:
-        // DecodeGlProjection classifies a matrix as Orthographic only when
-        // |r12| <= 1e-6, |r13| <= 1e-6, |r14| <= 1e-6, and r15 > 1e-6.
+        // DecodeGlProjection classifies Orthographic only when |r12|,|r13|,|r14| <= 1e-6 and r15 > 1e-6,
+        // and Perspective only when |r12|,|r13|,|r15| <= 1e-6 and |r14| > 1e-6.
         float wRow[4]{};
         std::memcpy(wRow, matPtr + 48U, sizeof(wRow));
-        constexpr float kOrthoEpsilon = 1.0e-6F;
-        if (!(std::abs(wRow[0]) <= kOrthoEpsilon && std::abs(wRow[1]) <= kOrthoEpsilon &&
-              std::abs(wRow[2]) <= kOrthoEpsilon && wRow[3] > kOrthoEpsilon)) {
+        constexpr float kProjEpsilon = 1.0e-6F;
+        if (!(std::abs(wRow[0]) <= kProjEpsilon && std::abs(wRow[1]) <= kProjEpsilon)) {
+            return false;
+        }
+        if (wanted == Sm3dl::GlProjectionShape::Orthographic) {
+            if (!(std::abs(wRow[2]) <= kProjEpsilon && wRow[3] > kProjEpsilon)) {
+                return false;
+            }
+        } else if (wanted == Sm3dl::GlProjectionShape::Perspective) {
+            if (!(std::abs(wRow[2]) > kProjEpsilon && std::abs(wRow[3]) <= kProjEpsilon)) {
+                return false;
+            }
+        } else {
             return false;
         }
         std::array<float, 16> rows{};
         std::memcpy(rows.data(), matPtr, sizeof(rows));
-        return Sm3dl::DecodeGlProjection(rows).Shape == Sm3dl::GlProjectionShape::Orthographic;
+        return Sm3dl::DecodeGlProjection(rows).Shape == wanted;
     };
-    if (hasOrthoAt(0U) || hasOrthoAt(4U)) {
+    const bool effectiveDepthTest =
+        draw.DepthTestEnabled && draw.DepthCompare != Renderer3ds::PicaCompareFunction::Always;
+    if (draw.WidescreenPlacement == 2U) {
+        return true;
+    }
+    if (draw.WidescreenPlacement == 1U) {
+        if (effectiveDepthTest) {
+            return false;
+        }
+        // Depthless 3D perspective sky/cloud/atmosphere draws carry a perspective
+        // projection matrix and belong to the 3D scene rather than 2D UI.
+        if (hasProjectionShapeAt(0U, Sm3dl::GlProjectionShape::Perspective) ||
+            hasProjectionShapeAt(4U, Sm3dl::GlProjectionShape::Perspective)) {
+            return false;
+        }
+        return true;
+    }
+    // Check Perspective before Orthographic: a 3D draw with Perspective in c0..c3
+    // and an affine 4x4 modelview matrix in c4..c7 (w-row 0,0,0,1) is 3D geometry,
+    // even when depth testing is off (sky/cloud/atmosphere passes).
+    if (hasProjectionShapeAt(0U, Sm3dl::GlProjectionShape::Perspective) ||
+        hasProjectionShapeAt(4U, Sm3dl::GlProjectionShape::Perspective)) {
+        return false;
+    }
+    if (hasProjectionShapeAt(0U, Sm3dl::GlProjectionShape::Orthographic) ||
+        hasProjectionShapeAt(4U, Sm3dl::GlProjectionShape::Orthographic)) {
         return true;
     }
     return !effectiveDepthTest;
@@ -7312,6 +7354,106 @@ constexpr void PicaTargetMsaaNoteRawCopy1x(PicaTargetMsaaState& state) noexcept 
                effectiveDepthTest, stencilEnabled, depthWriteEnabled, is2dUi);
 }
 
+// Self-calibrating per-target guard against premature mid-scene 3D->2D post /
+// MSAA exit splits. When a non-explicit-UI depthless draw splits a 3D pass
+// (e.g. a sky/cloud/glare/backdrop quad drawn mid-scene) and full-viewport
+// depth-tested 3D geometry continues drawing into the same target afterward,
+// advances GuardMin3dDraws past that split point so subsequent frames keep
+// hardware MSAA active through the mid-scene draw and run ApplyTargetFxaa +
+// MSAA resolve once at the true end of the 3D scene (0 mid-frame re-entries).
+// Self-heals on scene transitions: resets immediately if a deferred candidate
+// overshoots the real end-of-frame HUD, or after kUnusedDecayFrames unused frames.
+struct PicaTargetPostSplitGuard {
+    static constexpr uint8_t kUnusedDecayFrames = 8U;
+    static constexpr uint32_t kMinPostSplit3dDraws = 2U;
+
+    uint32_t GuardMin3dDraws = 0U;      // calibrated minimum 3D draws before a non-explicit-UI split
+    uint32_t Frame3dDraws = 0U;         // 3D world draws recorded on this target since last rearm
+    uint32_t SplitAt3dDraws = 0U;       // Frame3dDraws when this frame's first draw split fired
+    uint32_t MaxDeferredAt3dDraws = 0U; // highest Frame3dDraws where a split candidate was deferred
+    uint32_t DeferredDraws = 0U;        // number of split-candidate draws deferred this frame
+    uint32_t PostSplit3dDraws = 0U;     // primary-viewport depth/stencil 3D draws seen after split
+    uint8_t UnusedFrames = 0U;          // consecutive active frames with GuardMin3dDraws > 0 and no defer
+    bool SplitHappened = false;         // a draw-triggered 3D->2D split fired this frame
+    bool SplitWasExplicitUi = false;    // that split carried explicit Ui/Screen domain or Ui layer
+    bool DeferredThisFrame = false;     // at least one split candidate was deferred this frame
+
+    constexpr void ResetAll() noexcept {
+        *this = {};
+    }
+
+    constexpr void Note3dDraw(bool primaryTopViewport, bool effectiveDepthTest, bool is2dUi) noexcept {
+        ++Frame3dDraws;
+        if (SplitHappened && !SplitWasExplicitUi && primaryTopViewport && effectiveDepthTest && !is2dUi) {
+            ++PostSplit3dDraws;
+        }
+    }
+
+    // Records a primary-viewport depth/stencil 3D draw after a draw-triggered
+    // split even when needFxaaClass became false (e.g. under 1x SMAA once
+    // FxaaAppliedSinceClear latched, or on the first draw before MSAA re-entry).
+    constexpr void NotePostSplitDepth3dDraw(bool primaryTopViewport, bool is2dUi) noexcept {
+        if (SplitHappened && !SplitWasExplicitUi && primaryTopViewport && !is2dUi) {
+            ++PostSplit3dDraws;
+        }
+    }
+
+    [[nodiscard]] constexpr bool ShouldDeferSplit(bool explicitUi) noexcept {
+        if (explicitUi || GuardMin3dDraws == 0U || Frame3dDraws >= GuardMin3dDraws) {
+            return false;
+        }
+        DeferredThisFrame = true;
+        ++DeferredDraws;
+        if (Frame3dDraws > MaxDeferredAt3dDraws) {
+            MaxDeferredAt3dDraws = Frame3dDraws;
+        }
+        return true;
+    }
+
+    constexpr void NoteDrawSplit(bool explicitUi) noexcept {
+        if (!SplitHappened) {
+            SplitHappened = true;
+            SplitWasExplicitUi = explicitUi;
+            SplitAt3dDraws = Frame3dDraws;
+        }
+    }
+
+    constexpr void OnFrameRearm() noexcept {
+        const bool hadActivity = Frame3dDraws > 0U || SplitHappened || DeferredThisFrame;
+        if (hadActivity) {
+            if (SplitHappened && !SplitWasExplicitUi && PostSplit3dDraws >= kMinPostSplit3dDraws) {
+                const uint32_t nextMin = SplitAt3dDraws + 1U;
+                if (nextMin > GuardMin3dDraws) {
+                    GuardMin3dDraws = nextMin;
+                }
+                UnusedFrames = 0U;
+            } else if (DeferredThisFrame && !SplitHappened &&
+                       (Frame3dDraws <= MaxDeferredAt3dDraws ||
+                        (Frame3dDraws - MaxDeferredAt3dDraws) < DeferredDraws)) {
+                // Guard overshot the real end-of-frame HUD (zero 3D draws followed,
+                // or a tiny trailing 3D overlay ran after a multi-draw HUD): reset.
+                GuardMin3dDraws = 0U;
+                UnusedFrames = 0U;
+            } else if (GuardMin3dDraws > 0U) {
+                if (DeferredThisFrame) {
+                    UnusedFrames = 0U;
+                } else if (++UnusedFrames >= kUnusedDecayFrames) {
+                    GuardMin3dDraws = 0U;
+                    UnusedFrames = 0U;
+                }
+            }
+        }
+        Frame3dDraws = 0U;
+        SplitAt3dDraws = 0U;
+        MaxDeferredAt3dDraws = 0U;
+        DeferredDraws = 0U;
+        PostSplit3dDraws = 0U;
+        SplitHappened = false;
+        SplitWasExplicitUi = false;
+        DeferredThisFrame = false;
+    }
+};
+
 // Host-testable model of lazy 3D hardware MSAA activation + deferred color
 // clear lifecycle (mirrors PicaTarget + GfxRenderingAPIDeko3d transitions).
 struct PicaTargetLazyMsaaState {
@@ -8813,6 +8955,8 @@ template <size_t MaxBytes = 1664U, size_t Ways = 2U>
 class PicaUniformStreamReuseCache {
   public:
     static_assert(MaxBytes >= 1U && MaxBytes <= 0xFFFFFFFFULL && Ways >= 1U && Ways <= 8U);
+    using DedupHelper = PicaUniformDedupCache<4U, 1664U>;
+    using ProbeWords = DedupHelper::ProbeWords;
 
     struct Match {
         uint64_t Address = 0U;
@@ -8828,9 +8972,13 @@ class PicaUniformStreamReuseCache {
     }
 
     [[nodiscard]] Match Find(uint64_t frame, size_t blockBytes, std::span<const uint8_t> bytes, size_t send,
-                             uint32_t size) noexcept {
+                             uint32_t size, ProbeWords* probesOut = nullptr) noexcept {
         if (send == 0U || send > bytes.size() || send > MaxBytes) {
             return {};
+        }
+        const ProbeWords probes = DedupHelper::ExtractProbes(bytes.data(), send);
+        if (probesOut != nullptr) {
+            *probesOut = probes;
         }
         for (size_t index = 0U; index < Ways; ++index) {
             const Way& way = mWays[index];
@@ -8838,7 +8986,18 @@ class PicaUniformStreamReuseCache {
                 way.BoundSize < size) {
                 continue;
             }
-            if (std::memcmp(way.Payload.data(), bytes.data(), send) != 0) {
+            if (send >= 8U) {
+                if (way.HeadWord != probes.Head || way.TailWord != probes.Tail) {
+                    continue;
+                }
+                if (send >= 16U && way.MidWord != probes.Mid) {
+                    continue;
+                }
+                if (send >= 88U && way.ProbeWord != probes.Probe) {
+                    continue;
+                }
+            }
+            if (!DedupHelper::UniformBytesEqual(way.Payload.data(), bytes.data(), send)) {
                 continue;
             }
             mMru = index;
@@ -8850,7 +9009,8 @@ class PicaUniformStreamReuseCache {
     // `copy` bytes of `bytes` were written to `address` (a range of
     // `boundSize` bytes). Blocks that do not fit a way are not kept.
     void Remember(uint64_t frame, uint64_t address, uint32_t boundSize, size_t blockBytes,
-                  std::span<const uint8_t> bytes, size_t copy) noexcept {
+                  std::span<const uint8_t> bytes, size_t copy,
+                  const ProbeWords* precomputedProbes = nullptr) noexcept {
         if (copy == 0U || copy > bytes.size() || copy > MaxBytes || copy > boundSize) {
             return;
         }
@@ -8863,6 +9023,9 @@ class PicaUniformStreamReuseCache {
                 break;
             }
         }
+        const ProbeWords probes = (precomputedProbes != nullptr && precomputedProbes->Valid)
+                                      ? *precomputedProbes
+                                      : DedupHelper::ExtractProbes(bytes.data(), copy);
         Way& way = mWays[victim];
         way.Valid = true;
         way.Frame = frame;
@@ -8870,6 +9033,10 @@ class PicaUniformStreamReuseCache {
         way.BlockBytes = blockBytes;
         way.BoundSize = boundSize;
         way.SentBytes = static_cast<uint32_t>(copy);
+        way.HeadWord = probes.Head;
+        way.ProbeWord = probes.Probe;
+        way.MidWord = probes.Mid;
+        way.TailWord = probes.Tail;
         std::memcpy(way.Payload.data(), bytes.data(), copy);
         mMru = victim;
     }
@@ -8882,6 +9049,10 @@ class PicaUniformStreamReuseCache {
         size_t BlockBytes = 0U;
         uint32_t BoundSize = 0U;
         uint32_t SentBytes = 0U;
+        uint64_t HeadWord = 0U;
+        uint64_t ProbeWord = 0U;
+        uint64_t MidWord = 0U;
+        uint64_t TailWord = 0U;
         std::array<uint8_t, MaxBytes> Payload{};
     };
 

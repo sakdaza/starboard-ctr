@@ -816,7 +816,8 @@ bool GfxRenderingAPIDeko3d::ReenterPicaTargetMsaaFrom1x(PicaTarget& target) {
     return true;
 }
 
-bool GfxRenderingAPIDeko3d::ResolvePicaColorMsaaSubRect(PicaTarget& target, uint32_t resolveW, uint32_t resolveH) {
+bool GfxRenderingAPIDeko3d::ResolvePicaColorMsaaSubRect(PicaTarget& target, uint32_t resolveW, uint32_t resolveH,
+                                                         bool foldZcull) {
     if (mScanoutVertex == nullptr || mScanoutColorResolveFragment == nullptr || target.MsaaSamples <= 1U ||
         target.MsaaMemory == nullptr || target.Memory == nullptr || resolveW == 0U || resolveH == 0U) {
         return false;
@@ -879,7 +880,8 @@ bool GfxRenderingAPIDeko3d::ResolvePicaColorMsaaSubRect(PicaTarget& target, uint
         mDevice.NoteCompressedTargetWrite();
     }
 
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    dkCmdBufBarrier(cmd, DkBarrier_Full,
+                    DkInvalidateFlags_Image | (foldZcull ? DkInvalidateFlags_Zcull : 0U));
     mDevice.ClearRenderTargetDirty();
     mDevice.ClearCompressedTargetDirty();
     target.MsaaColorDirty = false;
@@ -900,6 +902,9 @@ bool GfxRenderingAPIDeko3d::ResolvePicaColorMsaaSubRect(PicaTarget& target, uint
 bool GfxRenderingAPIDeko3d::ResolvePicaTargetMsaaIfDirty(PicaTarget& target, bool exitMsaa, bool fullExtent) {
     bool resolved = false;
     bool rebound = false;
+    const bool foldZcull =
+        exitMsaa && mDevice.ZcullEnabled() &&
+        (mZcullTracker.PendingInvalidate || !mZcullTracker.CleanSinceInvalidate);
     if (target.MsaaColorDirty || target.Pending1xColorClear) {
         MarkDrawRun();
         const uint32_t resolveW = fullExtent ? target.Alloc.Width
@@ -911,10 +916,13 @@ bool GfxRenderingAPIDeko3d::ResolvePicaTargetMsaaIfDirty(PicaTarget& target, boo
         if (target.MsaaColorDirty &&
             Deko3d::ShouldUseSubRectShaderMsaaResolve(resolveW, resolveH, target.Alloc.Width, target.Alloc.Height,
                                                       target.MsaaSamples) &&
-            ResolvePicaColorMsaaSubRect(target, resolveW, resolveH)) {
+            ResolvePicaColorMsaaSubRect(target, resolveW, resolveH, foldZcull)) {
             resolved = true;
         } else {
-            resolved = mTargets.ResolveMsaaIfDirty(target, fullExtent, &rebound);
+            resolved = mTargets.ResolveMsaaIfDirty(target, fullExtent, &rebound, foldZcull);
+        }
+        if (resolved && foldZcull) {
+            mZcullTracker.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/true);
         }
     }
     if (rebound) {
@@ -2992,6 +3000,11 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             }
         }
     }
+    const bool explicitUiDomainOrLayer =
+        draw.CompositionDomain == Renderer3ds::PicaCompositionDomain::Ui ||
+        draw.CompositionDomain == Renderer3ds::PicaCompositionDomain::Screen ||
+        draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::Ui;
+    bool noted3dDrawForSplitGuard = false;
     if (needFxaaClass && merger.ColorMask != 0U && !isLowerPass) {
         const bool is3dWorld = Deko3d::IsPica3dWorldDrawForFxaa(draw, is2dUi, anyCopyReference);
         if (is3dWorld) {
@@ -3013,6 +3026,8 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             }
             target.Saw3dDrawSinceClear = true;
             target.PostArmedByComposite = false;
+            target.PostSplitGuard.Note3dDraw(primaryTopViewport, effectiveDepthTest, is2dUi);
+            noted3dDrawForSplitGuard = true;
         } else if (!target.Saw3dDrawSinceClear &&
                    Deko3d::IsPicaSceneCompositeDrawForPost(anyCopyReference, copySourceUnprocessed3d, draw.DepthOnly,
                                                            viewport.X, viewport.Y, viewport.Width, viewport.Height,
@@ -3048,7 +3063,11 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             const bool needPostPass =
                 !deferPostForRepaint && !skipOffscreenPost &&
                 PicaPostPassDue(target.Saw3dDrawSinceClear, target.FxaaAppliedSinceClear, FramePostPassActive());
-            if (needPostPass) {
+            if ((needPostPass || needMsaaSplit) &&
+                target.PostSplitGuard.ShouldDeferSplit(explicitUiDomainOrLayer)) {
+                ++mCounters.PicaMsaaPostSplitDeferrals;
+            } else if (needPostPass) {
+                target.PostSplitGuard.NoteDrawSplit(explicitUiDomainOrLayer);
                 // The scene's depth: what the last 3D draws into this target bound
                 // (including depth-only/stencil passes where mBoundTarget is nullptr,
                 // or this HUD draw's own depth when nothing is bound).
@@ -3067,9 +3086,15 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                            : (target.LastDepthKey.has_value() ? mTargets.FindDepth(*target.LastDepthKey) : nullptr));
                 ApplyTargetFxaa(target, sceneDepth);
             } else if (needMsaaSplit) {
+                target.PostSplitGuard.NoteDrawSplit(explicitUiDomainOrLayer);
                 ResolvePicaTargetMsaaIfDirty(target, /*exitMsaa=*/true);
             }
         }
+    }
+    if (!noted3dDrawForSplitGuard && !isLowerPass && !target.SecondaryLowerScreen &&
+        merger.ColorMask != 0U && primaryTopViewport && !explicitUiDomainOrLayer &&
+        draw.WidescreenPlacement != 2U && (effectiveDepthTest || draw.Stencil.Enabled)) {
+        target.PostSplitGuard.NotePostSplitDepth3dDraw(true, is2dUi);
     }
     const bool shouldActivateAuthoritativeMsaaDepth =
         Deko3d::PicaTargetMsaaShouldActivateForAuthoritativeDepth(
@@ -6194,12 +6219,18 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         BindMultisampleMode(1U);
         const bool descriptorWritten = mResources.TakeDescriptorWritten();
         const bool codeWritten = mShaders.TakeCodeWritten();
-        const Deko3d::PicaPostFxBarrierPlan prePost =
+        Deko3d::PicaPostFxBarrierPlan prePost =
             Deko3d::PlanPicaPostFxBarrier(descriptorWritten, codeWritten);
+        const bool foldMsaaZcull = Deko3d::FoldPicaZcullIntoEndOf3dPostBarrier(
+            prePost, mDevice.ZcullEnabled(),
+            mZcullTracker.PendingInvalidate, mZcullTracker.CleanSinceInvalidate);
         if (prePost.EmitPreWfi) {
             dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
         }
         dkCmdBufBarrier(cmd, static_cast<DkBarrier>(prePost.Mode), prePost.Flags);
+        if (foldMsaaZcull) {
+            mZcullTracker.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/true);
+        }
         mDevice.ClearRenderTargetDirty();
         mDevice.ClearCompressedTargetDirty();
 
@@ -6409,14 +6440,16 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     const bool codeWritten = mShaders.TakeCodeWritten();
     Deko3d::PicaPostFxBarrierPlan prePost =
         Deko3d::PlanPicaPostFxBarrier(descriptorWritten, codeWritten);
-    const bool foldSmaaZcull =
-        smaaRendered && useFusedSmaaPost && mZcullTracker.PendingInvalidate &&
-        Deko3d::FoldPicaZcullIntoPostBarrier(prePost, mDevice.ZcullEnabled());
+    const bool foldPostZcull =
+        (!smaaRendered || useFusedSmaaPost) &&
+        Deko3d::FoldPicaZcullIntoEndOf3dPostBarrier(
+            prePost, mDevice.ZcullEnabled(),
+            mZcullTracker.PendingInvalidate, mZcullTracker.CleanSinceInvalidate);
     if (prePost.EmitPreWfi) {
         dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
     }
     dkCmdBufBarrier(cmd, static_cast<DkBarrier>(prePost.Mode), prePost.Flags);
-    if (foldSmaaZcull) {
+    if (foldPostZcull) {
         mZcullTracker.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/true);
     }
     mDevice.ClearRenderTargetDirty();

@@ -358,7 +358,7 @@ bool PicaTargets::SetDepthSamplingEnabled(bool enabled) {
     return retiredAny;
 }
 
-bool PicaTargets::ResolveMsaaIfDirty(PicaTarget& target, bool fullExtent, bool* targetRebound) {
+bool PicaTargets::ResolveMsaaIfDirty(PicaTarget& target, bool fullExtent, bool* targetRebound, bool foldZcull) {
     (void)fullExtent;
     if (mDevice == nullptr) {
         target.MsaaColorDirty = false;
@@ -380,7 +380,8 @@ bool PicaTargets::ResolveMsaaIfDirty(PicaTarget& target, bool fullExtent, bool* 
         mDevice->ClearRenderTargetDirty();
         mDevice->ClearCompressedTargetDirty();
         dkCmdBufResolveImage(cmd, &target.ColorMsaaView, &target.ColorView);
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        dkCmdBufBarrier(cmd, DkBarrier_Full,
+                        DkInvalidateFlags_Image | (foldZcull ? DkInvalidateFlags_Zcull : 0U));
         mDevice->ClearRenderTargetDirty();
         mDevice->ClearCompressedTargetDirty();
         target.MsaaColorDirty = false;
