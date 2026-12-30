@@ -20,6 +20,7 @@
 #include <utility>
 
 #if defined(__SWITCH__)
+#include <switch.h>
 namespace Fast {
 uint64_t Deko3dShaderCompileEvents() noexcept;
 } // namespace Fast
@@ -1127,29 +1128,36 @@ struct DepthPrepassTunerSnapshot {
 };
 static DepthPrepassTunerSnapshot gDepthPrepassTunerSnapshot;
 
-GpuVariantTuner::Config MakeDepthPrepassTunerConfig() noexcept {
-  GpuVariantTuner::Config cfg;
-  // Require a clear >= 6% GPU win before doubling vertex draws with a depth
-  // prepass (hardware logs showed 10.82 vs 10.72 ms noise trips causing
-  // 19-22 ms spikes), abort hurting trials symmetrically in 2 frames, drop an
-  // unproven held prepass if a vertex-heavy cutscene/boss spikes >= 14.5 ms,
-  // lock a proven stage-winning prepass (>= 10% or >= 1.5 ms win) ON for the
-  // rest of the stage, and never probe prepass=off when GPU mean > 10.5 ms.
-  cfg.MinGain = 0.06;
-  cfg.TrialPictures = 12U;
-  cfg.TrialAbortRegressFraction = 0.12;
-  cfg.HoldBSpikeMs = 14.5;
-  cfg.LockProvenB = true;
-  cfg.ProvenBGain = 0.10;
-  cfg.ProvenBGainMs = 1.5;
-  cfg.ProbeOffMaxMeanMs = 10.5;
-  cfg.StartWithB = StarboardCtr::GetTitleHooks().StartDepthPrepassEnabled;
-  return cfg;
+GpuVariantTuner::Config MakeSchedulerDepthPrepassTunerConfig(bool docked) noexcept {
+  // Handheld keeps EnterMs=12.5 / MinGain=6%; docked lowers to EnterMs=11.0 /
+  // MinGain=4% where fill-rate share rises relative to vertex cost. Safety
+  // guards abort hurting trials symmetrically in 2 frames, drop an unproven
+  // held prepass on spikes >= 14.5 ms, lock a proven win ON for the stage, and
+  // avoid off-probes above 10.5 ms.
+  return MakeDepthPrepassTunerConfig(
+      docked, StarboardCtr::GetTitleHooks().StartDepthPrepassEnabled);
+}
+
+std::atomic<int8_t> gDepthPrepassDesiredDocked{-1};
+int8_t gDepthPrepassConsumedDocked = -1;
+
+bool ResolveInitialDepthPrepassDocked() noexcept {
+  const int8_t desired = gDepthPrepassDesiredDocked.load(std::memory_order_acquire);
+  if (desired >= 0) {
+    return desired != 0;
+  }
+#if defined(__SWITCH__)
+  return appletGetOperationMode() == AppletOperationMode_Console;
+#else
+  return false;
+#endif
 }
 
 GpuVariantTuner &DepthPrepassTuner() {
   static GpuVariantTuner tuner([] {
-    GpuVariantTuner initial(MakeDepthPrepassTunerConfig());
+    const bool docked = ResolveInitialDepthPrepassDocked();
+    gDepthPrepassConsumedDocked = docked ? 1 : 0;
+    GpuVariantTuner initial(MakeSchedulerDepthPrepassTunerConfig(docked));
     gDepthPrepassTunerSnapshot.State.store(
         static_cast<uint32_t>(initial.CurrentState()), std::memory_order_relaxed);
     gDepthPrepassTunerSnapshot.ChosenB.store(
@@ -1208,6 +1216,14 @@ void PublishDepthPrepassTunerSnapshot(const GpuVariantTuner &tuner) noexcept {
 }
 
 void ConsumePendingDepthPrepassSceneChange(GpuVariantTuner &tuner) noexcept {
+  const int8_t desiredDocked =
+      gDepthPrepassDesiredDocked.load(std::memory_order_acquire);
+  if (desiredDocked >= 0 && desiredDocked != gDepthPrepassConsumedDocked) {
+    gDepthPrepassConsumedDocked = desiredDocked;
+    tuner.NotifyDockModeChange(
+        MakeSchedulerDepthPrepassTunerConfig(desiredDocked != 0));
+    PublishDepthPrepassTunerSnapshot(tuner);
+  }
   const uint32_t pending =
       gDepthPrepassSceneChangeGeneration.load(std::memory_order_acquire);
   if (pending == gDepthPrepassConsumedSceneChangeGeneration) {
@@ -1222,7 +1238,8 @@ void ConsumePendingDepthPrepassSceneChange(GpuVariantTuner &tuner) noexcept {
     gDepthPrepassRetiredChoicesB += tuner.ChoicesB();
     gDepthPrepassRetiredChecks += tuner.Checks();
     gDepthPrepassRetiredChecksConfirmed += tuner.ChecksConfirmed();
-    tuner = GpuVariantTuner(MakeDepthPrepassTunerConfig());
+    tuner = GpuVariantTuner(
+        MakeSchedulerDepthPrepassTunerConfig(gDepthPrepassConsumedDocked > 0));
   } else {
     tuner.NotifySceneTransition();
   }
@@ -3099,6 +3116,13 @@ void SetSm3dlPicaDepthPrepassSamplingSuppressed(bool suppressed) noexcept {
 
 void NotifySm3dlPicaDepthPrepassSceneChange() noexcept {
   gDepthPrepassSceneChangeGeneration.fetch_add(1U, std::memory_order_release);
+}
+
+void SetSm3dlPicaDepthPrepassDockedMode(bool docked) noexcept {
+  const int8_t val = docked ? 1 : 0;
+  if (gDepthPrepassDesiredDocked.load(std::memory_order_relaxed) != val) {
+    gDepthPrepassDesiredDocked.store(val, std::memory_order_release);
+  }
 }
 
 int Sm3dlPicaConfiguredDepthPrepassMenuValue() {

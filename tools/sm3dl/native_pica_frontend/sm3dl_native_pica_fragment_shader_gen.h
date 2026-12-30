@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sm3dl_native_pica_draw_state.h"
+#include "fast/renderer3ds/pica_render_backend.h"
 #include "fast/renderer3ds/pica_tev_program.h"
 #include "fast/renderer3ds/pica_lighting_program.h"
 #include "fast/renderer3ds/pica_proctex_program.h"
@@ -132,7 +133,8 @@ bool Sm3dlPicaFragmentDepthIsRasterDepth(const Sm3dlPicaDecodedDrawState& state,
 
 // Maximum |NearPlane| (1/64 = +/- 262,144 Z24S8 units) folded to hardware
 // polygon-offset depth bias when DepthRange == -1.0F.
-inline constexpr float kSm3dlPicaMaxFoldedDepthBiasNearPlane = 0.015625F;
+inline constexpr float kSm3dlPicaMaxFoldedDepthBiasNearPlane =
+    Fast::Renderer3ds::kPicaMaxFoldedDepthBiasNearPlane;
 
 // True when a specialized program's affine PICA Z-buffer depth can be folded
 // into hardware viewport near/far or hardware depth bias (either default

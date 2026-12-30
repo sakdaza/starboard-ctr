@@ -59,6 +59,22 @@ struct AutoSavestateRingEntry {
     bool besideExecutable, const std::filesystem::path& executableDirectory,
     const std::filesystem::path& saveDataDirectory);
 
+struct SavestateLibraryPaths {
+  std::filesystem::path PreferencesPath;
+  std::filesystem::path DefaultDirectory;
+};
+
+// Resolves savestate preferences JSON and default storage directory, scoping
+// code-patched sessions under savestates/code_patch/ with a dedicated
+// savestates_code_patch.json so vanilla savestates and rewind slots remain
+// untouched when toggling an optional code patch.
+[[nodiscard]] SavestateLibraryPaths ResolveSavestateLibraryPaths(
+    const std::filesystem::path& configurationPath,
+    bool besideExecutable,
+    const std::filesystem::path& executableDirectory,
+    const std::filesystem::path& saveDataDirectory,
+    bool codePatchActive);
+
 enum class SavestateRequestKind : uint8_t { Save, Load };
 
 struct SavestateRequest {

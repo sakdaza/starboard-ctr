@@ -3884,17 +3884,60 @@ void PrioritizeAndCapBackgroundUpgradeJobs(std::vector<const StaticPrecompileSha
     }
 }
 
+uint64_t ComputeExtraFragmentStatesFingerprintFromBytes(std::string_view content) noexcept {
+    if (content.empty()) {
+        return 0ULL;
+    }
+    uint64_t hash = 14695981039346656037ULL;
+    for (unsigned char ch : content) {
+        hash ^= static_cast<uint64_t>(ch);
+        hash *= 1099511628211ULL;
+    }
+    const uint64_t size = static_cast<uint64_t>(content.size());
+    for (uint32_t shift = 0U; shift < 64U; shift += 8U) {
+        hash ^= (size >> shift) & 0xFFULL;
+        hash *= 1099511628211ULL;
+    }
+    return hash == 0ULL ? 1ULL : hash;
+}
+
+uint64_t ComputeExtraFragmentStatesFingerprint(
+    const std::filesystem::path& extraStatesPath) noexcept {
+    if (extraStatesPath.empty()) {
+        return 0ULL;
+    }
+    try {
+        std::ifstream input(extraStatesPath, std::ios::binary);
+        if (!input) {
+            return 0ULL;
+        }
+        std::string content((std::istreambuf_iterator<char>(input)),
+                            std::istreambuf_iterator<char>());
+        return ComputeExtraFragmentStatesFingerprintFromBytes(content);
+    } catch (...) {
+        return 0ULL;
+    }
+}
+
 std::string BuildShaderPrecompileStamp(std::string_view uamIdentity,
                                        bool fastMath,
                                        uint64_t romfsSize,
                                        uint64_t codeSize,
-                                       uint32_t recipeVersion) {
+                                       uint32_t recipeVersion,
+                                       uint64_t extraStatesFingerprint) {
     std::ostringstream oss;
     oss << "recipe=" << recipeVersion
         << " uam=" << (uamIdentity.empty() ? "none" : uamIdentity)
         << " fast=" << (fastMath ? 1 : 0)
         << " romfs=" << romfsSize
-        << " code=" << codeSize << "\n";
+        << " code=" << codeSize;
+    if (extraStatesFingerprint != 0ULL) {
+        char extraBuf[24];
+        std::snprintf(extraBuf, sizeof(extraBuf), " extra=%016llx",
+                      static_cast<unsigned long long>(extraStatesFingerprint));
+        oss << extraBuf;
+    }
+    oss << "\n";
     return oss.str();
 }
 
@@ -3916,7 +3959,8 @@ bool ShaderPrecompileStampIsCompatible(std::string_view stamp,
                                        uint64_t romfsSize,
                                        uint64_t codeSize,
                                        uint32_t minCompatibleRecipeVersion,
-                                       uint32_t currentRecipeVersion) {
+                                       uint32_t currentRecipeVersion,
+                                       uint64_t extraStatesFingerprint) {
     uint32_t existingVersion = 0U;
     if (!ParseShaderPrecompileStampRecipeVersion(stamp, existingVersion)) {
         return false;
@@ -3928,7 +3972,8 @@ bool ShaderPrecompileStampIsCompatible(std::string_view stamp,
     if (existingVersion < effectiveMin || existingVersion > currentRecipeVersion) {
         return false;
     }
-    return stamp == BuildShaderPrecompileStamp(uamIdentity, fastMath, romfsSize, codeSize, existingVersion);
+    return stamp == BuildShaderPrecompileStamp(
+                        uamIdentity, fastMath, romfsSize, codeSize, existingVersion, extraStatesFingerprint);
 }
 
 double EstimatePrecompileRemainingSeconds(size_t doneVert,
@@ -4343,12 +4388,16 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     const uint32_t minCompatibleRecipe = EffectiveMinCompatibleShaderRecipeVersion(
         StarboardCtr::GetTitleIdentity().MinCompatibleShaderRecipeVersion, fastMath, forceFastV8Upgrade);
 
+    const uint64_t extraStatesFingerprint =
+        sawExtraStates ? ComputeExtraFragmentStatesFingerprint(extraStatesPath) : 0ULL;
+
     // Fast path: stamp matches (or is within the title's compatible recipe range)
     // and pack file exists with a valid DKP1 header.
     bool updatingExistingPack = false;
     if (hasValidExistingPack && !existingStamp.empty()) {
         if (ShaderPrecompileStampIsCompatible(existingStamp, uamIdentity, fastMath, romfsSize, codeSize,
-                                              minCompatibleRecipe)) {
+                                              minCompatibleRecipe, kSwitchShaderPrecompileRecipeVersion,
+                                              extraStatesFingerprint)) {
             const auto [useV8, useV9, useV10, useV11] = applyExistingPackDialect();
             SetActiveShaderPackRecipeVersion(existingStampRecipe);
             // Clean any leftover boot partial logs only when actually present
@@ -4372,6 +4421,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
                 bgConfig.UamIdentity = uamIdentity;
                 bgConfig.RomfsSize = romfsSize;
                 bgConfig.CodeSize = codeSize;
+                bgConfig.ExtraStatesFingerprint = extraStatesFingerprint;
                 bgConfig.ExistingRecipeVersion = existingStampRecipe;
                 ArmPendingBackgroundShaderPackUpgrade(std::move(bgConfig));
                 std::fprintf(stderr,
@@ -4405,7 +4455,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     Fast::Deko3d::SetActiveFragmentFastMathV10(compileV10);
     Fast::Deko3d::SetActiveFragmentFastMathV11(compileV11);
     const std::string expectedStamp = BuildShaderPrecompileStamp(
-        uamIdentity, fastMath, romfsSize, codeSize, targetRecipe);
+        uamIdentity, fastMath, romfsSize, codeSize, targetRecipe, extraStatesFingerprint);
 
     // Remove stale partial log if compiler identity or stamp base changed.
     {
@@ -5298,8 +5348,13 @@ void BackgroundShaderPackUpgrader::WorkerMain() {
     const std::filesystem::path v8PartPath = mConfig.CacheDir / "deko3d-fast.v8.part";
     const std::filesystem::path v8PartStampPath = mConfig.CacheDir / "precompile-fast.v8.part.stamp";
     const std::filesystem::path v8StagedPackPath = mConfig.CacheDir / "deko3d-fast.v8.dkp1.tmp";
+    const uint64_t bgExtraFingerprint =
+        mConfig.ExtraStatesFingerprint != 0ULL
+            ? mConfig.ExtraStatesFingerprint
+            : ComputeExtraFragmentStatesFingerprint(mConfig.ExtraFragmentStatesPath);
     const std::string expectedV8Stamp = BuildShaderPrecompileStamp(
-        mConfig.UamIdentity, true, mConfig.RomfsSize, mConfig.CodeSize, kSwitchShaderPrecompileRecipeVersion);
+        mConfig.UamIdentity, true, mConfig.RomfsSize, mConfig.CodeSize,
+        kSwitchShaderPrecompileRecipeVersion, bgExtraFingerprint);
 
     if (!WaitUntilPacingAllowsWork()) {
         mCancelled.store(true, std::memory_order_release);

@@ -10,6 +10,7 @@
 #include "fast/renderer3ds/pica_texture_copy_plan.h"
 #include "fast/renderer3ds/pica_vertex_artifact.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -211,6 +212,36 @@ inline constexpr std::string_view kPicaDepthOnlyFragmentSource =
 // 5.6 -> 2.0 with either 4 or 16,000. Copies of far geometry pushed past the
 // far plane are dropped, which only forgoes their part of the saving.
 inline constexpr float kPicaDepthOnlyBiasUnits = 16000.0F;
+
+// Maximum |NearPlane| (1/64 = +/- 262,144 Z24S8 units) folded to hardware
+// polygon-offset depth bias when DepthRange == -1.0F on Z24S8 targets.
+inline constexpr float kPicaMaxFoldedDepthBiasNearPlane = 1.0F / 64.0F;
+inline constexpr float kPicaZ24DepthBiasUnitsPerUnit = 16777216.0F;
+
+// Global runtime gate for folding out-of-[0, 1] polygon-offset draws
+// (DepthRange == -1.0F, 0 < |NearPlane| <= kPicaMaxFoldedDepthBiasNearPlane)
+// into hardware depth bias instead of explicit gl_FragDepth.
+// Mode: 0 = off (default), 1 = fold + drop ZCULL frag_depth barrier,
+//       2 = fold + keep ZCULL frag_depth barrier (A/B).
+namespace detail {
+inline std::atomic<uint8_t>& PicaDepthBiasFoldModeSlot() noexcept {
+    static std::atomic<uint8_t> mode{0U};
+    return mode;
+}
+} // namespace detail
+
+inline void SetPicaDepthBiasFoldMode(uint8_t mode) noexcept {
+    detail::PicaDepthBiasFoldModeSlot().store(mode <= 2U ? mode : 0U,
+                                              std::memory_order_release);
+}
+
+[[nodiscard]] inline uint8_t PicaDepthBiasFoldMode() noexcept {
+    return detail::PicaDepthBiasFoldModeSlot().load(std::memory_order_acquire);
+}
+
+[[nodiscard]] inline bool PicaDepthBiasFoldEnabled() noexcept {
+    return PicaDepthBiasFoldMode() != 0U;
+}
 
 // Projects the full transient draw facade into the compact ordered metadata
 // retained by the shared Nintendo 3DS composition scheduler.

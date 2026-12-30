@@ -2076,7 +2076,21 @@ bool InterpolateVertexValues(
         const size_t totalBytes = leftBytes.size();
         const uint8_t* const leftData = leftBytes.data();
         const uint8_t* const rightData = rightBytes.data();
-        auto& destinationBytes = destination->MutableBytes();
+        const bool fullStrideOverwrite =
+            attribute.ByteOffset == 0U && attributeBytes == stride && (totalBytes % stride) == 0U;
+        auto& destinationBytes = [&]() -> std::vector<uint8_t>& {
+            if (fullStrideOverwrite && destination->SharedBytes != nullptr) {
+                destination->Bytes.resize(totalBytes);
+                destination->SharedBytes.reset();
+                destination->SharedBackingVersion = 0U;
+                destination->SharedByteOffset = 0U;
+                destination->SharedByteSize = 0U;
+                destination->ContentVersion = 0U;
+                destination->ContentVersionAvailable = false;
+                return destination->Bytes;
+            }
+            return destination->MutableBytes();
+        }();
         uint8_t* const dstData = destinationBytes.data();
 
         switch (attribute.Format) {
@@ -13996,14 +14010,94 @@ void InterpolateVisualVertexUniforms(
     if (previousProgram && currentProgram) {
         if (currentProgram->CmbTextureCoordinates[0] || currentProgram->CmbTextureCoordinates[1] ||
             currentProgram->CmbTextureCoordinates[2]) {
-            const auto previousTranslations = DescribeSm3dlTextureTranslations(
-                previousProgram->CmbTextureCoordinates, before, previous.VertexShader.Uniforms.BooleanMask,
-                previous.State, previous.FragmentShader.Uniforms.FragmentControl[2]);
-            const auto currentTranslations = DescribeSm3dlTextureTranslations(
-                currentProgram->CmbTextureCoordinates, after, current.VertexShader.Uniforms.BooleanMask,
-                current.State, current.FragmentShader.Uniforms.FragmentControl[2]);
-            Fast::Renderer3ds::InterpolatePicaTextureTranslations(
-                before, after, previousTranslations, currentTranslations, alpha, vertexUniforms.Floats);
+            // CMB texture translations only live in uniform rows 10, 11, 14, 15, 17, 18.
+            // When none of those 6 rows changed between endpoints, both endpoints share
+            // identical translation value and bias, so InterpolatePicaTextureTranslations
+            // is provably a no-op. When one did change, cache DescribeSm3dlTextureTranslations
+            // in a 64-slot thread-local L1 table mirroring the non-CMB taint cache.
+            constexpr uint64_t kCmbTexTranslationRowMask =
+                (uint64_t{1} << 10U) | (uint64_t{1} << 11U) |
+                (uint64_t{1} << 14U) | (uint64_t{1} << 15U) |
+                (uint64_t{1} << 17U) | (uint64_t{1} << 18U);
+            if (changedRows == nullptr || ((*changedRows)[0] & kCmbTexTranslationRowMask) != 0ULL) {
+                struct CmbTexTransL1Key {
+                    uint64_t PackedMeta = 0ULL;
+                    uint32_t Booleans = 0U;
+                    uint32_t Pad = 0U;
+                    std::array<std::array<float, 4>, 11> Rows{};
+                };
+                struct CmbTexTransL1Slot {
+                    bool Valid = false;
+                    CmbTexTransL1Key Key{};
+                    Fast::Renderer3ds::PicaTextureTranslations Value{};
+                };
+                static thread_local std::array<CmbTexTransL1Slot, 64> cmbTexTransL1{};
+                const auto describeCached = [&](const Sm3dlCmbTextureCoordinates& proven,
+                                                const VisualUniformFloats& floats,
+                                                uint32_t booleans,
+                                                const Sm3dlPicaDecodedDrawState& drawState,
+                                                uint32_t textureControl)
+                    -> Fast::Renderer3ds::PicaTextureTranslations {
+                    uint64_t meta =
+                        (proven[0] ? 1ULL : 0ULL) |
+                        (proven[1] ? 2ULL : 0ULL) |
+                        (proven[2] ? 4ULL : 0ULL) |
+                        ((textureControl & (1U << 10U)) != 0U ? 8ULL : 0ULL) |
+                        (drawState.ShaderInterface.GeometryShaderEnabled ? 16ULL : 0ULL) |
+                        (drawState.Texture2UsesCoordinate1 ? 32ULL : 0ULL);
+                    for (size_t unit = 0U; unit < 3U; ++unit) {
+                        const auto& tex = drawState.Textures[unit];
+                        const uint64_t bits =
+                            (tex.Enabled ? 1ULL : 0ULL) |
+                            ((static_cast<uint64_t>(tex.Type) & 0x7ULL) << 1U) |
+                            ((static_cast<uint64_t>(tex.WrapS) & 0x7ULL) << 4U) |
+                            ((static_cast<uint64_t>(tex.WrapT) & 0x7ULL) << 7U);
+                        meta |= bits << (8U + unit * 12U);
+                    }
+                    CmbTexTransL1Key key{};
+                    key.PackedMeta = meta;
+                    key.Booleans = booleans;
+                    key.Rows[0] = floats[89];
+                    key.Rows[1] = floats[91];
+                    key.Rows[2] = floats[92];
+                    key.Rows[3] = floats[93];
+                    key.Rows[4] = floats[95];
+                    key.Rows[5] = floats[10];
+                    key.Rows[6] = floats[11];
+                    key.Rows[7] = floats[14];
+                    key.Rows[8] = floats[15];
+                    key.Rows[9] = floats[17];
+                    key.Rows[10] = floats[18];
+                    uint64_t hash = meta ^ (static_cast<uint64_t>(booleans) * 0x9E3779B97F4A7C15ULL);
+                    uint64_t w0 = 0ULL;
+                    uint64_t w1 = 0ULL;
+                    std::memcpy(&w0, &key.Rows[5][2], 8U);
+                    std::memcpy(&w1, &key.Rows[6][2], 8U);
+                    hash ^= (w0 * 0xBF58476D1CE4E5B9ULL) ^ (w1 * 0x94D049BB133111EBULL);
+                    hash ^= hash >> 33U;
+                    auto& slot = cmbTexTransL1[static_cast<size_t>(hash) & 63U];
+                    if (slot.Valid &&
+                        std::memcmp(&slot.Key, &key, sizeof(CmbTexTransL1Key)) == 0) [[likely]] {
+                        return slot.Value;
+                    }
+                    const auto described = DescribeSm3dlTextureTranslations(
+                        proven, floats, booleans, drawState, textureControl);
+                    slot.Valid = true;
+                    slot.Key = key;
+                    slot.Value = described;
+                    return described;
+                };
+                const auto previousTranslations = describeCached(
+                    previousProgram->CmbTextureCoordinates, before,
+                    previous.VertexShader.Uniforms.BooleanMask,
+                    previous.State, previous.FragmentShader.Uniforms.FragmentControl[2]);
+                const auto currentTranslations = describeCached(
+                    currentProgram->CmbTextureCoordinates, after,
+                    current.VertexShader.Uniforms.BooleanMask,
+                    current.State, current.FragmentShader.Uniforms.FragmentControl[2]);
+                Fast::Renderer3ds::InterpolatePicaTextureTranslations(
+                    before, after, previousTranslations, currentTranslations, alpha, vertexUniforms.Floats);
+            }
         } else if (previousProgram->ProgramWords && previousProgram->SwizzleWords &&
                    currentProgram->ProgramWords && currentProgram->SwizzleWords &&
                    !currentProgram->ProgramWords->empty() && !currentProgram->SwizzleWords->empty()) {
@@ -16288,6 +16382,39 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
             sampled.BlendConstantColor.reset();
         }
         if ((delta.PerInstanceVertex || delta.PerVertex) && alpha <= 1.0F) {
+            const bool allowFlatU8Color = FlatLayerDraw(currentDraw);
+            const auto bindingFullyOverwritten =
+                [&](const Sm3dlPicaVulkanVertexBinding& curBinding, size_t bindingIdx) noexcept -> bool {
+                if (curBinding.ByteStride == 0U) return false;
+                const bool rateEnabled =
+                    (curBinding.InputRate == Sm3dlPicaVertexInputRate::PerVertex && delta.PerVertex) ||
+                    (curBinding.InputRate == Sm3dlPicaVertexInputRate::PerInstance && delta.PerInstanceVertex);
+                if (!rateEnabled) return false;
+                const auto curBytes = curBinding.ResolvedBytes();
+                if (curBytes.empty() || (curBytes.size() % curBinding.ByteStride) != 0U) return false;
+                const auto* prevBinding =
+                    FindVertexBindingHint(previousDraw, curBinding.Binding, bindingIdx);
+                if (prevBinding == nullptr || prevBinding->InputRate != curBinding.InputRate ||
+                    prevBinding->ByteStride != curBinding.ByteStride ||
+                    prevBinding->ResolvedBytes().size() != curBytes.size()) {
+                    return false;
+                }
+                for (const auto& attr : currentDraw.VertexAttributes) {
+                    if (attr.Binding != curBinding.Binding) continue;
+                    const bool allowU8 = allowFlatU8Color && attr.Location != 0U && attr.ComponentCount == 4U;
+                    if ((attr.Format == Sm3dlPicaVertexFormat::UnsignedByte && !allowU8) ||
+                        (currentDraw.VertexShader.TemporalProgram &&
+                         !Fast::Renderer3ds::IsPicaVertexInputContinuousForPresentation(
+                             currentDraw.VertexShader.TemporalProgram->Hooks, attr.Location))) {
+                        continue;
+                    }
+                    const size_t attrBytes = VertexFormatByteSize(attr.Format) * attr.ComponentCount;
+                    if (attr.ByteOffset == 0U && attrBytes == curBinding.ByteStride) {
+                        return true;
+                    }
+                }
+                return false;
+            };
             const auto& srcBindings = currentDraw.VertexBindings;
             auto& dstBindings = sampled.VertexBindings;
             dstBindings.resize(srcBindings.size());
@@ -16305,13 +16432,16 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
                 d.SharedByteOffset = s.SharedByteOffset;
                 d.SharedByteSize = s.SharedByteSize;
                 if (s.SharedBytes == nullptr) {
-                    d.Bytes.assign(s.Bytes.begin(), s.Bytes.end());
+                    if (bindingFullyOverwritten(s, k)) {
+                        d.Bytes.resize(s.Bytes.size());
+                    } else {
+                        d.Bytes.assign(s.Bytes.begin(), s.Bytes.end());
+                    }
                 } else {
                     d.Bytes.clear();
                 }
             }
             sampled.HasVertexBindingOverrides = true;
-            const bool allowFlatU8Color = FlatLayerDraw(currentDraw);
             if (delta.PerInstanceVertex) {
                 InterpolateVertexValues(previousDraw, currentDraw, alpha, Sm3dlPicaVertexInputRate::PerInstance,
                                         sampled.VertexBindings, allowFlatU8Color);
@@ -16514,9 +16644,9 @@ bool ReadsCameraRows(const Sm3dlPicaVulkanDrawPlan& draw) {
 // for camera-motion measurement and unpaired draw carry when Hooks.Transform
 // is unavailable.
 std::optional<Fast::Renderer3ds::PicaVertexTransformLayout> NonNw4cDp4CameraLayout(
-    const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
+    const Sm3dlPicaVulkanDrawPlan& draw, bool requireCameraRowsEnabled = true) noexcept {
     if (gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) ||
-        !CarryCameraRowsEnabled() || NonNw4cFlatOrthoDraw(draw) ||
+        (requireCameraRowsEnabled && !CarryCameraRowsEnabled()) || NonNw4cFlatOrthoDraw(draw) ||
         !draw.VertexShader.TemporalProgram) {
         return std::nullopt;
     }
@@ -16540,10 +16670,10 @@ std::optional<Fast::Renderer3ds::PicaVertexTransformLayout> NonNw4cDp4CameraLayo
 // The layout an UNPAIRED draw is carried with: its own, NW4C camera rows, or
 // detected non-NW4C DP4 projection+view camera rows.
 std::optional<Fast::Renderer3ds::PicaVertexTransformLayout> ResolveCarryLayoutUnpaired(
-    const Sm3dlPicaVulkanDrawPlan& draw) {
+    const Sm3dlPicaVulkanDrawPlan& draw, bool forCameraDonor = false) {
     if (const auto* layout = CarryLayout(draw)) return *layout;
-    if (CarryCameraRowsEnabled() && ReadsCameraRows(draw)) return CarryCameraRowsLayout();
-    return NonNw4cDp4CameraLayout(draw);
+    if ((forCameraDonor || CarryCameraRowsEnabled()) && ReadsCameraRows(draw)) return CarryCameraRowsLayout();
+    return NonNw4cDp4CameraLayout(draw, /*requireCameraRowsEnabled=*/!forCameraDonor);
 }
 
 const Fast::Renderer3ds::PicaVertexTransformLayout* CarryLayoutUnpaired(const Sm3dlPicaVulkanDrawPlan& draw) {
@@ -16586,7 +16716,8 @@ thread_local uint64_t gParticleRejectReads = 0;
 
 uint64_t CollectParticleMatrixBases(const Sm3dlPicaVulkanDrawPlan& draw) {
     gParticleReject = 0;
-    if (!CarryParticlesEnabled() || !gNw4cViewMatrixUniforms.load(std::memory_order_relaxed)) { gParticleReject = 1; return 0ULL; }
+    if (!CarryParticlesEnabled()) { gParticleReject = 1; return 0ULL; }
+    const bool nw4cCarry = gNw4cViewMatrixUniforms.load(std::memory_order_relaxed);
     const auto& program = draw.VertexShader.TemporalProgram;
     if (!program || program->UsesWorldProjectionRows || !program->ProgramWords || program->ProgramWords->empty() ||
         !program->SwizzleWords || program->SwizzleWords->empty()) {
@@ -16597,10 +16728,11 @@ uint64_t CollectParticleMatrixBases(const Sm3dlPicaVulkanDrawPlan& draw) {
     const DrawUniformReads reads = UniformReadsByDraw(draw);
     const uint64_t directOnly0 = reads.Direct[0] & ~reads.Indexed[0];
     const uint64_t directOnly1 = reads.Direct[1] & ~reads.Indexed[1];
-    // Program must read c0-c3 directly, read c32-c34 via the address register, and never read c86-c92.
+    // Program must read c0-c3 directly, read c32-c34 via the address register, and
+    // (on NW4C titles) never read c86-c92.
     constexpr uint64_t kCameraRowMaskHigh = ((uint64_t{1} << 7U) - 1ULL) << (0x56U - 64U);
     if ((directOnly0 & 0xFULL) != 0xFULL || ((reads.Indexed[0] >> 32U) & 0x7ULL) != 0x7ULL ||
-        (reads.Direct[1] & kCameraRowMaskHigh) != 0ULL) {
+        (nw4cCarry && (reads.Direct[1] & kCameraRowMaskHigh) != 0ULL)) {
         { gParticleReject = 4; return 0ULL; }
     }
     // Perspective or not is decided from the evaluated clip w below, not from the pattern of c0-c3:
@@ -18073,7 +18205,8 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
     } cameraRowsMemo;
     const bool cameraFromRows = gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) &&
                                 (CarryCameraRowsEnabled() || CarryParticlesEnabled());
-    const bool cameraFromNonNw4cDp4 = !nw4cCarry && CarryCameraRowsEnabled();
+    const bool cameraFromNonNw4cDp4 =
+        !nw4cCarry && (CarryCameraRowsEnabled() || CarryParticlesEnabled());
     struct NonNw4cDp4MemoEntry {
         uint64_t ProgramKey = 0U;
         Dp4CameraUniformRows Rows{};
@@ -18332,7 +18465,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
             const auto& donor = current.Draws[carry.Candidates[best].Current];
             const auto& donorPrevious =
                 previous.Draws[matching.PreviousByCurrent[carry.Candidates[best].Current]->PreviousIndex];
-            const auto resolvedDonor = ResolveCarryLayoutUnpaired(donor);
+            const auto resolvedDonor = ResolveCarryLayoutUnpaired(donor, /*forCameraDonor=*/true);
             const auto& layout = resolvedDonor ? *resolvedDonor : CarryCameraRowsLayout();
             carry.ProjectionCurrent = ReadProjection(layout, donor.VertexShader.Uniforms.Floats);
             carry.ProjectionPrevious = ReadProjection(layout, donorPrevious.VertexShader.Uniforms.Floats);
@@ -18439,7 +18572,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         // collide in CarryBlinkSignature (vkey, fkey, VertexCount) and must never
         // be mistaken for damage-blinking characters by BlinkHistory.
         std::optional<std::array<uint8_t, 4>> unmatchedParticleProjPerm;
-        if (carryParticles && nw4cCarry && carry.Camera && IsMatchedParticleCarryCandidate(draw, topInput)) {
+        if (carryParticles && carry.Camera && IsMatchedParticleCarryCandidate(draw, topInput)) {
             unmatchedParticleProjPerm =
                 MatchParticleSceneProjection(draw.VertexShader.Uniforms.Floats, carry.ProjectionCurrent);
         }
@@ -18527,7 +18660,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         for (size_t d = 0U; d < currentParticleDraws.size(); ++d) {
             matchedByDraw[d].clear();
         }
-        if (carry.HasCameraViews) {
+        if (carry.HasCameraViews && nw4cCarry) {
             if (scratch.CurWorldSlotCache.MatchesFrameAndView(previous, carry.ViewPreviousInv)) {
                 std::swap(scratch.PrevWorldSlotCache, scratch.CurWorldSlotCache);
             }
@@ -19003,7 +19136,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         uint64_t particleBases = 0ULL;
         std::array<uint8_t, 4> particleProjPerm{0U, 1U, 2U, 3U};
         if (!ResolveCarryLayoutUnpaired(draw).has_value()) {
-            if (!carryParticles) continue;
+            if (!carryParticles || !nw4cCarry) continue;
             if (!carry.Camera) {
                 if (knownWorld && cachedParticleBases(previous, p, scratch.PrevParticleCache) != 0ULL) {
                     ++carry.Stats.WithoutCamera;
@@ -19458,6 +19591,9 @@ bool Sm3dlPicaPreparedVisualTransition::Prepare(
     mImpl->Transition = AnalyzeVisualTransitionWithMatching(
         previous, current, mImpl->Matching, &mImpl->DrawDeltas, &mImpl->TopTargetDeltas, &preparedViews,
         &mImpl->MoveHistoryState);
+    ShareVisualPaletteMotions(previous, current, mImpl->Matching.PreviousByCurrent, mImpl->Palettes,
+                              mImpl->PaletteScratch);
+    mImpl->PalettesReady = true;
     if (timing != nullptr) {
         const uint64_t finished = armGetSystemTick();
         timing->MatchingNanoseconds += armTicksToNs(analysisStart - matchingStart);
@@ -19475,6 +19611,9 @@ bool Sm3dlPicaPreparedVisualTransition::Prepare(
     mImpl->Transition = AnalyzeVisualTransitionWithMatching(
         previous, current, mImpl->Matching, &mImpl->DrawDeltas, &mImpl->TopTargetDeltas, &preparedViews,
         &mImpl->MoveHistoryState);
+    ShareVisualPaletteMotions(previous, current, mImpl->Matching.PreviousByCurrent, mImpl->Palettes,
+                              mImpl->PaletteScratch);
+    mImpl->PalettesReady = true;
     if (timing != nullptr) {
         const auto finished = std::chrono::steady_clock::now();
         timing->MatchingNanoseconds += static_cast<uint64_t>(
@@ -19551,7 +19690,7 @@ bool Sm3dlPicaPreparedVisualTransition::Prepare(
                              "  particles enabled=%d world_projection=%d c0_c3_direct=%d c32_c34_indexed=%d "
                              "camera_rows=%d c3_pattern=%d proj_match=%d vertices_ok=%d bases=%llx reject=%d direct0=%016llx "
                              "indexed0=%016llx vertex_reads0=%016llx\n",
-                             CarryParticlesEnabled() && gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) ? 1 : 0,
+                             CarryParticlesEnabled() ? 1 : 0,
                              program.UsesWorldProjectionRows ? 1 : 0,
                              (directOnly0 & 0xFULL) == 0xFULL ? 1 : 0,
                              ((reads.Indexed[0] >> 32U) & 0x7ULL) == 0x7ULL ? 1 : 0,

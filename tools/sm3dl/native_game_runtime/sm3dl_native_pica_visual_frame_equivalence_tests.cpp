@@ -1474,6 +1474,208 @@ void TestNonNw4cCameraCutDetection() {
     SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
 }
 
+void TestNonNw4cParticleCameraCarry() {
+    SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
+    SetSm3dlPicaVisualCarryCameraRowsOverride(0);
+    SetSm3dlPicaVisualCarryParticlesOverride(1);
+
+    constexpr uint32_t kTopColor = 0x18650000U;
+    const auto f1Addr = [](uint32_t op, uint32_t dst, uint32_t idx, uint32_t src1, uint32_t src2,
+                           uint32_t desc) -> uint32_t {
+        return (op << 26U) | ((dst & 0x1FU) << 21U) | ((idx & 0x3U) << 19U) |
+               ((src1 & 0x7FU) << 12U) | ((src2 & 0x1FU) << 7U) | (desc & 0x7FU);
+    };
+    const auto swizDesc = [](uint32_t mask) -> uint32_t {
+        return (mask & 0xFU) | (0x1BU << 5U) | (0x1BU << 14U) | (0x1BU << 23U);
+    };
+    const auto swizDescWzyxSrc2 = [](uint32_t mask) -> uint32_t {
+        return (mask & 0xFU) | (0x1BU << 5U) | (0xE4U << 14U) | (0x1BU << 23U);
+    };
+    const std::array<std::array<float, 4>, 4> sceneProj{{{0.0F, 2.4142136F, 0.0F, 0.0F},
+                                                         {-1.4485281F, 0.0F, 0.0F, 0.0F},
+                                                         {0.0F, 0.0F, -1.001001F, -10.01001F},
+                                                         {0.0F, 0.0F, -1.0F, 0.0F}}};
+
+    // Generic non-NW4C 3D DP4 world shader: DP4 view c4..c6 (v0 -> r0), DP4 proj c0..c3 (r0 -> o0).
+    auto dp4DonorProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+    dp4DonorProg->UsesWorldProjectionRows = false;
+    dp4DonorProg->OutputSemantics[0] = {0U, 0U};
+    dp4DonorProg->OutputSemantics[1] = {0U, 1U};
+    dp4DonorProg->OutputSemantics[2] = {0U, 2U};
+    dp4DonorProg->OutputSemantics[3] = {0U, 3U};
+    dp4DonorProg->ProgramWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+        f1Addr(0x02U, 16U, 0U, 32U + 4U, 0U, 1U),
+        f1Addr(0x02U, 16U, 0U, 32U + 5U, 0U, 2U),
+        f1Addr(0x02U, 16U, 0U, 32U + 6U, 0U, 3U),
+        f1Addr(0x02U, 0U, 0U, 32U + 0U, 16U, 1U),
+        f1Addr(0x02U, 0U, 0U, 32U + 1U, 16U, 2U),
+        f1Addr(0x02U, 0U, 0U, 32U + 2U, 16U, 3U),
+        f1Addr(0x02U, 0U, 0U, 32U + 3U, 16U, 4U),
+        0x22U << 26U,
+    });
+    dp4DonorProg->SwizzleWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+        swizDesc(0xFU), swizDesc(0x8U), swizDesc(0x4U), swizDesc(0x2U), swizDesc(0x1U),
+    });
+
+    // Indexed particle batch shader: mova a0.x, v0.x; dp4 r0, c32..34[a0.x], v1; dp4 o0, c0..3, r0.wzyx.
+    auto particleProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+    particleProg->UsesWorldProjectionRows = false;
+    particleProg->UsesAddressRegister = true;
+    particleProg->OutputSemantics[0] = {0U, 0U};
+    particleProg->OutputSemantics[1] = {0U, 1U};
+    particleProg->OutputSemantics[2] = {0U, 2U};
+    particleProg->OutputSemantics[3] = {0U, 3U};
+    particleProg->ProgramWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+        f1Addr(0x12U, 0U, 0U, 0U, 0U, 1U),
+        f1Addr(0x02U, 16U, 1U, 32U + 32U, 1U, 1U),
+        f1Addr(0x02U, 16U, 1U, 32U + 33U, 1U, 2U),
+        f1Addr(0x02U, 16U, 1U, 32U + 34U, 1U, 3U),
+        f1Addr(0x13U, 16U, 0U, 32U + 4U, 0U, 4U),
+        f1Addr(0x02U, 0U, 0U, 32U + 0U, 16U, 5U),
+        f1Addr(0x02U, 0U, 0U, 32U + 1U, 16U, 6U),
+        f1Addr(0x02U, 0U, 0U, 32U + 2U, 16U, 7U),
+        f1Addr(0x02U, 0U, 0U, 32U + 3U, 16U, 8U),
+        0x22U << 26U,
+    });
+    particleProg->SwizzleWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+        swizDesc(0xFU), swizDesc(0x8U), swizDesc(0x4U), swizDesc(0x2U), swizDesc(0x1U),
+        swizDescWzyxSrc2(0x8U), swizDescWzyxSrc2(0x4U), swizDescWzyxSrc2(0x2U), swizDescWzyxSrc2(0x1U),
+    });
+
+    const auto makeDonor = [&](uint64_t subId, uint32_t idx, float viewTx) {
+        Sm3dlPicaVulkanDrawPlan plan;
+        plan.SubmissionId = subId;
+        plan.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+        plan.Composition.Layer = Sm3dlPicaCompositionLayer::OpaqueWorld;
+        plan.Composition.TemporalIdentity = {900U + idx, 0x9000U + idx, 0x9100U, 1U, 1U};
+        plan.VertexShader.StateKey = 0x30B00001ULL;
+        plan.FragmentShader.StateKey = 0x30B00002ULL;
+        plan.VertexShader.TemporalProgram = dp4DonorProg;
+        plan.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+        plan.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+        plan.State.Framebuffer.Width = 240U;
+        plan.State.Framebuffer.Height = 400U;
+        plan.State.Viewport.HalfWidth = 120.0F;
+        plan.State.Viewport.HalfHeight = 200.0F;
+        plan.State.Viewport.DepthRange = 1.0F;
+        plan.State.OutputMerger.ColorWriteMask = 0x0FU;
+        plan.State.OutputMerger.Depth.TestEnabled = true;
+        plan.State.OutputMerger.Depth.WriteEnabled = true;
+        plan.State.OutputMerger.Depth.Compare = Sm3dlPicaCompareFunction::LessOrEqual;
+        plan.VertexCount = 24U + idx;
+        auto& f = plan.VertexShader.Uniforms.Floats;
+        for (size_t r = 0U; r < 4U; ++r) f[r] = sceneProj[r];
+        f[4U] = {1.0F, 0.0F, 0.0F, viewTx};
+        f[5U] = {0.0F, 1.0F, 0.0F, 0.0F};
+        f[6U] = {0.0F, 0.0F, 1.0F, -200.0F};
+        return plan;
+    };
+
+    const auto makeParticle = [&](uint64_t subId, uint32_t texAddr, float particleViewX, size_t quadCount) {
+        Sm3dlPicaVulkanDrawPlan plan;
+        plan.SubmissionId = subId;
+        plan.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+        plan.Composition.Layer = Sm3dlPicaCompositionLayer::Unknown;
+        plan.VertexShader.StateKey = 0x30B10001ULL;
+        plan.FragmentShader.StateKey = 0x30B10002ULL;
+        plan.VertexShader.TemporalProgram = particleProg;
+        plan.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+        plan.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+        plan.State.Framebuffer.Width = 240U;
+        plan.State.Framebuffer.Height = 400U;
+        plan.State.Viewport.HalfWidth = 120.0F;
+        plan.State.Viewport.HalfHeight = 200.0F;
+        plan.State.Viewport.DepthRange = 1.0F;
+        plan.State.OutputMerger.ColorWriteMask = 0x0FU;
+        plan.State.OutputMerger.Depth.TestEnabled = true;
+        plan.State.OutputMerger.Depth.WriteEnabled = false;
+        plan.State.OutputMerger.Depth.Compare = Sm3dlPicaCompareFunction::LessOrEqual;
+        plan.State.Textures[0].Enabled = true;
+        plan.State.Textures[0].PhysicalAddress = texAddr;
+        plan.State.Textures[0].Width = 64U;
+        plan.State.Textures[0].Height = 64U;
+        struct PVert {
+            float a0Idx;
+            float pos[3];
+        };
+        Sm3dlPicaVulkanVertexBinding vb;
+        vb.Binding = 0U;
+        vb.ByteStride = sizeof(PVert);
+        vb.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+        vb.Bytes.resize(quadCount * 6U * sizeof(PVert));
+        for (size_t p = 0U; p < quadCount; ++p) {
+            for (size_t q = 0U; q < 6U; ++q) {
+                PVert v{};
+                v.a0Idx = 0.0F;
+                v.pos[0] = (q % 2U == 0U) ? -0.5F : 0.5F;
+                v.pos[1] = (q % 3U == 0U) ? -0.5F : 0.5F;
+                v.pos[2] = 0.0F;
+                std::memcpy(vb.Bytes.data() + (p * 6U + q) * sizeof(PVert), &v, sizeof(PVert));
+            }
+        }
+        plan.VertexBindings.push_back(std::move(vb));
+        plan.VertexAttributes.push_back({0U, 0U, Sm3dlPicaVertexFormat::Float, 1U, 0U});
+        plan.VertexAttributes.push_back({1U, 0U, Sm3dlPicaVertexFormat::Float, 3U, 4U});
+        plan.VertexCount = static_cast<uint32_t>(quadCount * 6U);
+        auto& f = plan.VertexShader.Uniforms.Floats;
+        for (size_t r = 0U; r < 4U; ++r) {
+            f[r] = {sceneProj[r][3], sceneProj[r][2], sceneProj[r][1], sceneProj[r][0]};
+        }
+        f[4U] = {0.0F, 0.0F, 0.0F, 1.0F};
+        f[32U] = {1.0F, 0.0F, 0.0F, particleViewX};
+        f[33U] = {0.0F, 1.0F, 0.0F, 0.0F};
+        f[34U] = {0.0F, 0.0F, 1.0F, -100.0F};
+        return plan;
+    };
+
+    Sm3dlPicaVisualFrame prev, cur;
+    prev.Sequence = 30101U;
+    cur.Sequence = 30102U;
+    prev.TopTransfer.InputPhysicalAddress = kTopColor;
+    cur.TopTransfer.InputPhysicalAddress = kTopColor;
+    prev.Draws.push_back(makeDonor(1U, 0U, 0.0F));
+    prev.Draws.push_back(makeDonor(2U, 1U, 0.0F));
+    // Previous-only particle batch (different quad count & texture -> unpaired; must NOT be re-inserted).
+    prev.Draws.push_back(makeParticle(3U, 0x18100000U, 10.0F, 2U));
+    cur.Draws.push_back(makeDonor(11U, 0U, 20.0F));
+    cur.Draws.push_back(makeDonor(12U, 1U, 20.0F));
+    // Current-only unpaired particle batch (must be camera-carried halfway back by -10.0 at alpha=0.5).
+    cur.Draws.push_back(makeParticle(13U, 0x18200000U, 50.0F, 1U));
+
+    Sm3dlPicaPreparedVisualTransition tr;
+    tr.SetOptions({false, true});
+    Sm3dlPicaVisualFrameViewSample sample;
+    Require(tr.Prepare(prev, cur) && tr.Sample(prev, cur, 0.5F, sample),
+            "Wave 30B: non-NW4C DP4 particle carry Prepare/Sample failed");
+    Require(tr.PreviousIndexOf(2U) < 0,
+            "Wave 30B: fluctuating-count particle batch must stay unpaired");
+    Require(sample.Draws.size() == cur.Draws.size(),
+            "Wave 30B: non-NW4C mode must keep current particle geometry without re-inserting previous-only particles");
+    const auto& carried = sample.Draws[2U];
+    Require(carried.BasePlan != nullptr && carried.BasePlan->VertexCount == 6U &&
+                carried.VertexUniforms.has_value() &&
+                std::fabs(carried.VertexUniforms->Floats[32U][3] - 40.0F) < 0.1F,
+            "Wave 30B: non-NW4C unpaired particle batch must carry c32..c34 smoothly via DP4 camera");
+
+    // Turning particle carry off must leave the unpaired particle batch untouched.
+    SetSm3dlPicaVisualCarryParticlesOverride(0);
+    Sm3dlPicaPreparedVisualTransition trOff;
+    trOff.SetOptions({false, true});
+    Sm3dlPicaVisualFrameViewSample sampleOff;
+    Require(trOff.Prepare(prev, cur) && trOff.Sample(prev, cur, 0.5F, sampleOff),
+            "Wave 30B: non-NW4C particle carry disabled Prepare/Sample failed");
+    const auto& uncarried = sampleOff.Draws[2U];
+    const float uncarriedX = uncarried.VertexUniforms.has_value()
+                                 ? uncarried.VertexUniforms->Floats[32U][3]
+                                 : uncarried.BasePlan->VertexShader.Uniforms.Floats[32U][3];
+    Require(std::fabs(uncarriedX - 50.0F) < 1.0e-4F,
+            "Wave 30B: disabling CarryParticles must leave non-NW4C unpaired particle batch uncarried");
+
+    SetSm3dlPicaVisualCarryCameraRowsOverride(-1);
+    SetSm3dlPicaVisualCarryParticlesOverride(-1);
+    SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+}
+
 void TestWarmShaderStateMapPlanLookup() {
     Sm3dlPicaDrawSubmission base{};
     base.Id = 42U;
@@ -1812,6 +2014,7 @@ int main(int argc, char** argv) {
     TestSyntheticLightingRevisionMemo();
     TestNonNw4cFlatOrthoUvGuard();
     TestNonNw4cCameraCutDetection();
+    TestNonNw4cParticleCameraCarry();
     TestWarmShaderStateMapPlanLookup();
     std::puts("sm3dl_native_pica_visual_frame_equivalence_tests: ok");
     return 0;

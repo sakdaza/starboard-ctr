@@ -1,5 +1,6 @@
 #include "sm3dl_switch_shader_precompile.h"
 
+#include "ctr_code_patch_loader.h"
 #include "fast/backends/gfx_deko3d_shader_pack.h"
 #include "fast/backends/pica_ab_cycle.h"
 #include "fast/renderer3ds/pica_gl_shader_dialect.h"
@@ -2439,6 +2440,81 @@ void RunSyntheticTests() {
             Sm3dlNativeGame::LoadPartialPrecompileLog(cancelPartPath, cancelRecovered);
         Require(cancelRec == cancelRes.CompiledOk,
                 "parallel pool cancellation must flush all completed shaders to partial log");
+    }
+
+    // Wave 30B: extra_fragment_states.txt stamp fingerprinting & code-patch base code.bin invariance.
+    {
+        const std::filesystem::path missingExtra = tmpDir / "no_such_extra_fragment_states.txt";
+        const std::filesystem::path emptyExtra = tmpDir / "empty_extra_fragment_states.txt";
+        const std::filesystem::path extraA = tmpDir / "extra_a.txt";
+        const std::filesystem::path extraB = tmpDir / "extra_b.txt";
+        {
+            std::ofstream f(emptyExtra, std::ios::binary | std::ios::trunc);
+        }
+        {
+            std::ofstream f(extraA, std::ios::binary | std::ios::trunc);
+            f << "080=1 0e0=5 explicit_depth=1\n";
+        }
+        {
+            std::ofstream f(extraB, std::ios::binary | std::ios::trunc);
+            f << "080=3 0e0=5 explicit_depth=1\n";
+        }
+        Require(Sm3dlNativeGame::ComputeExtraFragmentStatesFingerprintFromBytes("") == 0ULL &&
+                    Sm3dlNativeGame::ComputeExtraFragmentStatesFingerprint(missingExtra) == 0ULL &&
+                    Sm3dlNativeGame::ComputeExtraFragmentStatesFingerprint(emptyExtra) == 0ULL,
+                "Wave 30B: absent or empty extra_fragment_states.txt must fingerprint to 0");
+        const uint64_t fpA = Sm3dlNativeGame::ComputeExtraFragmentStatesFingerprint(extraA);
+        const uint64_t fpA2 = Sm3dlNativeGame::ComputeExtraFragmentStatesFingerprint(extraA);
+        const uint64_t fpB = Sm3dlNativeGame::ComputeExtraFragmentStatesFingerprint(extraB);
+        Require(fpA != 0ULL && fpA == fpA2 && fpB != 0ULL && fpA != fpB,
+                "Wave 30B: non-empty extra_fragment_states.txt must produce deterministic distinct fingerprints");
+
+        const std::string baseStamp =
+            Sm3dlNativeGame::BuildShaderPrecompileStamp("abc123", true, 300U, 100U, 13U);
+        const std::string zeroExtraStamp =
+            Sm3dlNativeGame::BuildShaderPrecompileStamp("abc123", true, 300U, 100U, 13U, 0ULL);
+        const std::string stampA =
+            Sm3dlNativeGame::BuildShaderPrecompileStamp("abc123", true, 300U, 100U, 13U, fpA);
+        const std::string stampB =
+            Sm3dlNativeGame::BuildShaderPrecompileStamp("abc123", true, 300U, 100U, 13U, fpB);
+        Require(baseStamp == zeroExtraStamp && baseStamp.find("extra=") == std::string::npos,
+                "Wave 30B: zero extra fingerprint must keep precompile stamp byte-identical");
+        Require(stampA != baseStamp && stampA != stampB &&
+                    stampA.find(" extra=") != std::string::npos,
+                "Wave 30B: non-zero extra fingerprint must append extra=<hex> and vary with content");
+        Require(Sm3dlNativeGame::ShaderPrecompileStampMatchesCompiler(stampA, "abc123", true),
+                "Wave 30B: stamps with extra= must still match compiler for incremental pack reuse");
+        Require(Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(stampA, "abc123", true, 300U, 100U, 2U, 13U, fpA) &&
+                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(stampA, "abc123", true, 300U, 100U, 2U, 13U, fpB) &&
+                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(stampA, "abc123", true, 300U, 100U, 2U, 13U, 0ULL) &&
+                    !Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(baseStamp, "abc123", true, 300U, 100U, 2U, 13U, fpA) &&
+                    Sm3dlNativeGame::ShaderPrecompileStampIsCompatible(baseStamp, "abc123", true, 300U, 100U, 2U, 13U, 0ULL),
+                "Wave 30B: ShaderPrecompileStampIsCompatible must enforce matching extra fingerprint");
+
+        // Code-patch shader precompile stamp invariance: ResolveShaderPrecompileCodeBinPath
+        // always resolves vanilla baseGameDir/code.bin even when manifestDir is patches/code_patch.
+        const std::filesystem::path baseGameDir = tmpDir / "game_base";
+        const std::filesystem::path patchDir = baseGameDir / "patches" / "code_patch";
+        std::filesystem::create_directories(patchDir, ec);
+        {
+            std::ofstream f(baseGameDir / "code.bin", std::ios::binary | std::ios::trunc);
+            f << "vanilla_code_bin";
+        }
+        {
+            std::ofstream f(patchDir / "code.bin", std::ios::binary | std::ios::trunc);
+            f << "patched_code_bin_with_different_size";
+        }
+        const auto resolvedVanilla =
+            Sm3dlNativeGame::ResolveShaderPrecompileCodeBinPath(baseGameDir, baseGameDir);
+        const auto resolvedPatched =
+            Sm3dlNativeGame::ResolveShaderPrecompileCodeBinPath(baseGameDir, patchDir);
+        Require(resolvedVanilla == baseGameDir / "code.bin" && resolvedPatched == baseGameDir / "code.bin",
+                "Wave 30B: shader precompile code.bin must resolve vanilla baseGameDir/code.bin across code-patch toggles");
+        const std::filesystem::path missingBaseDir = tmpDir / "game_no_base_code";
+        std::filesystem::create_directories(missingBaseDir, ec);
+        Require(Sm3dlNativeGame::ResolveShaderPrecompileCodeBinPath(missingBaseDir, patchDir) ==
+                    patchDir / "code.bin",
+                "Wave 30B: ResolveShaderPrecompileCodeBinPath must fall back to manifestDir/code.bin if base is absent");
     }
 
     std::filesystem::remove_all(tmpDir, ec);

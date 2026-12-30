@@ -965,6 +965,7 @@ bool NativeA32WindowSession::RunFrame() {
   const bool switchDockedNow =
       (appletGetOperationMode() == AppletOperationMode_Console);
   Sm3dlNativeGame::SettingsMenuRuntime::SetDockedMode(switchDockedNow);
+  Sm3dlNativeGame::SetSm3dlPicaDepthPrepassDockedMode(switchDockedNow);
 #else
   const bool switchDockedNow = true;
 #endif

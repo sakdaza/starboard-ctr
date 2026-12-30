@@ -389,6 +389,79 @@ void TestDepthPrepassDefaultTunerThresholds() {
   }
 }
 
+void TestDepthPrepassDockAwareTuner() {
+  using Sm3dlNativeGame::GpuVariantTuner;
+  using Sm3dlNativeGame::MakeDepthPrepassTunerConfig;
+
+  const auto handheldCfg = MakeDepthPrepassTunerConfig(false);
+  const auto dockedCfg = MakeDepthPrepassTunerConfig(true);
+  const auto dockedStartB = MakeDepthPrepassTunerConfig(true, true);
+  CHECK(handheldCfg.EnterMs == 12.5 && handheldCfg.MinGain == 0.06 &&
+        !handheldCfg.StartWithB);
+  CHECK(dockedCfg.EnterMs == 11.0 && dockedCfg.MinGain == 0.04 &&
+        !dockedCfg.StartWithB);
+  CHECK(dockedStartB.EnterMs == 11.0 && dockedStartB.MinGain == 0.04 &&
+        dockedStartB.StartWithB);
+
+  const auto runWithLag = [](GpuVariantTuner &tuner, double msA, double msB,
+                             int pictures) {
+    std::vector<bool> pending;
+    for (int i = 0; i < pictures; ++i) {
+      pending.push_back(tuner.NextPicture());
+      if (pending.size() > 3U) {
+        const bool usedB = pending.front();
+        pending.erase(pending.begin());
+        tuner.Observe(usedB, usedB ? msB : msA);
+      }
+    }
+  };
+
+  // Docked enters Trial at 11.5 ms (below handheld 12.5 ms) and picks B on a
+  // 4.8% gain (11.5 -> 10.95 ms), while handheld remains Idle.
+  {
+    GpuVariantTuner hh(handheldCfg);
+    GpuVariantTuner dk(dockedCfg);
+    runWithLag(hh, 11.5, 10.95, 120);
+    runWithLag(dk, 11.5, 10.95, 120);
+    CHECK(hh.CurrentState() == GpuVariantTuner::State::Idle &&
+          hh.Trials() == 0U);
+    CHECK(dk.CurrentState() == GpuVariantTuner::State::Hold && dk.ChosenB() &&
+          dk.Trials() == 1U);
+  }
+
+  // At 13.0 ms -> 12.4 ms (4.6% gain): handheld rejects (< 6% MinGain), docked
+  // accepts (>= 4% MinGain).
+  {
+    GpuVariantTuner hh(handheldCfg);
+    GpuVariantTuner dk(dockedCfg);
+    runWithLag(hh, 13.0, 12.4, 120);
+    runWithLag(dk, 13.0, 12.4, 120);
+    CHECK(hh.CurrentState() == GpuVariantTuner::State::Hold && !hh.ChosenB());
+    CHECK(dk.CurrentState() == GpuVariantTuner::State::Hold && dk.ChosenB());
+  }
+
+  // Dock-mode change clears an active 1,800-picture Hold(off) immediately so
+  // docking mid-scene triggers a clean trial with docked thresholds.
+  {
+    GpuVariantTuner tuner(handheldCfg);
+    runWithLag(tuner, 13.0, 13.2, 120);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold &&
+          !tuner.ChosenB());
+    tuner.NotifyDockModeChange(dockedCfg);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Idle &&
+          !tuner.ChosenB() && tuner.ActiveConfig().EnterMs == 11.0 &&
+          tuner.ActiveConfig().MinGain == 0.04);
+    runWithLag(tuner, 11.8, 11.1, 80);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold &&
+          tuner.ChosenB());
+
+    // Switching to StartWithB config enters Hold(B) immediately.
+    tuner.NotifyDockModeChange(dockedStartB);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold &&
+          tuner.ChosenB() && tuner.ActiveConfig().StartWithB);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -398,6 +471,7 @@ int main() {
   TestAcquireGapIsNotGpuWork();
   TestGovernorKeepsInBetweenWithoutTheGap();
   TestDepthPrepassDefaultTunerThresholds();
+  TestDepthPrepassDockAwareTuner();
   if (gFailures != 0) {
     std::fprintf(stderr, "%d failure(s)\n", gFailures);
     return 1;

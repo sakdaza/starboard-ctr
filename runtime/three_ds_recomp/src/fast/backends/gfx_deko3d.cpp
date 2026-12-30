@@ -59,94 +59,6 @@ struct ScopedVertexFallbackDksh {
         gActiveResolveDraw = PrevDraw;
     }
 };
-
-// Formats a compact ParseExtraFragmentStateLine-compatible PICA register string
-// directly from GfxNativePicaDrawView on fragment shader pack misses (no
-// upward dependency on native_game_runtime).
-std::string FormatFragmentPackMissRegs(const GfxNativePicaDrawView* draw, std::string_view canonical) {
-    if (draw == nullptr) {
-        return {};
-    }
-    std::string out;
-    out.reserve(256U);
-    char buf[48];
-    const auto emitReg = [&](uint32_t reg, uint32_t val) {
-        std::snprintf(buf, sizeof(buf), "%03x=%x", reg, val);
-        if (!out.empty()) {
-            out.push_back(' ');
-        }
-        out.append(buf);
-    };
-    uint32_t reg080 = 0U;
-    uint8_t tex0Type = 0U;
-    for (const auto& tex : draw->Textures) {
-        if (tex.Slot < 3U && tex.Width != 0U && tex.Height != 0U) {
-            reg080 |= (1U << tex.Slot);
-            if (tex.Slot == 0U) {
-                tex0Type = tex.NativeType;
-            }
-        }
-    }
-    if (canonical.find("pica_tex2_coord1") != std::string_view::npos ||
-        canonical.find("texture(pica_tex2, pica_texcoord1") != std::string_view::npos ||
-        canonical.find("pica_sample_tex2(pica_texcoord1") != std::string_view::npos) {
-        reg080 |= (1U << 13U);
-    }
-    emitReg(0x080U, reg080);
-    const bool lit = draw->FragmentFeatures.FragmentLightingEnabled ||
-                     !draw->LightingLut.PackedEntries.empty() ||
-                     canonical.find("pica_primary_fragment") != std::string_view::npos ||
-                     canonical.find("pica_lighting") != std::string_view::npos;
-    if (lit) {
-        emitReg(0x08FU, 1U);
-    }
-    uint32_t reg0E0 = (draw->TevProgram != nullptr) ? (draw->TevProgram->Control[0] & 0xFF00U) : 0U;
-    if (draw->FragmentFeatures.FogEnabled || canonical.find("pica_fog") != std::string_view::npos) {
-        reg0E0 |= 5U;
-        if (draw->FragmentFeatures.FogFlip) {
-            reg0E0 |= (1U << 16U);
-        }
-    }
-    if (reg0E0 != 0U) {
-        emitReg(0x0E0U, reg0E0);
-    }
-    const uint32_t reg100 = static_cast<uint32_t>(draw->FragmentOperationMode) & 3U;
-    if (reg100 != 0U) {
-        emitReg(0x100U, reg100);
-    }
-    if (draw->AlphaTestEnabled) {
-        const uint32_t reg104 = 1U | ((static_cast<uint32_t>(draw->AlphaCompare) & 7U) << 4U) |
-                                (static_cast<uint32_t>(draw->AlphaReference) << 8U);
-        emitReg(0x104U, reg104);
-    }
-    if (draw->TevProgram != nullptr) {
-        constexpr std::array<uint32_t, 6> kStageBases = {0x0C0U, 0x0C8U, 0x0D0U, 0x0D8U, 0x0F0U, 0x0F8U};
-        for (size_t i = 0U; i < kStageBases.size(); ++i) {
-            const uint32_t base = kStageBases[i];
-            const auto& words = draw->TevProgram->Stages[i];
-            emitReg(base + 0U, words[0]);
-            if (words[1] != 0U) emitReg(base + 1U, words[1]);
-            if (words[2] != 0U) emitReg(base + 2U, words[2]);
-            if (words[3] != 0U) emitReg(base + 4U, words[3]);
-        }
-    }
-    if (tex0Type != 0U) {
-        std::snprintf(buf, sizeof(buf), " tex0_type=%u", static_cast<unsigned>(tex0Type));
-        out.append(buf);
-    }
-    if ((draw->ColorWriteMask & 0x0FU) != 0x0FU) {
-        std::snprintf(buf, sizeof(buf), " color_mask=0x%x", static_cast<unsigned>(draw->ColorWriteMask & 0x0FU));
-        out.append(buf);
-    }
-    if (draw->FramebufferColorFormat != 0U) {
-        std::snprintf(buf, sizeof(buf), " color_format=%u", static_cast<unsigned>(draw->FramebufferColorFormat));
-        out.append(buf);
-    }
-    if (!draw->DepthWriteEnabled) {
-        out.append(" depth_write=0");
-    }
-    return out;
-}
 } // namespace
 
 uint64_t Deko3dShaderCompileEvents() noexcept {
@@ -1071,7 +983,9 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                 gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
                 if (stage == Deko3d::ShaderStage::Fragment && mPackMissFragLogs < 32U) {
                     ++mPackMissFragLogs;
-                    const std::string regs = FormatFragmentPackMissRegs(gActiveResolveDraw, canonical);
+                    const bool explicitDepth = (canonicalStageFlags & Deko3d::kShaderStageFlagNoFragDepth) == 0U;
+                    const std::string regs =
+                        Deko3d::FormatFragmentPackMissRegs(gActiveResolveDraw, canonical, explicitDepth);
                     if (!regs.empty()) {
                         Deko3d::Log("shaders: pack miss fragment dksh=%016llx state=%016llx dialect=0x%02x flags=0x%x regs=[%s]",
                                     static_cast<unsigned long long>(key), static_cast<unsigned long long>(stateKey),
@@ -1701,12 +1615,12 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 "alpha_always_pass=%llu(triv=%llu,tex=%llu,v=%llu) alpha_fail_skipped=%llu(v=%llu) "
                 "no_earlyz_alpha=%llu(v=%llu) "
                 "no_earlyz_depth=%llu(v=%llu wbuf=%llu shadow=%llu oor=%llu in_range=%llu) "
-                "depth_bias_folded=%llu "
+                "depth_bias_folded=%llu(mismatch=%llu) "
                 "zcull_barriers=%llu(clear=%llu target=%llu pending=%llu frag_depth=%llu stencil=%llu "
                 "flip=%llu elided=%llu) clear_quads_promoted=%llu "
                 "smaa_post(fast_gi1=%llu fast_gi2=%llu fast_nogi=%llu no_ao=%llu other=%llu) "
                 "normquat_gs=%llu(bump=%llu uncanon=%llu forced=%llu skipped_canon=%llu) "
-                "cutout_twopass=%llu(v=%llu off=%llu unlit=%llu program=%llu state=%llu depth_func=%llu "
+                "cutout_twopass=%llu(v=%llu off=%llu elig=%llu(ev=%llu) unlit=%llu program=%llu state=%llu depth_func=%llu "
                 "alpha_func=%llu no_shader=%llu)",
                 when,
                 static_cast<unsigned long long>(mCounters.PicaDrawsAlphaZeroDrop),
@@ -1728,6 +1642,7 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(mCounters.PicaNoEarlyZFragDepthOorDraws),
                 static_cast<unsigned long long>(mCounters.PicaNoEarlyZFragDepthInRangeDraws),
                 static_cast<unsigned long long>(mCounters.PicaDepthBiasFoldedDraws),
+                static_cast<unsigned long long>(mCounters.PicaDepthFoldMismatchDraws),
                 static_cast<unsigned long long>(mCounters.PicaZcull.Emitted()),
                 static_cast<unsigned long long>(mCounters.PicaZcull.Clear),
                 static_cast<unsigned long long>(mCounters.PicaZcull.Target),
@@ -1750,6 +1665,8 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(mCounters.PicaCutoutTwoPass.TwoPass),
                 static_cast<unsigned long long>(mCounters.PicaCutoutTwoPass.TwoPassVertices),
                 static_cast<unsigned long long>(mCounters.PicaCutoutTwoPass.SkippedOff),
+                static_cast<unsigned long long>(mCounters.PicaCutoutTwoPass.DryRunEligible),
+                static_cast<unsigned long long>(mCounters.PicaCutoutTwoPass.DryRunEligibleVertices),
                 static_cast<unsigned long long>(mCounters.PicaCutoutTwoPass.SkippedUnlit),
                 static_cast<unsigned long long>(mCounters.PicaCutoutTwoPass.SkippedProgram),
                 static_cast<unsigned long long>(mCounters.PicaCutoutTwoPass.SkippedState),

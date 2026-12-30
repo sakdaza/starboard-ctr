@@ -3080,4 +3080,12 @@ struct RewindFilmstripLayout {
     return L;
 }
 
+// True when toggling code_patch_enabled has a pending boot change and the
+// platform supports one-tap self-reload (Switch Homebrew Loader envSetNextLoad).
+[[nodiscard]] inline bool ShouldOfferCodePatchQuickRestart(
+    const Row& row, bool switchSelfReloadSupported) noexcept {
+    return switchSelfReloadSupported && row.Key == "code_patch_enabled" &&
+           row.Current != row.Configured;
+}
+
 } // namespace Sm3dlNativeGame::SettingsMenu

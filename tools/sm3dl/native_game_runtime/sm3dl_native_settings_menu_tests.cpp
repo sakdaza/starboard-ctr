@@ -7601,6 +7601,26 @@ int main() {
                 "Unstyled single-screen and centered modal profiles must keep shortcut hint at bottom-left");
     }
 
+    // Wave 30B: One-tap Switch self-reload prompt when code_patch_enabled has a pending boot change.
+    {
+        Row patchRow;
+        patchRow.Key = "code_patch_enabled";
+        patchRow.When = Applies::NextStart;
+        patchRow.Configured = 0;
+        patchRow.Current = 0;
+        Require(!ShouldOfferCodePatchQuickRestart(patchRow, true) &&
+                    !ShouldOfferCodePatchQuickRestart(patchRow, false),
+                "Wave 30B: unchanged code_patch_enabled row must not offer quick restart");
+        patchRow.Current = 1;
+        Require(ShouldOfferCodePatchQuickRestart(patchRow, true) &&
+                    !ShouldOfferCodePatchQuickRestart(patchRow, false),
+                "Wave 30B: changed code_patch_enabled row offers quick restart only when Switch self-reload is supported");
+        Row otherRow = patchRow;
+        otherRow.Key = "fps60";
+        Require(!ShouldOfferCodePatchQuickRestart(otherRow, true),
+                "Wave 30B: unrelated NextStart rows must not trigger code-patch quick restart");
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");
     return gFailures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

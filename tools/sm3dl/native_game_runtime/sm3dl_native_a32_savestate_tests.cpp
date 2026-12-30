@@ -4128,6 +4128,30 @@ int main() {
         ReleaseAutoSavestateResources();
     }
 
+    // Wave 30B: Code-patch savestate namespacing (savestates/code_patch/ + savestates_code_patch.json).
+    {
+        const auto cfgPath = root / "config" / "runtime.json";
+        const auto exeDir = root / "bin";
+        const auto saveDir = root / "savedata";
+        const auto vanillaPaths =
+            ResolveSavestateLibraryPaths(cfgPath, true, exeDir, saveDir, false);
+        const auto patchedPaths =
+            ResolveSavestateLibraryPaths(cfgPath, true, exeDir, saveDir, true);
+        Require(vanillaPaths.PreferencesPath == root / "config" / "savestates.json" &&
+                    vanillaPaths.DefaultDirectory == exeDir / "savestates",
+                "Wave 30B: vanilla savestate paths must stay savestates/ and savestates.json");
+        Require(patchedPaths.PreferencesPath == root / "config" / "savestates_code_patch.json" &&
+                    patchedPaths.DefaultDirectory == exeDir / "savestates" / "code_patch" &&
+                    patchedPaths.DefaultDirectory != vanillaPaths.DefaultDirectory &&
+                    patchedPaths.PreferencesPath != vanillaPaths.PreferencesPath,
+                "Wave 30B: code-patched sessions must namespace savestates under savestates/code_patch/");
+        const auto nonExePatched =
+            ResolveSavestateLibraryPaths(std::filesystem::path{}, false, exeDir, saveDir, true);
+        Require(nonExePatched.PreferencesPath.empty() &&
+                    nonExePatched.DefaultDirectory == root / "savestates" / "code_patch",
+                "Wave 30B: code-patched non-beside-exe savestates must scope under parent/savestates/code_patch");
+    }
+
     std::filesystem::remove_all(root, cleanupError);
     std::cout << "sm3dl_native_a32_savestate_tests: ok\n";
     return 0;

@@ -3267,6 +3267,64 @@ int main(int argc, char** argv) {
             Require(fsWBuf.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
                         fsWBuf.Source.find("gl_FragDepth") != std::string::npos,
                     "W-buffering must never fold to viewport depth");
+
+            // Wave 30B: Opt-in GM20B hardware depth-bias fold gate.
+            struct ScopedDepthBiasFold {
+                explicit ScopedDepthBiasFold(uint8_t mode) { Fast::Renderer3ds::SetPicaDepthBiasFoldMode(mode); }
+                ~ScopedDepthBiasFold() { Fast::Renderer3ds::SetPicaDepthBiasFoldMode(0U); }
+            };
+            Require(!Fast::Renderer3ds::PicaDepthBiasFoldEnabled(),
+                    "Wave 30B: PicaDepthBiasFoldEnabled must default to false");
+            {
+                ScopedDepthBiasFold enableFold(1U);
+                Require(Fast::Renderer3ds::PicaDepthBiasFoldEnabled(),
+                        "Wave 30B: SetPicaDepthBiasFoldMode(1) must enable fold");
+                auto biasNegSt = st;
+                biasNegSt.Viewport.DepthRange = -1.0F;
+                biasNegSt.Viewport.NearPlane = -3.0517578125e-05F;
+                Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsFoldBias;
+                Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, biasNegSt, fsFoldBias, &err), err);
+                Require(Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, biasNegSt) &&
+                            fsFoldBias.Source.find("layout(early_fragment_tests) in;") != std::string::npos &&
+                            fsFoldBias.Source.find("gl_FragDepth") == std::string::npos &&
+                            fsFoldBias.StateKey == fsFast.StateKey,
+                        "Wave 30B: opted-in small polygon-offset NearPlane must fold to raster depth + early_fragment_tests");
+
+                auto biasBoundPos = st;
+                biasBoundPos.Viewport.DepthRange = -1.0F;
+                biasBoundPos.Viewport.NearPlane = Sm3dlNativeGame::kSm3dlPicaMaxFoldedDepthBiasNearPlane;
+                auto biasBoundNeg = st;
+                biasBoundNeg.Viewport.DepthRange = -1.0F;
+                biasBoundNeg.Viewport.NearPlane = -Sm3dlNativeGame::kSm3dlPicaMaxFoldedDepthBiasNearPlane;
+                auto biasTooLarge = st;
+                biasTooLarge.Viewport.DepthRange = -1.0F;
+                biasTooLarge.Viewport.NearPlane = -0.02F;
+                auto biasNonUnitRange = st;
+                biasNonUnitRange.Viewport.DepthRange = -0.5F;
+                biasNonUnitRange.Viewport.NearPlane = -3.0517578125e-05F;
+                auto biasShadow = biasNegSt;
+                biasShadow.OutputMerger.FragmentOperationMode = 3U;
+                auto biasWBuf = biasNegSt;
+                biasWBuf.Viewport.ZBuffering = false;
+                Require(Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, biasBoundPos) &&
+                            Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, biasBoundNeg) &&
+                            !Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, biasTooLarge) &&
+                            !Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, biasNonUnitRange) &&
+                            !Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, biasShadow) &&
+                            !Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, biasWBuf) &&
+                            !Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(
+                                *pkt, biasNegSt, Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized, true),
+                        "Wave 30B: opted-in depth-bias fold must honor +/-1/64 bound and reject >1/64, non-unit range, shadow, W-buf, and BeforeDepth");
+
+                Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsFogFoldBias;
+                Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*fogPkt, biasNegSt, fsFogFoldBias, &err), err);
+                Require(fsFogFoldBias.Source.find("layout(early_fragment_tests) in;") != std::string::npos &&
+                            fsFogFoldBias.Source.find("gl_FragDepth") == std::string::npos &&
+                            fsFogFoldBias.Source.find("float pica_depth = gl_FragCoord.z;") != std::string::npos,
+                        "Wave 30B: fogged opted-in polygon-offset draw must use gl_FragCoord.z without gl_FragDepth");
+            }
+            Require(!Fast::Renderer3ds::PicaDepthBiasFoldEnabled(),
+                    "Wave 30B: ScopedDepthBiasFold must restore default off state");
         }
 
         // Wave 13B-2: Split diffuse / specular / Fresnel lighting liveness.

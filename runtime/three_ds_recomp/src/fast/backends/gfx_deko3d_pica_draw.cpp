@@ -489,6 +489,41 @@ void GfxRenderingAPIDeko3d::InitPica() {
             indexReuseLine.has_value() ? std::string_view(*indexReuseLine) : std::string_view{});
         Deko3d::Log("pica: index_base_reuse=%s", mIndexBaseReuse ? "on" : "off");
     }
+    {
+        const bool foldPresent = ConfigFilePresent("deko3d_depth_bias_fold") &&
+                                 std::ifstream(SwitchPath("config/deko3d_depth_bias_fold")).good();
+        const auto foldLine = foldPresent ? ReadConfigFirstLine("deko3d_depth_bias_fold") : std::nullopt;
+        mDepthBiasFoldMode = Deko3d::ParseDeko3dDepthBiasFoldConfig(
+            foldPresent, foldLine.has_value() ? std::string_view(*foldLine) : std::string_view{});
+        Renderer3ds::SetPicaDepthBiasFoldMode(mDepthBiasFoldMode);
+        const bool scalePresent = ConfigFilePresent("deko3d_depth_bias_scale") &&
+                                  std::ifstream(SwitchPath("config/deko3d_depth_bias_scale")).good();
+        const auto scaleLine = scalePresent ? ReadConfigFirstLine("deko3d_depth_bias_scale") : std::nullopt;
+        mDepthBiasScale = Deko3d::ParseDeko3dDepthBiasScaleConfig(
+            scalePresent, scaleLine.has_value() ? std::string_view(*scaleLine) : std::string_view{});
+        Deko3d::Log("pica: depth_bias_fold=%u scale=%.4f",
+                    static_cast<unsigned>(mDepthBiasFoldMode), static_cast<double>(mDepthBiasScale));
+    }
+    {
+        const bool calibPresent = ConfigFilePresent("deko3d_depth_bias_calib") &&
+                                  std::ifstream(SwitchPath("config/deko3d_depth_bias_calib")).good();
+        const auto calibLine = calibPresent ? ReadConfigFirstLine("deko3d_depth_bias_calib") : std::nullopt;
+        if (Deko3d::ResolveDeko3dCutoutPrepass(
+                calibPresent, calibLine.has_value() ? std::string_view(*calibLine) : std::string_view{})) {
+            RunDepthBiasCalibrationProbe();
+        }
+    }
+    {
+        const bool stripProbePresent = ConfigFilePresent("deko3d_strip_copy_probe") &&
+                                       std::ifstream(SwitchPath("config/deko3d_strip_copy_probe")).good();
+        const auto stripProbeLine =
+            stripProbePresent ? ReadConfigFirstLine("deko3d_strip_copy_probe") : std::nullopt;
+        if (Deko3d::ResolveDeko3dCutoutPrepass(
+                stripProbePresent,
+                stripProbeLine.has_value() ? std::string_view(*stripProbeLine) : std::string_view{})) {
+            RunStripCopyHardwareProbe();
+        }
+    }
     gLeanSmaaPostPasses.store(0U, std::memory_order_relaxed);
     const bool scaleForceReady = mScanoutVertex != nullptr && mScanoutXbrzFreescaleFragment != nullptr;
     mResources.SetGpuScaleForceShadersReady(scaleForceReady);
@@ -2344,7 +2379,11 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     const Deko3d::PicaViewportDepthPlan depthViewport = Deko3d::PlanPicaViewportDepth(
         draw.DepthRange, draw.NearPlane, !draw.WBuffering, draw.FragmentOperationMode,
         /*fogEnabled=*/false, /*usesBeforeDepthHook=*/false,
-        /*allowNonDefaultFold=*/!shaderWritesFragDepth);
+        /*allowNonDefaultFold=*/!shaderWritesFragDepth, /*z24DepthFormat=*/true,
+        /*allowDepthBiasFold=*/mDepthBiasFoldMode != 0U);
+    if (!shaderWritesFragDepth && !depthViewport.Folded) [[unlikely]] {
+        ++mCounters.PicaDepthFoldMismatchDraws;
+    }
     const float scale = target.Extent.Scale;
     PicaViewportF viewport;
     PicaRect scissor;
@@ -2798,7 +2837,10 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     cutoutInfo.AlphaOnlyStageReady = cutoutStages.AlphaOnly != nullptr;
     cutoutInfo.ColorStageReady = cutoutStages.Color != nullptr;
     const Deko3d::PicaCutoutTwoPassPlan cutoutPlan = Deko3d::PlanPicaCutoutTwoPass(cutoutInfo);
-    mCounters.PicaCutoutTwoPass.NoteDraw(cutoutPlan.Reason, draw.VertexCount);
+    const bool cutoutDryRunEligible =
+        cutoutPlan.Reason == Deko3d::PicaCutoutTwoPassReason::SkippedOff &&
+        Deko3d::ClassifyPicaCutoutTwoPassDryRun(cutoutInfo) == Deko3d::PicaCutoutTwoPassReason::TwoPass;
+    mCounters.PicaCutoutTwoPass.NoteDraw(cutoutPlan.Reason, draw.VertexCount, cutoutDryRunEligible);
     if (Deko3d::ShouldBindPicaDepthOnlyForDraw(noColorShader, depth != nullptr)) {
         const bool depthUseMsaa =
             effectiveDrawSamples > 1U && depth->MsaaSamples > 1U && depth->MsaaMemory != nullptr;
@@ -3162,8 +3204,9 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     // polygon-offset draws (DepthRange == -1, small NearPlane) apply their
     // exact Z24S8 LSB offset in hardware before Early-Z and ZCULL.
     const bool enableDepthBias = draw.DepthOnly || depthViewport.UseDepthBias;
-    const float depthBiasUnits = (depthViewport.UseDepthBias ? depthViewport.DepthBiasUnits : 0.0F) +
-                                 (draw.DepthOnly ? Renderer3ds::kPicaDepthOnlyBiasUnits : 0.0F);
+    const float depthBiasUnits =
+        (depthViewport.UseDepthBias ? depthViewport.DepthBiasUnits * mDepthBiasScale : 0.0F) +
+        (draw.DepthOnly ? Renderer3ds::kPicaDepthOnlyBiasUnits : 0.0F);
     if (depthViewport.UseDepthBias) {
         ++mCounters.PicaDepthBiasFoldedDraws;
     }
@@ -3233,7 +3276,8 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     zcullInfo.DepthTestEnabled = depthTestEnable;
     zcullInfo.DepthWriteEnabled = draw.DepthWriteEnabled;
     zcullInfo.DkDepthCompareOp = depthCompare;
-    zcullInfo.ShaderWritesFragDepth = shaderWritesFragDepth;
+    zcullInfo.ShaderWritesFragDepth =
+        shaderWritesFragDepth || (mDepthBiasFoldMode == 2U && depthViewport.UseDepthBias);
     zcullInfo.StencilEnabled = draw.Stencil.Enabled;
     zcullInfo.StencilWriteMask = draw.Stencil.WriteMask;
     zcullInfo.StencilFailOrDepthFailModifies =
@@ -6906,6 +6950,352 @@ bool GfxRenderingAPIDeko3d::SetPicaNamespaceResolutionScale(uint64_t targetNames
     mDrawState.MultisampleValid = false;
     mZcullTracker.ResetFrame();
     return mTargets.SetNamespaceScale(targetNamespace, scale);
+}
+
+void GfxRenderingAPIDeko3d::RunDepthBiasCalibrationProbe() {
+    if (mDevice.Handle() == nullptr || mDevice.Queue() == nullptr ||
+        mScanoutVertex == nullptr || mDepthOnlyFragment == nullptr) {
+        Deko3d::Log("depth_bias_calib: skipped (device or embedded shaders not ready)");
+        return;
+    }
+    constexpr uint32_t kDim = 64U;
+    constexpr uint32_t kReportStride = 16U;
+    constexpr uint32_t kCmdBytes = 64U << 10;
+
+    DkImageLayoutMaker colorMaker;
+    dkImageLayoutMakerDefaults(&colorMaker, mDevice.Handle());
+    colorMaker.flags = DkImageFlags_UsageRender;
+    colorMaker.format = DkImageFormat_RGBA8_Unorm;
+    colorMaker.dimensions[0] = kDim;
+    colorMaker.dimensions[1] = kDim;
+    DkImageLayout colorLayout;
+    dkImageLayoutInitialize(&colorLayout, &colorMaker);
+
+    DkImageLayoutMaker depthMaker;
+    dkImageLayoutMakerDefaults(&depthMaker, mDevice.Handle());
+    depthMaker.flags = DkImageFlags_UsageRender;
+    depthMaker.format = DkImageFormat_Z24S8;
+    depthMaker.dimensions[0] = kDim;
+    depthMaker.dimensions[1] = kDim;
+    DkImageLayout depthLayout;
+    dkImageLayoutInitialize(&depthLayout, &depthMaker);
+
+    const uint32_t colorBytes = AlignUp(static_cast<uint32_t>(dkImageLayoutGetSize(&colorLayout)),
+                                        DK_MEMBLOCK_ALIGNMENT);
+    const uint32_t depthBytes = AlignUp(static_cast<uint32_t>(dkImageLayoutGetSize(&depthLayout)),
+                                        DK_MEMBLOCK_ALIGNMENT);
+    DkMemBlock colorMem = mDevice.MakeBlock(colorBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
+                                            "depth_bias_calib color");
+    DkMemBlock depthMem = mDevice.MakeBlock(depthBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
+                                            "depth_bias_calib depth");
+    DkMemBlock reportMem = mDevice.MakeBlock(DK_MEMBLOCK_ALIGNMENT,
+                                             DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
+                                             "depth_bias_calib reports");
+    DkMemBlock cmdMem = mDevice.MakeBlock(kCmdBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
+                                          "depth_bias_calib cmd");
+    DkCmdBufMaker cmdMaker;
+    dkCmdBufMakerDefaults(&cmdMaker, mDevice.Handle());
+    DkCmdBuf cmd = dkCmdBufCreate(&cmdMaker);
+    if (colorMem == nullptr || depthMem == nullptr || reportMem == nullptr ||
+        cmdMem == nullptr || cmd == nullptr) {
+        Deko3d::Log("depth_bias_calib: allocation failed");
+        if (cmd != nullptr) dkCmdBufDestroy(cmd);
+        Deko3d::Device::DestroyBlock(cmdMem);
+        Deko3d::Device::DestroyBlock(reportMem);
+        Deko3d::Device::DestroyBlock(depthMem);
+        Deko3d::Device::DestroyBlock(colorMem);
+        return;
+    }
+
+    DkImage colorImg{};
+    dkImageInitialize(&colorImg, &colorLayout, colorMem, 0U);
+    DkImageView colorView{};
+    dkImageViewDefaults(&colorView, &colorImg);
+
+    DkImage depthImg{};
+    dkImageInitialize(&depthImg, &depthLayout, depthMem, 0U);
+    DkImageView depthView{};
+    dkImageViewDefaults(&depthView, &depthImg);
+
+    auto* reportCpu = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(reportMem));
+    std::memset(reportCpu, 0, DK_MEMBLOCK_ALIGNMENT);
+    const DkGpuAddr reportGpu = dkMemBlockGetGpuAddr(reportMem);
+
+    dkCmdBufAddMemory(cmd, cmdMem, 0U, kCmdBytes);
+    const DkImageView* colorTargets[1] = {&colorView};
+    dkCmdBufBindRenderTargets(cmd, colorTargets, 1U, &depthView);
+    const DkScissor scissor = {0U, 0U, kDim, kDim};
+    dkCmdBufSetScissors(cmd, 0U, &scissor, 1U);
+    const DkViewportSwizzle swizzle = {DkSwizzle_PositiveX, DkSwizzle_PositiveY,
+                                       DkSwizzle_PositiveZ, DkSwizzle_PositiveW};
+    dkCmdBufSetViewportSwizzles(cmd, 0U, &swizzle, 1U);
+    DkMultisampleState ms{};
+    dkMultisampleStateDefaults(&ms);
+    dkCmdBufBindMultisampleState(cmd, &ms);
+    DkColorState cs{};
+    dkColorStateDefaults(&cs);
+    dkCmdBufBindColorState(cmd, &cs);
+    DkColorWriteState cws{};
+    dkColorWriteStateDefaults(&cws);
+    dkColorWriteStateSetMask(&cws, 0U, 0U);
+    dkCmdBufBindColorWriteState(cmd, &cws);
+    const DkShader* shaders[2] = {mScanoutVertex, mDepthOnlyFragment};
+    dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2U);
+    dkCmdBufBindVtxAttribState(cmd, nullptr, 0U);
+    dkCmdBufBindVtxBufferState(cmd, nullptr, 0U);
+
+    const auto recordProbe = [&](float refZ, float probeZ, float biasUnits, DkCompareOp cmpOp,
+                                 uint32_t reportIdx) {
+        dkCmdBufClearDepthStencil(cmd, true, 1.0F, 0xFFU, 0U);
+        const DkViewport refVp = {0.0F, 0.0F, static_cast<float>(kDim), static_cast<float>(kDim), refZ, refZ};
+        dkCmdBufSetViewports(cmd, 0U, &refVp, 1U);
+        DkRasterizerState refRast{};
+        dkRasterizerStateDefaults(&refRast);
+        refRast.depthClampEnable = 0;
+        refRast.cullMode = DkFace_None;
+        refRast.frontFace = DkFrontFace_CCW;
+        refRast.depthBiasEnableMask = 0U;
+        dkCmdBufBindRasterizerState(cmd, &refRast);
+        DkDepthStencilState refDs{};
+        dkDepthStencilStateDefaults(&refDs);
+        refDs.depthTestEnable = true;
+        refDs.depthWriteEnable = true;
+        refDs.depthCompareOp = DkCompareOp_Always;
+        dkCmdBufBindDepthStencilState(cmd, &refDs);
+        dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3U, 1U, 0U, 0U);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Zcull | DkInvalidateFlags_Image);
+
+        dkCmdBufResetCounter(cmd, DkCounter_SamplesPassed);
+        const DkViewport probeVp = {0.0F, 0.0F, static_cast<float>(kDim), static_cast<float>(kDim), probeZ, probeZ};
+        dkCmdBufSetViewports(cmd, 0U, &probeVp, 1U);
+        DkRasterizerState probeRast = refRast;
+        probeRast.depthBiasEnableMask = biasUnits != 0.0F ? DkPolygonFlag_All : 0U;
+        dkCmdBufBindRasterizerState(cmd, &probeRast);
+        if (biasUnits != 0.0F) {
+            dkCmdBufSetDepthBias(cmd, biasUnits, 0.0F, 0.0F);
+        }
+        DkDepthStencilState probeDs{};
+        dkDepthStencilStateDefaults(&probeDs);
+        probeDs.depthTestEnable = true;
+        probeDs.depthWriteEnable = false;
+        probeDs.depthCompareOp = cmpOp;
+        dkCmdBufBindDepthStencilState(cmd, &probeDs);
+        dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3U, 1U, 0U, 0U);
+        dkCmdBufBarrier(cmd, DkBarrier_Fragments, 0U);
+        dkCmdBufReportCounter(cmd, DkCounter_SamplesPassed, reportGpu + reportIdx * kReportStride);
+    };
+
+    constexpr std::array<int32_t, 6> kBases = {-2048, -1024, -512, 512, 1024, 2048};
+    uint32_t slot = 0U;
+    recordProbe(0.3F, 0.3F, 0.0F, DkCompareOp_Equal, slot++);
+    for (int32_t base : kBases) {
+        for (int32_t d = -1; d <= 1; ++d) {
+            const int32_t n = base + d;
+            const float refZ = 0.3F + static_cast<float>(n) / Renderer3ds::kPicaZ24DepthBiasUnitsPerUnit;
+            recordProbe(refZ, 0.3F, 1024.0F, DkCompareOp_Equal, slot++);
+        }
+    }
+    const uint32_t clampSlot = slot;
+    recordProbe(0.0F, 0.0F, -1024.0F, DkCompareOp_Equal, slot++);
+    recordProbe(0.0F, 0.0F, -1024.0F, DkCompareOp_Always, slot++);
+    recordProbe(1.0F, 1.0F, +1024.0F, DkCompareOp_Equal, slot++);
+    recordProbe(1.0F, 1.0F, +1024.0F, DkCompareOp_Always, slot++);
+
+    const DkCmdList list = dkCmdBufFinishList(cmd);
+    dkQueueSubmitCommands(mDevice.Queue(), list);
+    dkQueueFlush(mDevice.Queue());
+    dkQueueWaitIdle(mDevice.Queue());
+
+    const auto readSamples = [&](uint32_t idx) noexcept -> uint64_t {
+        uint64_t v = 0U;
+        std::memcpy(&v, reportCpu + idx * kReportStride, sizeof(v));
+        return v;
+    };
+    Deko3d::Log("depth_bias_calib: baseline_eq=%llu (expect 4096) qerr=%d",
+                static_cast<unsigned long long>(readSamples(0U)),
+                dkQueueIsInErrorState(mDevice.Queue()) ? 1 : 0);
+    uint32_t idx = 1U;
+    for (int32_t base : kBases) {
+        const uint64_t sMinus = readSamples(idx++);
+        const uint64_t sExact = readSamples(idx++);
+        const uint64_t sPlus = readSamples(idx++);
+        Deko3d::Log("depth_bias_calib: U=+1024 base=%+d samples[n-1=%llu n=%llu n+1=%llu]",
+                    base,
+                    static_cast<unsigned long long>(sMinus),
+                    static_cast<unsigned long long>(sExact),
+                    static_cast<unsigned long long>(sPlus));
+    }
+    Deko3d::Log("depth_bias_calib: clamp z0(U=-1024 eq=%llu always=%llu) z1(U=+1024 eq=%llu always=%llu)",
+                static_cast<unsigned long long>(readSamples(clampSlot + 0U)),
+                static_cast<unsigned long long>(readSamples(clampSlot + 1U)),
+                static_cast<unsigned long long>(readSamples(clampSlot + 2U)),
+                static_cast<unsigned long long>(readSamples(clampSlot + 3U)));
+
+    dkCmdBufDestroy(cmd);
+    Deko3d::Device::DestroyBlock(cmdMem);
+    Deko3d::Device::DestroyBlock(reportMem);
+    Deko3d::Device::DestroyBlock(depthMem);
+    Deko3d::Device::DestroyBlock(colorMem);
+    mDrawState.Reset();
+    mBoundTarget = nullptr;
+    mBoundDepth = nullptr;
+    mZcullTracker.ResetFrame();
+}
+
+void GfxRenderingAPIDeko3d::RunStripCopyHardwareProbe() {
+    if (mDevice.Handle() == nullptr || mDevice.Queue() == nullptr) {
+        Deko3d::Log("strip_copy_probe: skipped (device not ready)");
+        return;
+    }
+    constexpr uint32_t kCmdBytes = 64U << 10;
+    const auto fnv1a64 = [](const uint8_t* data, size_t len) noexcept -> uint64_t {
+        uint64_t h = 14695981039346656037ULL;
+        for (size_t i = 0U; i < len; ++i) {
+            h ^= static_cast<uint64_t>(data[i]);
+            h *= 1099511628211ULL;
+        }
+        return h;
+    };
+    const auto runCase = [&](const char* name, DkImageFormat format, uint32_t width, uint32_t height,
+                             uint32_t mipLevels, uint32_t baseStripH) {
+        const bool isBc = Deko3d::IsBlockCompressed4x4DkFormat(static_cast<uint32_t>(format));
+        DkImageLayoutMaker maker;
+        dkImageLayoutMakerDefaults(&maker, mDevice.Handle());
+        maker.format = format;
+        maker.dimensions[0] = width;
+        maker.dimensions[1] = height;
+        maker.mipLevels = mipLevels;
+        if (format == DkImageFormat_RGBA8_Unorm) {
+            maker.flags |= DkImageFlags_Usage2DEngine;
+        }
+        const uint32_t tileRows = isBc ? (height + 3U) / 4U : height;
+        if (Deko3d::PicaDekoTileHeightShift(tileRows) != Deko3d::PicaDekoDefaultTileHeightShift(tileRows)) {
+            maker.flags |= DkImageFlags_CustomTileSize;
+            maker.tileSize = static_cast<DkTileSize>(Deko3d::PicaDekoTileHeightShift(tileRows));
+        }
+        DkImageLayout layout;
+        dkImageLayoutInitialize(&layout, &maker);
+        const uint32_t imgBytes =
+            AlignUp(static_cast<uint32_t>(dkImageLayoutGetSize(&layout)), DK_MEMBLOCK_ALIGNMENT);
+        const uint32_t mip0RowStride = isBc ? (((width + 3U) / 4U) * 16U) : (width * 4U);
+        const uint32_t mip0RowCount = isBc ? ((height + 3U) / 4U) : height;
+        const uint32_t stageBytes = AlignUp(mip0RowStride * mip0RowCount, DK_MEMBLOCK_ALIGNMENT);
+
+        DkMemBlock imgMem = mDevice.MakeBlock(imgBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
+                                              "strip_copy_probe img");
+        DkMemBlock srcMem = mDevice.MakeBlock(stageBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
+                                              "strip_copy_probe src");
+        DkMemBlock dstMem = mDevice.MakeBlock(stageBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
+                                              "strip_copy_probe dst");
+        DkMemBlock cmdMem = mDevice.MakeBlock(kCmdBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
+                                              "strip_copy_probe cmd");
+        DkCmdBufMaker cmdMaker;
+        dkCmdBufMakerDefaults(&cmdMaker, mDevice.Handle());
+        DkCmdBuf cmd = dkCmdBufCreate(&cmdMaker);
+        if (imgMem == nullptr || srcMem == nullptr || dstMem == nullptr ||
+            cmdMem == nullptr || cmd == nullptr) {
+            Deko3d::Log("strip_copy_probe: %s FAIL (allocation failed)", name);
+            if (cmd != nullptr) dkCmdBufDestroy(cmd);
+            Deko3d::Device::DestroyBlock(cmdMem);
+            Deko3d::Device::DestroyBlock(dstMem);
+            Deko3d::Device::DestroyBlock(srcMem);
+            Deko3d::Device::DestroyBlock(imgMem);
+            return;
+        }
+        DkImage img{};
+        dkImageInitialize(&img, &layout, imgMem, 0U);
+        auto* srcCpu = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(srcMem));
+        auto* dstCpu = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(dstMem));
+        const DkGpuAddr srcGpu = dkMemBlockGetGpuAddr(srcMem);
+        const DkGpuAddr dstGpu = dkMemBlockGetGpuAddr(dstMem);
+
+        for (uint32_t level = 0U; level < mipLevels; ++level) {
+            const uint32_t mw = std::max(1U, width >> level);
+            const uint32_t mh = std::max(1U, height >> level);
+            const uint32_t rowStride = isBc ? (((mw + 3U) / 4U) * 16U) : (mw * 4U);
+            const uint32_t rowCount = isBc ? ((mh + 3U) / 4U) : mh;
+            const uint32_t mipBytes = rowStride * rowCount;
+            for (uint32_t i = 0U; i < mipBytes; ++i) {
+                const uint32_t v = (i * 2654435761U) ^ (level * 0x9E3779B9U) ^ (i >> 8U);
+                srcCpu[i] = static_cast<uint8_t>(v & 0xFFU);
+            }
+            const uint64_t expectedHash = fnv1a64(srcCpu, mipBytes);
+
+            DkImageView view{};
+            dkImageViewDefaults(&view, &img);
+            view.mipLevelOffset = static_cast<uint8_t>(level);
+            view.mipLevelCount = 1U;
+            const DkImageRect fullRect = {0U, 0U, 0U, mw, mh, 1U};
+            const DkCopyBuf srcWhole = {srcGpu, 0U, 0U};
+            const DkCopyBuf dstWhole = {dstGpu, 0U, 0U};
+
+            // 1. Whole upload + readback.
+            std::memset(dstCpu, 0, mipBytes);
+            dkCmdBufClear(cmd);
+            dkCmdBufAddMemory(cmd, cmdMem, 0U, kCmdBytes);
+            dkCmdBufCopyBufferToImage(cmd, &srcWhole, &view, &fullRect, 0U);
+            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+            dkCmdBufCopyImageToBuffer(cmd, &view, &fullRect, &dstWhole, 0U);
+            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+            dkQueueSubmitCommands(mDevice.Queue(), dkCmdBufFinishList(cmd));
+            dkQueueFlush(mDevice.Queue());
+            dkQueueWaitIdle(mDevice.Queue());
+            const uint64_t wholeHash = fnv1a64(dstCpu, mipBytes);
+            const bool wholeOk = (std::memcmp(srcCpu, dstCpu, mipBytes) == 0);
+
+            // 2. Poison image with 0x55, then upload in horizontal strips + readback.
+            std::memset(dstCpu, 0x55, mipBytes);
+            dkCmdBufClear(cmd);
+            dkCmdBufAddMemory(cmd, cmdMem, 0U, kCmdBytes);
+            dkCmdBufCopyBufferToImage(cmd, &dstWhole, &view, &fullRect, 0U);
+            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+            uint32_t stripH = std::max(isBc ? 4U : 1U, baseStripH >> level);
+            if (isBc) {
+                stripH = (stripH + 3U) & ~3U;
+            }
+            for (uint32_t y0 = 0U; y0 < mh; y0 += stripH) {
+                const uint32_t sh = std::min(stripH, mh - y0);
+                const uint32_t byteOff = isBc ? ((y0 / 4U) * rowStride) : (y0 * rowStride);
+                const DkCopyBuf stripSrc = {srcGpu + byteOff, 0U, 0U};
+                const DkImageRect stripRect = {0U, y0, 0U, mw, sh, 1U};
+                dkCmdBufCopyBufferToImage(cmd, &stripSrc, &view, &stripRect, 0U);
+            }
+            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+            dkCmdBufCopyImageToBuffer(cmd, &view, &fullRect, &dstWhole, 0U);
+            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+            dkQueueSubmitCommands(mDevice.Queue(), dkCmdBufFinishList(cmd));
+            dkQueueFlush(mDevice.Queue());
+            dkQueueWaitIdle(mDevice.Queue());
+            const uint64_t stripHash = fnv1a64(dstCpu, mipBytes);
+            int64_t firstDiff = -1;
+            for (uint32_t i = 0U; i < mipBytes; ++i) {
+                if (srcCpu[i] != dstCpu[i]) {
+                    firstDiff = static_cast<int64_t>(i);
+                    break;
+                }
+            }
+            const bool pass = wholeOk && firstDiff < 0 && !dkQueueIsInErrorState(mDevice.Queue());
+            Deko3d::Log("strip_copy_probe: %s mip=%u (%ux%u strip=%u) %s exp=%016llx whole=%016llx strip=%016llx first_diff=%lld qerr=%d",
+                        name, level, mw, mh, stripH, pass ? "PASS" : "FAIL",
+                        static_cast<unsigned long long>(expectedHash),
+                        static_cast<unsigned long long>(wholeHash),
+                        static_cast<unsigned long long>(stripHash),
+                        static_cast<long long>(firstDiff),
+                        dkQueueIsInErrorState(mDevice.Queue()) ? 1 : 0);
+        }
+
+        dkCmdBufDestroy(cmd);
+        Deko3d::Device::DestroyBlock(cmdMem);
+        Deko3d::Device::DestroyBlock(dstMem);
+        Deko3d::Device::DestroyBlock(srcMem);
+        Deko3d::Device::DestroyBlock(imgMem);
+    };
+
+    runCase("rgba8_2048x2048", DkImageFormat_RGBA8_Unorm, 2048U, 2048U, 1U, 256U);
+    runCase("rgba8_2048x1024_3mips", DkImageFormat_RGBA8_Unorm, 2048U, 1024U, 3U, 256U);
+    runCase("bc7_2048x2048", DkImageFormat_RGBA_BC7_Unorm, 2048U, 2048U, 1U, 256U);
+    runCase("bc7_2048x1000", DkImageFormat_RGBA_BC7_Unorm, 2048U, 1000U, 1U, 256U);
+    runCase("bc7_1004x1004", DkImageFormat_RGBA_BC7_Unorm, 1004U, 1004U, 1U, 256U);
 }
 
 } // namespace Fast

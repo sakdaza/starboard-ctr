@@ -187,4 +187,23 @@ struct CtrCodePatchPlan {
     return plan;
 }
 
+// Resolves the base vanilla code.bin for shader precompile stamp checks so
+// toggling an optional code patch ON/OFF never invalidates shadercache/.
+// Falls back to manifestDir/code.bin only if baseGameDir/code.bin is absent.
+[[nodiscard]] inline std::filesystem::path ResolveShaderPrecompileCodeBinPath(
+    const std::filesystem::path& baseGameDir,
+    const std::filesystem::path& manifestDir) {
+    if (!baseGameDir.empty()) {
+        const std::filesystem::path baseCodeBin = baseGameDir / "code.bin";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(baseCodeBin, ec) && !ec) {
+            return baseCodeBin;
+        }
+    }
+    if (!manifestDir.empty()) {
+        return manifestDir / "code.bin";
+    }
+    return baseGameDir.empty() ? std::filesystem::path{} : (baseGameDir / "code.bin");
+}
+
 } // namespace Sm3dlNativeGame

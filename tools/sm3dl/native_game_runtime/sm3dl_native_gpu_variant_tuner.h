@@ -140,7 +140,7 @@ class GpuVariantTuner {
         switch (mState) {
         case State::Idle:
             if (!usedB) {
-                if (gpuMs >= std::max(mConfig.EnterMs, 12.0)) {
+                if (gpuMs >= mConfig.EnterMs) {
                     ++mOverBudgetStreak;
                 } else {
                     mOverBudgetStreak = 0U;
@@ -243,7 +243,7 @@ class GpuVariantTuner {
             const bool blockProbeOff =
                 mChosenB && (holdBProtected ||
                              (mConfig.ProbeOffMaxMeanMs > 0.0 && mMeanMs > mConfig.ProbeOffMaxMeanMs));
-            if (!mChosenB && mHeld >= 24U && gpuMs >= 12.5 &&
+            if (!mChosenB && mHeld >= 24U && gpuMs >= mConfig.EnterMs &&
                 (mLastMeanA <= 0.0 || gpuMs >= mLastMeanA * 1.15 || gpuMs >= 15.0)) {
                 if (++mOverBudgetStreak >= 2U) {
                     StartTrial();
@@ -370,6 +370,35 @@ class GpuVariantTuner {
         }
     }
 
+    // Applies dock-mode threshold changes (handheld <-> docked) and clears any
+    // prior hold (including a long Hold(off)) so the new mode's fill/vertex
+    // balance runs a clean trial without waiting 1,800 pictures.
+    void NotifyDockModeChange(const Config& newConfig) noexcept {
+        mConfig = newConfig;
+        mOverBudgetStreak = 0U;
+        mProvenB = false;
+        mChoiceClear = false;
+        mHeld = 0U;
+        mHaveMean = false;
+        mMeanMs = 0.0;
+        mSumA = mSumB = 0.0;
+        mCountA = mCountB = 0U;
+        mCheckOtherCount = mCheckChosenCount = mCheckIssued = 0U;
+        if (mConfig.StartWithB) {
+            mState = State::Hold;
+            mChosenB = true;
+            mHoldTarget = std::min(mConfig.HoldPictures,
+                                   std::max<uint32_t>(mConfig.MinimumHoldPictures, 1U));
+            mHoldMeanMs = 0.0;
+        } else {
+            mState = State::Idle;
+            mChosenB = false;
+            mHoldTarget = mConfig.HoldPictures;
+            mHoldMeanMs = 0.0;
+        }
+    }
+
+    [[nodiscard]] const Config& ActiveConfig() const noexcept { return mConfig; }
     [[nodiscard]] State CurrentState() const noexcept { return mState; }
     [[nodiscard]] bool ChosenB() const noexcept { return mChosenB; }
     [[nodiscard]] bool ProvenB() const noexcept { return mProvenB; }
@@ -435,5 +464,24 @@ class GpuVariantTuner {
     double mLastMeanB = 0.0;
     uint32_t mOverBudgetStreak = 0U;
 };
+
+// Builds the shipping dock-aware auto depth-prepass tuner config:
+//   - Handheld: EnterMs = 12.5 ms, MinGain = 0.06 (6% win required)
+//   - Docked:   EnterMs = 11.0 ms, MinGain = 0.04 (4% win required, higher fill share)
+[[nodiscard]] inline GpuVariantTuner::Config MakeDepthPrepassTunerConfig(
+    bool docked, bool startWithB = false) noexcept {
+    GpuVariantTuner::Config cfg;
+    cfg.EnterMs = docked ? 11.0 : 12.5;
+    cfg.MinGain = docked ? 0.04 : 0.06;
+    cfg.TrialPictures = 12U;
+    cfg.TrialAbortRegressFraction = 0.12;
+    cfg.HoldBSpikeMs = 14.5;
+    cfg.LockProvenB = true;
+    cfg.ProvenBGain = 0.10;
+    cfg.ProvenBGainMs = 1.5;
+    cfg.ProbeOffMaxMeanMs = 10.5;
+    cfg.StartWithB = startWithB;
+    return cfg;
+}
 
 } // namespace Sm3dlNativeGame

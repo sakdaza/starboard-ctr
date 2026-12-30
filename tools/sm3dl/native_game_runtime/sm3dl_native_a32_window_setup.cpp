@@ -528,13 +528,16 @@ void NativeA32WindowSession::Setup() {
 #else
   constexpr bool kSavestatesBesideExecutable = false;
 #endif
+  const auto savestatePaths = Sm3dlNativeGame::ResolveSavestateLibraryPaths(
+      std::filesystem::path(launch.Host.ConfigurationPath),
+      kSavestatesBesideExecutable,
+      std::filesystem::path(std::u8string(
+          reinterpret_cast<const char8_t *>(Ship::Context::GetAppBundlePath().c_str()))),
+      hostConfig.SaveDataDirectory,
+      launch.CodePatchActive);
   savestateLibrary = std::make_shared<Sm3dlNativeGame::SavestateLibrary>(
-      std::filesystem::path(launch.Host.ConfigurationPath).parent_path() / "savestates.json",
-      Sm3dlNativeGame::DefaultSavestateDirectory(
-          kSavestatesBesideExecutable,
-          std::filesystem::path(std::u8string(
-              reinterpret_cast<const char8_t *>(Ship::Context::GetAppBundlePath().c_str()))),
-          hostConfig.SaveDataDirectory),
+      savestatePaths.PreferencesPath,
+      savestatePaths.DefaultDirectory,
       launch.QuickStatePath);
   savestateLibrary->WarmAutoSaveRingCache();
   quickStatePath = launch.QuickStatePath.empty() ? savestateLibrary->Directory()

@@ -2700,7 +2700,13 @@ void DrawMenuImpl(State& state, float width, float height) {
         }
         if (rows[selected].Key == "code_patch_enabled") {
             if (rows[selected].Current != rows[selected].Configured) {
+#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
+                note = state.CodePatchReloadUnavailable
+                           ? "Restart the game manually to apply code patch change"
+                           : "Press X to restart now and apply code patch change";
+#else
                 note = "Restart the game to apply code patch change";
+#endif
             } else {
                 note = rows[selected].Current == 1
                            ? "Installed code patch is active (restart required to change)"
@@ -2812,6 +2818,7 @@ void DrawMenuImpl(State& state, float width, float height) {
     bool savestateSlotOccupied = false;
     bool savestateSlotIsQuick = false;
     bool isHdTexturesManageRow = false;
+    bool isCodePatchRestartRow = false;
     bool isSliderRow = false;
     bool selectedDisabled = false;
     bool selectedCanReset = false;
@@ -2844,6 +2851,10 @@ void DrawMenuImpl(State& state, float width, float height) {
                 change = "Reset";
             } else if (rows[selected].Key == "update_version") {
                 change = "Choose";
+            } else if (rows[selected].Key == "code_patch_enabled") {
+#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
+                isCodePatchRestartRow = ShouldOfferCodePatchQuickRestart(rows[selected], true);
+#endif
             } else if (rows[selected].IsSlider) {
                 isSliderRow = true;
                 change = "Adjust";
@@ -2907,7 +2918,9 @@ void DrawMenuImpl(State& state, float width, float height) {
         if (!sidebarFocused && selectedCanReset) {
             prompts[promptCount++] = {"Y", "Reset", false};
         }
-        if (!sidebarFocused && anyResettableInView) {
+        if (!sidebarFocused && isCodePatchRestartRow) {
+            prompts[promptCount++] = {"X", "Restart", false};
+        } else if (!sidebarFocused && anyResettableInView) {
             prompts[promptCount++] = {"X", resetScopeLabel, false};
         }
         prompts[promptCount++] = {"B", close, false};

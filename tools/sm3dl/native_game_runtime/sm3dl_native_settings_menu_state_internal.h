@@ -468,6 +468,7 @@ struct State {
     bool CodePatchAvailable = false;
     bool CodePatchActiveAtBoot = false;
     std::string CodePatchLabel = "Code Patch";
+    bool CodePatchReloadUnavailable = false;
     bool DevModeUnlocked = false;
     int8_t DisplayBrightnessPercent = 0;
     uint8_t DisplayColorProfile = 0U;

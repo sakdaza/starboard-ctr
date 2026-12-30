@@ -341,13 +341,24 @@ void PrioritizeAndCapBackgroundUpgradeJobs(std::vector<const StaticPrecompileSha
                                            size_t maxTotalNonReused,
                                            size_t alreadyResumed = 0U) noexcept;
 
+// Computes a fast deterministic 64-bit content+size fingerprint for an
+// optional extra_fragment_states.txt file. Returns 0 when absent or empty so
+// existing users without extra_fragment_states.txt produce byte-identical
+// precompile stamps and never invalidate their cache.
+[[nodiscard]] uint64_t ComputeExtraFragmentStatesFingerprintFromBytes(
+    std::string_view content) noexcept;
+[[nodiscard]] uint64_t ComputeExtraFragmentStatesFingerprint(
+    const std::filesystem::path& extraStatesPath) noexcept;
+
 // Builds the deterministic stamp string identifying the compiler, fast-math
-// mode, recipe version, and game dump file sizes.
+// mode, recipe version, game dump file sizes, and optional extra_fragment_states
+// fingerprint (omitted when 0 so existing stamps stay unchanged).
 [[nodiscard]] std::string BuildShaderPrecompileStamp(std::string_view uamIdentity,
                                                      bool fastMath,
                                                      uint64_t romfsSize,
                                                      uint64_t codeSize,
-                                                     uint32_t recipeVersion = kSwitchShaderPrecompileRecipeVersion);
+                                                     uint32_t recipeVersion = kSwitchShaderPrecompileRecipeVersion,
+                                                     uint64_t extraStatesFingerprint = 0U);
 
 // Returns true when a previous stamp came from the same UAM compiler and
 // fast-math mode so an existing DKP1 pack's entries can be reused across
@@ -357,9 +368,10 @@ void PrioritizeAndCapBackgroundUpgradeJobs(std::vector<const StaticPrecompileSha
                                                         bool fastMath);
 
 // Returns true when an existing stamp matches the compiler, fast-math mode,
-// and game dump sizes with a recipe version in [minCompatibleRecipeVersion,
-// currentRecipeVersion] so OTA updates can skip re-scanning RomFS entirely.
-// Passing 0 for minCompatibleRecipeVersion requires an exact match.
+// game dump sizes, and optional extra_fragment_states fingerprint with a recipe
+// version in [minCompatibleRecipeVersion, currentRecipeVersion] so OTA updates
+// can skip re-scanning RomFS entirely. Passing 0 for minCompatibleRecipeVersion
+// requires an exact match.
 [[nodiscard]] bool ShaderPrecompileStampIsCompatible(
     std::string_view stamp,
     std::string_view uamIdentity,
@@ -367,7 +379,8 @@ void PrioritizeAndCapBackgroundUpgradeJobs(std::vector<const StaticPrecompileSha
     uint64_t romfsSize,
     uint64_t codeSize,
     uint32_t minCompatibleRecipeVersion,
-    uint32_t currentRecipeVersion = kSwitchShaderPrecompileRecipeVersion);
+    uint32_t currentRecipeVersion = kSwitchShaderPrecompileRecipeVersion,
+    uint64_t extraStatesFingerprint = 0U);
 
 // Number of concurrent UAM compiler worker threads spawned on Switch during
 // boot precompile across all 3 application cores (Cores 0, 1, 2).
@@ -530,6 +543,7 @@ struct BackgroundShaderUpgradeConfig {
     std::string UamIdentity;
     uint64_t RomfsSize = 0U;
     uint64_t CodeSize = 0U;
+    uint64_t ExtraStatesFingerprint = 0U;
     uint32_t ExistingRecipeVersion = 0U;
     BackgroundShaderUpgradePacingConfig Pacing{};
     // Optional stage compiler hook (used by host unit tests; when null, uses

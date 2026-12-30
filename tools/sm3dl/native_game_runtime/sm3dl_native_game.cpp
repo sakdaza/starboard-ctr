@@ -42,6 +42,7 @@
 #include STARBOARD_CUSTOM_TITLE_HOOKS_HEADER
 #endif
 #include "fast/backends/gfx_deko3d.h"
+#include "fast/backends/gfx_deko3d_pica_plan.h"
 #include "sm3dl/renderer/azahar_texture_pack.h"
 #include "sm3dl/renderer/texture_color_transform.h"
 #if defined(SM3DL_REQUIRE_WHOLE_AOT_PLUGIN_V2)
@@ -1484,6 +1485,20 @@ int main(int argc, char** argv) {
         // indexing in parallel with RomFS/manifest mount, SDL/audio init, and
         // Deko3D device/swapchain creation.
         {
+            const bool foldPresent =
+                Sm3dlNativeGame::SwitchBootConfigFilePresent("deko3d_depth_bias_fold");
+            std::string foldLine;
+            bool foldReadable = false;
+            if (foldPresent) {
+                if (std::ifstream foldFile(titleId.SwitchConfigPath("deko3d_depth_bias_fold"));
+                    foldFile) {
+                    foldReadable = true;
+                    std::getline(foldFile, foldLine);
+                }
+            }
+            Fast::Renderer3ds::SetPicaDepthBiasFoldMode(
+                Fast::Deko3d::ParseDeko3dDepthBiasFoldConfig(foldReadable, foldLine));
+
             const std::filesystem::path manifestDir =
                 launch.A32ProcessManifestPath.empty()
                     ? std::filesystem::path(titleId.SwitchPath("game"))
@@ -1491,7 +1506,8 @@ int main(int argc, char** argv) {
             const std::filesystem::path baseGameDir =
                 launch.VanillaGameDirectory.empty() ? manifestDir : launch.VanillaGameDirectory;
             const std::filesystem::path romfsPath = baseGameDir / "romfs.bin";
-            const std::filesystem::path codeBinPath = manifestDir / "code.bin";
+            const std::filesystem::path codeBinPath =
+                Sm3dlNativeGame::ResolveShaderPrecompileCodeBinPath(baseGameDir, manifestDir);
             if (!Sm3dlNativeGame::RunSwitchShaderPrecompileIfNeeded(
                     std::filesystem::path(std::string(titleId.SwitchRootDir)),
                     romfsPath, codeBinPath)) {

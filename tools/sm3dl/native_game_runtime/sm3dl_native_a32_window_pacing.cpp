@@ -623,16 +623,15 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
   for (Fast::Deko3dGpuFrame frame; deko3dTiming && Fast::Deko3dTakeGpuFrame(frame);) {
     const bool frameSuppressDrs =
         suppressDrsNow || (frame.Variant & kDeko3dVariantSuppressDrs) != 0U;
-    // config/depth_prepass = auto: feed max(gpu_ms, rt_ms) so a GPU prepass
-    // win never locks prepass ON when doubling draws pushes Core-2 render CPU
-    // time past the 16.67 ms budget (e.g. 528-draw DesertRuinStage / co-op).
+    // config/depth_prepass = auto: feed gpu_ms directly when GPU timestamps are
+    // active so render-thread CPU time never hides a real GPU prepass win.
     if (!frameSuppressDrs &&
         (frame.Kind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Step) ||
          frame.Kind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Full)) &&
         frame.Milliseconds > 0.0) {
       Sm3dlNativeGame::ObserveSm3dlPicaDepthPrepassGpuTime(
           (frame.Variant & kDeko3dVariantDepthPrepass) != 0U,
-          std::max(frame.Milliseconds, frame.CpuMilliseconds));
+          frame.Milliseconds);
     }
     Sm3dlNativeGame::NativeGpuFrameTime result;
     result.Kind = frame.Kind;

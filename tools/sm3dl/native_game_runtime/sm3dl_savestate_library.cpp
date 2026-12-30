@@ -79,6 +79,30 @@ std::filesystem::path DefaultSavestateDirectory(
   return saveData.parent_path() / "savestates";
 }
 
+SavestateLibraryPaths ResolveSavestateLibraryPaths(
+    const std::filesystem::path& configurationPath,
+    bool besideExecutable,
+    const std::filesystem::path& executableDirectory,
+    const std::filesystem::path& saveDataDirectory,
+    bool codePatchActive) {
+  const std::filesystem::path baseDir = DefaultSavestateDirectory(
+      besideExecutable, executableDirectory, saveDataDirectory);
+  const std::filesystem::path configDir = configurationPath.parent_path();
+  const auto prefsPath = [&](const char* filename) -> std::filesystem::path {
+    return configurationPath.empty() ? std::filesystem::path{} : (configDir / filename);
+  };
+  if (codePatchActive) {
+    return {
+        prefsPath("savestates_code_patch.json"),
+        baseDir / "code_patch",
+    };
+  }
+  return {
+      prefsPath("savestates.json"),
+      baseDir,
+  };
+}
+
 SavestateLibrary::SavestateLibrary(std::filesystem::path preferencesPath,
                                    std::filesystem::path defaultDirectory,
                                    std::filesystem::path fixedSlot)

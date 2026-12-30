@@ -15020,6 +15020,131 @@ int main() {
             "Wave 29A: PackPicaTextureKeyMode bit 7 isolates 2D UI vs 3D world L1 entries cleanly");
     std::puts("sm3dl_deko3d_backend_tests: Wave 29A UI/world mip LOD bias: ok");
   }
+  // Wave 30B: GM20B HW depth-bias fold, config parsers, cutout dry-run census,
+  // and FormatFragmentPackMissRegs fog + explicit_depth reporting.
+  {
+    using namespace Fast::Deko3d;
+    using C = Fast::Renderer3ds::PicaCompareFunction;
+
+    // 1. PlanPicaViewportDepth with allowDepthBiasFold=true.
+    const auto foldNeg256 =
+        PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, false, false, true, true, true);
+    const auto foldNeg768 =
+        PlanPicaViewportDepth(-1.0F, -4.58e-5F, true, 0U, false, false, true, true, true);
+    const auto foldPos512 =
+        PlanPicaViewportDepth(-1.0F, 3.0517578125e-5F, true, 0U, false, false, true, true, true);
+    const auto foldNegMax =
+        PlanPicaViewportDepth(-1.0F, -kPicaMaxFoldedDepthBiasNearPlane, true, 0U, false, false, true, true, true);
+    const auto foldFogNeg =
+        PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, true, false, true, true, true);
+    Require(foldNeg256.Folded && foldNeg256.UseDepthBias && foldNeg256.Near == 0.0F &&
+                foldNeg256.Far == 1.0F && std::fabs(foldNeg256.DepthBiasUnits - (-256.0F)) < 1e-3F &&
+                foldNeg768.Folded && foldNeg768.UseDepthBias &&
+                std::fabs(foldNeg768.DepthBiasUnits - (-4.58e-5F * kPicaZ24DepthBiasUnitsPerUnit)) < 1e-1F &&
+                foldPos512.Folded && foldPos512.UseDepthBias &&
+                std::fabs(foldPos512.DepthBiasUnits - 512.0F) < 1e-3F &&
+                foldNegMax.Folded && foldNegMax.UseDepthBias &&
+                std::fabs(foldNegMax.DepthBiasUnits - (-262144.0F)) < 1e-1F &&
+                foldFogNeg.Folded && foldFogNeg.UseDepthBias,
+            "Wave 30B: PlanPicaViewportDepth(allowDepthBiasFold=true) must fold small Z24 NearPlane offsets");
+    Require(!PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, false, false, true, false, true).Folded &&
+                !PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, false, 0U, false, false, true, true, true).Folded &&
+                !PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 3U, false, false, true, true, true).Folded &&
+                !PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, false, true, true, true, true).Folded &&
+                !PlanPicaViewportDepth(-1.0F, -1.52587890625e-5F, true, 0U, false, false, false, true, true).Folded &&
+                !PlanPicaViewportDepth(-0.5F, -1.52587890625e-5F, true, 0U, false, false, true, true, true).Folded &&
+                !PlanPicaViewportDepth(-1.0F, -0.016F, true, 0U, false, false, true, true, true).Folded &&
+                !PlanPicaViewportDepth(-1.0F, std::numeric_limits<float>::quiet_NaN(), true, 0U, false, false, true,
+                                       true, true)
+                     .Folded,
+            "Wave 30B: PlanPicaViewportDepth(allowDepthBiasFold=true) must reject non-Z24, W-buf, shadow, hook, non-unit range, >1/64, NaN");
+
+    // 2. Depth-bias fold & scale config parsers.
+    static_assert(ParseDeko3dDepthBiasFoldConfig(false, "1") == 0U);
+    static_assert(ParseDeko3dDepthBiasFoldConfig(true, "0") == 0U);
+    static_assert(ParseDeko3dDepthBiasFoldConfig(true, "off") == 0U);
+    static_assert(ParseDeko3dDepthBiasFoldConfig(true, "false") == 0U);
+    static_assert(ParseDeko3dDepthBiasFoldConfig(true, "") == 1U);
+    static_assert(ParseDeko3dDepthBiasFoldConfig(true, "1") == 1U);
+    static_assert(ParseDeko3dDepthBiasFoldConfig(true, "  ON \n# comment") == 1U);
+    static_assert(ParseDeko3dDepthBiasFoldConfig(true, "fold") == 1U);
+    static_assert(ParseDeko3dDepthBiasFoldConfig(true, "2") == 2U);
+    static_assert(ParseDeko3dDepthBiasFoldConfig(true, "barrier") == 2U);
+    static_assert(ParseDeko3dDepthBiasFoldConfig(true, "KEEP_BARRIER\r\n") == 2U);
+    Require(ParseDeko3dDepthBiasScaleConfig(false, "0.5") == 1.0F &&
+                ParseDeko3dDepthBiasScaleConfig(true, "") == 1.0F &&
+                ParseDeko3dDepthBiasScaleConfig(true, "1.0") == 1.0F &&
+                std::fabs(ParseDeko3dDepthBiasScaleConfig(true, " 0.5 \n") - 0.5F) < 1e-6F &&
+                std::fabs(ParseDeko3dDepthBiasScaleConfig(true, "-1.0") - (-1.0F)) < 1e-6F &&
+                std::fabs(ParseDeko3dDepthBiasScaleConfig(true, "2.0") - 2.0F) < 1e-6F &&
+                ParseDeko3dDepthBiasScaleConfig(true, "0") == 1.0F &&
+                ParseDeko3dDepthBiasScaleConfig(true, "32.0") == 1.0F &&
+                ParseDeko3dDepthBiasScaleConfig(true, "not_a_number") == 1.0F,
+            "Wave 30B: ParseDeko3dDepthBiasScaleConfig must parse valid non-zero scales and default invalid inputs to 1.0");
+
+    // 3. Cutout two-pass dry-run eligibility census when config is off.
+    PicaCutoutTwoPassInfo cutoutInfo{};
+    cutoutInfo.Enabled = false;
+    cutoutInfo.AlphaTestEnabled = true;
+    cutoutInfo.AlphaCompare = C::Greater;
+    cutoutInfo.AlphaReference = 128U;
+    cutoutInfo.HasDepth = true;
+    cutoutInfo.DepthTestEnabled = true;
+    cutoutInfo.DepthWriteEnabled = true;
+    cutoutInfo.DepthCompare = C::LessOrEqual;
+    cutoutInfo.FragmentLightingEnabled = true;
+    cutoutInfo.ProgramSpecialized = true;
+    cutoutInfo.ShaderHasDiscard = true;
+    cutoutInfo.LogicOpIsCopy = true;
+    cutoutInfo.ColorMask = 0x0FU;
+    Require(PlanPicaCutoutTwoPass(cutoutInfo).Reason == PicaCutoutTwoPassReason::SkippedOff &&
+                ClassifyPicaCutoutTwoPassDryRun(cutoutInfo) == PicaCutoutTwoPassReason::TwoPass,
+            "Wave 30B: eligible lit cutout must classify as TwoPass in dry-run even when cutout_prepass=off");
+    auto unlitCutout = cutoutInfo;
+    unlitCutout.FragmentLightingEnabled = false;
+    auto stencilCutout = cutoutInfo;
+    stencilCutout.StencilEnabled = true;
+    auto eqCutout = cutoutInfo;
+    eqCutout.AlphaCompare = C::Equal;
+    Require(ClassifyPicaCutoutTwoPassDryRun(unlitCutout) == PicaCutoutTwoPassReason::SkippedUnlit &&
+                ClassifyPicaCutoutTwoPassDryRun(stencilCutout) == PicaCutoutTwoPassReason::SkippedState &&
+                ClassifyPicaCutoutTwoPassDryRun(eqCutout) == PicaCutoutTwoPassReason::SkippedAlphaFunc,
+            "Wave 30B: dry-run classifier must reject unlit, stencil, and non-ROP alpha functions");
+    PicaCutoutTwoPassCensus cutoutCensus{};
+    cutoutCensus.NoteDraw(PicaCutoutTwoPassReason::SkippedOff, 300U, true);
+    cutoutCensus.NoteDraw(PicaCutoutTwoPassReason::SkippedOff, 120U, false);
+    Require(cutoutCensus.SkippedOff == 2U && cutoutCensus.DryRunEligible == 1U &&
+                cutoutCensus.DryRunEligibleVertices == 300U && cutoutCensus.Candidates() == 2U,
+            "Wave 30B: PicaCutoutTwoPassCensus must accumulate DryRunEligible and vertices under SkippedOff");
+
+    // 4. FormatFragmentPackMissRegs: fog detection (fog_index/fog_lut/fog_color/draw->FogEnabled) + explicit_depth=1.
+    Require(FormatFragmentPackMissRegs(nullptr, "void main(){}", true).empty(),
+            "Wave 30B: FormatFragmentPackMissRegs(nullptr) must return empty string");
+    Fast::Renderer3ds::PicaDrawView missDraw{};
+    missDraw.ColorWriteMask = 0x0FU;
+    missDraw.DepthWriteEnabled = true;
+    const std::string fogIndexStr =
+        FormatFragmentPackMissRegs(&missDraw, "float fog_index = clamp(pica_depth, 0.0, 1.0);", false);
+    const std::string fogLutFlipStr =
+        FormatFragmentPackMissRegs(&missDraw, "vec2 fg = texelFetch(fog_lut, ivec2(1.0 - pica_depth), 0).rg;", true);
+    const std::string fogColorStr =
+        FormatFragmentPackMissRegs(&missDraw, "out_rgb = mix(fog_color.rgb, out_rgb, factor);", false);
+    const std::string plainExplicitStr =
+        FormatFragmentPackMissRegs(&missDraw, "void main() { pica_color = vec4(1.0); }", true);
+    auto drawFogFlag = missDraw;
+    drawFogFlag.FogEnabled = true;
+    const std::string fogFlagStr = FormatFragmentPackMissRegs(&drawFogFlag, "void main(){}", false);
+    Require(fogIndexStr.find("0e0=5") != std::string::npos &&
+                fogIndexStr.find("explicit_depth=1") == std::string::npos &&
+                fogLutFlipStr.find("0e0=10005") != std::string::npos &&
+                fogLutFlipStr.find("explicit_depth=1") != std::string::npos &&
+                fogColorStr.find("0e0=5") != std::string::npos &&
+                fogFlagStr.find("0e0=5") != std::string::npos &&
+                plainExplicitStr.find("0e0=") == std::string::npos &&
+                plainExplicitStr.find("explicit_depth=1") != std::string::npos,
+            "Wave 30B: FormatFragmentPackMissRegs must detect fog GLSL/flags, fog_flip, and explicit_depth=1");
+    std::puts("sm3dl_deko3d_backend_tests: Wave 30B depth-bias fold + dry-run cutout + miss-regs: ok");
+  }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;
 }

@@ -3575,6 +3575,14 @@ void Apply(State& state, const Change& change) {
     if (!state.ConfigDirectory.empty() && !row.File.empty()) {
         WriteSettingFile(state.ConfigDirectory + row.File, state.TheMenu.FileText(change.RowIndex));
     }
+    if (row.Key == "code_patch_enabled") {
+        state.CodePatchReloadUnavailable = false;
+#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
+        if (row.Current != row.Configured) {
+            SetStatusToast(state, "Press X to restart now", 4.0F);
+        }
+#endif
+    }
     std::string value = row.Values[static_cast<size_t>(row.Current)].Name;
     std::replace(value.begin(), value.end(), ' ', '_');
     state.LogLines.push_back(row.Key + "=" + value);
@@ -5159,6 +5167,22 @@ bool Sample(Buttons buttons) {
                         }
                     }
                 } else {
+#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
+                    if (xEdge && ShouldOfferCodePatchQuickRestart(rows[sel], true)) {
+                        std::string err;
+                        if (ScheduleSwitchNroReload(state.SelfNroPath.c_str(), &err)) {
+                            state.UpdaterRestartRequested.store(true, std::memory_order_release);
+                            state.TheMenu.SetOpen(false);
+                            SetStatusToast(state, "Restarting...", 3.0F);
+                            state.LogLines.push_back("code_patch_enabled=restart");
+                        } else {
+                            state.CodePatchReloadUnavailable = true;
+                            SetStatusToast(state, "Restart manually to apply", 4.0F);
+                            state.LogLines.push_back("code_patch_enabled=manual_relaunch");
+                        }
+                        return true;
+                    }
+#endif
                     if (yEdge && rows[sel].CanReset()) {
                         state.ConfirmModal.Show(
                             ConfirmKind::ResetRow, "Reset setting",

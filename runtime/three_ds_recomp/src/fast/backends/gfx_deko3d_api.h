@@ -96,6 +96,7 @@ struct Deko3dBackendCounters {
     uint64_t PicaNoEarlyZFragDepthOorDraws = 0;
     uint64_t PicaNoEarlyZFragDepthInRangeDraws = 0;
     uint64_t PicaDepthBiasFoldedDraws = 0;     // polygon-offset draws folded into HW Z24S8 depth bias
+    uint64_t PicaDepthFoldMismatchDraws = 0;   // draws with no-gl_FragDepth shader but unfolded depth viewport
     Deko3d::PicaZcullBarrierCensus PicaZcull;  // standalone ZCULL invalidation barriers by reason, plus elided ones
     uint64_t PicaFusedSmaaPostFastGi1Passes = 0;
     uint64_t PicaFusedSmaaPostFastGi2Passes = 0;
@@ -291,6 +292,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     void LogPicaProgramCounters(const char* when);
     // Package 5 (gfx_deko3d_pica_draw.cpp).
     void InitPica();
+    void RunDepthBiasCalibrationProbe();
+    void RunStripCopyHardwareProbe();
     bool SubmitPicaRawTextureCopy(const GfxNativePicaDisplayTransferView& transfer, std::string* error);
     bool SubmitPicaCopyDisplayTransfer(const GfxNativePicaDisplayTransferView& transfer, std::string* error);
     void BindMultisampleMode(uint8_t samples, bool alphaToCoverage = false);
@@ -483,6 +486,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mPicaNormquatAlignGeometry = nullptr; // embedded normquat alignment GS
     uint8_t mNormquatGsMode = Deko3d::kDeko3dNormquatGsModeAuto; // config/deko3d_normquat_gs
     bool mCutoutPrepass = false; // config/deko3d_cutout_prepass (two-pass early-Z alpha cutouts; off by default)
+    uint8_t mDepthBiasFoldMode = 0U; // config/deko3d_depth_bias_fold (0=off, 1=fold, 2=fold+keep zcull barrier)
+    float mDepthBiasScale = 1.0F;    // config/deko3d_depth_bias_scale (default 1.0F)
     // config/deko3d_index_base_reuse: indexed PICA draws above the bound index
     // address use firstIndex instead of a new dkCmdBufBindIdxBuffer ("0": one
     // bind per index address, for hardware A/B).

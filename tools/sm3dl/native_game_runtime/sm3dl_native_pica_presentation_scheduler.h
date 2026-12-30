@@ -430,6 +430,7 @@ private:
 void ObserveSm3dlPicaDepthPrepassGpuTime(bool usedPrepass, double gpuMs);
 void SetSm3dlPicaDepthPrepassSamplingSuppressed(bool suppressed) noexcept;
 void NotifySm3dlPicaDepthPrepassSceneChange() noexcept;
+void SetSm3dlPicaDepthPrepassDockedMode(bool docked) noexcept;
 [[nodiscard]] std::string Sm3dlPicaDepthPrepassAutoReport();
 [[nodiscard]] Sm3dlPicaDepthPrepassCensus TakeSm3dlPicaDepthPrepassCensus() noexcept;
 [[nodiscard]] std::string Sm3dlPicaDepthPrepassCensusReport();

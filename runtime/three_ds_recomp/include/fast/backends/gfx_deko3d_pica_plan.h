@@ -23,12 +23,15 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
@@ -2530,8 +2533,10 @@ struct PicaZcullTracker {
 // On Maxwell GM20B, libdeko3d's dkCmdBufSetDepthBias scales constantFactor by
 // 2.0 before writing NV9097_SET_DEPTH_BIAS, so 1.0 constantFactor unit equals
 // 1 / 2^24 (exact Z24S8 LSB, hardware-clamped to [0, 1] before Early-Z/ZCULL).
-inline constexpr float kPicaMaxFoldedDepthBiasNearPlane = 0.015625F;
-inline constexpr float kPicaZ24DepthBiasUnitsPerUnit = 16777216.0F;
+inline constexpr float kPicaMaxFoldedDepthBiasNearPlane =
+    Renderer3ds::kPicaMaxFoldedDepthBiasNearPlane;
+inline constexpr float kPicaZ24DepthBiasUnitsPerUnit =
+    Renderer3ds::kPicaZ24DepthBiasUnitsPerUnit;
 
 struct PicaViewportDepthPlan {
     bool Folded = false;
@@ -2549,16 +2554,16 @@ struct PicaViewportDepthPlan {
 //   1. zBuffering is true (never W-buffering) and fragmentOperationMode != 3
 //   2. Default (-1.0, 0.0) always folds to [0, 1] (bit-identical to gl_FragCoord.z)
 //   3. Non-default folds ONLY when allowNonDefaultFold is true,
-//      !usesBeforeDepthHook, and both near and far are finite and in [0.0, 1.0].
-// Out-of-[0, 1] polygon-offset draws (DepthRange == -1.0, NearPlane != 0.0)
-// stay on explicit gl_FragDepth until GM20B NV9097_SET_DEPTH_BIAS scaling is
-// hardware-calibrated against exact PICA depth offsets.
+//      !usesBeforeDepthHook, and either:
+//      a) both near and far are finite and in [0.0, 1.0], OR
+//      b) allowDepthBiasFold is true, z24DepthFormat is true, depthRange == -1.0F,
+//         and 0 < |nearPlane| <= kPicaMaxFoldedDepthBiasNearPlane, in which case
+//         viewport stays [0, 1] and hardware depth bias applies nearPlane * 2^24.
 [[nodiscard]] inline PicaViewportDepthPlan PlanPicaViewportDepth(
     float depthRange, float nearPlane, bool zBuffering, uint8_t fragmentOperationMode,
     bool fogEnabled, bool usesBeforeDepthHook, bool allowNonDefaultFold,
-    bool z24DepthFormat = true) noexcept {
+    bool z24DepthFormat = true, bool allowDepthBiasFold = false) noexcept {
     (void)fogEnabled;
-    (void)z24DepthFormat;
     if (fragmentOperationMode == 3U || !zBuffering) {
         return {false, 0.0F, 1.0F, false, 0.0F};
     }
@@ -2575,6 +2580,10 @@ struct PicaViewportDepthPlan {
     const float farZ = nearPlane - depthRange;
     if (std::isfinite(farZ) && nearZ >= 0.0F && nearZ <= 1.0F && farZ >= 0.0F && farZ <= 1.0F) {
         return {true, nearZ, farZ, false, 0.0F};
+    }
+    if (allowDepthBiasFold && z24DepthFormat && depthRange == -1.0F && nearPlane != 0.0F &&
+        std::fabs(nearPlane) <= kPicaMaxFoldedDepthBiasNearPlane) {
+        return {true, 0.0F, 1.0F, true, nearPlane * kPicaZ24DepthBiasUnitsPerUnit};
     }
     return {false, 0.0F, 1.0F, false, 0.0F};
 }
@@ -7606,6 +7615,169 @@ struct PicaNormquatGsCensus {
     }
 };
 
+// Parses config/deko3d_depth_bias_fold (first line, case-insensitive):
+//   absent / "0" / "off" / "false" / "no" -> 0 (off, default)
+//   empty / "1" / "on" / "true" / "yes" / "fold" -> 1 (fold + drop ZCULL barrier)
+//   "2" / "barrier" / "keep_barrier" -> 2 (fold + keep ZCULL barrier for A/B)
+[[nodiscard]] constexpr uint8_t ParseDeko3dDepthBiasFoldConfig(
+    bool filePresent, std::string_view text) noexcept {
+    if (!filePresent) {
+        return 0U;
+    }
+    std::string_view line = TrimAsciiWhitespace(text);
+    const size_t newline = line.find_first_of("\r\n");
+    if (newline != std::string_view::npos) {
+        line = TrimAsciiWhitespace(line.substr(0U, newline));
+    }
+    if (line.empty()) {
+        return 1U;
+    }
+    const auto is = [&](std::string_view token) noexcept -> bool {
+        if (line.size() != token.size()) {
+            return false;
+        }
+        for (size_t i = 0U; i < token.size(); ++i) {
+            const char c = line[i];
+            const char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+            if (lower != token[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (is("2") || is("barrier") || is("keep_barrier")) {
+        return 2U;
+    }
+    if (is("1") || is("on") || is("true") || is("yes") || is("enable") || is("enabled") || is("fold")) {
+        return 1U;
+    }
+    return 0U;
+}
+
+// Parses config/deko3d_depth_bias_scale (default 1.0F; finite non-zero float in [-16, 16]).
+[[nodiscard]] inline float ParseDeko3dDepthBiasScaleConfig(
+    bool filePresent, std::string_view text) noexcept {
+    if (!filePresent) {
+        return 1.0F;
+    }
+    std::string_view line = TrimAsciiWhitespace(text);
+    const size_t newline = line.find_first_of("\r\n");
+    if (newline != std::string_view::npos) {
+        line = TrimAsciiWhitespace(line.substr(0U, newline));
+    }
+    if (line.empty() || line.size() >= 64U) {
+        return 1.0F;
+    }
+    char buf[64]{};
+    std::memcpy(buf, line.data(), line.size());
+    char* endPtr = nullptr;
+    const float parsed = std::strtof(buf, &endPtr);
+    if (endPtr == buf || !std::isfinite(parsed) || parsed == 0.0F || std::fabs(parsed) > 16.0F) {
+        return 1.0F;
+    }
+    return parsed;
+}
+
+// Formats a compact ParseExtraFragmentStateLine-compatible PICA register string
+// directly from PicaDrawView on fragment shader pack misses (pure, host-tested).
+[[nodiscard]] inline std::string FormatFragmentPackMissRegs(
+    const Renderer3ds::PicaDrawView* draw, std::string_view canonical, bool explicitDepth = false) {
+    if (draw == nullptr) {
+        return {};
+    }
+    std::string out;
+    out.reserve(256U);
+    char buf[48];
+    const auto emitReg = [&](uint32_t reg, uint32_t val) {
+        std::snprintf(buf, sizeof(buf), "%03x=%x", reg, val);
+        if (!out.empty()) {
+            out.push_back(' ');
+        }
+        out.append(buf);
+    };
+    uint32_t reg080 = 0U;
+    uint8_t tex0Type = 0U;
+    for (const auto& tex : draw->Textures) {
+        if (tex.Slot < 3U && tex.Width != 0U && tex.Height != 0U) {
+            reg080 |= (1U << tex.Slot);
+            if (tex.Slot == 0U) {
+                tex0Type = tex.NativeType;
+            }
+        }
+    }
+    if (canonical.find("pica_tex2_coord1") != std::string_view::npos ||
+        canonical.find("texture(pica_tex2, pica_texcoord1") != std::string_view::npos ||
+        canonical.find("pica_sample_tex2(pica_texcoord1") != std::string_view::npos) {
+        reg080 |= (1U << 13U);
+    }
+    emitReg(0x080U, reg080);
+    const bool lit = draw->FragmentLightingEnabled ||
+                     draw->FragmentFeatures.FragmentLightingEnabled ||
+                     !draw->LightingLut.PackedEntries.empty() ||
+                     canonical.find("pica_primary_fragment") != std::string_view::npos ||
+                     canonical.find("pica_lighting") != std::string_view::npos;
+    if (lit) {
+        emitReg(0x08FU, 1U);
+    }
+    uint32_t reg0E0 = (draw->TevProgram != nullptr) ? (draw->TevProgram->Control[0] & 0xFF00U) : 0U;
+    const bool fogActive = draw->FogEnabled ||
+                           draw->FragmentFeatures.FogEnabled ||
+                           canonical.find("pica_fog") != std::string_view::npos ||
+                           canonical.find("fog_index") != std::string_view::npos ||
+                           canonical.find("fog_lut") != std::string_view::npos ||
+                           canonical.find("fog_color") != std::string_view::npos;
+    if (fogActive) {
+        reg0E0 |= 5U;
+        if (draw->FragmentFeatures.FogFlip ||
+            canonical.find("1.0 - pica_depth") != std::string_view::npos ||
+            canonical.find("fog_flip") != std::string_view::npos) {
+            reg0E0 |= (1U << 16U);
+        }
+    }
+    if (reg0E0 != 0U) {
+        emitReg(0x0E0U, reg0E0);
+    }
+    const uint32_t reg100 = static_cast<uint32_t>(draw->FragmentOperationMode) & 3U;
+    if (reg100 != 0U) {
+        emitReg(0x100U, reg100);
+    }
+    if (draw->AlphaTestEnabled) {
+        const uint32_t reg104 = 1U | ((static_cast<uint32_t>(draw->AlphaCompare) & 7U) << 4U) |
+                                (static_cast<uint32_t>(draw->AlphaReference) << 8U);
+        emitReg(0x104U, reg104);
+    }
+    if (draw->TevProgram != nullptr) {
+        constexpr std::array<uint32_t, 6> kStageBases = {0x0C0U, 0x0C8U, 0x0D0U, 0x0D8U, 0x0F0U, 0x0F8U};
+        for (size_t i = 0U; i < kStageBases.size(); ++i) {
+            const uint32_t base = kStageBases[i];
+            const auto& words = draw->TevProgram->Stages[i];
+            emitReg(base + 0U, words[0]);
+            if (words[1] != 0U) emitReg(base + 1U, words[1]);
+            if (words[2] != 0U) emitReg(base + 2U, words[2]);
+            if (words[3] != 0U) emitReg(base + 4U, words[3]);
+        }
+    }
+    if (tex0Type != 0U) {
+        std::snprintf(buf, sizeof(buf), " tex0_type=%u", static_cast<unsigned>(tex0Type));
+        out.append(buf);
+    }
+    if ((draw->ColorWriteMask & 0x0FU) != 0x0FU) {
+        std::snprintf(buf, sizeof(buf), " color_mask=0x%x", static_cast<unsigned>(draw->ColorWriteMask & 0x0FU));
+        out.append(buf);
+    }
+    if (draw->FramebufferColorFormat != 0U) {
+        std::snprintf(buf, sizeof(buf), " color_format=%u", static_cast<unsigned>(draw->FramebufferColorFormat));
+        out.append(buf);
+    }
+    if (!draw->DepthWriteEnabled) {
+        out.append(" depth_write=0");
+    }
+    if (explicitDepth) {
+        out.append(" explicit_depth=1");
+    }
+    return out;
+}
+
 // ---- two-pass early-Z alpha-cutout prepass (config/deko3d_cutout_prepass) ---
 //
 // A lit, depth-writing alpha cutout runs its whole fragment stage (lighting
@@ -7797,13 +7969,28 @@ struct PicaCutoutTwoPassPlan {
     return plan;
 }
 
+// Dry-run eligibility check for two-pass cutout prepass (ignores Enabled and
+// stage readiness so logs/deko3d.txt reports how many draws would qualify when
+// config/deko3d_cutout_prepass is off).
+[[nodiscard]] inline PicaCutoutTwoPassReason ClassifyPicaCutoutTwoPassDryRun(
+    const PicaCutoutTwoPassInfo& info) noexcept {
+    PicaCutoutTwoPassInfo probe = info;
+    probe.Enabled = true;
+    probe.AlphaOnlyStageReady = true;
+    probe.ColorStageReady = true;
+    return PlanPicaCutoutTwoPass(probe).Reason;
+}
+
 // Per-reason census of the two-pass cutout decision on depth-writing alpha
 // cutouts (deko3d.txt "pica census"). With the config off every candidate
-// counts as SkippedOff, which shows on device how many draws it could reach.
+// counts as SkippedOff, while DryRunEligible tracks how many of those
+// candidates pass every non-shader gate (lit, specialized, state, depth/alpha).
 struct PicaCutoutTwoPassCensus {
     uint64_t TwoPass = 0U;
     uint64_t TwoPassVertices = 0U;
     uint64_t SkippedOff = 0U;
+    uint64_t DryRunEligible = 0U;
+    uint64_t DryRunEligibleVertices = 0U;
     uint64_t SkippedUnlit = 0U;
     uint64_t SkippedProgram = 0U;
     uint64_t SkippedState = 0U;
@@ -7821,13 +8008,20 @@ struct PicaCutoutTwoPassCensus {
     [[nodiscard]] constexpr uint64_t Candidates() const noexcept { return TwoPass + Skipped(); }
 
     // Accounts for one PlanPicaCutoutTwoPass() result.
-    constexpr void NoteDraw(PicaCutoutTwoPassReason reason, uint64_t vertexCount = 0U) noexcept {
+    constexpr void NoteDraw(PicaCutoutTwoPassReason reason, uint64_t vertexCount = 0U,
+                            bool dryRunEligible = false) noexcept {
         switch (reason) {
         case PicaCutoutTwoPassReason::TwoPass:
             ++TwoPass;
             TwoPassVertices += vertexCount;
             break;
-        case PicaCutoutTwoPassReason::SkippedOff: ++SkippedOff; break;
+        case PicaCutoutTwoPassReason::SkippedOff:
+            ++SkippedOff;
+            if (dryRunEligible) {
+                ++DryRunEligible;
+                DryRunEligibleVertices += vertexCount;
+            }
+            break;
         case PicaCutoutTwoPassReason::SkippedUnlit: ++SkippedUnlit; break;
         case PicaCutoutTwoPassReason::SkippedProgram: ++SkippedProgram; break;
         case PicaCutoutTwoPassReason::SkippedState: ++SkippedState; break;
