@@ -81,8 +81,29 @@ def as_int(d: Dict[str, str], key: str, default: int = 0) -> int:
         return default
 
 
-def audit_perf_lines(lines: List[str], cfg: Optional[PerfGateConfig] = None) -> PerfAuditResult:
+def slice_last_session(lines: List[str]) -> List[str]:
+    """Slice an append-only perf.txt down to its final session (last host_frames reset)."""
+    start = 0
+    prev_hf = -1
+    for i, raw in enumerate(lines):
+        line = raw.strip()
+        if not line.startswith("host_frames="):
+            continue
+        kv = parse_kv(line)
+        hf = as_int(kv, "host_frames", -1)
+        if hf >= 0:
+            if prev_hf >= 0 and hf <= prev_hf:
+                start = i
+            prev_hf = hf
+    return lines[start:]
+
+
+def audit_perf_lines(
+    lines: List[str], cfg: Optional[PerfGateConfig] = None, last_session_only: bool = True
+) -> PerfAuditResult:
     cfg = cfg or PerfGateConfig()
+    if last_session_only:
+        lines = slice_last_session(lines)
     main_by_hf: Dict[int, Dict[str, str]] = {}
     dk_by_hf: Dict[int, Dict[str, str]] = {}
     for raw in lines:
@@ -294,6 +315,7 @@ def main(argv: List[str]) -> int:
     ap.add_argument("--max-etl", type=int, default=3, help="Max early_tail_late per 150-frame window")
     ap.add_argument("--max-idle-ms", type=float, default=0.80, help="Max gpu_idle_ms per 150-frame window")
     ap.add_argument("--max-gpu-ms", type=float, default=16.50, help="Max gpu_max_ms per 150-frame window")
+    ap.add_argument("--all-sessions", action="store_true", help="Audit all appended sessions in perf.txt")
     args = ap.parse_args(argv)
 
     overall_ok = True
@@ -303,7 +325,11 @@ def main(argv: List[str]) -> int:
             max_gpu_idle_ms=args.max_idle_ms,
             max_gpu_ms=args.max_gpu_ms,
         )
-        res = audit_perf_lines(args.perf.read_text(encoding="utf-8", errors="replace").splitlines(), cfg)
+        res = audit_perf_lines(
+            args.perf.read_text(encoding="utf-8", errors="replace").splitlines(),
+            cfg,
+            last_session_only=not args.all_sessions,
+        )
         status = "PASS" if res.passed else "FAIL"
         print(f"[perf] {status}: checked={res.windows_checked} findings={len(res.findings)}")
         for f in res.findings[:25]:

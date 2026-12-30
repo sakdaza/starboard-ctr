@@ -1572,6 +1572,7 @@ void Device::BeginFrame() {
     slot.MarkCount = 0;
     slot.PartSubmits = 0;
     slot.SceneDraws = 0;
+    slot.AlignedPartMissed = false;
     slot.TailStamped = false;
     slot.TailFenceArmed = false;
     slot.TailFinishedBeforeSwap = false;
@@ -1678,6 +1679,9 @@ void Device::NoteEarlySubmitCap(uint32_t maxParts, uint32_t raises, uint32_t rol
 
 void Device::NoteAlignedScenePart(bool submitted) noexcept {
     (submitted ? gPerfAlignedParts : gPerfAlignedMisses).fetch_add(1, std::memory_order_relaxed);
+    if (!submitted && mFrameOpen) {
+        mSlots[mSlot].AlignedPartMissed = true;
+    }
 }
 
 bool Device::SubmitTail() {
@@ -2426,6 +2430,7 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
     mEarlySubmitSample.IdleNs = idle;
     mEarlySubmitSample.BusyNs = actualBusyNs;
     mEarlySubmitSample.BarrierNs = GpuTicksToNs(parts.Ticks[static_cast<uint32_t>(GpuMark::Barrier)]);
+    mEarlySubmitSample.AlignedPartMissed = slot.AlignedPartMissed;
     mEarlySubmitSampleReady = true;
     // scene_ms counts from the frame's own top (a wait behind the previous
     // frame included, as before), without the waits between parts.

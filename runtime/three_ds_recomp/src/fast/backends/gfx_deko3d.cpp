@@ -474,8 +474,8 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
                                 mEarlySubmitAdaptive.HoldoffFrames());
                 }
             }
-            mFrameEarlySubmitParts =
-                Deko3d::PlanEarlySubmitFrameParts(mEarlySubmitPolicy, mEarlySubmitAdaptive.MaxParts());
+            mFrameEarlySubmitParts = Deko3d::PlanEarlySubmitFrameParts(
+                mEarlySubmitPolicy, mEarlySubmitAdaptive.MaxParts(), mEarlySubmitAdaptive.UnalignedFallback());
             mDevice.NoteEarlySubmitCap(
                 mFrameEffectiveEarlySubmitDraws == 0U
                     ? 0U

@@ -52,6 +52,19 @@ class Audit60FpsJitterTests(unittest.TestCase):
         kinds = {f.kind for f in res.findings}
         self.assertIn("interp_dropped", kinds)
 
+    def test_append_only_perf_audits_last_session_by_default(self) -> None:
+        lines = [
+            "host_frames=300 mem_mhz=1329 gpu_mhz=461 interp_dropped=0 repeats=0 present_2=0 hold_2=0",
+            "dkperf host_frames=300 frames=150 gpu_ms=16.10 gpu_max_ms=18.20 busy_ms=13.00 gpu_idle_ms=3.10 early_tail_late=150 late_scene_frames=50",
+            "host_frames=150 mem_mhz=1598 gpu_mhz=461 interp_dropped=0 repeats=0 present_2=0 hold_2=0",
+            "dkperf host_frames=150 frames=150 gpu_ms=12.10 gpu_max_ms=13.20 busy_ms=12.08 gpu_idle_ms=0.02 early_tail_late=0 late_scene_frames=0",
+        ]
+        res_last = audit_perf_lines(lines)
+        self.assertTrue(res_last.passed, res_last.findings)
+        self.assertEqual(res_last.windows_checked, 1)
+        res_all = audit_perf_lines(lines, last_session_only=False)
+        self.assertFalse(res_all.passed)
+
 
 if __name__ == "__main__":
     unittest.main()

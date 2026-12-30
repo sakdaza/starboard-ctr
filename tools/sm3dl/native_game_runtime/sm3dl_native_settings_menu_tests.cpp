@@ -5264,19 +5264,32 @@ int main() {
                         kApmHandheldGpu460Ram1600,
                     "Auto RAM steps 1331 -> 1600 on 6th consecutive frame > 86% while at 460 MHz");
 
-            // Auto RAM step-DOWN: needs >= 180 consecutive frames with smoothed util < 78%,
-            // OR opaqueBlackout < 82% (even if stale drsDropped is still set on transition).
-            // Test at 12.6 ms (75.6% < 78%), with a single-frame 13.5 ms (81%) ripple that
-            // must NOT reset the EMA-smoothed countdown.
-            for (uint32_t i = 0U; i < HandheldClockController::kRamStepDownFrames - 1U; ++i) {
-                const double frameMs = (i == 90U) ? 13.5 : 12.6;
-                Require(ctrl.Update(false, frameMs, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+            // Borderline 12.8 ms (76.8% >= 73%) must stay at 1600 MHz so stepping
+            // down does not push GPU time to 14+ ms and trigger early_tail_late.
+            for (uint32_t i = 0U; i < HandheldClockController::kRamStepDownFrames + 10U; ++i) {
+                Require(ctrl.Update(false, 12.8, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu460Ram1600,
-                        "Auto RAM holds 1600 MHz for first 179 calm frames (< 78% EMA)");
+                        "Auto RAM holds 1600 MHz on borderline 12.8 ms scenes (>= 73% threshold)");
             }
-            Require(ctrl.Update(false, 12.6, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
-                        kApmHandheldGpu460Ram1331,
-                    "Auto RAM steps 1600 -> 1331 on 180th calm frame under 78% smoothed util");
+
+            // Auto RAM step-DOWN: needs >= 180 consecutive frames with smoothed util < 73%,
+            // OR opaqueBlackout < 82% (even if stale drsDropped is still set on transition).
+            // Test at 11.6 ms (69.6% < 73%), with a single-frame 13.5 ms (81%) ripple that
+            // must NOT reset the EMA-smoothed countdown.
+            // First let EMA settle below 73% after the 12.8 ms hold test above.
+            uint32_t calmFrames = 0U;
+            while (calmFrames < HandheldClockController::kRamStepDownFrames + 40U) {
+                const double frameMs = (calmFrames == 90U) ? 13.5 : 11.6;
+                const uint32_t cfg = ctrl.Update(false, frameMs, kBudget, false, false, HandheldGpuMode::Auto,
+                                                 HandheldRamMode::Auto);
+                ++calmFrames;
+                if (cfg == kApmHandheldGpu460Ram1331) {
+                    break;
+                }
+            }
+            Require(calmFrames >= HandheldClockController::kRamStepDownFrames &&
+                        calmFrames < HandheldClockController::kRamStepDownFrames + 40U,
+                    "Auto RAM steps 1600 -> 1331 after >= 180 calm frames under 73% smoothed util");
 
             // Transient DRS drop (< 10 consecutive frames) while at 460 MHz must NOT latch 1600 MHz RAM;
             // 10 consecutive drsDropped frames boost RAM cleanly, and opaqueBlackout < 82% releases it
@@ -5754,14 +5767,14 @@ int main() {
                                     kApmHandheldGpu460Ram1600,
                                 "Wave 27A-3C: 77.1% GPU util with drsDropped holds 1600 MHz to help DRS climb");
                     }
-                    // Drop under 76% (12.4 ms = 74.4%, inside old [0.72, 0.76) deadlock band) while
-                    // drsDropped stays true: after EMA settles below 76% and holds for 360 frames (~6s),
+                    // Drop under 70% (11.4 ms = 68.4%) while drsDropped stays true:
+                    // after EMA settles below 70% and holds for 360 frames (~6s),
                     // breaks deadlock -> 1331 MHz!
                     uint32_t framesToRelease = 0U;
                     for (uint32_t i = 0U; i < HandheldClockController::kRamDrsStepDownFrames + 80U;
                          ++i) {
                         ++framesToRelease;
-                        if (dlCtrl.Update(false, 12.4, kBudget, true, false,
+                        if (dlCtrl.Update(false, 11.4, kBudget, true, false,
                                           HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu460Ram1331) {
                             break;
@@ -5770,7 +5783,7 @@ int main() {
                     Require(!dlCtrl.IsRam1600() &&
                                 dlCtrl.CurrentConfig() == kApmHandheldGpu460Ram1331 &&
                                 framesToRelease >= HandheldClockController::kRamDrsStepDownFrames,
-                            "Wave 27A-3C: sustained <76% GPU (74.4%) for 360 frames breaks RAM 1600 <-> DRS deadlock");
+                            "Wave 28P: sustained <70% GPU (68.4%) for 360 frames breaks RAM 1600 <-> DRS deadlock");
                     // Zero ping-pong after releasing to 1331 MHz while drsDropped remains true
                     // and GPU sits at 12.9 ms (77.4% < 80% DRS RAM re-boost floor, clean 4% deadband).
                     for (uint32_t i = 0U; i < 240U; ++i) {
@@ -6334,10 +6347,10 @@ int main() {
                                                        false, true, false) == kApmHandheldGpu460Ram1600,
                                     "active tailLate must block RAM 1600 -> 1331 step-down even when busy < 78%");
                         }
-                        // Once tailLate clears and load stays < 78%, RAM cleanly returns to 1331 MHz.
+                        // Once tailLate clears and load stays < 73%, RAM cleanly returns to 1331 MHz.
                         uint32_t lastCfg = kApmHandheldGpu460Ram1600;
-                        for (uint32_t i = 0U; i < HandheldClockController::kRamStepDownFrames + 10U; ++i) {
-                            lastCfg = ramTailCtrl.Update(false, 12.0, kBudget, false, false,
+                        for (uint32_t i = 0U; i < HandheldClockController::kRamStepDownFrames + 30U; ++i) {
+                            lastCfg = ramTailCtrl.Update(false, 11.5, kBudget, false, false,
                                                          HandheldGpuMode::Auto, HandheldRamMode::Auto,
                                                          false, false, false);
                         }

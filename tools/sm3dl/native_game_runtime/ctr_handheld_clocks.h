@@ -287,8 +287,11 @@ class HandheldClockController {
     static constexpr double kRamDrsStepUpMinUtil = 0.80;
     static constexpr double kRamTailLateStepUpMinUtil = 0.72;
     static constexpr double kRamInterpDropMinUtil = 0.65;
-    static constexpr double kRamStepDownFraction = 0.78;
-    static constexpr double kRamDrsStepDownFraction = 0.75;
+    // Keep RAM at 1600 MHz until steady GPU utilization drops below 73%
+    // (~12.17 ms at 60 Hz, ~13.3 ms projected at 1331 MHz) so borderline
+    // 12.3-12.8 ms scenes do not step down into 14+ ms / early_tail_late spikes.
+    static constexpr double kRamStepDownFraction = 0.73;
+    static constexpr double kRamDrsStepDownFraction = 0.70;
     static constexpr double kRamStepDownBlackoutFraction = 0.82;
 
     // Evaluates one rendered frame and returns the target official Horizon OS

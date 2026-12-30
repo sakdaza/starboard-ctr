@@ -3371,13 +3371,59 @@ void TestEarlySubmitAlignedAndAdaptive() {
     }
     Require(IsEarlySubmitAdaptiveRollback(Event::RollbackBarrier) && IsEarlySubmitAdaptiveRollback(Event::RollbackIdle) &&
                 IsEarlySubmitAdaptiveRollback(Event::RollbackBusy) && !IsEarlySubmitAdaptiveRollback(Event::LightReset) &&
+                !IsEarlySubmitAdaptiveRollback(Event::FallbackUnaligned) &&
                 !IsEarlySubmitAdaptiveRollback(Event::Raised) && !IsEarlySubmitAdaptiveRollback(Event::None),
             "adaptive: which events are rollbacks");
     for (const Event event : {Event::None, Event::Raised, Event::Confirmed, Event::Kept, Event::RollbackBarrier,
-                              Event::RollbackIdle, Event::RollbackBusy, Event::LightReset}) {
+                              Event::RollbackIdle, Event::RollbackBusy, Event::LightReset,
+                              Event::FallbackUnaligned}) {
       for (const char *c = EarlySubmitAdaptiveEventName(event); *c != '\0'; ++c) {
         Require(*c >= ' ' && *c <= '~', "adaptive: event names are printable ASCII");
       }
+    }
+    // Wave 28P: depth-only prepass draws are excluded from steady-state early-submit pacing.
+    Require(!EarlySubmitCountsDrawInSteadyState(true) && EarlySubmitCountsDrawInSteadyState(false),
+            "wave 28P: depth-only draws excluded from steady-state early-submit draw counters");
+    // Wave 28P: PlanEarlySubmitFrameParts switches Auto to PostDrawMaxParts=2 when unalignedFallback is active,
+    // while keeping Aligned strict and Fixed unchanged.
+    {
+      const EarlySubmitPartsPolicy autoPol = ParseEarlySubmitPartsPolicy(true, "64 auto");
+      const EarlySubmitPartsPolicy alignedPol = ParseEarlySubmitPartsPolicy(true, "64 aligned");
+      const EarlySubmitPartsPolicy fixedPol = ParseEarlySubmitPartsPolicy(true, "64 1");
+      Require(PlanEarlySubmitFrameParts(autoPol, 2U, false) == (EarlySubmitFrameParts{1U, true}),
+              "wave 28P: auto cap 2 without fallback uses aligned part 2");
+      Require(PlanEarlySubmitFrameParts(autoPol, 2U, true) == (EarlySubmitFrameParts{2U, false}),
+              "wave 28P: auto cap 2 with unaligned fallback enables post-draw part 2");
+      Require(PlanEarlySubmitFrameParts(alignedPol, 2U, true) == (EarlySubmitFrameParts{1U, true}),
+              "wave 28P: explicit aligned mode never falls back to unaligned part 2");
+      Require(PlanEarlySubmitFrameParts(fixedPol, 2U, true) == (EarlySubmitFrameParts{1U, false}),
+              "wave 28P: fixed mode ignores adaptive fallback");
+    }
+    // Wave 28P: single-RT scenes where aligned part 2 misses every frame while idle >= 1 ms fall back
+    // to unaligned part 2 and confirm if idle drops cleanly without barrier regression (or roll back if
+    // barrier time rises).
+    {
+      EarlySubmitAdaptiveController controller = RaisedAdaptiveController();
+      EarlySubmitGpuSample missed{240U, 1'800'000ULL, 13'000'000ULL, 20'000ULL, /*AlignedPartMissed=*/true};
+      Event fb = Event::None;
+      for (uint32_t i = 0U; i < kWindow; ++i) {
+        fb = controller.Observe(missed);
+      }
+      Require(fb == Event::FallbackUnaligned && controller.MaxParts() == 2U && controller.UnalignedFallback() &&
+                  controller.Probing(),
+              "wave 28P: repeated aligned misses while idle >= 1 ms trigger unaligned part 2 fallback");
+      // Settle frames then confirm when unaligned part 2 cuts idle to 0.06 ms with +0.01 ms barrier.
+      for (uint32_t i = 0U; i < kEarlySubmitAdaptiveSettleFrames; ++i) {
+        Require(controller.Observe(AdaptiveSample(240U, 60U, 13100U, 30U)) == Event::None,
+                "wave 28P: settle frames skipped after unaligned fallback");
+      }
+      const Event confirmed = FeedAdaptive(controller, kWindow, 240U, 60U, 13100U, 30U);
+      Require(confirmed == Event::Confirmed && controller.MaxParts() == 2U && controller.UnalignedFallback(),
+              "wave 28P: unaligned part 2 confirms when idle drops cleanly without barrier regression");
+      // Barrier rise still rolls back cleanly and clears unaligned fallback.
+      const Event rolled = FeedAdaptive(controller, kWindow, 240U, 60U, 13600U, 500U);
+      Require(rolled == Event::RollbackBarrier && controller.MaxParts() == 1U && !controller.UnalignedFallback(),
+              "wave 28P: barrier regression rolls back unaligned fallback to 1 part");
     }
   }
 

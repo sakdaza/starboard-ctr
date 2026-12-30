@@ -348,7 +348,8 @@ class Device {
         uint8_t MarkKinds[kMaxGpuMarks] = {};
         uint32_t MarkCount = 0;
         uint32_t PartSubmits = 0; // SubmitScenePart calls of the frame
-        uint32_t SceneDraws = 0;  // recorded draws of the frame (NoteSceneDraws)
+        uint32_t SceneDraws = 0;  // recorded shaded draws of the frame (NoteSceneDraws)
+        bool AlignedPartMissed = false; // aligned part 2 expired without a drained boundary
         bool TailStamped = false; // SubmitTail wrote the frame's last timestamp
         FrameTag Tag; // Deko3dTagFrame of the frame
     };

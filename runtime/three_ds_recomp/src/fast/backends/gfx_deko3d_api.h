@@ -711,12 +711,15 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     bool mAlignedPartSettled = false;
     uint32_t mDrawsSincePart = 0;
     uint32_t mPartsSubmittedThisFrame = 0;
-    uint32_t mDrawsThisFrame = 0;     // recorded draws of the frame mPartFrame
-    uint32_t mDrawsPreviousFrame = 0; // and of the frame before it (the parts' spacing)
+    uint32_t mDrawsThisFrame = 0;           // total recorded draws of frame mPartFrame (command-pressure safety)
+    uint32_t mDrawsPreviousFrame = 0;       // previous frame total draws
+    uint32_t mShadedDrawsSincePart = 0;     // non-DepthOnly draws since last part (steady-state early submit)
+    uint32_t mShadedDrawsThisFrame = 0;     // non-DepthOnly draws of frame mPartFrame
+    uint32_t mShadedDrawsPreviousFrame = 0; // previous frame non-DepthOnly draws
     uint64_t mPartFrame = ~uint64_t{0};
     void BeginScenePartFrame();
-    void MaybeSubmitScenePart();
-    void MaybeSubmitAlignedScenePart();
+    void MaybeSubmitScenePart(bool depthOnly);
+    void MaybeSubmitAlignedScenePart(bool depthOnly);
     // config/trace_lighting_frames: zero-overhead when absent (0U). When set,
     // logs compact per-frame lighting lines to deko3d.txt for lit primary-target
     // draws (ActiveLightCount >= 2 or BumpMode != None), capped at 200 lines.

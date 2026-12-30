@@ -3006,17 +3006,28 @@ struct EarlySubmitPartsPolicy {
     return {EarlySubmitPartsMode::Fixed, ParseEarlySubmitMaxParts(true, firstLine, maxParts)};
 }
 
+// Depth-only prepass draws execute ~10x faster on Tegra X1 than shaded draws
+// (no fragment shader or texture fetches). Excluding them from steady-state
+// early-submit draw counters prevents part 1 from firing mid-prepass with
+// < 0.3 ms of GPU work and starving the GPU while shaded draws are recorded;
+// command-buffer pressure safety still tracks every recorded draw.
+[[nodiscard]] constexpr bool EarlySubmitCountsDrawInSteadyState(bool depthOnly) noexcept {
+    return !depthOnly;
+}
+
 // What a frame does with the policy: the cap handed to
 // ShouldSubmitEarlyScenePart (parts after a draw) and whether part 2 is looked
 // for at drained boundaries (PlanAlignedSecondScenePart). `adaptiveMaxParts`
-// is EarlySubmitAdaptiveController::MaxParts().
+// is EarlySubmitAdaptiveController::MaxParts() and `unalignedFallback` is
+// EarlySubmitAdaptiveController::UnalignedFallback().
 struct EarlySubmitFrameParts {
     uint32_t PostDrawMaxParts = kEarlySubmitDefaultMaxPartsPerFrame;
     bool AlignedSecondPart = false;
     [[nodiscard]] constexpr bool operator==(const EarlySubmitFrameParts&) const noexcept = default;
 };
 [[nodiscard]] constexpr EarlySubmitFrameParts PlanEarlySubmitFrameParts(const EarlySubmitPartsPolicy& policy,
-                                                                        uint32_t adaptiveMaxParts) noexcept {
+                                                                        uint32_t adaptiveMaxParts,
+                                                                        bool unalignedFallback = false) noexcept {
     switch (policy.Mode) {
         case EarlySubmitPartsMode::Fixed:
             return {policy.FixedParts, false};
@@ -3024,6 +3035,9 @@ struct EarlySubmitFrameParts {
             return {std::min(policy.FixedParts, 1U), policy.FixedParts != 0U};
         case EarlySubmitPartsMode::Auto:
         default:
+            if (policy.FixedParts != 0U && adaptiveMaxParts >= 2U && unalignedFallback) {
+                return {kEarlySubmitMaxPartsPerFrame, false};
+            }
             return {std::min(policy.FixedParts, 1U), policy.FixedParts != 0U && adaptiveMaxParts >= 2U};
     }
 }
@@ -3084,6 +3098,7 @@ struct EarlySubmitGpuSample {
     uint64_t IdleNs = 0;
     uint64_t BusyNs = 0;
     uint64_t BarrierNs = 0;
+    bool AlignedPartMissed = false;
 };
 
 // The adaptive cap of Auto: 1 part (the kickoff) or 2 (kickoff + aligned part
@@ -3129,13 +3144,14 @@ constexpr uint32_t kEarlySubmitAdaptiveLightResetFrames = 120U;
 
 enum class EarlySubmitAdaptiveEvent : uint8_t {
     None = 0,
-    Raised = 1,          // 1 -> 2
-    Confirmed = 2,       // the probe window passed
-    Kept = 3,            // a later window passed
-    RollbackBarrier = 4, // 2 -> 1
-    RollbackIdle = 5,    // 2 -> 1
-    RollbackBusy = 6,    // 2 -> 1
-    LightReset = 7,      // 2 -> 1 without a holdoff
+    Raised = 1,            // 1 -> 2
+    Confirmed = 2,         // the probe window passed
+    Kept = 3,              // a later window passed
+    RollbackBarrier = 4,   // 2 -> 1
+    RollbackIdle = 5,      // 2 -> 1
+    RollbackBusy = 6,      // 2 -> 1
+    LightReset = 7,        // 2 -> 1 without a holdoff
+    FallbackUnaligned = 8, // aligned part 2 missed >= 50% of window while idle >= 1 ms -> probe unaligned part 2
 };
 
 [[nodiscard]] constexpr bool IsEarlySubmitAdaptiveRollback(EarlySubmitAdaptiveEvent event) noexcept {
@@ -3152,6 +3168,7 @@ enum class EarlySubmitAdaptiveEvent : uint8_t {
         case EarlySubmitAdaptiveEvent::RollbackIdle: return "back to 1 part: idle time did not drop";
         case EarlySubmitAdaptiveEvent::RollbackBusy: return "back to 1 part: busy time rose";
         case EarlySubmitAdaptiveEvent::LightReset: return "back to 1 part: light scene";
+        case EarlySubmitAdaptiveEvent::FallbackUnaligned: return "falling back to unaligned 2 parts";
         case EarlySubmitAdaptiveEvent::None:
         default: return "none";
     }
@@ -3201,6 +3218,9 @@ class EarlySubmitAdaptiveController {
         if (sample.IdleNs >= kEarlySubmitAdaptiveRaiseIdleNs) {
             ++mWindowIdleFrames;
         }
+        if (sample.AlignedPartMissed) {
+            ++mWindowAlignedMisses;
+        }
         if (++mWindowFrames < kEarlySubmitAdaptiveWindowFrames) {
             return EarlySubmitAdaptiveEvent::None;
         }
@@ -3208,6 +3228,7 @@ class EarlySubmitAdaptiveController {
                           mSum.BusyNs / kEarlySubmitAdaptiveWindowFrames,
                           mSum.BarrierNs / kEarlySubmitAdaptiveWindowFrames};
         const uint32_t idleFrames = mWindowIdleFrames;
+        const uint32_t alignedMisses = mWindowAlignedMisses;
         ClearWindow();
         mLastWindow = means;
         if (mMaxParts < 2U) {
@@ -3218,11 +3239,26 @@ class EarlySubmitAdaptiveController {
             mBaseline = means;
             mReference = means;
             mMaxParts = 2U;
+            mUnalignedFallback = false;
             mProbe = true;
             mPassedWindows = 0U;
             mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
             ++mRaises;
             return EarlySubmitAdaptiveEvent::Raised;
+        }
+        // If single-render-target scenes never expose a drained mid-pass
+        // boundary (>= 50% aligned misses) and GPU idle remains >= 1.0 ms,
+        // probe unaligned part 2 against this steady-state baseline under the
+        // exact same barrier/idle/busy rollback guards.
+        if (!mUnalignedFallback && alignedMisses * 2U >= kEarlySubmitAdaptiveWindowFrames &&
+            means.IdleNs >= kEarlySubmitAdaptiveRaiseIdleNs) {
+            mBaseline = means;
+            mReference = means;
+            mUnalignedFallback = true;
+            mProbe = true;
+            mPassedWindows = 0U;
+            mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
+            return EarlySubmitAdaptiveEvent::FallbackUnaligned;
         }
         if (means.BarrierNs > mReference.BarrierNs + kEarlySubmitAdaptiveBarrierSlackNs) {
             return RollBack(EarlySubmitAdaptiveEvent::RollbackBarrier);
@@ -3246,6 +3282,7 @@ class EarlySubmitAdaptiveController {
     }
 
     [[nodiscard]] constexpr uint32_t MaxParts() const noexcept { return mMaxParts; }
+    [[nodiscard]] constexpr bool UnalignedFallback() const noexcept { return mUnalignedFallback; }
     [[nodiscard]] constexpr bool Probing() const noexcept { return mProbe; }
     [[nodiscard]] constexpr uint32_t HoldoffFrames() const noexcept { return mHoldoffFrames; }
     [[nodiscard]] constexpr uint32_t HoldoffLevel() const noexcept { return mHoldoffLevel; }
@@ -3260,9 +3297,11 @@ class EarlySubmitAdaptiveController {
         mSum = {};
         mWindowFrames = 0U;
         mWindowIdleFrames = 0U;
+        mWindowAlignedMisses = 0U;
     }
     constexpr void DropToOnePart() noexcept {
         mMaxParts = 1U;
+        mUnalignedFallback = false;
         mProbe = false;
         mPassedWindows = 0U;
         mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
@@ -3276,9 +3315,11 @@ class EarlySubmitAdaptiveController {
     }
 
     uint32_t mMaxParts = kEarlySubmitDefaultMaxPartsPerFrame;
+    bool mUnalignedFallback = false;
     bool mProbe = false;
     uint32_t mWindowFrames = 0;
     uint32_t mWindowIdleFrames = 0;
+    uint32_t mWindowAlignedMisses = 0;
     uint32_t mSettleFrames = 0;
     uint32_t mLightRun = 0;
     uint32_t mHoldoffFrames = 0;
