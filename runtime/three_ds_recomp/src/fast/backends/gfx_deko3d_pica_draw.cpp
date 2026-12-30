@@ -7547,7 +7547,7 @@ void GfxRenderingAPIDeko3d::RecordPicaDepthProbes(const PicaTarget& target, Pica
     zcullInfo.DepthIsMsaa = useMsaa;
     zcullInfo.DepthTestEnabled = true;
     zcullInfo.DepthWriteEnabled = false;
-    zcullInfo.DkDepthCompareOp = static_cast<uint8_t>(DkCompareOp_LessEqual);
+    zcullInfo.DkDepthCompareOp = static_cast<uint8_t>(DkCompareOp_Lequal);
     zcullInfo.AllowReadOnlyFlipSkip = mZcullFlipRoSkip;
     const Deko3d::PicaZcullDrawActions zcullActions = mZcullTracker.PrepareDraw(zcullInfo);
     mCounters.PicaZcull.NoteDraw(zcullActions);
@@ -7580,7 +7580,7 @@ void GfxRenderingAPIDeko3d::RecordPicaDepthProbes(const PicaTarget& target, Pica
     dkDepthStencilStateDefaults(&probeDs);
     probeDs.depthTestEnable = true;
     probeDs.depthWriteEnable = false;
-    probeDs.depthCompareOp = DkCompareOp_LessEqual;
+    probeDs.depthCompareOp = DkCompareOp_Lequal;
     probeDs.stencilTestEnable = false;
     dkCmdBufBindDepthStencilState(cmd, &probeDs);
 
