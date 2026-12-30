@@ -697,16 +697,26 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // GPU while the rest is recorded (Deko3d::ParseEarlySubmitDraws), the
     // draws recorded since the last part, and the device frame they belong to.
     uint32_t mEarlySubmitDraws = 0;
-    // Steady-state early parts a frame may have (the line's second token,
-    // Deko3d::ParseEarlySubmitMaxParts): defaults to 1 (single kickoff at 64
-    // draws); "64 2" or "64,2" opts into a second mid-frame flush on heavy frames.
-    uint32_t mEarlySubmitMaxParts = Deko3d::kEarlySubmitDefaultMaxPartsPerFrame;
+    // How the steady-state early parts of a frame are capped (the line's
+    // second token, Deko3d::ParseEarlySubmitPartsPolicy): a number keeps the
+    // fixed cap ("64 1", "64 2": part 2 after a draw), "aligned" allows part 2
+    // only at a drained boundary, "auto" (the default) does the same while the
+    // adaptive controller holds the cap at 2.
+    Deko3d::EarlySubmitPartsPolicy mEarlySubmitPolicy{};
+    Deko3d::EarlySubmitAdaptiveController mEarlySubmitAdaptive{};
+    // The policy and the controller's cap as the frame uses them (EnsureFrame).
+    Deko3d::EarlySubmitFrameParts mFrameEarlySubmitParts{};
+    // The frame's aligned part 2 went out, or its window passed without a
+    // drained boundary.
+    bool mAlignedPartSettled = false;
     uint32_t mDrawsSincePart = 0;
     uint32_t mPartsSubmittedThisFrame = 0;
     uint32_t mDrawsThisFrame = 0;     // recorded draws of the frame mPartFrame
     uint32_t mDrawsPreviousFrame = 0; // and of the frame before it (the parts' spacing)
     uint64_t mPartFrame = ~uint64_t{0};
+    void BeginScenePartFrame();
     void MaybeSubmitScenePart();
+    void MaybeSubmitAlignedScenePart();
     // config/trace_lighting_frames: zero-overhead when absent (0U). When set,
     // logs compact per-frame lighting lines to deko3d.txt for lit primary-target
     // draws (ActiveLightCount >= 2 or BumpMode != None), capped at 200 lines.

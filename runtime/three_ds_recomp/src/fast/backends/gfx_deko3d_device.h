@@ -281,6 +281,24 @@ class Device {
     // would not fit.
     bool SubmitScenePart(GpuMark ended, bool commandPressureHigh = false);
 
+    // Track 3 Wave D2a (the adaptive cap of config/deko3d_early_submit
+    // "auto"): the recorded draws of the open frame, kept with its slot, and
+    // the GPU times of the frame BeginFrame collected last (true once per
+    // collected frame that had the scene split).
+    void NoteSceneDraws(uint32_t draws) noexcept { mSlots[mSlot].SceneDraws = draws; }
+    [[nodiscard]] bool TakeEarlySubmitSample(EarlySubmitGpuSample& sample) noexcept {
+        if (!mEarlySubmitSampleReady) {
+            return false;
+        }
+        mEarlySubmitSampleReady = false;
+        sample = mEarlySubmitSample;
+        return true;
+    }
+    // perf.txt early_parts_cap, early_aligned_parts, early_aligned_misses,
+    // early_auto_raises_total, early_auto_rollbacks_total.
+    void NoteEarlySubmitCap(uint32_t maxParts, uint32_t raises, uint32_t rollbacks) noexcept;
+    void NoteAlignedScenePart(bool submitted) noexcept;
+
     // Command memory chunks fed into the open command list since BeginFrame or
     // the last Submit (each chunk is at least 64 KiB). Used by the cold-burst
     // GPFIFO safety valve.
@@ -330,6 +348,7 @@ class Device {
         uint8_t MarkKinds[kMaxGpuMarks] = {};
         uint32_t MarkCount = 0;
         uint32_t PartSubmits = 0; // SubmitScenePart calls of the frame
+        uint32_t SceneDraws = 0;  // recorded draws of the frame (NoteSceneDraws)
         bool TailStamped = false; // SubmitTail wrote the frame's last timestamp
         FrameTag Tag; // Deko3dTagFrame of the frame
     };
@@ -405,6 +424,8 @@ class Device {
     bool mPresentThreaded = false;
     bool mWindowCompression = false; // config/deko3d_window_compression "1": on
     bool mMailboxCompressed = false; // mailbox images allocated with DkImageFlags_HwCompression
+    EarlySubmitGpuSample mEarlySubmitSample{}; // of the frame collected last (TakeEarlySubmitSample)
+    bool mEarlySubmitSampleReady = false;
     bool mRenderTargetDirty = false;     // any 3D draw or RT clear since last DkBarrier_Full
     bool mCompressedTargetDirty = false; // compressed RT written since last DkBarrier_Full
     bool mEarlyTail = true; // config/deko3d_early_tail "0": off

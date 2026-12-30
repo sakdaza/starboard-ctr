@@ -451,6 +451,37 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         mFrameDisplayScreenScalePercent = Deko3d::DisplayScreenScalePercent();
         mFrameEffectiveEarlySubmitDraws =
             Deko3d::EffectiveEarlySubmitDraws(mEarlySubmitDraws, PicaAbCycle::Toggled(PicaAbCycle::kEarlySubmit));
+        {
+            // The frame BeginFrame just collected feeds the adaptive cap of
+            // "auto" (nothing to learn from while early submit is off).
+            Deko3d::EarlySubmitGpuSample sample;
+            if (mDevice.TakeEarlySubmitSample(sample) && mFrameEffectiveEarlySubmitDraws != 0U &&
+                mEarlySubmitPolicy.Mode == Deko3d::EarlySubmitPartsMode::Auto) {
+                const Deko3d::EarlySubmitAdaptiveEvent event = mEarlySubmitAdaptive.Observe(sample);
+                if (event != Deko3d::EarlySubmitAdaptiveEvent::None &&
+                    event != Deko3d::EarlySubmitAdaptiveEvent::Kept) {
+                    const auto& window = mEarlySubmitAdaptive.LastWindow();
+                    const auto& baseline = mEarlySubmitAdaptive.Baseline();
+                    Deko3d::Log("pica: early submit auto: %s (frame %llu; window idle %.2f busy %.2f barrier %.2f ms; "
+                                "baseline idle %.2f busy %.2f barrier %.2f ms; holdoff %u frames)",
+                                Deko3d::EarlySubmitAdaptiveEventName(event),
+                                static_cast<unsigned long long>(mResourcesFrame),
+                                static_cast<double>(window.IdleNs) / 1.0e6, static_cast<double>(window.BusyNs) / 1.0e6,
+                                static_cast<double>(window.BarrierNs) / 1.0e6,
+                                static_cast<double>(baseline.IdleNs) / 1.0e6,
+                                static_cast<double>(baseline.BusyNs) / 1.0e6,
+                                static_cast<double>(baseline.BarrierNs) / 1.0e6,
+                                mEarlySubmitAdaptive.HoldoffFrames());
+                }
+            }
+            mFrameEarlySubmitParts =
+                Deko3d::PlanEarlySubmitFrameParts(mEarlySubmitPolicy, mEarlySubmitAdaptive.MaxParts());
+            mDevice.NoteEarlySubmitCap(
+                mFrameEffectiveEarlySubmitDraws == 0U
+                    ? 0U
+                    : (mFrameEarlySubmitParts.AlignedSecondPart ? 2U : mFrameEarlySubmitParts.PostDrawMaxParts),
+                mEarlySubmitAdaptive.Raises(), mEarlySubmitAdaptive.Rollbacks());
+        }
         mResources.BeginFrame(mResourcesFrame);
         const uint8_t activeMsaaMode = Deko3d::EffectiveDeko3dMsaaMode(
             mMsaaConfigMode, Deko3d::DefaultDeko3dMsaaMode(),

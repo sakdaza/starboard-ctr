@@ -32,6 +32,7 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -2912,6 +2913,384 @@ constexpr uint32_t kEarlySubmitSlicePressureDenominator = 4U; // > 75% of slice
     }
     return true;
 }
+
+// ---- Track 3 Wave D2a: boundary-aligned part 2 and the adaptive cap --------
+//
+// Part 2 of the schedule above goes out after a recorded draw, where the
+// render target is dirty by definition, so Device::Submit() has to put a
+// DkBarrier_Full(0U) WFI drain in the middle of the pass. That stall is why
+// two parts were worse than one on GM20B. A drained boundary is the start of
+// a draw at which a DkBarrier_Full is already the last thing recorded (no
+// render target write since: Device::RenderTargetDirty() is false), so a
+// submit there adds one dkQueueFlush and no barrier.
+//
+// The second token of config/deko3d_early_submit(_draws) picks how the parts
+// of a frame are capped:
+//   a number   Fixed: that many steady-state parts, part 2 after a draw as
+//              before ("64 1", "64 2" keep their exact old meaning).
+//   "aligned"  Aligned (diagnosis): part 2 always allowed, only at a drained
+//              boundary.
+//   "auto"     Auto: part 2 only at a drained boundary and only while the
+//              adaptive controller below holds the cap at 2.
+// No file, no second token or other text: kEarlySubmitDefaultPartsMode. The
+// keywords are also read from the first token ("auto" alone: 64 draws, Auto).
+enum class EarlySubmitPartsMode : uint8_t { Fixed = 0, Auto = 1, Aligned = 2 };
+constexpr EarlySubmitPartsMode kEarlySubmitDefaultPartsMode = EarlySubmitPartsMode::Auto;
+
+struct EarlySubmitPartsPolicy {
+    EarlySubmitPartsMode Mode = kEarlySubmitDefaultPartsMode;
+    // Fixed: the steady-state parts of a frame. Otherwise the cap of the parts
+    // that go out after a draw (the kickoff), which is 1.
+    uint32_t FixedParts = kEarlySubmitDefaultMaxPartsPerFrame;
+    [[nodiscard]] constexpr bool operator==(const EarlySubmitPartsPolicy&) const noexcept = default;
+};
+
+[[nodiscard]] constexpr bool EarlySubmitTokenIs(std::string_view token, std::string_view lowerWord) noexcept {
+    if (token.size() != lowerWord.size()) {
+        return false;
+    }
+    for (size_t i = 0U; i < token.size(); ++i) {
+        const char c = token[i];
+        const char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+        if (lower != lowerWord[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] constexpr EarlySubmitPartsPolicy ParseEarlySubmitPartsPolicy(
+    bool present, std::string_view firstLine, uint32_t maxParts = kEarlySubmitMaxPartsPerFrame) noexcept {
+    const uint32_t kickoffParts = std::min(kEarlySubmitDefaultMaxPartsPerFrame, maxParts);
+    const EarlySubmitPartsPolicy fallback{kEarlySubmitDefaultPartsMode, kickoffParts};
+    if (!present) {
+        return fallback;
+    }
+    const auto isSep = [](char c) constexpr noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',';
+    };
+    const auto nextToken = [&](size_t& at) constexpr noexcept {
+        while (at < firstLine.size() && isSep(firstLine[at])) ++at;
+        const size_t begin = at;
+        while (at < firstLine.size() && !isSep(firstLine[at])) ++at;
+        return firstLine.substr(begin, at - begin);
+    };
+    const auto keyword = [&](std::string_view token, EarlySubmitPartsPolicy& out) constexpr noexcept {
+        if (EarlySubmitTokenIs(token, "auto")) {
+            out = {EarlySubmitPartsMode::Auto, kickoffParts};
+            return true;
+        }
+        if (EarlySubmitTokenIs(token, "aligned")) {
+            out = {EarlySubmitPartsMode::Aligned, kickoffParts};
+            return true;
+        }
+        return false;
+    };
+    size_t at = 0U;
+    const std::string_view first = nextToken(at);
+    const std::string_view second = nextToken(at);
+    EarlySubmitPartsPolicy policy = fallback;
+    if (second.empty()) {
+        (void)keyword(first, policy);
+        return policy;
+    }
+    if (keyword(second, policy)) {
+        return policy;
+    }
+    for (const char c : second) {
+        if (c < '0' || c > '9') {
+            (void)keyword(first, policy);
+            return policy; // other text leaves the default
+        }
+    }
+    return {EarlySubmitPartsMode::Fixed, ParseEarlySubmitMaxParts(true, firstLine, maxParts)};
+}
+
+// What a frame does with the policy: the cap handed to
+// ShouldSubmitEarlyScenePart (parts after a draw) and whether part 2 is looked
+// for at drained boundaries (PlanAlignedSecondScenePart). `adaptiveMaxParts`
+// is EarlySubmitAdaptiveController::MaxParts().
+struct EarlySubmitFrameParts {
+    uint32_t PostDrawMaxParts = kEarlySubmitDefaultMaxPartsPerFrame;
+    bool AlignedSecondPart = false;
+    [[nodiscard]] constexpr bool operator==(const EarlySubmitFrameParts&) const noexcept = default;
+};
+[[nodiscard]] constexpr EarlySubmitFrameParts PlanEarlySubmitFrameParts(const EarlySubmitPartsPolicy& policy,
+                                                                        uint32_t adaptiveMaxParts) noexcept {
+    switch (policy.Mode) {
+        case EarlySubmitPartsMode::Fixed:
+            return {policy.FixedParts, false};
+        case EarlySubmitPartsMode::Aligned:
+            return {std::min(policy.FixedParts, 1U), policy.FixedParts != 0U};
+        case EarlySubmitPartsMode::Auto:
+        default:
+            return {std::min(policy.FixedParts, 1U), policy.FixedParts != 0U && adaptiveMaxParts >= 2U};
+    }
+}
+
+// Part 2 at a drained boundary. Asked at the start of a draw, before anything
+// of it that writes a render target is recorded, with the draws recorded so
+// far. The window opens at the draw the unaligned schedule would have used
+// (PlanEarlySubmitSecondPartDraw, with its 160-draw floor and 80-draw stride)
+// and stays open for kEarlySubmitAlignedWindowDraws more draws; the first
+// drained boundary in it takes the part. No drained boundary in the window:
+// no part 2 in this frame (Expired), never a barrier of its own.
+constexpr uint32_t kEarlySubmitAlignedWindowDraws = 24U;
+
+enum class EarlySubmitAlignedStep : uint8_t {
+    NotArmed = 0, // off, no kickoff yet, the frame's parts are used up
+    Early = 1,    // before the window
+    Waiting = 2,  // in the window, the boundary is not drained
+    TailShort = 3, // in the window, the frame is about to end
+    Submit = 4,   // in the window at a drained boundary
+    Expired = 5,  // past the window
+};
+
+[[nodiscard]] constexpr EarlySubmitAlignedStep PlanAlignedSecondScenePart(
+    uint32_t perPart, uint32_t drawsRecorded, uint32_t drawsSincePart, uint32_t partsSubmittedThisFrame,
+    uint32_t previousFrameDraws, bool boundaryDrained) noexcept {
+    if (perPart == 0U || partsSubmittedThisFrame == 0U || partsSubmittedThisFrame >= kEarlySubmitMaxPartsPerFrame) {
+        return EarlySubmitAlignedStep::NotArmed;
+    }
+    if (drawsSincePart == 0U || drawsSincePart > drawsRecorded) {
+        return EarlySubmitAlignedStep::NotArmed; // nothing since the last flush / inconsistent counters
+    }
+    if (drawsRecorded < kEarlySubmitSecondPartMinFrameDraws ||
+        drawsSincePart < kEarlySubmitSecondPartMinStrideDraws) {
+        return EarlySubmitAlignedStep::Early;
+    }
+    const uint32_t planned = PlanEarlySubmitSecondPartDraw(drawsRecorded - drawsSincePart, previousFrameDraws);
+    if (drawsRecorded < planned) {
+        return EarlySubmitAlignedStep::Early;
+    }
+    if (drawsRecorded - planned > kEarlySubmitAlignedWindowDraws) {
+        if (IsEarlySubmitSecondPartTailShort(planned, previousFrameDraws) &&
+            IsEarlySubmitSecondPartTailShort(drawsRecorded, previousFrameDraws)) {
+            return EarlySubmitAlignedStep::TailShort;
+        }
+        return EarlySubmitAlignedStep::Expired;
+    }
+    if (IsEarlySubmitSecondPartTailShort(drawsRecorded, previousFrameDraws)) {
+        return EarlySubmitAlignedStep::TailShort;
+    }
+    return boundaryDrained ? EarlySubmitAlignedStep::Submit : EarlySubmitAlignedStep::Waiting;
+}
+
+// One finished frame as the GPU timed it (Device::CollectTimestamps): the
+// waits between its submitted parts, its busy time (scene without the waits,
+// plus the tail), the time of its GpuMark::Barrier runs and its recorded draws.
+struct EarlySubmitGpuSample {
+    uint32_t Draws = 0;
+    uint64_t IdleNs = 0;
+    uint64_t BusyNs = 0;
+    uint64_t BarrierNs = 0;
+};
+
+// The adaptive cap of Auto: 1 part (the kickoff) or 2 (kickoff + aligned part
+// 2), decided from windows of heavy frames.
+//
+// Heavy frame: >= 192 recorded draws (the smallest steady frame the schedule
+// gives a part 2). Lighter frames are not counted; a frame busy for more than
+// two refreshes (a hitch, a cold burst) is not counted either.
+//
+//   1 -> 2  A window of 32 heavy frames whose mean idle is >= 1.00 ms, with
+//           half of its frames or more at >= 1.00 ms each. No busy cap: a GPU
+//           that is busy 13 ms and idle 3 ms is the frame that misses its
+//           refresh because of the wait. The window's means are the baseline.
+//   2 -> 1  Every later window of 32 heavy frames is checked, in this order:
+//           barrier  mean barrier > reference barrier + 0.25 ms;
+//           idle     mean idle did not drop below the baseline idle by
+//                    max(0.25 ms, a quarter of the baseline idle);
+//           busy     mean busy > reference busy + max(0.50 ms, half of the
+//                    idle that was saved).
+//           The reference is the baseline for the first window after the raise
+//           (the probe) and the last window that passed after that. A failed
+//           check drops the cap to 1 and holds it there for 300 frames, twice
+//           as long after every further failure (up to 9600); 8 windows that
+//           pass in a row end the doubling.
+//   120 light frames in a row at cap 2: back to 1 without a holdoff (the next
+//   heavy scene gets a baseline of its own).
+//
+// The 4 frames after every change of the cap are skipped: they were recorded,
+// or were in flight, under the old cap.
+constexpr uint32_t kEarlySubmitAdaptiveWindowFrames = 32U;
+constexpr uint32_t kEarlySubmitAdaptiveSettleFrames = 4U;
+constexpr uint32_t kEarlySubmitAdaptiveMinFrameDraws =
+    kEarlySubmitSecondPartMinFrameDraws + kEarlySubmitSecondPartMinTailDraws;
+constexpr uint64_t kEarlySubmitAdaptiveRaiseIdleNs = 1'000'000U;
+constexpr uint64_t kEarlySubmitAdaptiveMaxSampleBusyNs = 33'333'333U;
+constexpr uint64_t kEarlySubmitAdaptiveBarrierSlackNs = 250'000U;
+constexpr uint64_t kEarlySubmitAdaptiveBusySlackNs = 500'000U;
+constexpr uint64_t kEarlySubmitAdaptiveMinIdleGainNs = 250'000U;
+constexpr uint32_t kEarlySubmitAdaptiveHoldoffBaseFrames = 300U;
+constexpr uint32_t kEarlySubmitAdaptiveHoldoffMaxShift = 5U;
+constexpr uint32_t kEarlySubmitAdaptiveStableWindows = 8U;
+constexpr uint32_t kEarlySubmitAdaptiveLightResetFrames = 120U;
+
+enum class EarlySubmitAdaptiveEvent : uint8_t {
+    None = 0,
+    Raised = 1,          // 1 -> 2
+    Confirmed = 2,       // the probe window passed
+    Kept = 3,            // a later window passed
+    RollbackBarrier = 4, // 2 -> 1
+    RollbackIdle = 5,    // 2 -> 1
+    RollbackBusy = 6,    // 2 -> 1
+    LightReset = 7,      // 2 -> 1 without a holdoff
+};
+
+[[nodiscard]] constexpr bool IsEarlySubmitAdaptiveRollback(EarlySubmitAdaptiveEvent event) noexcept {
+    return event == EarlySubmitAdaptiveEvent::RollbackBarrier || event == EarlySubmitAdaptiveEvent::RollbackIdle ||
+           event == EarlySubmitAdaptiveEvent::RollbackBusy;
+}
+
+[[nodiscard]] constexpr const char* EarlySubmitAdaptiveEventName(EarlySubmitAdaptiveEvent event) noexcept {
+    switch (event) {
+        case EarlySubmitAdaptiveEvent::Raised: return "raised to 2 parts";
+        case EarlySubmitAdaptiveEvent::Confirmed: return "2 parts confirmed";
+        case EarlySubmitAdaptiveEvent::Kept: return "2 parts kept";
+        case EarlySubmitAdaptiveEvent::RollbackBarrier: return "back to 1 part: barrier time rose";
+        case EarlySubmitAdaptiveEvent::RollbackIdle: return "back to 1 part: idle time did not drop";
+        case EarlySubmitAdaptiveEvent::RollbackBusy: return "back to 1 part: busy time rose";
+        case EarlySubmitAdaptiveEvent::LightReset: return "back to 1 part: light scene";
+        case EarlySubmitAdaptiveEvent::None:
+        default: return "none";
+    }
+}
+
+class EarlySubmitAdaptiveController {
+  public:
+    struct Means {
+        uint64_t IdleNs = 0;
+        uint64_t BusyNs = 0;
+        uint64_t BarrierNs = 0;
+        [[nodiscard]] constexpr bool operator==(const Means&) const noexcept = default;
+    };
+
+    // One finished frame, in the order the frames were recorded.
+    constexpr EarlySubmitAdaptiveEvent Observe(const EarlySubmitGpuSample& sample) noexcept {
+        if (mHoldoffFrames != 0U) {
+            --mHoldoffFrames;
+        }
+        if (mSettleFrames != 0U) {
+            --mSettleFrames;
+            return EarlySubmitAdaptiveEvent::None;
+        }
+        if (sample.Draws < kEarlySubmitAdaptiveMinFrameDraws) {
+            if (++mLightRun < kEarlySubmitAdaptiveLightResetFrames) {
+                return EarlySubmitAdaptiveEvent::None;
+            }
+            mLightRun = 0U;
+            ClearWindow();
+            if (mMaxParts < 2U) {
+                return EarlySubmitAdaptiveEvent::None;
+            }
+            DropToOnePart();
+            return EarlySubmitAdaptiveEvent::LightReset;
+        }
+        mLightRun = 0U;
+        if (sample.BusyNs > kEarlySubmitAdaptiveMaxSampleBusyNs) {
+            return EarlySubmitAdaptiveEvent::None;
+        }
+        if (mMaxParts < 2U && mHoldoffFrames != 0U) {
+            ClearWindow();
+            return EarlySubmitAdaptiveEvent::None;
+        }
+        mSum.IdleNs += sample.IdleNs;
+        mSum.BusyNs += sample.BusyNs;
+        mSum.BarrierNs += sample.BarrierNs;
+        if (sample.IdleNs >= kEarlySubmitAdaptiveRaiseIdleNs) {
+            ++mWindowIdleFrames;
+        }
+        if (++mWindowFrames < kEarlySubmitAdaptiveWindowFrames) {
+            return EarlySubmitAdaptiveEvent::None;
+        }
+        const Means means{mSum.IdleNs / kEarlySubmitAdaptiveWindowFrames,
+                          mSum.BusyNs / kEarlySubmitAdaptiveWindowFrames,
+                          mSum.BarrierNs / kEarlySubmitAdaptiveWindowFrames};
+        const uint32_t idleFrames = mWindowIdleFrames;
+        ClearWindow();
+        mLastWindow = means;
+        if (mMaxParts < 2U) {
+            if (means.IdleNs < kEarlySubmitAdaptiveRaiseIdleNs ||
+                idleFrames * 2U < kEarlySubmitAdaptiveWindowFrames) {
+                return EarlySubmitAdaptiveEvent::None;
+            }
+            mBaseline = means;
+            mReference = means;
+            mMaxParts = 2U;
+            mProbe = true;
+            mPassedWindows = 0U;
+            mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
+            ++mRaises;
+            return EarlySubmitAdaptiveEvent::Raised;
+        }
+        if (means.BarrierNs > mReference.BarrierNs + kEarlySubmitAdaptiveBarrierSlackNs) {
+            return RollBack(EarlySubmitAdaptiveEvent::RollbackBarrier);
+        }
+        const uint64_t needGain = std::max(kEarlySubmitAdaptiveMinIdleGainNs, mBaseline.IdleNs / 4U);
+        if (means.IdleNs + needGain > mBaseline.IdleNs) {
+            return RollBack(EarlySubmitAdaptiveEvent::RollbackIdle);
+        }
+        const uint64_t gain = mBaseline.IdleNs - means.IdleNs;
+        if (means.BusyNs > mReference.BusyNs + std::max(kEarlySubmitAdaptiveBusySlackNs, gain / 2U)) {
+            return RollBack(EarlySubmitAdaptiveEvent::RollbackBusy);
+        }
+        mReference.BusyNs = means.BusyNs;
+        mReference.BarrierNs = means.BarrierNs;
+        if (++mPassedWindows >= kEarlySubmitAdaptiveStableWindows) {
+            mPassedWindows = kEarlySubmitAdaptiveStableWindows;
+            mHoldoffLevel = 0U;
+        }
+        const bool probe = std::exchange(mProbe, false);
+        return probe ? EarlySubmitAdaptiveEvent::Confirmed : EarlySubmitAdaptiveEvent::Kept;
+    }
+
+    [[nodiscard]] constexpr uint32_t MaxParts() const noexcept { return mMaxParts; }
+    [[nodiscard]] constexpr bool Probing() const noexcept { return mProbe; }
+    [[nodiscard]] constexpr uint32_t HoldoffFrames() const noexcept { return mHoldoffFrames; }
+    [[nodiscard]] constexpr uint32_t HoldoffLevel() const noexcept { return mHoldoffLevel; }
+    [[nodiscard]] constexpr uint32_t Raises() const noexcept { return mRaises; }
+    [[nodiscard]] constexpr uint32_t Rollbacks() const noexcept { return mRollbacks; }
+    [[nodiscard]] constexpr const Means& Baseline() const noexcept { return mBaseline; }
+    [[nodiscard]] constexpr const Means& LastWindow() const noexcept { return mLastWindow; }
+    constexpr void Reset() noexcept { *this = EarlySubmitAdaptiveController{}; }
+
+  private:
+    constexpr void ClearWindow() noexcept {
+        mSum = {};
+        mWindowFrames = 0U;
+        mWindowIdleFrames = 0U;
+    }
+    constexpr void DropToOnePart() noexcept {
+        mMaxParts = 1U;
+        mProbe = false;
+        mPassedWindows = 0U;
+        mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
+    }
+    constexpr EarlySubmitAdaptiveEvent RollBack(EarlySubmitAdaptiveEvent reason) noexcept {
+        DropToOnePart();
+        mHoldoffFrames = kEarlySubmitAdaptiveHoldoffBaseFrames << mHoldoffLevel;
+        mHoldoffLevel = std::min(mHoldoffLevel + 1U, kEarlySubmitAdaptiveHoldoffMaxShift);
+        ++mRollbacks;
+        return reason;
+    }
+
+    uint32_t mMaxParts = kEarlySubmitDefaultMaxPartsPerFrame;
+    bool mProbe = false;
+    uint32_t mWindowFrames = 0;
+    uint32_t mWindowIdleFrames = 0;
+    uint32_t mSettleFrames = 0;
+    uint32_t mLightRun = 0;
+    uint32_t mHoldoffFrames = 0;
+    uint32_t mHoldoffLevel = 0;
+    uint32_t mPassedWindows = 0;
+    uint32_t mRaises = 0;
+    uint32_t mRollbacks = 0;
+    Means mSum{};
+    Means mBaseline{};
+    Means mReference{};
+    Means mLastWindow{};
+};
 
 // A GPU timestamp inside a frame's scene: taken when the work recorded
 // before it has finished, labelled with the kind of work that was.

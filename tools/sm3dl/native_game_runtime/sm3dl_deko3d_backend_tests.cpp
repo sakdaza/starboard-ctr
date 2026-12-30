@@ -2683,6 +2683,814 @@ void TestEarlySubmit() {
           "comparison cycle variant \"submit\"");
 }
 
+// Track 3 Wave D2a. A frame run through both early-submit hooks the way the
+// console backend calls them: before each draw the aligned part 2
+// (PlanAlignedSecondScenePart, MaybeSubmitAlignedScenePart), after it the
+// schedule of the parts that follow a draw (ShouldSubmitEarlyScenePart).
+// `drainedBefore(draw)` tells whether the start of the 1-based draw is a
+// drained boundary (a DkBarrier_Full recorded, no render target write since).
+struct AlignedSubmitFrame {
+  std::vector<uint32_t> Parts;  // recorded draws at each early part
+  uint32_t AlignedAt = 0;       // recorded draws at the aligned part 2 (0: none)
+  uint32_t Misses = 0;          // windows that passed without a drained boundary
+  uint32_t MidPassBarriers = 0; // parts submitted with a dirty render target
+  uint32_t Tail = 0;            // draws left for the EndFrame flush
+};
+template <typename DrainedBefore>
+AlignedSubmitFrame SimulateAlignedSubmitFrame(uint32_t perPart, uint32_t draws, uint32_t previousFrameDraws,
+                                              Fast::Deko3d::EarlySubmitFrameParts frameParts,
+                                              DrainedBefore &&drainedBefore, uint32_t pressureAt = 0U) {
+  using namespace Fast::Deko3d;
+  AlignedSubmitFrame frame;
+  uint32_t sincePart = 0U;
+  uint32_t parts = 0U;
+  bool settled = false;
+  for (uint32_t draw = 1U; draw <= draws; ++draw) {
+    if (frameParts.AlignedSecondPart && !settled) {
+      const bool drained = drainedBefore(draw);
+      const EarlySubmitAlignedStep step =
+          PlanAlignedSecondScenePart(perPart, draw - 1U, sincePart, parts, previousFrameDraws, drained);
+      if (step == EarlySubmitAlignedStep::Expired) {
+        settled = true;
+        ++frame.Misses;
+      } else if (step == EarlySubmitAlignedStep::Submit) {
+        Require(drained, "an aligned part is only submitted at a drained boundary");
+        Require(sincePart > 0U, "an aligned part is never empty");
+        frame.Parts.push_back(draw - 1U);
+        frame.AlignedAt = draw - 1U;
+        sincePart = 0U;
+        ++parts;
+        settled = true;
+      }
+    }
+    ++sincePart; // the draw is recorded: the render target is dirty
+    const bool pressure = draw == pressureAt || IsEarlySubmitCommandPressureHigh(0U, perPart, sincePart);
+    if (perPart == 0U && !pressure) {
+      continue;
+    }
+    if (!ShouldSubmitEarlyScenePart(perPart, draw, sincePart, parts, previousFrameDraws, pressure,
+                                    frameParts.PostDrawMaxParts)) {
+      continue;
+    }
+    frame.Parts.push_back(draw);
+    ++frame.MidPassBarriers; // Device::Submit() drains the dirty target first
+    sincePart = 0U;
+    ++parts;
+  }
+  frame.Tail = sincePart;
+  return frame;
+}
+
+// Samples for the adaptive controller, in microseconds.
+Fast::Deko3d::EarlySubmitGpuSample AdaptiveSample(uint32_t draws, uint64_t idleUs, uint64_t busyUs,
+                                                  uint64_t barrierUs) {
+  return {draws, idleUs * 1000U, busyUs * 1000U, barrierUs * 1000U};
+}
+// Feeds `count` equal samples; the last event that was not None.
+Fast::Deko3d::EarlySubmitAdaptiveEvent FeedAdaptive(Fast::Deko3d::EarlySubmitAdaptiveController &controller,
+                                                    uint32_t count, uint32_t draws, uint64_t idleUs,
+                                                    uint64_t busyUs, uint64_t barrierUs) {
+  using namespace Fast::Deko3d;
+  EarlySubmitAdaptiveEvent last = EarlySubmitAdaptiveEvent::None;
+  for (uint32_t i = 0U; i < count; ++i) {
+    const EarlySubmitAdaptiveEvent event = controller.Observe(AdaptiveSample(draws, idleUs, busyUs, barrierUs));
+    if (event != EarlySubmitAdaptiveEvent::None) {
+      last = event;
+    }
+  }
+  return last;
+}
+// A controller that has just raised the cap on the heavy scene the console
+// reported (busy 13.0 ms, idle 2.9 ms, barrier 0.02 ms) and is past the
+// frames it skips after the change.
+Fast::Deko3d::EarlySubmitAdaptiveController RaisedAdaptiveController(uint64_t idleUs = 2900U,
+                                                                     uint64_t busyUs = 13000U,
+                                                                     uint64_t barrierUs = 20U) {
+  using namespace Fast::Deko3d;
+  EarlySubmitAdaptiveController controller;
+  Require(FeedAdaptive(controller, kEarlySubmitAdaptiveWindowFrames, 320U, idleUs, busyUs, barrierUs) ==
+              EarlySubmitAdaptiveEvent::Raised,
+          "adaptive: the heavy idle scene raises the cap");
+  Require(FeedAdaptive(controller, kEarlySubmitAdaptiveSettleFrames, 320U, idleUs, busyUs, barrierUs) ==
+              EarlySubmitAdaptiveEvent::None,
+          "adaptive: the frames in flight at the raise are skipped");
+  return controller;
+}
+
+// Track 3 Wave D2a: config/deko3d_early_submit's second token, the
+// boundary-aligned part 2 and the adaptive cap.
+void TestEarlySubmitAlignedAndAdaptive() {
+  using namespace Fast::Deko3d;
+  using Mode = EarlySubmitPartsMode;
+  using Step = EarlySubmitAlignedStep;
+  using Event = EarlySubmitAdaptiveEvent;
+  using Draws = std::vector<uint32_t>;
+
+  // ---- config: numeric second token verbatim, "auto", "aligned", "0" ----
+  {
+    const EarlySubmitPartsPolicy kAuto{Mode::Auto, 1U};
+    const EarlySubmitPartsPolicy kAligned{Mode::Aligned, 1U};
+    const EarlySubmitPartsPolicy kFixed1{Mode::Fixed, 1U};
+    const EarlySubmitPartsPolicy kFixed2{Mode::Fixed, 2U};
+    static_assert(kEarlySubmitDefaultPartsMode == Mode::Auto);
+    static_assert(ParseEarlySubmitPartsPolicy(false, "") == EarlySubmitPartsPolicy{Mode::Auto, 1U});
+    static_assert(ParseEarlySubmitPartsPolicy(true, "64 2") == EarlySubmitPartsPolicy{Mode::Fixed, 2U});
+    static_assert(ParseEarlySubmitPartsPolicy(true, "64 aligned") == EarlySubmitPartsPolicy{Mode::Aligned, 1U});
+    Require(EarlySubmitPartsPolicy{} == kAuto, "policy: the default is auto with the single kickoff after a draw");
+    Require(ParseEarlySubmitPartsPolicy(false, "") == kAuto && ParseEarlySubmitPartsPolicy(false, "64 2") == kAuto &&
+                ParseEarlySubmitPartsPolicy(false, "64 aligned") == kAuto,
+            "policy: no file is auto, whatever the text");
+    Require(ParseEarlySubmitPartsPolicy(true, "") == kAuto && ParseEarlySubmitPartsPolicy(true, "64") == kAuto &&
+                ParseEarlySubmitPartsPolicy(true, " 64 \r") == kAuto && ParseEarlySubmitPartsPolicy(true, "1") == kAuto &&
+                ParseEarlySubmitPartsPolicy(true, "on") == kAuto,
+            "policy: no second token is auto");
+    Require(ParseEarlySubmitPartsPolicy(true, "0") == kAuto && ParseEarlySubmitPartsPolicy(true, "0\r") == kAuto &&
+                ParseEarlySubmitDraws(true, "0") == 0U && ParseEarlySubmitDraws(true, "0 auto") == 0U &&
+                ParseEarlySubmitDraws(true, "0 aligned") == 0U && ParseEarlySubmitDraws(true, "0 2") == 0U,
+            "policy: 0 is still off, with any second token");
+    Require(ParseEarlySubmitPartsPolicy(true, "64 1") == kFixed1 && ParseEarlySubmitPartsPolicy(true, "64,1") == kFixed1 &&
+                ParseEarlySubmitPartsPolicy(true, " 64\t1\r") == kFixed1 &&
+                ParseEarlySubmitPartsPolicy(true, "on 1") == kFixed1 &&
+                ParseEarlySubmitPartsPolicy(true, "64 0") == kFixed1,
+            "policy: a numeric second token of 1 (or 0) is the fixed single kickoff");
+    Require(ParseEarlySubmitPartsPolicy(true, "64 2") == kFixed2 && ParseEarlySubmitPartsPolicy(true, "64,2") == kFixed2 &&
+                ParseEarlySubmitPartsPolicy(true, "48 2") == kFixed2 && ParseEarlySubmitPartsPolicy(true, "0 2") == kFixed2 &&
+                ParseEarlySubmitPartsPolicy(true, "64 9") == kFixed2 &&
+                ParseEarlySubmitPartsPolicy(true, "64 99999999999999999999") == kFixed2 &&
+                ParseEarlySubmitPartsPolicy(true, "64 2 7") == kFixed2,
+            "policy: a numeric second token of 2 or more is the fixed two-part schedule");
+    for (const std::string_view line : {"64 1", "64 2", "64,2", "64 0", "64 9", "48 2", "0 2", "on 1", "64 2 7",
+                                        " 64\t1\r", "64 99999999999999999999"}) {
+      const EarlySubmitPartsPolicy policy = ParseEarlySubmitPartsPolicy(true, line);
+      Require(policy.Mode == Mode::Fixed && policy.FixedParts == ParseEarlySubmitMaxParts(true, line),
+              "policy: a numeric second token keeps the cap ParseEarlySubmitMaxParts gave it");
+      Require(PlanEarlySubmitFrameParts(policy, 1U) == EarlySubmitFrameParts{policy.FixedParts, false} &&
+                  PlanEarlySubmitFrameParts(policy, 2U) == EarlySubmitFrameParts{policy.FixedParts, false},
+              "policy: a fixed cap never aligns and ignores the adaptive controller");
+    }
+    Require(ParseEarlySubmitPartsPolicy(true, "64 auto") == kAuto && ParseEarlySubmitPartsPolicy(true, "64,auto") == kAuto &&
+                ParseEarlySubmitPartsPolicy(true, "64 AUTO") == kAuto &&
+                ParseEarlySubmitPartsPolicy(true, " 64\tAuto\r") == kAuto &&
+                ParseEarlySubmitPartsPolicy(true, "auto") == kAuto && ParseEarlySubmitPartsPolicy(true, "auto auto") == kAuto,
+            "policy: auto, in any letter case, as the second or the only token");
+    Require(ParseEarlySubmitPartsPolicy(true, "64 aligned") == kAligned &&
+                ParseEarlySubmitPartsPolicy(true, "64,aligned") == kAligned &&
+                ParseEarlySubmitPartsPolicy(true, "64 Aligned\r") == kAligned &&
+                ParseEarlySubmitPartsPolicy(true, "aligned") == kAligned &&
+                ParseEarlySubmitPartsPolicy(true, "auto aligned") == kAligned &&
+                ParseEarlySubmitPartsPolicy(true, "64 aligned 2") == kAligned &&
+                ParseEarlySubmitPartsPolicy(true, "aligned x") == kAligned,
+            "policy: aligned, in any letter case, as the second or the only token");
+    Require(ParseEarlySubmitPartsPolicy(true, "aligned 2") == kFixed2 && ParseEarlySubmitPartsPolicy(true, "auto 1") == kFixed1,
+            "policy: a numeric second token wins over a keyword in the first");
+    Require(ParseEarlySubmitPartsPolicy(true, "64 x") == kAuto && ParseEarlySubmitPartsPolicy(true, "64 1x") == kAuto &&
+                ParseEarlySubmitPartsPolicy(true, "64 autox") == kAuto &&
+                ParseEarlySubmitPartsPolicy(true, "64 alignedd") == kAuto &&
+                ParseEarlySubmitPartsPolicy(true, "64 aut") == kAuto && ParseEarlySubmitPartsPolicy(true, "64 -2") == kAuto,
+            "policy: other text leaves the default");
+    Require(ParseEarlySubmitDraws(true, "64 auto") == 64U && ParseEarlySubmitDraws(true, "48 aligned") == 48U &&
+                ParseEarlySubmitDraws(true, "48,auto") == 48U && ParseEarlySubmitDraws(true, "auto") == 64U &&
+                ParseEarlySubmitDraws(true, "aligned") == 64U,
+            "policy: the keywords leave the draws per part alone (a keyword alone is on, 64 draws)");
+    Require(ParseEarlySubmitMaxParts(true, "64 auto") == 1U && ParseEarlySubmitMaxParts(true, "64 aligned") == 1U,
+            "policy: the numeric cap of a keyword line is the kickoff");
+    Require(ParseEarlySubmitPartsPolicy(true, "64 2", 0U) == EarlySubmitPartsPolicy{Mode::Fixed, 0U} &&
+                ParseEarlySubmitPartsPolicy(true, "64 auto", 0U) == EarlySubmitPartsPolicy{Mode::Auto, 0U} &&
+                PlanEarlySubmitFrameParts(ParseEarlySubmitPartsPolicy(true, "64 auto", 0U), 2U) ==
+                    EarlySubmitFrameParts{0U, false} &&
+                PlanEarlySubmitFrameParts(ParseEarlySubmitPartsPolicy(true, "64 aligned", 0U), 2U) ==
+                    EarlySubmitFrameParts{0U, false},
+            "policy: a cap of 0 parts allows nothing in any mode");
+    Require(PlanEarlySubmitFrameParts(kAuto, 1U) == EarlySubmitFrameParts{1U, false} &&
+                PlanEarlySubmitFrameParts(kAuto, 0U) == EarlySubmitFrameParts{1U, false},
+            "frame parts: auto at cap 1 is exactly the single kickoff schedule");
+    Require(PlanEarlySubmitFrameParts(kAuto, 2U) == EarlySubmitFrameParts{1U, true},
+            "frame parts: auto at cap 2 keeps one part after a draw and aligns part 2");
+    Require(PlanEarlySubmitFrameParts(kAligned, 1U) == EarlySubmitFrameParts{1U, true} &&
+                PlanEarlySubmitFrameParts(kAligned, 2U) == EarlySubmitFrameParts{1U, true},
+            "frame parts: aligned always aligns part 2, whatever the controller says");
+    Require(PlanEarlySubmitFrameParts(kFixed1, 2U) == EarlySubmitFrameParts{1U, false} &&
+                PlanEarlySubmitFrameParts(kFixed2, 1U) == EarlySubmitFrameParts{2U, false},
+            "frame parts: the numeric caps are the old schedules");
+    Require(EarlySubmitTokenIs("AUTO", "auto") && EarlySubmitTokenIs("aLiGnEd", "aligned") &&
+                !EarlySubmitTokenIs("aut", "auto") && !EarlySubmitTokenIs("autos", "auto") &&
+                !EarlySubmitTokenIs("", "auto") && EarlySubmitTokenIs("", ""),
+            "policy: keyword match is exact apart from letter case");
+  }
+
+  // ---- the aligned part 2: the decision at one boundary ----
+  {
+    static_assert(kEarlySubmitAlignedWindowDraws == 24U);
+    static_assert(PlanAlignedSecondScenePart(64U, 222U, 158U, 1U, 380U, true) == Step::Submit);
+    // Not armed: off, before the kickoff, parts used up, nothing since the flush.
+    Require(PlanAlignedSecondScenePart(0U, 222U, 158U, 1U, 380U, true) == Step::NotArmed &&
+                PlanAlignedSecondScenePart(64U, 222U, 222U, 0U, 380U, true) == Step::NotArmed &&
+                PlanAlignedSecondScenePart(64U, 222U, 158U, 2U, 380U, true) == Step::NotArmed &&
+                PlanAlignedSecondScenePart(64U, 222U, 158U, 3U, 380U, true) == Step::NotArmed &&
+                PlanAlignedSecondScenePart(64U, 222U, 0U, 1U, 380U, true) == Step::NotArmed &&
+                PlanAlignedSecondScenePart(64U, 222U, 300U, 1U, 380U, true) == Step::NotArmed,
+            "aligned: not armed when off, before the kickoff, after 2 parts or with nothing recorded since the flush");
+    // 380-draw steady frame, kickoff at 64: the unaligned schedule plans draw 222.
+    Require(PlanEarlySubmitSecondPartDraw(64U, 380U) == 222U, "aligned: the window of a 380-draw frame opens at 222");
+    for (const bool drained : {false, true}) {
+      Require(PlanAlignedSecondScenePart(64U, 100U, 36U, 1U, 380U, drained) == Step::Early &&
+                  PlanAlignedSecondScenePart(64U, 159U, 95U, 1U, 380U, drained) == Step::Early &&
+                  PlanAlignedSecondScenePart(64U, 221U, 157U, 1U, 380U, drained) == Step::Early,
+              "aligned: no part before the planned draw, drained or not");
+      Require(PlanAlignedSecondScenePart(64U, 247U, 183U, 1U, 380U, drained) == Step::Expired &&
+                  PlanAlignedSecondScenePart(64U, 300U, 236U, 1U, 380U, drained) == Step::Expired &&
+                  PlanAlignedSecondScenePart(64U, 379U, 315U, 1U, 380U, drained) == Step::Expired,
+              "aligned: no part once 24 draws have passed since the planned draw, drained or not");
+    }
+    for (uint32_t recorded = 222U; recorded <= 246U; ++recorded) {
+      Require(PlanAlignedSecondScenePart(64U, recorded, recorded - 64U, 1U, 380U, false) == Step::Waiting &&
+                  PlanAlignedSecondScenePart(64U, recorded, recorded - 64U, 1U, 380U, true) == Step::Submit,
+              "aligned: in the window (planned draw + 0..24) a drained boundary submits, any other waits");
+    }
+    // The 80-draw stride and the 160-draw floor hold (late kickoff at 120).
+    Require(PlanAlignedSecondScenePart(64U, 199U, 79U, 1U, 0U, true) == Step::Early &&
+                PlanAlignedSecondScenePart(64U, 200U, 80U, 1U, 0U, true) == Step::Submit &&
+                PlanAlignedSecondScenePart(4U, 159U, 155U, 1U, 0U, true) == Step::Early &&
+                PlanAlignedSecondScenePart(4U, 160U, 156U, 1U, 0U, true) == Step::Submit,
+            "aligned: never within 80 draws of the last flush nor before draw 160");
+    // A frame about to end: 200 previous draws, window 160..184, tail short from 169.
+    Require(PlanAlignedSecondScenePart(64U, 168U, 104U, 1U, 200U, true) == Step::Submit &&
+                PlanAlignedSecondScenePart(64U, 169U, 105U, 1U, 200U, true) == Step::TailShort &&
+                PlanAlignedSecondScenePart(64U, 184U, 120U, 1U, 200U, true) == Step::TailShort &&
+                PlanAlignedSecondScenePart(64U, 184U, 120U, 1U, 200U, false) == Step::TailShort &&
+                PlanAlignedSecondScenePart(64U, 185U, 121U, 1U, 200U, true) == Step::Expired,
+            "aligned: no part with fewer than 32 predicted draws left");
+    // An emergency flush at draw 20 counts as the kickoff: window from 200.
+    Require(PlanAlignedSecondScenePart(64U, 199U, 179U, 1U, 380U, true) == Step::Early &&
+                PlanAlignedSecondScenePart(64U, 200U, 180U, 1U, 380U, true) == Step::Submit &&
+                PlanAlignedSecondScenePart(64U, 224U, 204U, 1U, 380U, true) == Step::Submit &&
+                PlanAlignedSecondScenePart(64U, 225U, 205U, 1U, 380U, true) == Step::Expired,
+            "aligned: the window follows the frame's last flush");
+    Require(PlanAlignedSecondScenePart(64U, ~uint32_t{0}, ~uint32_t{0} - 64U, 1U, ~uint32_t{0}, true) != Step::Submit,
+            "aligned: saturated counters do not submit");
+  }
+
+  // ---- the aligned part 2: whole frames ----
+  {
+    const EarlySubmitFrameParts kAlignedParts{1U, true};  // "aligned", or "auto" at cap 2
+    const EarlySubmitFrameParts kSingle{1U, false};       // "64 1", or "auto" at cap 1
+    const EarlySubmitFrameParts kNaiveTwo{2U, false};     // "64 2"
+    const auto never = [](uint32_t) { return false; };
+    const auto always = [](uint32_t) { return true; };
+    const auto at = [](std::vector<uint32_t> boundaries) {
+      return [boundaries](uint32_t draw) {
+        return std::find(boundaries.begin(), boundaries.end(), draw) != boundaries.end();
+      };
+    };
+    // The fixed caps are the old schedules, draw for draw.
+    for (const uint32_t draws : {40U, 150U, 192U, 250U, 300U, 380U, 400U}) {
+      Require(SimulateAlignedSubmitFrame(64U, draws, draws, kSingle, always).Parts ==
+                      SimulateEarlySubmitFrame(64U, draws, draws, 1U).Parts &&
+                  SimulateAlignedSubmitFrame(64U, draws, draws, kNaiveTwo, always).Parts ==
+                      SimulateEarlySubmitFrame(64U, draws, draws, 2U).Parts,
+              "fixed caps: \"64 1\" and \"64 2\" keep their schedules whatever the boundaries are");
+    }
+    // The barrier each schedule adds: the unaligned part 2 pays a second
+    // mid-pass drain, the aligned one pays none.
+    {
+      const AlignedSubmitFrame naive = SimulateAlignedSubmitFrame(64U, 380U, 380U, kNaiveTwo, always);
+      const AlignedSubmitFrame single = SimulateAlignedSubmitFrame(64U, 380U, 380U, kSingle, always);
+      const AlignedSubmitFrame aligned = SimulateAlignedSubmitFrame(64U, 380U, 380U, kAlignedParts, at({240U}));
+      Require(naive.Parts == Draws({64U, 222U}) && naive.MidPassBarriers == 2U,
+              "\"64 2\": part 2 after draw 222 drains a dirty target (2 mid-pass barriers)");
+      Require(single.Parts == Draws{64U} && single.MidPassBarriers == 1U, "\"64 1\": the kickoff's drain only");
+      Require(aligned.Parts == Draws({64U, 239U}) && aligned.AlignedAt == 239U && aligned.Misses == 0U &&
+                  aligned.MidPassBarriers == single.MidPassBarriers && aligned.Tail == 141U,
+              "aligned: part 2 before draw 240 (239 recorded), no barrier beyond the kickoff's");
+    }
+    // The window of a 380-draw frame: boundaries before draws 223..247.
+    Require(SimulateAlignedSubmitFrame(64U, 380U, 380U, kAlignedParts, at({223U})).Parts == Draws({64U, 222U}) &&
+                SimulateAlignedSubmitFrame(64U, 380U, 380U, kAlignedParts, at({247U})).Parts == Draws({64U, 246U}) &&
+                SimulateAlignedSubmitFrame(64U, 380U, 380U, kAlignedParts, at({230U, 240U})).Parts == Draws({64U, 229U}) &&
+                SimulateAlignedSubmitFrame(64U, 380U, 380U, kAlignedParts, at({100U, 200U, 222U, 236U})).Parts ==
+                    Draws({64U, 235U}),
+            "aligned: the first drained boundary in the window takes the part");
+    {
+      const AlignedSubmitFrame early = SimulateAlignedSubmitFrame(64U, 380U, 380U, kAlignedParts, at({100U, 200U, 222U}));
+      const AlignedSubmitFrame late = SimulateAlignedSubmitFrame(64U, 380U, 380U, kAlignedParts, at({248U, 300U, 379U}));
+      const AlignedSubmitFrame none = SimulateAlignedSubmitFrame(64U, 380U, 380U, kAlignedParts, never);
+      for (const AlignedSubmitFrame *frame : {&early, &late, &none}) {
+        Require(frame->Parts == Draws{64U} && frame->AlignedAt == 0U && frame->Misses == 1U &&
+                    frame->MidPassBarriers == 1U && frame->Tail == 316U,
+                "aligned: no drained boundary in the window skips part 2 (one miss, the single-part frame)");
+      }
+    }
+    // Light frames never get a part 2 and never count a miss.
+    for (uint32_t draws = 0U; draws <= 191U; ++draws) {
+      const AlignedSubmitFrame frame = SimulateAlignedSubmitFrame(64U, draws, draws, kAlignedParts, always);
+      Require(frame.AlignedAt == 0U && frame.Misses == 0U &&
+                  frame.Parts == SimulateEarlySubmitFrame(64U, draws, draws, 1U).Parts,
+              "aligned: a steady frame below 192 draws is the single-part frame");
+    }
+    Require(SimulateAlignedSubmitFrame(64U, 192U, 192U, kAlignedParts, always).Parts == Draws({64U, 160U}),
+            "aligned: a steady 192-draw frame has its part 2 at 160 when that boundary is drained");
+    // An emergency flush before the kickoff: one aligned part more at most.
+    Require(SimulateAlignedSubmitFrame(64U, 380U, 380U, kAlignedParts, always, /*pressureAt=*/20U).Parts ==
+                    Draws({20U, 200U}) &&
+                SimulateAlignedSubmitFrame(64U, 380U, 380U, kAlignedParts, never, /*pressureAt=*/20U).Parts ==
+                    Draws{20U} &&
+                SimulateAlignedSubmitFrame(64U, 380U, 380U, kAlignedParts, at({240U}), /*pressureAt=*/300U).Parts ==
+                    Draws({64U, 239U, 300U}),
+            "aligned: command pressure parts count toward the cap and still fire past it");
+    // Off: nothing but the emergency flush.
+    Require(SimulateAlignedSubmitFrame(0U, 400U, 400U, kAlignedParts, always).Parts == Draws{256U} &&
+                SimulateAlignedSubmitFrame(0U, 400U, 400U, kAlignedParts, always).AlignedAt == 0U,
+            "aligned: early submit off sends no aligned part");
+
+    // Exhaustive. With no drained boundary the frame is the single-part frame;
+    // with every boundary drained part 2 sits where the unaligned schedule
+    // put it whenever that draw is inside the window and not the frame's
+    // last; with any pattern the part respects floor, stride, window and
+    // boundary, and adds no barrier.
+    uint32_t alignedFrames = 0U;
+    uint32_t missedFrames = 0U;
+    for (const uint32_t perPart : {4U, 32U, 48U, 64U, 96U, 128U, 512U}) {
+      for (uint32_t draws = 0U; draws <= 640U; draws += 3U) {
+        for (uint32_t previous = 0U; previous <= 640U; previous += 5U) {
+          const EarlySubmitFrame single = SimulateEarlySubmitFrame(perPart, draws, previous, 1U);
+          const EarlySubmitFrame naive = SimulateEarlySubmitFrame(perPart, draws, previous, 2U);
+          const AlignedSubmitFrame dry = SimulateAlignedSubmitFrame(perPart, draws, previous, kAlignedParts, never);
+          Require(dry.Parts == single.Parts && dry.AlignedAt == 0U && dry.Misses <= 1U && dry.Tail == single.Tail &&
+                      dry.MidPassBarriers == single.Parts.size(),
+                  "aligned: without a drained boundary the schedule is exactly the single-part schedule");
+          const AlignedSubmitFrame wet = SimulateAlignedSubmitFrame(perPart, draws, previous, kAlignedParts, always);
+          const bool naiveInWindow =
+              naive.Parts.size() == 2U && naive.Parts[1] < draws &&
+              naive.Parts[1] - PlanEarlySubmitSecondPartDraw(naive.Parts[0], previous) <= kEarlySubmitAlignedWindowDraws;
+          Require(naiveInWindow ? (wet.Parts == naive.Parts && wet.AlignedAt == naive.Parts[1])
+                                : (wet.Parts == single.Parts && wet.AlignedAt == 0U),
+                  "aligned: with every boundary drained part 2 is the unaligned part 2 when that is in the window");
+          // A deterministic pattern of sparse boundaries.
+          uint32_t seed = perPart * 2654435761U + draws * 40503U + previous * 9176U + 1U;
+          const uint32_t density = 2U + (draws + previous) % 29U;
+          const auto sparse = [seed, density](uint32_t draw) {
+            uint32_t x = seed ^ (draw * 2246822519U);
+            x ^= x >> 15U;
+            x *= 2654435761U;
+            x ^= x >> 13U;
+            return x % density == 0U;
+          };
+          const AlignedSubmitFrame frame = SimulateAlignedSubmitFrame(perPart, draws, previous, kAlignedParts, sparse);
+          Require(frame.Parts.size() <= kEarlySubmitMaxPartsPerFrame, "aligned: at most 2 steady-state early parts");
+          Require(frame.MidPassBarriers == single.Parts.size(), "aligned: never a barrier beyond the single-part frame's");
+          Require(!(frame.AlignedAt != 0U && frame.Misses != 0U) && frame.Misses <= 1U,
+                  "aligned: a frame has its part 2 or one miss, not both");
+          if (frame.AlignedAt != 0U) {
+            ++alignedFrames;
+            Require(frame.Parts.size() == 2U && frame.Parts[0] == single.Parts[0] && frame.Parts[1] == frame.AlignedAt,
+                    "aligned: the kickoff is unchanged and part 2 follows it");
+            Require(sparse(frame.AlignedAt + 1U), "aligned: part 2 sits at a drained boundary");
+            const uint32_t planned = PlanEarlySubmitSecondPartDraw(frame.Parts[0], previous);
+            Require(frame.AlignedAt >= kEarlySubmitSecondPartMinFrameDraws &&
+                        frame.AlignedAt - frame.Parts[0] >= kEarlySubmitSecondPartMinStrideDraws &&
+                        frame.AlignedAt >= planned && frame.AlignedAt - planned <= kEarlySubmitAlignedWindowDraws,
+                    "aligned: part 2 respects the floor, the stride and the 24-draw window");
+            Require(frame.Tail >= 1U && frame.Tail == draws - frame.AlignedAt, "aligned: part 2 leaves draws for EndFrame");
+            for (uint32_t draw = planned + 1U; draw <= frame.AlignedAt; ++draw) {
+              Require(!sparse(draw) || IsEarlySubmitSecondPartTailShort(draw - 1U, previous),
+                      "aligned: no earlier drained boundary of the window was passed over");
+            }
+          } else {
+            Require(frame.Parts == single.Parts, "aligned: no part 2 leaves the single-part frame");
+            missedFrames += frame.Misses;
+          }
+        }
+      }
+    }
+    Require(alignedFrames > 1000U && missedFrames > 1000U, "aligned: the sweep covers hits and misses");
+  }
+
+  // ---- the adaptive cap ----
+  {
+    static_assert(kEarlySubmitAdaptiveWindowFrames == 32U && kEarlySubmitAdaptiveSettleFrames == 4U);
+    static_assert(kEarlySubmitAdaptiveMinFrameDraws == 192U);
+    static_assert(kEarlySubmitAdaptiveRaiseIdleNs == 1'000'000U);
+    static_assert(kEarlySubmitAdaptiveHoldoffBaseFrames == 300U && kEarlySubmitAdaptiveHoldoffMaxShift == 5U);
+    static_assert(kEarlySubmitAdaptiveStableWindows == 8U && kEarlySubmitAdaptiveLightResetFrames == 120U);
+    // Usable in a constant expression (no state outside the object).
+    static_assert([]() constexpr {
+      EarlySubmitAdaptiveController controller;
+      EarlySubmitAdaptiveEvent last = EarlySubmitAdaptiveEvent::None;
+      for (uint32_t i = 0U; i < 32U; ++i) {
+        last = controller.Observe({320U, 2'900'000U, 13'000'000U, 20'000U});
+      }
+      return last == EarlySubmitAdaptiveEvent::Raised && controller.MaxParts() == 2U;
+    }());
+
+    const uint32_t kWindow = kEarlySubmitAdaptiveWindowFrames;
+    {
+      EarlySubmitAdaptiveController controller;
+      Require(controller.MaxParts() == 1U && !controller.Probing() && controller.HoldoffFrames() == 0U &&
+                  controller.Raises() == 0U && controller.Rollbacks() == 0U,
+              "adaptive: starts at 1 part");
+    }
+    // 1 -> 2 on the heavy scenes the console reported: busy 12.7..13.6 ms with
+    // idle 2.6..3.4 ms (no busy cap), on the 32nd frame and not before.
+    for (const auto &scene : {std::array<uint64_t, 2>{2600U, 12700U}, std::array<uint64_t, 2>{2900U, 13000U},
+                              std::array<uint64_t, 2>{3400U, 13600U}, std::array<uint64_t, 2>{1000U, 13000U},
+                              std::array<uint64_t, 2>{1000U, 10000U}, std::array<uint64_t, 2>{1500U, 16000U},
+                              std::array<uint64_t, 2>{2000U, 30000U}}) {
+      EarlySubmitAdaptiveController controller;
+      Require(FeedAdaptive(controller, kWindow - 1U, 320U, scene[0], scene[1], 20U) == Event::None &&
+                  controller.MaxParts() == 1U,
+              "adaptive: no raise before a full window of 32 heavy frames");
+      Require(controller.Observe(AdaptiveSample(320U, scene[0], scene[1], 20U)) == Event::Raised &&
+                  controller.MaxParts() == 2U && controller.Probing() && controller.Raises() == 1U &&
+                  controller.HoldoffFrames() == 0U,
+              "adaptive: sustained idle >= 1.00 ms raises to 2 parts, also at busy 13 ms and above");
+      Require(controller.Baseline() ==
+                  EarlySubmitAdaptiveController::Means{scene[0] * 1000U, scene[1] * 1000U, 20'000U},
+              "adaptive: the raising window is the baseline");
+    }
+    // Below the threshold, or not sustained: no raise.
+    {
+      EarlySubmitAdaptiveController controller;
+      Require(FeedAdaptive(controller, 10U * kWindow, 320U, 999U, 13000U, 20U) == Event::None &&
+                  controller.MaxParts() == 1U,
+              "adaptive: mean idle of 0.999 ms does not raise");
+      Require(FeedAdaptive(controller, 10U * kWindow, 320U, 0U, 9000U, 20U) == Event::None && controller.MaxParts() == 1U,
+              "adaptive: a scene without idle time stays at 1 part");
+    }
+    {
+      // One 40 ms wait in a window of busy frames: mean 1.25 ms, 1 frame of 32.
+      EarlySubmitAdaptiveController controller;
+      (void)FeedAdaptive(controller, kWindow - 1U, 320U, 0U, 13000U, 20U);
+      Require(controller.Observe(AdaptiveSample(320U, 40000U, 13000U, 20U)) == Event::None &&
+                  controller.MaxParts() == 1U,
+              "adaptive: one long wait in a window is not sustained idle");
+    }
+    {
+      // 16 of 32 frames at 2.0 ms (mean 1.0 ms): sustained; 15 of 32 at 2.2 ms (mean 1.03 ms): not.
+      EarlySubmitAdaptiveController half;
+      EarlySubmitAdaptiveController less;
+      Event halfEvent = Event::None;
+      Event lessEvent = Event::None;
+      for (uint32_t i = 0U; i < kWindow; ++i) {
+        halfEvent = half.Observe(AdaptiveSample(320U, i % 2U == 0U ? 2000U : 0U, 13000U, 20U));
+        lessEvent = less.Observe(AdaptiveSample(320U, i < 15U ? 2200U : 0U, 13000U, 20U));
+      }
+      Require(halfEvent == Event::Raised && half.MaxParts() == 2U, "adaptive: half the window idle >= 1 ms is sustained");
+      Require(lessEvent == Event::None && less.MaxParts() == 1U, "adaptive: fewer than half the frames idle is not");
+    }
+    // Light frames (< 192 draws) and hitches (busy > 33.3 ms) are not counted.
+    {
+      EarlySubmitAdaptiveController controller;
+      Require(FeedAdaptive(controller, 1000U, 191U, 3000U, 13000U, 20U) == Event::None && controller.MaxParts() == 1U,
+              "adaptive: frames below 192 draws never raise");
+      Require(FeedAdaptive(controller, kWindow, 192U, 3000U, 13000U, 20U) == Event::Raised,
+              "adaptive: frames of 192 draws do");
+    }
+    {
+      EarlySubmitAdaptiveController controller;
+      Require(FeedAdaptive(controller, 1000U, 320U, 3000U, 33334U, 20U) == Event::None && controller.MaxParts() == 1U,
+              "adaptive: frames busy for more than two refreshes are not counted");
+      Event last = Event::None;
+      uint32_t fed = 0U;
+      for (uint32_t i = 0U; i < 2U * kWindow && last == Event::None; ++i, ++fed) {
+        last = controller.Observe(i % 2U == 0U ? AdaptiveSample(320U, 3000U, 50000U, 5000U)
+                                               : AdaptiveSample(320U, 3000U, 13000U, 20U));
+      }
+      Require(last == Event::Raised && fed == 2U * kWindow &&
+                  controller.Baseline() == EarlySubmitAdaptiveController::Means{3'000'000U, 13'000'000U, 20'000U},
+              "adaptive: hitches between heavy frames leave the window's means alone");
+    }
+
+    // The probe window after the raise: idle 2.9 -> 0.2 ms, busy flat.
+    {
+      EarlySubmitAdaptiveController controller;
+      (void)FeedAdaptive(controller, kWindow, 320U, 2900U, 13000U, 20U);
+      // The 4 frames in flight are skipped even when they look terrible.
+      Require(FeedAdaptive(controller, kEarlySubmitAdaptiveSettleFrames, 320U, 9000U, 30000U, 5000U) == Event::None &&
+                  controller.MaxParts() == 2U,
+              "adaptive: the frames in flight at the raise are not judged");
+      Require(FeedAdaptive(controller, kWindow - 1U, 320U, 200U, 13000U, 20U) == Event::None && controller.Probing(),
+              "adaptive: the probe takes a full window");
+      Require(controller.Observe(AdaptiveSample(320U, 200U, 13000U, 20U)) == Event::Confirmed &&
+                  controller.MaxParts() == 2U && !controller.Probing() && controller.Rollbacks() == 0U &&
+                  controller.HoldoffFrames() == 0U,
+              "adaptive: idle 2.9 -> 0.2 ms with busy flat at 13.0 ms confirms 2 parts");
+      Require(controller.LastWindow() == EarlySubmitAdaptiveController::Means{200'000U, 13'000'000U, 20'000U},
+              "adaptive: the last window's means are kept for the log");
+      for (uint32_t window = 0U; window < 20U; ++window) {
+        Require(FeedAdaptive(controller, kWindow, 320U, 200U, 13000U, 20U) == Event::Kept && controller.MaxParts() == 2U,
+                "adaptive: a steady scene keeps 2 parts");
+      }
+    }
+
+    // 2 -> 1: barrier time rose (more than 0.25 ms over the reference).
+    {
+      EarlySubmitAdaptiveController pass = RaisedAdaptiveController();
+      Require(FeedAdaptive(pass, kWindow, 320U, 200U, 13000U, 270U) == Event::Confirmed,
+              "adaptive: barrier +0.25 ms is inside the slack");
+      EarlySubmitAdaptiveController fail = RaisedAdaptiveController();
+      Require(FeedAdaptive(fail, kWindow, 320U, 200U, 13000U, 271U) == Event::RollbackBarrier &&
+                  fail.MaxParts() == 1U && !fail.Probing() && fail.Rollbacks() == 1U &&
+                  fail.HoldoffFrames() == kEarlySubmitAdaptiveHoldoffBaseFrames && fail.HoldoffLevel() == 1U,
+              "adaptive: barrier +0.251 ms rolls back to 1 part with a 300-frame holdoff");
+      // The 61x case: 0.02 ms -> 1.22 ms, checked before anything else.
+      EarlySubmitAdaptiveController spike = RaisedAdaptiveController();
+      Require(FeedAdaptive(spike, kWindow, 320U, 100U, 12000U, 1220U) == Event::RollbackBarrier,
+              "adaptive: a barrier spike rolls back even when idle and busy improved");
+    }
+    // 2 -> 1: idle did not drop by max(0.25 ms, a quarter of the baseline).
+    {
+      EarlySubmitAdaptiveController same = RaisedAdaptiveController();
+      Require(FeedAdaptive(same, kWindow, 320U, 2900U, 13000U, 20U) == Event::RollbackIdle && same.MaxParts() == 1U,
+              "adaptive: idle that stays at 2.9 ms rolls back");
+      EarlySubmitAdaptiveController small = RaisedAdaptiveController();
+      Require(FeedAdaptive(small, kWindow, 320U, 2176U, 13000U, 20U) == Event::RollbackIdle,
+              "adaptive: 2.9 -> 2.176 ms is less than a quarter");
+      EarlySubmitAdaptiveController quarter = RaisedAdaptiveController();
+      Require(FeedAdaptive(quarter, kWindow, 320U, 2175U, 13000U, 20U) == Event::Confirmed,
+              "adaptive: 2.9 -> 2.175 ms is a quarter");
+      EarlySubmitAdaptiveController low = RaisedAdaptiveController(1000U);
+      Require(FeedAdaptive(low, kWindow, 320U, 751U, 13000U, 20U) == Event::RollbackIdle,
+              "adaptive: from 1.0 ms the drop must be 0.25 ms");
+      EarlySubmitAdaptiveController lowPass = RaisedAdaptiveController(1000U);
+      Require(FeedAdaptive(lowPass, kWindow, 320U, 750U, 13000U, 20U) == Event::Confirmed,
+              "adaptive: 1.0 -> 0.75 ms passes");
+      EarlySubmitAdaptiveController worse = RaisedAdaptiveController();
+      Require(FeedAdaptive(worse, kWindow, 320U, 4000U, 13000U, 20U) == Event::RollbackIdle,
+              "adaptive: idle that grew rolls back");
+    }
+    // 2 -> 1: busy rose by more than max(0.50 ms, half of the idle saved).
+    {
+      // Saved 2.7 ms: 1.35 ms of slack.
+      EarlySubmitAdaptiveController pass = RaisedAdaptiveController();
+      Require(FeedAdaptive(pass, kWindow, 320U, 200U, 14350U, 20U) == Event::Confirmed,
+              "adaptive: busy +1.35 ms against 2.7 ms of idle saved is still a net win");
+      EarlySubmitAdaptiveController fail = RaisedAdaptiveController();
+      Require(FeedAdaptive(fail, kWindow, 320U, 200U, 14351U, 20U) == Event::RollbackBusy && fail.MaxParts() == 1U &&
+                  fail.HoldoffFrames() == kEarlySubmitAdaptiveHoldoffBaseFrames,
+              "adaptive: busy +1.351 ms rolls back");
+      // Saved 0.3 ms: the 0.50 ms floor.
+      EarlySubmitAdaptiveController floorPass = RaisedAdaptiveController(1000U);
+      Require(FeedAdaptive(floorPass, kWindow, 320U, 700U, 13500U, 20U) == Event::Confirmed,
+              "adaptive: busy +0.50 ms is inside the slack");
+      EarlySubmitAdaptiveController floorFail = RaisedAdaptiveController(1000U);
+      Require(FeedAdaptive(floorFail, kWindow, 320U, 700U, 13501U, 20U) == Event::RollbackBusy,
+              "adaptive: busy +0.501 ms rolls back");
+    }
+    // After the probe the reference follows the windows that pass: slow drift
+    // is kept, a jump between two windows rolls back, idle returning rolls back.
+    {
+      EarlySubmitAdaptiveController controller = RaisedAdaptiveController();
+      Require(FeedAdaptive(controller, kWindow, 320U, 200U, 13000U, 20U) == Event::Confirmed, "adaptive: confirmed");
+      uint64_t busy = 13000U;
+      uint64_t barrier = 20U;
+      for (uint32_t window = 0U; window < 12U; ++window) {
+        busy += 400U;
+        barrier += 100U;
+        Require(FeedAdaptive(controller, kWindow, 320U, 200U, busy, barrier) == Event::Kept,
+                "adaptive: a scene that drifts 0.4 ms busy and 0.1 ms barrier per window keeps 2 parts");
+      }
+      EarlySubmitAdaptiveController jump = controller;
+      Require(FeedAdaptive(jump, kWindow, 320U, 200U, busy + 1400U, barrier) == Event::RollbackBusy,
+              "adaptive: a busy jump between two windows rolls back");
+      EarlySubmitAdaptiveController spike = controller;
+      Require(FeedAdaptive(spike, kWindow, 320U, 200U, busy, barrier + 300U) == Event::RollbackBarrier,
+              "adaptive: a barrier spike between two windows rolls back");
+      EarlySubmitAdaptiveController back = controller;
+      Require(FeedAdaptive(back, kWindow, 320U, 2900U, busy, barrier) == Event::RollbackIdle,
+              "adaptive: idle time that returns at 2 parts rolls back");
+    }
+
+    // Holdoff: after a rollback nothing is counted for 300 frames (the 4
+    // skipped frames included), then a full window raises again.
+    {
+      EarlySubmitAdaptiveController controller = RaisedAdaptiveController();
+      Require(FeedAdaptive(controller, kWindow, 320U, 2900U, 13000U, 20U) == Event::RollbackIdle, "adaptive: rollback");
+      const uint32_t quiet = kEarlySubmitAdaptiveHoldoffBaseFrames + kWindow - 2U;
+      Require(FeedAdaptive(controller, quiet, 320U, 2900U, 13000U, 20U) == Event::None && controller.MaxParts() == 1U &&
+                  controller.HoldoffFrames() == 0U,
+              "adaptive: no raise during the holdoff nor before a full window after it");
+      Require(controller.Observe(AdaptiveSample(320U, 2900U, 13000U, 20U)) == Event::Raised && controller.Raises() == 2U,
+              "adaptive: the first full window after the holdoff raises again");
+    }
+    {
+      // Light frames run the holdoff down as well.
+      EarlySubmitAdaptiveController controller = RaisedAdaptiveController();
+      (void)FeedAdaptive(controller, kWindow, 320U, 2900U, 13000U, 20U);
+      Require(FeedAdaptive(controller, 100U, 40U, 0U, 3000U, 0U) == Event::None && controller.HoldoffFrames() == 200U,
+              "adaptive: every frame counts toward the holdoff");
+    }
+    // Exponential: 300, 600, 1200, 2400, 4800, 9600, 9600 frames.
+    {
+      EarlySubmitAdaptiveController controller;
+      uint32_t expected = kEarlySubmitAdaptiveHoldoffBaseFrames;
+      for (uint32_t failure = 0U; failure < 8U; ++failure) {
+        uint32_t fed = 0U;
+        while (controller.Observe(AdaptiveSample(320U, 2900U, 13000U, 20U)) != Event::Raised) {
+          ++fed;
+          Require(fed < 20000U, "adaptive: the cap is raised again after every holdoff");
+        }
+        if (failure != 0U) {
+          Require(fed + 1U == (expected >> 1U) + kWindow - 1U || expected == 9600U,
+                  "adaptive: the wait before the next probe is the holdoff plus a window");
+        }
+        (void)FeedAdaptive(controller, kEarlySubmitAdaptiveSettleFrames, 320U, 2900U, 13000U, 20U);
+        Require(FeedAdaptive(controller, kWindow, 320U, 2900U, 13000U, 20U) == Event::RollbackIdle &&
+                    controller.HoldoffFrames() == expected && controller.Rollbacks() == failure + 1U,
+                "adaptive: every further failure doubles the holdoff up to 9600 frames");
+        expected = std::min(expected * 2U, 9600U);
+      }
+      Require(controller.HoldoffLevel() == kEarlySubmitAdaptiveHoldoffMaxShift, "adaptive: the doubling is capped");
+    }
+    // 8 windows that pass in a row end the doubling; fewer do not.
+    {
+      EarlySubmitAdaptiveController controller = RaisedAdaptiveController();
+      (void)FeedAdaptive(controller, kWindow, 320U, 2900U, 13000U, 20U); // rollback 1: 300
+      Require(controller.HoldoffLevel() == 1U, "adaptive: one failure");
+      for (uint32_t i = 0U; i < 400U && controller.MaxParts() < 2U; ++i) {
+        (void)controller.Observe(AdaptiveSample(320U, 2900U, 13000U, 20U));
+      }
+      (void)FeedAdaptive(controller, kEarlySubmitAdaptiveSettleFrames, 320U, 2900U, 13000U, 20U);
+      Require(controller.MaxParts() == 2U, "adaptive: raised again after the holdoff");
+      EarlySubmitAdaptiveController brief = controller;
+      Event last = Event::None;
+      for (uint32_t i = 0U; i < 3U * kWindow && !IsEarlySubmitAdaptiveRollback(last); ++i) {
+        last = brief.Observe(AdaptiveSample(320U, i < 2U * kWindow ? 200U : 2900U, 13000U, 20U));
+      }
+      Require(last == Event::RollbackIdle && brief.HoldoffFrames() == 600U && brief.HoldoffLevel() == 2U,
+              "adaptive: a failure after fewer than 8 good windows doubles the holdoff");
+      uint32_t passed = 0U;
+      for (uint32_t window = 0U; window < 9U; ++window) {
+        const Event event = FeedAdaptive(controller, kWindow, 320U, 200U, 13000U, 20U);
+        passed += (event == Event::Confirmed || event == Event::Kept) ? 1U : 0U;
+      }
+      Require(passed >= kEarlySubmitAdaptiveStableWindows && controller.HoldoffLevel() == 0U,
+              "adaptive: 8 good windows in a row end the doubling");
+      Require(FeedAdaptive(controller, kWindow, 320U, 2900U, 13000U, 20U) == Event::RollbackIdle &&
+                  controller.HoldoffFrames() == kEarlySubmitAdaptiveHoldoffBaseFrames,
+              "adaptive: the next failure starts at 300 frames again");
+    }
+    // A light scene at cap 2: back to 1 after 120 light frames in a row,
+    // without a holdoff; light frames between heavy ones do nothing.
+    {
+      EarlySubmitAdaptiveController controller = RaisedAdaptiveController();
+      (void)FeedAdaptive(controller, kWindow, 320U, 200U, 13000U, 20U);
+      Require(FeedAdaptive(controller, kEarlySubmitAdaptiveLightResetFrames - 1U, 60U, 0U, 4000U, 0U) == Event::None &&
+                  controller.MaxParts() == 2U,
+              "adaptive: 119 light frames keep the cap");
+      EarlySubmitAdaptiveController interrupted = controller;
+      (void)interrupted.Observe(AdaptiveSample(320U, 200U, 13000U, 20U));
+      Require(FeedAdaptive(interrupted, kEarlySubmitAdaptiveLightResetFrames - 1U, 60U, 0U, 4000U, 0U) == Event::None &&
+                  interrupted.MaxParts() == 2U,
+              "adaptive: a heavy frame restarts the run of light frames");
+      Require(controller.Observe(AdaptiveSample(60U, 0U, 4000U, 0U)) == Event::LightReset &&
+                  controller.MaxParts() == 1U && controller.HoldoffFrames() == 0U && controller.Rollbacks() == 0U &&
+                  controller.HoldoffLevel() == 0U,
+              "adaptive: 120 light frames drop to 1 part without a holdoff");
+      Require(FeedAdaptive(controller, kEarlySubmitAdaptiveSettleFrames + kWindow - 1U, 320U, 2900U, 13000U, 20U) ==
+                      Event::None &&
+                  controller.Observe(AdaptiveSample(320U, 2900U, 13000U, 20U)) == Event::Raised,
+              "adaptive: the next heavy scene raises on a baseline of its own");
+    }
+    {
+      // At cap 1 a run of light frames drops a window that was being filled.
+      EarlySubmitAdaptiveController controller;
+      (void)FeedAdaptive(controller, 20U, 320U, 2900U, 13000U, 20U);
+      Require(FeedAdaptive(controller, kEarlySubmitAdaptiveLightResetFrames, 60U, 0U, 4000U, 0U) == Event::None,
+              "adaptive: no event for a light scene at cap 1");
+      Require(FeedAdaptive(controller, kWindow - 1U, 320U, 2900U, 13000U, 20U) == Event::None &&
+                  controller.Observe(AdaptiveSample(320U, 2900U, 13000U, 20U)) == Event::Raised,
+              "adaptive: a window does not span a light scene");
+    }
+    {
+      EarlySubmitAdaptiveController controller = RaisedAdaptiveController();
+      (void)FeedAdaptive(controller, kWindow, 320U, 2900U, 13000U, 20U);
+      controller.Reset();
+      Require(controller.MaxParts() == 1U && controller.HoldoffFrames() == 0U && controller.HoldoffLevel() == 0U &&
+                  controller.Raises() == 0U && controller.Rollbacks() == 0U,
+              "adaptive: Reset is a fresh controller");
+    }
+    Require(IsEarlySubmitAdaptiveRollback(Event::RollbackBarrier) && IsEarlySubmitAdaptiveRollback(Event::RollbackIdle) &&
+                IsEarlySubmitAdaptiveRollback(Event::RollbackBusy) && !IsEarlySubmitAdaptiveRollback(Event::LightReset) &&
+                !IsEarlySubmitAdaptiveRollback(Event::Raised) && !IsEarlySubmitAdaptiveRollback(Event::None),
+            "adaptive: which events are rollbacks");
+    for (const Event event : {Event::None, Event::Raised, Event::Confirmed, Event::Kept, Event::RollbackBarrier,
+                              Event::RollbackIdle, Event::RollbackBusy, Event::LightReset}) {
+      for (const char *c = EarlySubmitAdaptiveEventName(event); *c != '\0'; ++c) {
+        Require(*c >= ' ' && *c <= '~', "adaptive: event names are printable ASCII");
+      }
+    }
+  }
+
+  // ---- closed loop: policy + controller + aligned schedule + a GPU model ----
+  // A 320-draw scene, busy 13.0 ms. The GPU waits 2.9 ms for the rest of the
+  // scene after the kickoff; an aligned part 2 cuts the wait to 0.2 ms. A
+  // frame's sample arrives two frames later (kFramesInFlight).
+  {
+    struct Loop {
+      uint32_t Frames = 0;
+      uint32_t AlignedParts = 0;
+      uint32_t Misses = 0;
+      uint32_t ExtraBarriers = 0;  // mid-pass drains beyond the kickoff's
+      uint32_t FramesAtCapTwo = 0;
+      uint32_t FirstCapTwoFrame = 0;
+      uint64_t LastGpuUs = 0; // busy + idle of the last frame
+      EarlySubmitAdaptiveController Controller;
+    };
+    // boundaryBefore: the draw whose start is drained in every frame (0: none).
+    // barrierPenaltyUs: barrier time an aligned part 2 costs in the model.
+    const auto run = [](std::string_view line, uint32_t frames, uint32_t boundaryBefore, uint64_t barrierPenaltyUs) {
+      Loop loop;
+      const EarlySubmitPartsPolicy policy = ParseEarlySubmitPartsPolicy(true, line);
+      const uint32_t perPart = ParseEarlySubmitDraws(true, line);
+      std::deque<EarlySubmitGpuSample> inFlight;
+      for (uint32_t frame = 0U; frame < frames; ++frame) {
+        if (inFlight.size() == 2U) {
+          if (perPart != 0U && policy.Mode == EarlySubmitPartsMode::Auto) {
+            (void)loop.Controller.Observe(inFlight.front());
+          }
+          inFlight.pop_front();
+        }
+        const EarlySubmitFrameParts frameParts = PlanEarlySubmitFrameParts(policy, loop.Controller.MaxParts());
+        const AlignedSubmitFrame result = SimulateAlignedSubmitFrame(
+            perPart, 320U, 320U, frameParts, [boundaryBefore](uint32_t draw) { return draw == boundaryBefore; });
+        const bool second = result.Parts.size() >= 2U;
+        const bool aligned = result.AlignedAt != 0U;
+        const uint64_t idleUs = second ? 200U : 2900U;
+        const uint64_t barrierUs = 20U + (second ? (aligned ? barrierPenaltyUs : 1200U) : 0U);
+        const uint64_t busyUs = 13000U + (barrierUs - 20U);
+        inFlight.push_back(AdaptiveSample(320U, idleUs, busyUs, barrierUs));
+        ++loop.Frames;
+        loop.AlignedParts += aligned ? 1U : 0U;
+        loop.Misses += result.Misses;
+        loop.ExtraBarriers += result.MidPassBarriers > 1U ? result.MidPassBarriers - 1U : 0U;
+        if (frameParts.AlignedSecondPart) {
+          ++loop.FramesAtCapTwo;
+          if (loop.FirstCapTwoFrame == 0U) {
+            loop.FirstCapTwoFrame = frame;
+          }
+        }
+        loop.LastGpuUs = busyUs + idleUs;
+      }
+      return loop;
+    };
+    // Window of a 320-draw frame: planned draw 64 + 256 / 2 = 192, boundaries before draws 193..217.
+    Require(PlanEarlySubmitSecondPartDraw(64U, 320U) == 192U, "loop: part 2 of a 320-draw frame is planned at 192");
+    {
+      const Loop loop = run("64 auto", 600U, /*boundaryBefore=*/205U, 0U);
+      Require(loop.FirstCapTwoFrame == kEarlySubmitAdaptiveWindowFrames + 1U,
+              "loop: auto raises the cap one window (plus the frames in flight) into the heavy scene");
+      Require(loop.Controller.MaxParts() == 2U && loop.Controller.Raises() == 1U && loop.Controller.Rollbacks() == 0U &&
+                  loop.AlignedParts == loop.FramesAtCapTwo && loop.AlignedParts == 600U - 33U && loop.Misses == 0U &&
+                  loop.ExtraBarriers == 0U,
+              "loop: auto holds 2 parts on the idle heavy scene, every part 2 aligned, no barrier added");
+      Require(loop.LastGpuUs == 13200U && loop.LastGpuUs < 16667U,
+              "loop: busy + idle falls from 15.9 ms to 13.2 ms, inside a refresh");
+      const Loop defaults = run("64", 600U, 205U, 0U);
+      Require(defaults.AlignedParts == loop.AlignedParts && defaults.Controller.MaxParts() == 2U,
+              "loop: no second token behaves as auto");
+    }
+    {
+      // No drained boundary in the window: the probe finds no gain and the
+      // cap falls back, each time for twice as long.
+      const Loop loop = run("64 auto", 6000U, /*boundaryBefore=*/0U, 0U);
+      Require(loop.AlignedParts == 0U && loop.ExtraBarriers == 0U && loop.Controller.MaxParts() == 1U &&
+                  loop.Misses == loop.FramesAtCapTwo,
+              "loop: without a drained boundary auto never submits a part 2 and never adds a barrier");
+      Require(loop.Controller.Rollbacks() == 5U && loop.Controller.Raises() == 5U &&
+                  loop.FramesAtCapTwo == 5U * (kEarlySubmitAdaptiveSettleFrames + kEarlySubmitAdaptiveWindowFrames),
+              "loop: the fruitless probes are bounded by the doubling holdoff (5 in 6000 frames)");
+      Require(loop.LastGpuUs == 15900U, "loop: the frame is the single-part frame");
+    }
+    {
+      // If an aligned part 2 did cost barrier time after all, one probe finds it.
+      const Loop loop = run("64 auto", 330U, /*boundaryBefore=*/205U, /*barrierPenaltyUs=*/1200U);
+      Require(loop.Controller.Rollbacks() == 1U && loop.Controller.MaxParts() == 1U &&
+                  loop.FramesAtCapTwo == kEarlySubmitAdaptiveSettleFrames + kEarlySubmitAdaptiveWindowFrames &&
+                  loop.Controller.HoldoffFrames() != 0U,
+              "loop: a barrier regression is rolled back after one probe window");
+    }
+    {
+      // The diagnostic tokens: aligned from the first frame; "64 2" pays a drain per frame; "64 1" nothing.
+      const Loop aligned = run("64 aligned", 100U, 205U, 0U);
+      const Loop alignedDry = run("64 aligned", 100U, 0U, 0U);
+      const Loop naive = run("64 2", 100U, 205U, 0U);
+      const Loop single = run("64 1", 100U, 205U, 0U);
+      const Loop off = run("0", 100U, 205U, 0U);
+      Require(aligned.AlignedParts == 100U && aligned.ExtraBarriers == 0U && aligned.Controller.Raises() == 0U,
+              "loop: aligned sends part 2 at the boundary from the first frame without the controller");
+      Require(alignedDry.AlignedParts == 0U && alignedDry.Misses == 100U && alignedDry.ExtraBarriers == 0U,
+              "loop: aligned without a boundary only counts misses");
+      Require(naive.AlignedParts == 0U && naive.ExtraBarriers == 100U && naive.Controller.Raises() == 0U,
+              "loop: \"64 2\" is the unaligned part 2, one mid-pass drain per frame");
+      Require(single.AlignedParts == 0U && single.ExtraBarriers == 0U && single.FramesAtCapTwo == 0U &&
+                  single.Controller.Raises() == 0U,
+              "loop: \"64 1\" never has a part 2");
+      Require(off.AlignedParts == 0U && off.FramesAtCapTwo == 0U,
+              "loop: \"0\" sends nothing early below the emergency flush");
+    }
+  }
+}
+
 void TestUniformDedupCache() {
   using namespace Fast::Deko3d;
   constexpr uint64_t kInvalid = UINT64_MAX;
@@ -8807,6 +9615,7 @@ int main() {
   TestPreservedScanoutFlipAndUploadBudget();
   TestSlabDirtyTracker();
   TestEarlySubmit();
+  TestEarlySubmitAlignedAndAdaptive();
   TestDeko3dLatencyDefaults();
   TestDeko3dHwCompressionSyncAndSlabPolicy();
   TestGpuScaleForcePolicyAndDynamicPool();

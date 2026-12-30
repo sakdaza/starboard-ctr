@@ -132,6 +132,15 @@ std::atomic<uint64_t> gPerfEarlyTails{0};
 std::atomic<uint64_t> gPerfEarlyTailOnTime{0};
 std::atomic<uint64_t> gPerfEarlyTailLate{0};
 std::atomic<uint64_t> gPerfIdleNs{0};
+// Track 3 Wave D2a: the steady-state parts a frame may have now (0 off, 1 the
+// kickoff, 2 with part 2), the aligned part 2s that went out, the frames
+// whose window passed without a drained boundary, and the adaptive
+// controller's raises and rollbacks since the start.
+std::atomic<uint32_t> gPerfEarlyPartsCap{0};
+std::atomic<uint64_t> gPerfAlignedParts{0};
+std::atomic<uint64_t> gPerfAlignedMisses{0};
+std::atomic<uint32_t> gPerfAutoRaises{0};
+std::atomic<uint32_t> gPerfAutoRollbacks{0};
 // Frames whose scene was not finished when the commands of the swap (scanout,
 // overlay) reached the GPU, i.e. pictures presented before they were done.
 // The stamp at the end of the scene (t1) and the stamp at the top of the
@@ -1562,6 +1571,7 @@ void Device::BeginFrame() {
     }
     slot.MarkCount = 0;
     slot.PartSubmits = 0;
+    slot.SceneDraws = 0;
     slot.TailStamped = false;
     slot.TailFenceArmed = false;
     slot.TailFinishedBeforeSwap = false;
@@ -1658,6 +1668,16 @@ bool Device::SubmitScenePart(GpuMark ended, bool commandPressureHigh) {
     // the mark above is the GPU waiting for the render thread.
     Mark(GpuMark::Idle);
     return true;
+}
+
+void Device::NoteEarlySubmitCap(uint32_t maxParts, uint32_t raises, uint32_t rollbacks) noexcept {
+    gPerfEarlyPartsCap.store(maxParts, std::memory_order_relaxed);
+    gPerfAutoRaises.store(raises, std::memory_order_relaxed);
+    gPerfAutoRollbacks.store(rollbacks, std::memory_order_relaxed);
+}
+
+void Device::NoteAlignedScenePart(bool submitted) noexcept {
+    (submitted ? gPerfAlignedParts : gPerfAlignedMisses).fetch_add(1, std::memory_order_relaxed);
 }
 
 bool Device::SubmitTail() {
@@ -2401,6 +2421,12 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
         }
     }
     gPerfIdleNs.fetch_add(idle, std::memory_order_relaxed);
+    // The frame as the adaptive early-submit cap sees it (render thread).
+    mEarlySubmitSample.Draws = slot.SceneDraws;
+    mEarlySubmitSample.IdleNs = idle;
+    mEarlySubmitSample.BusyNs = actualBusyNs;
+    mEarlySubmitSample.BarrierNs = GpuTicksToNs(parts.Ticks[static_cast<uint32_t>(GpuMark::Barrier)]);
+    mEarlySubmitSampleReady = true;
     // scene_ms counts from the frame's own top (a wait behind the previous
     // frame included, as before), without the waits between parts.
     const uint64_t sceneAll = GpuTicksToNs(t[1] - t[0]);
@@ -2533,6 +2559,11 @@ std::string Deko3dPerfReport(unsigned long long hostFrames) {
     AppendCpuWaitReport(out, "submit", gSubmitWait);
     out << " part_submits_per_frame=" << static_cast<double>(gPartSubmitWait.Count.load(std::memory_order_relaxed)) / count;
     AppendCpuWaitReport(out, "part_submit", gPartSubmitWait);
+    out << " early_parts_cap=" << gPerfEarlyPartsCap.load(std::memory_order_relaxed)
+        << " early_aligned_parts=" << gPerfAlignedParts.exchange(0, std::memory_order_relaxed)
+        << " early_aligned_misses=" << gPerfAlignedMisses.exchange(0, std::memory_order_relaxed)
+        << " early_auto_raises_total=" << gPerfAutoRaises.load(std::memory_order_relaxed)
+        << " early_auto_rollbacks_total=" << gPerfAutoRollbacks.load(std::memory_order_relaxed);
     out << " early_tails=" << gPerfEarlyTails.exchange(0, std::memory_order_relaxed)
         << " early_tail_on_time=" << gPerfEarlyTailOnTime.exchange(0, std::memory_order_relaxed)
         << " early_tail_late=" << gPerfEarlyTailLate.exchange(0, std::memory_order_relaxed);

@@ -252,12 +252,30 @@ void GfxRenderingAPIDeko3d::InitPica() {
                                : (legacyPresent ? ReadConfigFirstLine("deko3d_early_submit") : std::nullopt);
         mEarlySubmitDraws =
             Deko3d::ResolveDeko3dEarlySubmitDraws(present, early.has_value() ? *early : std::string());
-        mEarlySubmitMaxParts = Deko3d::ParseEarlySubmitMaxParts(
-            present, early.has_value() ? *early : std::string(), Deko3d::kEarlySubmitMaxPartsPerFrame,
-            Deko3d::kEarlySubmitDefaultMaxPartsPerFrame);
-        Deko3d::Log("pica: early submit %u draws per part (0: the scene goes to the GPU in one piece), "
-                    "up to %u early parts per frame",
-                    mEarlySubmitDraws, mEarlySubmitMaxParts);
+        // Second token: a number keeps the fixed cap ("64 1", "64 2"), "auto"
+        // (the default) and "aligned" send part 2 only at a drained boundary.
+        mEarlySubmitPolicy = Deko3d::ParseEarlySubmitPartsPolicy(
+            present, early.has_value() ? *early : std::string(), Deko3d::kEarlySubmitMaxPartsPerFrame);
+        mEarlySubmitAdaptive.Reset();
+        mFrameEarlySubmitParts =
+            Deko3d::PlanEarlySubmitFrameParts(mEarlySubmitPolicy, mEarlySubmitAdaptive.MaxParts());
+        switch (mEarlySubmitPolicy.Mode) {
+        case Deko3d::EarlySubmitPartsMode::Fixed:
+            Deko3d::Log("pica: early submit %u draws per part (0: the scene goes to the GPU in one piece), "
+                        "up to %u early parts per frame",
+                        mEarlySubmitDraws, mEarlySubmitPolicy.FixedParts);
+            break;
+        case Deko3d::EarlySubmitPartsMode::Aligned:
+            Deko3d::Log("pica: early submit %u draws per part (0: the scene goes to the GPU in one piece), "
+                        "part 2 at a drained boundary within %u draws (aligned)",
+                        mEarlySubmitDraws, Deko3d::kEarlySubmitAlignedWindowDraws);
+            break;
+        case Deko3d::EarlySubmitPartsMode::Auto:
+            Deko3d::Log("pica: early submit %u draws per part (0: the scene goes to the GPU in one piece), "
+                        "part 2 at a drained boundary within %u draws while the GPU idles 1 ms or more (auto)",
+                        mEarlySubmitDraws, Deko3d::kEarlySubmitAlignedWindowDraws);
+            break;
+        }
     }
     {
         const bool tracePresent = ConfigFilePresent("trace_lighting_frames") &&
@@ -1098,15 +1116,22 @@ void GfxRenderingAPIDeko3d::MarkDrawRun() {
 // was written before its commands (stream memory, descriptors and geometry
 // in memory no earlier command of a frame in flight uses), which is what
 // already lets the GPU run one frame behind the render thread.
-void GfxRenderingAPIDeko3d::MaybeSubmitScenePart() {
-    if (mPartFrame != mDevice.Frame()) {
-        mPartFrame = mDevice.Frame();
-        mDrawsPreviousFrame = mDrawsThisFrame;
-        mDrawsThisFrame = 0U;
-        mDrawsSincePart = 0U;
-        mPartsSubmittedThisFrame = 0U;
+void GfxRenderingAPIDeko3d::BeginScenePartFrame() {
+    if (mPartFrame == mDevice.Frame()) [[likely]] {
+        return;
     }
+    mPartFrame = mDevice.Frame();
+    mDrawsPreviousFrame = mDrawsThisFrame;
+    mDrawsThisFrame = 0U;
+    mDrawsSincePart = 0U;
+    mPartsSubmittedThisFrame = 0U;
+    mAlignedPartSettled = false;
+}
+
+void GfxRenderingAPIDeko3d::MaybeSubmitScenePart() {
+    BeginScenePartFrame();
     ++mDrawsThisFrame;
+    mDevice.NoteSceneDraws(mDrawsThisFrame); // the adaptive cap counts heavy frames
     if (mDevice.SyncCheck()) {
         return; // the sync check submits after every operation itself
     }
@@ -1118,7 +1143,8 @@ void GfxRenderingAPIDeko3d::MaybeSubmitScenePart() {
         return; // off, and below both command-chunk and emergency draw safety thresholds
     }
     if (!Deko3d::ShouldSubmitEarlyScenePart(perPart, mDrawsThisFrame, mDrawsSincePart, mPartsSubmittedThisFrame,
-                                            mDrawsPreviousFrame, commandPressureHigh, mEarlySubmitMaxParts)) {
+                                            mDrawsPreviousFrame, commandPressureHigh,
+                                            mFrameEarlySubmitParts.PostDrawMaxParts)) {
         return;
     }
     // The run of draws goes on after the part: its kind is kept.
@@ -1126,6 +1152,45 @@ void GfxRenderingAPIDeko3d::MaybeSubmitScenePart() {
                                 commandPressureHigh)) {
         mDrawsSincePart = 0U;
         ++mPartsSubmittedThisFrame;
+    }
+}
+
+// Track 3 Wave D2a, "auto" and "aligned": part 2 at a drained boundary. Called
+// at the start of a draw, after the barriers that precede it and before
+// anything of it that writes a render target. When a DkBarrier_Full is the
+// last render-target event recorded (Device::RenderTargetDirty() is false),
+// Device::Submit() adds no barrier of its own, so the part costs one
+// dkQueueFlush and no WFI drain in the middle of a pass. The window is the
+// kEarlySubmitAlignedWindowDraws (24) draws from the draw the unaligned
+// schedule would have used; without a drained boundary in it the frame has no
+// part 2 (Deko3d::PlanAlignedSecondScenePart).
+void GfxRenderingAPIDeko3d::MaybeSubmitAlignedScenePart() {
+    if (!mFrameEarlySubmitParts.AlignedSecondPart) [[likely]] {
+        return;
+    }
+    BeginScenePartFrame();
+    if (mAlignedPartSettled || mDevice.SyncCheck()) {
+        return;
+    }
+    const uint32_t perPart = Deko3d::EarlySubmitPartDraws(mFrameEffectiveEarlySubmitDraws, mDrawsPreviousFrame);
+    const bool drained = !Deko3d::ShouldEmitPreSubmitRenderBarrier(mDevice.RenderTargetDirty() ||
+                                                                   mDevice.CompressedTargetDirty());
+    const Deko3d::EarlySubmitAlignedStep step = Deko3d::PlanAlignedSecondScenePart(
+        perPart, mDrawsThisFrame, mDrawsSincePart, mPartsSubmittedThisFrame, mDrawsPreviousFrame, drained);
+    if (step == Deko3d::EarlySubmitAlignedStep::Expired) {
+        mAlignedPartSettled = true;
+        mDevice.NoteAlignedScenePart(false);
+        return;
+    }
+    if (step != Deko3d::EarlySubmitAlignedStep::Submit) {
+        return;
+    }
+    if (mDevice.SubmitScenePart(mDrawRunStencil ? Deko3d::Device::GpuMark::Stencil : Deko3d::Device::GpuMark::Draws,
+                                /*commandPressureHigh=*/false)) {
+        mDrawsSincePart = 0U;
+        ++mPartsSubmittedThisFrame;
+        mAlignedPartSettled = true;
+        mDevice.NoteAlignedScenePart(true);
     }
 }
 
@@ -2693,6 +2758,10 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     DkCmdBuf cmd = mDevice.Cmd();
     FlushPicaInvalidations();
     mDevice.Checkpoint("draw.barrier");
+    // The barriers that precede this draw are recorded and nothing of it has
+    // written a render target yet: the one place a part 2 can go out without a
+    // barrier of its own ("auto" / "aligned").
+    MaybeSubmitAlignedScenePart();
     const bool bindDepthless = depth == nullptr || (depthStencilInert && (mBoundTarget != &target || mBoundDepth == nullptr));
     const uint8_t effectiveDrawSamples =
         (target.MsaaActive && target.MsaaSamples > 1U && target.MsaaMemory != nullptr &&
