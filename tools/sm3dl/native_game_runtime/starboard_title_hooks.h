@@ -7,7 +7,11 @@
 // while preserving zero hot-path overhead and 100% ABI compatibility
 // (SM3DL_TITLE_WHOLE_AOT_ABI_VERSION = 2, WriteObservationAbiVersion = 3).
 
+#if __has_include("fast/backends/pica_depth_probe.h")
 #include "fast/backends/pica_depth_probe.h"
+#else
+#include "../../../runtime/three_ds_recomp/include/fast/backends/pica_depth_probe.h"
+#endif
 #include "starboard_cutscene_skip.h"
 #include "starboard_hd_rumble.h"
 #include "starboard_title_identity.h"

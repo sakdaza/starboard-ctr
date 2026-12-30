@@ -35,6 +35,7 @@ add_library(sm3dl_native_control_config STATIC EXCLUDE_FROM_ALL
 )
 target_include_directories(sm3dl_native_control_config PUBLIC
     tools/sm3dl/native_game_runtime
+    runtime/three_ds_recomp/include
 )
 target_link_libraries(sm3dl_native_control_config PUBLIC
     nlohmann_json::nlohmann_json
