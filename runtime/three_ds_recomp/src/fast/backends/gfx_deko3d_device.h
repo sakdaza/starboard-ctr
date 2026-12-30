@@ -222,6 +222,15 @@ class Device {
     DkMemBlock MakeBlock(uint32_t size, uint32_t flags, const char* what);
     static void DestroyBlock(DkMemBlock block) noexcept;
 
+    // Async GPU memory block service (Core-1 low-priority worker): keeps
+    // dkMemBlockCreate / dkMemBlockDestroy off the main render thread so large
+    // HD texture uploads and deferred teardowns never block on gMemBlockMutex.
+    uint64_t RequestBlockAsync(uint32_t size, uint32_t flags, const char* what);
+    PicaBlockServiceQueue<DkMemBlock>::PollResult PollBlockAsync(uint64_t token);
+    void AbandonBlockAsync(uint64_t token);
+    void DeferDestroyBlock(DkMemBlock block) noexcept;
+    [[nodiscard]] PicaBlockServiceStats BlockServiceStats() const;
+
     // config/deko3d_sync_check: after each recorded operation the work goes
     // to the GPU and is waited for, so the first operation that puts the
     // queue in error state is named in deko3d.txt (slow; diagnosis only).
@@ -357,6 +366,9 @@ class Device {
     // config/deko3d_present_thread: nwindowQueueBuffer on its own thread
     // (p6o: dkQueuePresentImage blocked the render thread 15-21 ms in the
     // frames that missed a refresh, a whole refresh after the pacer's wait).
+    void StartBlockService() noexcept;
+    void StopBlockService() noexcept;
+    void BlockServiceLoop() noexcept;
     void StartPresentThread();
     void StopPresentThread() noexcept;
     void PresentLoop();
@@ -435,6 +447,9 @@ class Device {
     bool mLastTailFinishedBeforeSwap = false;
     bool mLogAlwaysDirect = false; // config/deko3d_log_sync
     std::thread mPresentThread;
+    PicaBlockServiceQueue<DkMemBlock> mBlockService;
+    std::thread mBlockServiceThread;
+    std::atomic<bool> mBlockServiceRunning{false};
     std::mutex mPresentMutex;
     std::condition_variable mPresentReady;
     std::condition_variable mPresentDone;

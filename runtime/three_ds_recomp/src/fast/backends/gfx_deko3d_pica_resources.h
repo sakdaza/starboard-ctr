@@ -76,6 +76,10 @@ struct PicaResourceStats {
     uint64_t ScaleForceDynamicReuses = 0;       // dynamic atlas mutations reusing an existing GPU slot
     uint64_t ScaleForceStaticEntries = 0;       // live static (<= 512x512) xBRZ targets
     uint64_t ScaleForceBytes = 0;               // live GPU VRAM held by dynamic + static + sub-tile pack images
+    uint64_t StripUploadsStarted = 0;           // large HD replacement strip uploads started
+    uint64_t StripUploadsCompleted = 0;         // large HD replacement strip uploads published
+    uint64_t StripUploadsAbandoned = 0;         // large HD replacement strip uploads canceled/abandoned
+    uint64_t StripsRecorded = 0;                // horizontal row strips copied into GPU images
 };
 
 [[nodiscard]] inline DkVtxAttribSize DkPicaAttributeSize(PicaAttributeKind kind, uint8_t components) noexcept {
@@ -268,8 +272,11 @@ class PicaResources {
     // pending during this frame's PICA draws so the transition curtain sees
     // the exact state of the frame just recorded before swap/present.
     void PublishPendingReplacementUploads() const noexcept {
-        if (mHadPicaDrawThisFrame || mAnyPackPendingThisFrame || mReplacementUploadDeferredThisFrame) {
-            SetPendingReplacementUploads(mAnyPackPendingThisFrame || mReplacementUploadDeferredThisFrame);
+        const bool liveStripPending = HasLivePendingStripUploads();
+        if (mHadPicaDrawThisFrame || mAnyPackPendingThisFrame || mReplacementUploadDeferredThisFrame ||
+            liveStripPending) {
+            SetPendingReplacementUploads(mAnyPackPendingThisFrame || mReplacementUploadDeferredThisFrame ||
+                                         liveStripPending);
         }
     }
     void SetDrsLodBiasQuarters(int8_t quarters) noexcept {
@@ -426,12 +433,14 @@ class PicaResources {
     [[nodiscard]] DkGpuAddr ConstantAttribute() const noexcept { return mConstantGpu; }
 
     ImageSlabBlock AllocateImageBlock(uint32_t bytes, uint32_t alignment, const char* what);
+    ImageSlabBlock TryAllocateImageBlockNonBlocking(uint32_t bytes, uint32_t alignment) noexcept;
     bool AcquireLargeStaging(uint32_t bytes, const char* what, void*& outCpu, DkGpuAddr& outGpu,
                              DkMemBlock& outBlock, uint32_t* outFlushOffset = nullptr);
     // Destroys the pooled staging blocks no frame in flight can still read;
     // returns how many (AcquireLargeStaging's retry when the heap is full).
     size_t ReleaseGpuFreeLargeStaging();
     void FreeImageBlock(const ImageSlabBlock& block) noexcept;
+    void ReleaseMemBlock(DkMemBlock block) noexcept;
 
     // Image descriptors owned by others (display images of package 5).
     // Allocate returns kMaxImages when full; Free only once no frame in
@@ -761,8 +770,15 @@ class PicaResources {
     DkResHandle FloatLutHandle(const Renderer3ds::PicaLightingLutView& lighting,
                                const Renderer3ds::PicaFogLutView& fog);
     // A sampled 2D image sub-allocated from image slabs (or its own block if oversized).
+    void BuildImageLayout(DkImageFormat format, uint32_t width, uint32_t height, uint32_t levels,
+                          DkImageLayout& layoutOut) const noexcept;
+    void WriteReplacementImageDescriptor(const Texture& texture,
+                                         ::Sm3dl::Renderer::AzaharTexturePixelFormat format,
+                                         bool expandToRgba8 = false) noexcept;
     bool CreateImage(Texture& texture, DkImageFormat format, uint32_t width, uint32_t height, uint32_t levels);
     void UploadLevel(const Texture& texture, uint32_t level, uint32_t width, uint32_t height, DkGpuAddr source);
+    void UploadLevelRect(const Texture& texture, uint32_t level, uint32_t xOffset, uint32_t yOffset,
+                         uint32_t width, uint32_t height, DkGpuAddr source);
     void Destroy(Texture& texture) noexcept;
     void RetireImage(Texture& texture, uint64_t retiredFrame);
     void CollectRetiredImages(uint64_t frame);
@@ -896,21 +912,24 @@ class PicaResources {
     std::vector<RetiredImage> mRetiredImages;
     std::vector<LargeStagingEntry> mLargeStagingPool;
     std::vector<uint32_t> mPendingWarmStagingBytes;
+    uint64_t mWarmTopUpToken = 0U;
+    uint8_t mWarmTopUpKind = 0U; // 0=none, 1=staging, 2=imageSlab, 3=largeImageSlab, 4=geomSlab
+    uint32_t mWarmTopUpBytes = 0U;
     bool mWarmTopUpExhausted = false;
     bool mToppedUpWarmSlabThisFrame = false;
+    bool mShuttingDown = false;
     bool TopUpOneWarmSlab() noexcept;
     void StartSlabPrewarmer(bool fullRam) noexcept;
     void StopSlabPrewarmer() noexcept;
     void NotifySlabPrewarmer() noexcept;
+    void PollAsyncSlabPrewarms() noexcept;
     DkMemBlock TryTakePrewarmedImageSlab(uint8_t tier) noexcept;
-    std::mutex mSlabPrewarmMutex;
-    std::condition_variable mSlabPrewarmCv;
-    std::thread mSlabPrewarmThread;
     std::vector<DkMemBlock> mReadySmallImageSlabs;
     std::vector<DkMemBlock> mReadyHugeImageSlabs;
+    uint64_t mSmallSlabPrewarmToken = 0U;
+    uint64_t mHugeSlabPrewarmToken = 0U;
     size_t mTargetReadySmallSlabs = 0U;
     size_t mTargetReadyHugeSlabs = 0U;
-    bool mSlabPrewarmStop = false;
     bool mSlabPrewarmFailed = false;
     std::vector<PicaLargeStagingSlotMeta> mLargeStagingMetaScratch;
     std::array<std::vector<uint8_t>, kMaxPicaMipLevels> mEtc2Scratch;
@@ -992,11 +1011,60 @@ class PicaResources {
         uint8_t Format = 0U;
         bool ColorTransformApplied = false;
     };
+    struct PendingStripUpload {
+        uint64_t SourceId = 0U;
+        uint64_t Generation = 0U;
+        uint64_t NativeHash = 0U;
+        std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement> Replacement;
+        DkImageFormat DkFormat = DkImageFormat_RGBA8_Unorm;
+        DkImageLayout Layout{};
+        uint32_t ImageBytes = 0U;
+        uint32_t ImageAlignment = 256U;
+        uint32_t Width = 0U;
+        uint32_t Height = 0U;
+        uint32_t Levels = 1U;
+        uint8_t ReplacementFormat = 0U;
+        bool IsBlockCompressed = false;
+        bool IsBootPreUpload = false;
+        bool ColorTransformApplied = false;
+        bool OpaqueAlpha = false;
+        bool DedicatedBlock = false;
+        uint8_t SlabTier = 0U;
+        PicaStripUploadPhase Phase = PicaStripUploadPhase::WaitingForBlock;
+        uint64_t BlockToken = 0U;
+        uint64_t FirstRequestedFrame = 0U;
+        uint64_t LastRequestedFrame = 0U;
+        Texture Tex{};
+        PicaStripUploadCursor Cursor{};
+    };
+    [[nodiscard]] bool HasLivePendingStripUploads() const noexcept {
+        for (const PendingStripUpload& entry : mPendingStripUploads) {
+            if (!entry.IsBootPreUpload) {
+                return true;
+            }
+        }
+        return false;
+    }
+    void PollStripStagingRing() noexcept;
+    void AbandonPendingStripUpload(PendingStripUpload& entry, bool retireForGpu) noexcept;
+    void ClearPendingStripUploads(bool retireForGpu) noexcept;
+    bool EnqueuePendingStripUpload(
+        const std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement>& replacementPtr,
+        DkImageFormat dkFormat, uint32_t levels, uint32_t elemBytes, bool isBootPreUpload);
+    void AdvancePendingStripUploads(uint64_t budgetNs, uint32_t maxLargeStrips, bool allowBootEntries);
     void ClearPreUploadedReplacements(bool retireForGpu) noexcept;
     std::unordered_map<uint64_t, PreUploadedReplacement> mPreUploadedReplacements;
     std::unordered_set<uint64_t> mPreUploadAttemptedSourceIds;
     uint64_t mPreUploadGeneration = 0U;
     std::vector<std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement>> mPreUploadedReplacementScratch;
+    DkMemBlock mStripStagingBlock = nullptr;
+    uint8_t* mStripStagingCpu = nullptr;
+    DkGpuAddr mStripStagingGpu = DK_GPU_ADDR_INVALID;
+    uint32_t mStripStagingTotalBytes = 0U;
+    uint64_t mStripStagingToken = 0U;
+    bool mStripStagingFailed = false;
+    PicaStripStagingRingTracker<kPicaStripStagingRingSlots> mStripStagingTracker{};
+    std::vector<PendingStripUpload> mPendingStripUploads;
     std::unordered_map<PicaImageKey, Texture, PicaImageKeyHash> mTextures;
     std::array<ScaleForceTarget, kPicaScaleForceDynamicMaxSlots> mScaleForceDynamicSlots{};
     std::array<ScaleForceDynamicSource, kPicaScaleForceDynamicMaxSlots> mScaleForceDynamicSources{};

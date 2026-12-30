@@ -3154,20 +3154,26 @@ int main(int argc, char** argv) {
                     "v8 dialect must preserve shader discard for read-only-Z/S alpha-tested draws");
         }
 
-        // Out-of-[0, 1] polygon-offset NearPlane draws (DepthRange == -1.0F,
-        // NearPlane != 0.0F) stay on explicit gl_FragDepth until GM20B hardware
-        // depth-bias scaling is calibrated 1:1 against PICA depth offsets.
+        // Wave 31A: Calibrated GM20B hardware depth-bias fold is enabled by default
+        // (mode=1, scale=0.5F), so small polygon-offset NearPlane draws fold to
+        // raster depth + early_fragment_tests while out-of-range offsets (>1/64),
+        // non-unit DepthRange, shadow, W-buf, and BeforeDepth stay explicit.
         pkt->Registers[0x104U] = 0U;
         {
+            Require(Fast::Renderer3ds::PicaDepthBiasFoldEnabled() &&
+                        Fast::Renderer3ds::PicaDepthBiasFoldMode() == 1U,
+                    "Wave 31A: PicaDepthBiasFoldEnabled must default to true (mode 1)");
+
             auto polyBiasNegSt = st;
             polyBiasNegSt.Viewport.DepthRange = -1.0F;
             polyBiasNegSt.Viewport.NearPlane = -3.0517578125e-05F;
             Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsPolyBiasNeg;
             Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, polyBiasNegSt, fsPolyBiasNeg, &err), err);
-            Require(fsPolyBiasNeg.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
-                        fsPolyBiasNeg.Source.find("gl_FragDepth") != std::string::npos &&
-                        fsPolyBiasNeg.StateKey != fsFast.StateKey,
-                    "out-of-[0, 1] polygon-offset NearPlane=-3.05e-5 with DepthRange=-1 must keep explicit gl_FragDepth");
+            Require(Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, polyBiasNegSt) &&
+                        fsPolyBiasNeg.Source.find("layout(early_fragment_tests) in;") != std::string::npos &&
+                        fsPolyBiasNeg.Source.find("gl_FragDepth") == std::string::npos &&
+                        fsPolyBiasNeg.StateKey == fsFast.StateKey,
+                    "Wave 31A: default-on polygon-offset NearPlane=-3.05e-5 with DepthRange=-1 must fold to raster depth");
 
             auto polyBiasBoundPosSt = st;
             polyBiasBoundPosSt.Viewport.DepthRange = -1.0F;
@@ -3175,9 +3181,9 @@ int main(int argc, char** argv) {
             auto polyBiasBoundNegSt = st;
             polyBiasBoundNegSt.Viewport.DepthRange = -1.0F;
             polyBiasBoundNegSt.Viewport.NearPlane = -Sm3dlNativeGame::kSm3dlPicaMaxFoldedDepthBiasNearPlane;
-            Require(!Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, polyBiasBoundPosSt) &&
-                        !Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, polyBiasBoundNegSt),
-                    "out-of-[0, 1] polygon-offset boundary +/-kSm3dlPicaMaxFoldedDepthBiasNearPlane must stay explicit");
+            Require(Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, polyBiasBoundPosSt) &&
+                        Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, polyBiasBoundNegSt),
+                    "Wave 31A: default-on polygon-offset boundary +/-kSm3dlPicaMaxFoldedDepthBiasNearPlane must fold");
 
             // Out-of-range explicit depth writes MUST keep gl_FragDepth and omit early_fragment_tests.
             auto explicitNegSt = st;
@@ -3205,7 +3211,7 @@ int main(int argc, char** argv) {
                     "negative NearPlane with DepthRange != -1.0F must NOT fold to depth bias");
         }
 
-        // Wave 13B-2 + Wave 28D-2: Safe in-range affine viewport & polygon-offset depth folding
+        // Wave 13B-2 + Wave 28D-2 + Wave 31A: Safe in-range affine viewport & polygon-offset depth folding
         // (including fogged draws; still rejected for BeforeDepth hook, W-buffer, and shadow mode).
         {
             auto foldedSt = st;
@@ -3238,16 +3244,16 @@ int main(int argc, char** argv) {
                         fsFogInRange.Source.find("float pica_depth = gl_FragCoord.z;") != std::string::npos,
                     "fogged in-range affine depth must fold to viewport");
 
-            // Fogged polygon-offset depth keeps explicit gl_FragDepth so fog LUT indexing
-            // sees the exact nearPlane offset (HW polygon offset applies post-fragment-shader).
+            // Default-on fogged polygon-offset draw folds cleanly to gl_FragCoord.z without gl_FragDepth.
             auto fogBiasSt = st;
             fogBiasSt.Viewport.DepthRange = -1.0F;
             fogBiasSt.Viewport.NearPlane = -3.0517578125e-05F;
             Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsFogBias;
             Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*fogPkt, fogBiasSt, fsFogBias, &err), err);
-            Require(fsFogBias.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
-                        fsFogBias.Source.find("gl_FragDepth =") != std::string::npos,
-                    "fogged polygon-offset depth must keep explicit gl_FragDepth for exact fog LUT indexing");
+            Require(fsFogBias.Source.find("layout(early_fragment_tests) in;") != std::string::npos &&
+                        fsFogBias.Source.find("gl_FragDepth") == std::string::npos &&
+                        fsFogBias.Source.find("float pica_depth = gl_FragCoord.z;") != std::string::npos,
+                    "Wave 31A: default-on fogged polygon-offset draw must use gl_FragCoord.z without gl_FragDepth");
 
             // BeforeDepth hook still forces explicit depth for non-default viewport/bias,
             // while default (-1.0, 0.0) always folds.
@@ -3268,28 +3274,18 @@ int main(int argc, char** argv) {
                         fsWBuf.Source.find("gl_FragDepth") != std::string::npos,
                     "W-buffering must never fold to viewport depth");
 
-            // Wave 30B: Opt-in GM20B hardware depth-bias fold gate.
+            // Wave 31A: Verify default-on bounds AND opt-out (mode=0) fallback.
             struct ScopedDepthBiasFold {
-                explicit ScopedDepthBiasFold(uint8_t mode) { Fast::Renderer3ds::SetPicaDepthBiasFoldMode(mode); }
-                ~ScopedDepthBiasFold() { Fast::Renderer3ds::SetPicaDepthBiasFoldMode(0U); }
+                uint8_t Prev = 1U;
+                explicit ScopedDepthBiasFold(uint8_t mode) : Prev(Fast::Renderer3ds::PicaDepthBiasFoldMode()) {
+                    Fast::Renderer3ds::SetPicaDepthBiasFoldMode(mode);
+                }
+                ~ScopedDepthBiasFold() { Fast::Renderer3ds::SetPicaDepthBiasFoldMode(Prev); }
             };
-            Require(!Fast::Renderer3ds::PicaDepthBiasFoldEnabled(),
-                    "Wave 30B: PicaDepthBiasFoldEnabled must default to false");
             {
-                ScopedDepthBiasFold enableFold(1U);
-                Require(Fast::Renderer3ds::PicaDepthBiasFoldEnabled(),
-                        "Wave 30B: SetPicaDepthBiasFoldMode(1) must enable fold");
                 auto biasNegSt = st;
                 biasNegSt.Viewport.DepthRange = -1.0F;
                 biasNegSt.Viewport.NearPlane = -3.0517578125e-05F;
-                Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsFoldBias;
-                Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, biasNegSt, fsFoldBias, &err), err);
-                Require(Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, biasNegSt) &&
-                            fsFoldBias.Source.find("layout(early_fragment_tests) in;") != std::string::npos &&
-                            fsFoldBias.Source.find("gl_FragDepth") == std::string::npos &&
-                            fsFoldBias.StateKey == fsFast.StateKey,
-                        "Wave 30B: opted-in small polygon-offset NearPlane must fold to raster depth + early_fragment_tests");
-
                 auto biasBoundPos = st;
                 biasBoundPos.Viewport.DepthRange = -1.0F;
                 biasBoundPos.Viewport.NearPlane = Sm3dlNativeGame::kSm3dlPicaMaxFoldedDepthBiasNearPlane;
@@ -3314,17 +3310,120 @@ int main(int argc, char** argv) {
                             !Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, biasWBuf) &&
                             !Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(
                                 *pkt, biasNegSt, Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized, true),
-                        "Wave 30B: opted-in depth-bias fold must honor +/-1/64 bound and reject >1/64, non-unit range, shadow, W-buf, and BeforeDepth");
+                        "Wave 31A: default-on depth-bias fold must honor +/-1/64 bound and reject >1/64, non-unit range, shadow, W-buf, and BeforeDepth");
 
-                Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsFogFoldBias;
-                Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*fogPkt, biasNegSt, fsFogFoldBias, &err), err);
-                Require(fsFogFoldBias.Source.find("layout(early_fragment_tests) in;") != std::string::npos &&
-                            fsFogFoldBias.Source.find("gl_FragDepth") == std::string::npos &&
-                            fsFogFoldBias.Source.find("float pica_depth = gl_FragCoord.z;") != std::string::npos,
-                        "Wave 30B: fogged opted-in polygon-offset draw must use gl_FragCoord.z without gl_FragDepth");
+                // Explicit opt-out (mode=0) restores explicit gl_FragDepth for polygon-offset draws.
+                ScopedDepthBiasFold disableFold(0U);
+                Require(!Fast::Renderer3ds::PicaDepthBiasFoldEnabled(),
+                        "Wave 31A: SetPicaDepthBiasFoldMode(0) must disable fold");
+                Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsOptOutBias;
+                Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, biasNegSt, fsOptOutBias, &err), err);
+                Require(!Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, biasNegSt) &&
+                            !Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, biasBoundPos) &&
+                            !Sm3dlNativeGame::Sm3dlPicaFragmentDepthCanFoldToViewport(*pkt, biasBoundNeg) &&
+                            fsOptOutBias.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
+                            fsOptOutBias.Source.find("gl_FragDepth") != std::string::npos &&
+                            fsOptOutBias.StateKey != fsFast.StateKey,
+                        "Wave 31A: opt-out mode 0 must keep explicit gl_FragDepth for polygon-offset draws");
+
+                Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsFogOptOutBias;
+                Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*fogPkt, biasNegSt, fsFogOptOutBias, &err), err);
+                Require(fsFogOptOutBias.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
+                            fsFogOptOutBias.Source.find("gl_FragDepth =") != std::string::npos,
+                        "Wave 31A: opt-out mode 0 must keep explicit gl_FragDepth for fogged polygon-offset draws");
             }
-            Require(!Fast::Renderer3ds::PicaDepthBiasFoldEnabled(),
-                    "Wave 30B: ScopedDepthBiasFold must restore default off state");
+            Require(Fast::Renderer3ds::PicaDepthBiasFoldEnabled() &&
+                        Fast::Renderer3ds::PicaDepthBiasFoldMode() == 1U,
+                    "Wave 31A: ScopedDepthBiasFold must restore default on (mode 1) state");
+        }
+
+        // Wave 31A: DescribeSm3dlTextureTranslations must NOT abort unit 1/2
+        // periodic 2D UV unwrap when unit 0 is a non-2D sampler (cube/shadow/projection).
+        {
+            const Sm3dlNativeGame::Sm3dlCmbTextureCoordinates allProven{true, true, true};
+            std::array<std::array<float, 4>, 96> prevFloats{};
+            std::array<std::array<float, 4>, 96> currFloats{};
+            for (auto* fl : {&prevFloats, &currFloats}) {
+                (*fl)[89] = {0.0F, 1.0F, 2.0F, 0.0F}; // selectors 0,1,2; model mode=0
+                (*fl)[91] = {1.0F, 1.0F, 1.0F, 1.0F}; // input scales
+                (*fl)[92] = {0.0F, 0.0F, 0.0F, 0.0F}; // UV resolver mode (not 3 or 4)
+                (*fl)[93] = {0.0F, 1.0F, 2.0F, 3.0F};
+                (*fl)[95] = {3.0F, 4.0F, 0.0F, 0.0F};
+                (*fl)[10] = {1.0F, 0.0F, 0.0F, 0.90F};
+                (*fl)[11] = {0.0F, 1.0F, 0.0F, 0.10F};
+                (*fl)[14] = {1.0F, 0.0F, 0.0F, 0.95F};
+                (*fl)[15] = {0.0F, 1.0F, 0.0F, 0.25F};
+                (*fl)[17] = {1.0F, 0.0F, 0.0F, 1.90F};
+                (*fl)[18] = {0.0F, 1.0F, 0.0F, 0.50F};
+            }
+            // Wrap across period boundary on unit 1 S (row 14: 0.95 -> 0.05, Repeat period 1.0)
+            // and unit 2 S (row 17: 1.90 -> 0.10, MirroredRepeat period 2.0).
+            currFloats[10][3] = 0.05F;
+            currFloats[14][3] = 0.05F;
+            currFloats[17][3] = 0.10F;
+            const uint32_t booleans = (1U << 1U) | (1U << 6U) | (1U << 7U) | (1U << 8U);
+
+            Sm3dlNativeGame::Sm3dlPicaDecodedDrawState non2dState{};
+            non2dState.ShaderInterface.GeometryShaderEnabled = false;
+            non2dState.Texture2UsesCoordinate1 = false;
+            non2dState.Textures[0].Enabled = true;
+            non2dState.Textures[0].Type = 1U; // Cube (non-2D)
+            non2dState.Textures[0].WrapS = 2U;
+            non2dState.Textures[0].WrapT = 2U;
+            non2dState.Textures[1].Enabled = true;
+            non2dState.Textures[1].Type = 0U; // 2D
+            non2dState.Textures[1].WrapS = 2U; // Repeat
+            non2dState.Textures[1].WrapT = 2U;
+            non2dState.Textures[2].Enabled = true;
+            non2dState.Textures[2].Type = 0U; // 2D
+            non2dState.Textures[2].WrapS = 3U; // MirroredRepeat
+            non2dState.Textures[2].WrapT = 2U;
+
+            for (uint8_t non2dType : {uint8_t{1U}, uint8_t{2U}, uint8_t{3U}}) {
+                non2dState.Textures[0].Type = non2dType;
+                const auto prevDesc = Sm3dlNativeGame::DescribeSm3dlTextureTranslations(
+                    allProven, prevFloats, booleans, non2dState, 0U);
+                const auto currDesc = Sm3dlNativeGame::DescribeSm3dlTextureTranslations(
+                    allProven, currFloats, booleans, non2dState, 0U);
+                Require(!prevDesc[0].Available() && !prevDesc[1].Available() &&
+                            prevDesc[2].Available() && prevDesc[2].UniformRow == 14U &&
+                            prevDesc[2].Wrap == Fast::Renderer3ds::PicaTextureWrap::Repeat &&
+                            prevDesc[3].Available() && prevDesc[3].UniformRow == 15U &&
+                            prevDesc[4].Available() && prevDesc[4].UniformRow == 17U &&
+                            prevDesc[4].Wrap == Fast::Renderer3ds::PicaTextureWrap::MirroredRepeat &&
+                            prevDesc[5].Available() && prevDesc[5].UniformRow == 18U,
+                        "Wave 31A: non-2D sampler on unit 0 must skip only unit 0 and keep units 1 and 2 periodic");
+
+                auto outFloats = prevFloats;
+                for (size_t r = 0; r < 96U; ++r) {
+                    for (size_t c = 0; c < 4U; ++c) {
+                        outFloats[r][c] = 0.5F * (prevFloats[r][c] + currFloats[r][c]);
+                    }
+                }
+                Fast::Renderer3ds::InterpolatePicaTextureTranslations(
+                    prevFloats, currFloats, prevDesc, currDesc, 0.5F, outFloats);
+                // Unit 0 (row 10) must remain naive linear average (0.475);
+                // Unit 1 (row 14) must unwrap 0.95 -> 1.05 midpoint = 1.00;
+                // Unit 2 (row 17) must unwrap 1.90 -> 2.10 midpoint = 2.00.
+                Require(std::fabs(outFloats[10][3] - 0.475F) < 1e-4F &&
+                            std::fabs(outFloats[14][3] - 1.00F) < 1e-4F &&
+                            std::fabs(outFloats[17][3] - 2.00F) < 1e-4F,
+                        "Wave 31A: units 1 and 2 must unwrap periodic scrolls while non-2D unit 0 stays untouched");
+            }
+
+            // Shared coordinate 1 guard: if unit 1 is non-2D and unit 2 shares coordinate 1,
+            // neither unit 1 nor unit 2 may unwrap coordinate 1 (do not hide an aliased consumer).
+            auto aliasState = non2dState;
+            aliasState.Textures[0].Type = 0U;
+            aliasState.Textures[1].Type = 1U;
+            aliasState.Textures[2].Type = 0U;
+            aliasState.Texture2UsesCoordinate1 = true;
+            const auto aliasDesc = Sm3dlNativeGame::DescribeSm3dlTextureTranslations(
+                allProven, prevFloats, booleans, aliasState, 0U);
+            Require(aliasDesc[0].Available() && aliasDesc[1].Available() &&
+                        !aliasDesc[2].Available() && !aliasDesc[3].Available() &&
+                        !aliasDesc[4].Available() && !aliasDesc[5].Available(),
+                    "Wave 31A: non-2D unit 1 aliased by Texture2UsesCoordinate1 must suppress coordinate 1 on both units");
         }
 
         // Wave 13B-2: Split diffuse / specular / Fresnel lighting liveness.

@@ -221,17 +221,18 @@ inline constexpr float kPicaZ24DepthBiasUnitsPerUnit = 16777216.0F;
 // Global runtime gate for folding out-of-[0, 1] polygon-offset draws
 // (DepthRange == -1.0F, 0 < |NearPlane| <= kPicaMaxFoldedDepthBiasNearPlane)
 // into hardware depth bias instead of explicit gl_FragDepth.
-// Mode: 0 = off (default), 1 = fold + drop ZCULL frag_depth barrier,
+// Mode: 0 = off, 1 = fold + drop ZCULL frag_depth barrier (default, calibrated
+//       on GM20B Tegra X1 silicon at scale=0.5F),
 //       2 = fold + keep ZCULL frag_depth barrier (A/B).
 namespace detail {
 inline std::atomic<uint8_t>& PicaDepthBiasFoldModeSlot() noexcept {
-    static std::atomic<uint8_t> mode{0U};
+    static std::atomic<uint8_t> mode{1U};
     return mode;
 }
 } // namespace detail
 
 inline void SetPicaDepthBiasFoldMode(uint8_t mode) noexcept {
-    detail::PicaDepthBiasFoldModeSlot().store(mode <= 2U ? mode : 0U,
+    detail::PicaDepthBiasFoldModeSlot().store(mode <= 2U ? mode : 1U,
                                               std::memory_order_release);
 }
 

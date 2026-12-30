@@ -50,10 +50,18 @@ inline Fast::Renderer3ds::PicaTextureTranslations DescribeSm3dlTextureTranslatio
     if (floats.size() < 96U || !(booleans & 2U) || (textureControl & (1U << 10U)) ||
         state.ShaderInterface.GeometryShaderEnabled ||
         floats[93] != std::array<float, 4>{0, 1, 2, 3}) return result;
-    // Refuse the entire description if any enabled texture has an unproven
-    // sampling operation; do not hide a possible aliased consumer.
-    if (std::any_of(state.Textures.begin(), state.Textures.end(),
-                    [](const auto& texture) { return texture.Enabled && texture.Type != 0U; })) return result;
+    // Track any coordinate set touched by an enabled non-2D sampler (e.g.,
+    // cube/shadow/projection on unit 0). Skip only that coordinate set rather
+    // than aborting across all units so units 1 and 2 still unwrap periodic 2D
+    // scrolls when unit 0 is non-2D, while still guarding shared coordinate 1.
+    std::array<bool, 3> coordHasNon2d{};
+    for (uint8_t unit = 0; unit < state.Textures.size(); ++unit) {
+        const auto& texture = state.Textures[unit];
+        if (texture.Enabled && texture.Type != 0U) {
+            const uint8_t coordinate = unit == 2U && state.Texture2UsesCoordinate1 ? 1U : unit;
+            coordHasNon2d[coordinate] = true;
+        }
+    }
     const float mode = floats[89][3];
     if (mode != 0.0F && mode != 1.0F && mode != 2.0F) return result;
     const bool board = mode == 2.0F;
@@ -64,9 +72,9 @@ inline Fast::Renderer3ds::PicaTextureTranslations DescribeSm3dlTextureTranslatio
     };
     for (uint8_t unit = 0; unit < state.Textures.size(); ++unit) {
         const auto& texture = state.Textures[unit];
-        if (!texture.Enabled) continue;
+        if (!texture.Enabled || texture.Type != 0U) continue;
         const uint8_t coordinate = unit == 2U && state.Texture2UsesCoordinate1 ? 1U : unit;
-        if (!proven[coordinate]) continue;
+        if (coordHasNon2d[coordinate] || !proven[coordinate]) continue;
         // Model branch: mode 3 generates coordinates from normals, mode 4
         // from inverse-view positions. Board branch ignores c92 entirely and
         // ALWAYS calls the UV resolver. This is the captured cloud draw.

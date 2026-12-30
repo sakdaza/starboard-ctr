@@ -416,6 +416,7 @@ PicaSamplerKey NearestClampKey() {
 } // namespace
 
 bool PicaResources::Init(Device& device) {
+    mShuttingDown = false;
     mDevice = &device;
     const uint32_t descriptorBytes = (kMaxImages + kMaxSamplers) * kDescriptorBytes;
     mDescriptors = device.MakeBlock(descriptorBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
@@ -603,11 +604,17 @@ bool PicaResources::Init(Device& device) {
             }
             if (warmReserve.HdPackExtraStaging) {
                 mPendingWarmStagingBytes.push_back(8U << 20);
-                // Keep one 24 MiB staging block warm for 2048x2048+mip RGBA8 HD
-                // pack textures so live replacement uploads never hit MakeBlock.
-                mPendingWarmStagingBytes.push_back(24U << 20);
             }
         }
+        mStripStagingBlock = nullptr;
+        mStripStagingCpu = nullptr;
+        mStripStagingGpu = DK_GPU_ADDR_INVALID;
+        mStripStagingTotalBytes = kPicaStripStagingRingSlots * kPicaStripStagingSlotBytes;
+        mStripStagingFailed = false;
+        mStripStagingTracker.Reset();
+        mStripStagingToken = mDevice->RequestBlockAsync(
+            mStripStagingTotalBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuUncached,
+            "strip staging ring");
         StartSlabPrewarmer(fullTitleOverrideRam);
         if (mTexturePack) {
             // Always index discovered packs asynchronously on the pack worker
@@ -834,9 +841,30 @@ uint32_t PicaResources::InternVertexLayoutId(
 }
 
 void PicaResources::Shutdown() noexcept {
+    mShuttingDown = true;
     if (mDevice != nullptr) {
         mDevice->SetPreSubmitCallback(nullptr, nullptr);
+        if (mWarmTopUpToken != 0U) {
+            mDevice->AbandonBlockAsync(mWarmTopUpToken);
+            mWarmTopUpToken = 0U;
+        }
+        if (mStripStagingToken != 0U) {
+            mDevice->AbandonBlockAsync(mStripStagingToken);
+            mStripStagingToken = 0U;
+        }
     }
+    mWarmTopUpKind = 0U;
+    mWarmTopUpBytes = 0U;
+    ClearPendingStripUploads(/*retireForGpu=*/false);
+    if (mStripStagingBlock != nullptr) {
+        Device::DestroyBlock(mStripStagingBlock);
+        mStripStagingBlock = nullptr;
+        mStripStagingCpu = nullptr;
+        mStripStagingGpu = DK_GPU_ADDR_INVALID;
+    }
+    mStripStagingTotalBytes = 0U;
+    mStripStagingFailed = false;
+    mStripStagingTracker.Reset();
     InvalidateL1Caches();
     mLastVertexUniforms.Reset();
     mLastStreamedVertexUniforms.Invalidate();
@@ -980,72 +1008,93 @@ bool PicaResources::TopUpOneWarmSlab() noexcept {
     if (mWarmTopUpExhausted || mDevice == nullptr) {
         return false;
     }
-    if (!mPendingWarmStagingBytes.empty()) {
-        const uint32_t blockBytes = mPendingWarmStagingBytes.back();
-        mPendingWarmStagingBytes.pop_back();
-        DkMemBlock block = mDevice->MakeBlock(
-            blockBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuUncached,
-            "prewarm deferred staging");
-        if (block != nullptr) {
-            mLargeStagingPool.push_back({block, blockBytes, kLargeStagingNeverUsedFrame, 0U});
-            return true;
+    auto kickNext = [&]() noexcept {
+        if (mWarmTopUpToken != 0U || mWarmTopUpExhausted) {
+            return;
         }
-        mPendingWarmStagingBytes.clear();
-        mWarmTopUpExhausted = true;
-        return false;
-    }
-    if (mImageSlabs.size() < mWarmImageSlabs) {
-        DkMemBlock slab = mDevice->MakeBlock(kImageSlabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
-                                             "prewarm deferred image slab");
-        if (slab == nullptr) {
+        if (!mPendingWarmStagingBytes.empty()) {
+            const uint32_t blockBytes = mPendingWarmStagingBytes.back();
+            mPendingWarmStagingBytes.pop_back();
+            mWarmTopUpKind = 1U;
+            mWarmTopUpBytes = blockBytes;
+            mWarmTopUpToken = mDevice->RequestBlockAsync(
+                blockBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuUncached,
+                "prewarm deferred staging");
+        } else if (mImageSlabs.size() < mWarmImageSlabs) {
+            mWarmTopUpKind = 2U;
+            mWarmTopUpBytes = kImageSlabBytes;
+            mWarmTopUpToken = mDevice->RequestBlockAsync(
+                kImageSlabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
+                "prewarm deferred image slab");
+        } else if (mLargeImageSlabs.size() < mWarmLargeImageSlabs) {
+            mWarmTopUpKind = 3U;
+            mWarmTopUpBytes = kImageSlabBytes;
+            mWarmTopUpToken = mDevice->RequestBlockAsync(
+                kImageSlabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
+                "prewarm deferred large image slab");
+        } else if (mGeometrySlabs.size() < mWarmGeometrySlabs) {
+            mWarmTopUpKind = 4U;
+            mWarmTopUpBytes = kGeometrySlabBytes;
+            mWarmTopUpToken = mDevice->RequestBlockAsync(
+                kGeometrySlabBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached,
+                "prewarm deferred geometry slab");
+        } else {
+            mWarmTopUpKind = 0U;
+            mWarmTopUpBytes = 0U;
+        }
+    };
+    if (mWarmTopUpToken != 0U) {
+        const auto polled = mDevice->PollBlockAsync(mWarmTopUpToken);
+        if (polled.State == PicaBlockRequestState::Pending) {
+            return false;
+        }
+        const uint8_t kind = mWarmTopUpKind;
+        const uint32_t bytes = mWarmTopUpBytes;
+        mWarmTopUpToken = 0U;
+        mWarmTopUpKind = 0U;
+        mWarmTopUpBytes = 0U;
+        if (polled.State != PicaBlockRequestState::Ready || polled.Block == nullptr) {
+            mPendingWarmStagingBytes.clear();
             mWarmTopUpExhausted = true;
             return false;
         }
-        const uint32_t slabIdx = mImageSlabPool.AddSlab(kImageSlabBytes);
-        if (slabIdx < mImageSlabs.size()) {
-            mImageSlabs[slabIdx] = slab;
-            mImageSlabEmptySince[slabIdx] = ~0ULL;
+        DkMemBlock block = polled.Block;
+        if (kind == 1U) {
+            mLargeStagingPool.push_back({block, bytes, kLargeStagingNeverUsedFrame, 0U});
+        } else if (kind == 2U) {
+            const uint32_t slabIdx = mImageSlabPool.AddSlab(kImageSlabBytes);
+            if (slabIdx < mImageSlabs.size()) {
+                mImageSlabs[slabIdx] = block;
+                mImageSlabEmptySince[slabIdx] = ~0ULL;
+            } else {
+                mImageSlabs.push_back(block);
+                mImageSlabEmptySince.push_back(~0ULL);
+            }
+        } else if (kind == 3U) {
+            const uint32_t slabIdx = mLargeImageSlabPool.AddSlab(kImageSlabBytes);
+            if (slabIdx < mLargeImageSlabs.size()) {
+                mLargeImageSlabs[slabIdx] = block;
+                mLargeImageSlabEmptySince[slabIdx] = ~0ULL;
+            } else {
+                mLargeImageSlabs.push_back(block);
+                mLargeImageSlabEmptySince.push_back(~0ULL);
+            }
+        } else if (kind == 4U) {
+            const uint32_t slabIdx = mGeometrySlabPool.AddSlab(kGeometrySlabBytes);
+            const GeometrySlabInfo info{block, static_cast<uint8_t*>(dkMemBlockGetCpuAddr(block)),
+                                        dkMemBlockGetGpuAddr(block), ~0ULL, {}};
+            if (slabIdx < mGeometrySlabs.size()) {
+                mGeometrySlabs[slabIdx] = info;
+            } else {
+                mGeometrySlabs.push_back(info);
+            }
         } else {
-            mImageSlabs.push_back(slab);
-            mImageSlabEmptySince.push_back(~0ULL);
+            ReleaseMemBlock(block);
         }
-        return true;
+        kickNext();
+        return false; // async install took <0.01 ms; do not block post-image prewarm
     }
-    if (mLargeImageSlabs.size() < mWarmLargeImageSlabs) {
-        DkMemBlock slab = mDevice->MakeBlock(kImageSlabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
-                                             "prewarm deferred large image slab");
-        if (slab == nullptr) {
-            mWarmTopUpExhausted = true;
-            return false;
-        }
-        const uint32_t slabIdx = mLargeImageSlabPool.AddSlab(kImageSlabBytes);
-        if (slabIdx < mLargeImageSlabs.size()) {
-            mLargeImageSlabs[slabIdx] = slab;
-            mLargeImageSlabEmptySince[slabIdx] = ~0ULL;
-        } else {
-            mLargeImageSlabs.push_back(slab);
-            mLargeImageSlabEmptySince.push_back(~0ULL);
-        }
-        return true;
-    }
-    if (mGeometrySlabs.size() < mWarmGeometrySlabs) {
-        DkMemBlock geomSlab =
-            mDevice->MakeBlock(kGeometrySlabBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached,
-                               "prewarm deferred geometry slab");
-        if (geomSlab == nullptr) {
-            mWarmTopUpExhausted = true;
-            return false;
-        }
-        const uint32_t slabIdx = mGeometrySlabPool.AddSlab(kGeometrySlabBytes);
-        const GeometrySlabInfo info{geomSlab, static_cast<uint8_t*>(dkMemBlockGetCpuAddr(geomSlab)),
-                                    dkMemBlockGetGpuAddr(geomSlab), ~0ULL, {}};
-        if (slabIdx < mGeometrySlabs.size()) {
-            mGeometrySlabs[slabIdx] = info;
-        } else {
-            mGeometrySlabs.push_back(info);
-        }
-        return true;
-    }
+    kickNext();
     return false;
 }
 
@@ -1267,82 +1316,21 @@ void PicaResources::StartSlabPrewarmer(bool fullRam) noexcept {
     }
     mTargetReadySmallSlabs = fullRam ? 2U : 1U;
     mTargetReadyHugeSlabs = fullRam ? 1U : 0U;
-    {
-        std::lock_guard<std::mutex> lock(mSlabPrewarmMutex);
-        mSlabPrewarmStop = false;
-        mSlabPrewarmFailed = false;
-    }
-    mSlabPrewarmThread = std::thread([this]() {
-        // Park background slab MakeBlock() calls at low priority on Core 1 so
-        // they never preempt the render thread on Core 2.
-        if (R_FAILED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1U << 1))) {
-            (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x6U);
-        }
-        (void)svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
-        Device* const dev = mDevice;
-        while (true) {
-            uint8_t wantTier = 0xFFU;
-            {
-                std::unique_lock<std::mutex> lock(mSlabPrewarmMutex);
-                mSlabPrewarmCv.wait(lock, [&]() {
-                    if (mSlabPrewarmStop) {
-                        return true;
-                    }
-                    if (mSlabPrewarmFailed) {
-                        return false;
-                    }
-                    return mReadySmallImageSlabs.size() < mTargetReadySmallSlabs ||
-                           mReadyHugeImageSlabs.size() < mTargetReadyHugeSlabs;
-                });
-                if (mSlabPrewarmStop) {
-                    return;
-                }
-                if (mReadySmallImageSlabs.size() < mTargetReadySmallSlabs) {
-                    wantTier = 0U;
-                } else if (mReadyHugeImageSlabs.size() < mTargetReadyHugeSlabs) {
-                    wantTier = 2U;
-                }
-            }
-            if (wantTier == 0xFFU || dev == nullptr) {
-                continue;
-            }
-            const uint32_t bytes = wantTier == 2U ? kHugeImageSlabBytes : kImageSlabBytes;
-            const char* label = wantTier == 2U ? "bg prewarm huge image slab" : "bg prewarm image slab";
-            DkMemBlock block = dev->MakeBlock(bytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, label);
-            if (block == nullptr) {
-                std::lock_guard<std::mutex> lock(mSlabPrewarmMutex);
-                mSlabPrewarmFailed = true;
-                continue;
-            }
-            bool destroyNow = false;
-            {
-                std::lock_guard<std::mutex> lock(mSlabPrewarmMutex);
-                if (mSlabPrewarmStop) {
-                    destroyNow = true;
-                } else if (wantTier == 2U) {
-                    mReadyHugeImageSlabs.push_back(block);
-                } else {
-                    mReadySmallImageSlabs.push_back(block);
-                }
-            }
-            if (destroyNow) {
-                Device::DestroyBlock(block);
-                return;
-            }
-        }
-    });
+    mSlabPrewarmFailed = false;
+    PollAsyncSlabPrewarms();
 }
 
 void PicaResources::StopSlabPrewarmer() noexcept {
-    {
-        std::lock_guard<std::mutex> lock(mSlabPrewarmMutex);
-        mSlabPrewarmStop = true;
+    if (mDevice != nullptr) {
+        if (mSmallSlabPrewarmToken != 0U) {
+            mDevice->AbandonBlockAsync(mSmallSlabPrewarmToken);
+            mSmallSlabPrewarmToken = 0U;
+        }
+        if (mHugeSlabPrewarmToken != 0U) {
+            mDevice->AbandonBlockAsync(mHugeSlabPrewarmToken);
+            mHugeSlabPrewarmToken = 0U;
+        }
     }
-    mSlabPrewarmCv.notify_all();
-    if (mSlabPrewarmThread.joinable()) {
-        mSlabPrewarmThread.join();
-    }
-    std::lock_guard<std::mutex> lock(mSlabPrewarmMutex);
     for (DkMemBlock b : mReadySmallImageSlabs) {
         Device::DestroyBlock(b);
     }
@@ -1358,28 +1346,160 @@ void PicaResources::StopSlabPrewarmer() noexcept {
     mSlabPrewarmFailed = false;
 }
 
-void PicaResources::NotifySlabPrewarmer() noexcept {
-    if (!mSlabPrewarmThread.joinable()) {
+void PicaResources::PollAsyncSlabPrewarms() noexcept {
+    if (mDevice == nullptr || mShuttingDown) {
         return;
     }
-    {
-        std::lock_guard<std::mutex> lock(mSlabPrewarmMutex);
-        mSlabPrewarmFailed = false;
+    if (mSmallSlabPrewarmToken != 0U) {
+        const auto polled = mDevice->PollBlockAsync(mSmallSlabPrewarmToken);
+        if (polled.State == PicaBlockRequestState::Ready) {
+            mSmallSlabPrewarmToken = 0U;
+            if (polled.Block != nullptr) {
+                if (mReadySmallImageSlabs.size() < mTargetReadySmallSlabs) {
+                    mReadySmallImageSlabs.push_back(polled.Block);
+                } else {
+                    ReleaseMemBlock(polled.Block);
+                }
+            }
+        } else if (polled.State == PicaBlockRequestState::Failed ||
+                   polled.State == PicaBlockRequestState::Invalid) {
+            mSmallSlabPrewarmToken = 0U;
+            mSlabPrewarmFailed = true;
+        }
     }
-    mSlabPrewarmCv.notify_one();
+    if (mHugeSlabPrewarmToken != 0U) {
+        const auto polled = mDevice->PollBlockAsync(mHugeSlabPrewarmToken);
+        if (polled.State == PicaBlockRequestState::Ready) {
+            mHugeSlabPrewarmToken = 0U;
+            if (polled.Block != nullptr) {
+                if (mReadyHugeImageSlabs.size() < mTargetReadyHugeSlabs) {
+                    mReadyHugeImageSlabs.push_back(polled.Block);
+                } else {
+                    ReleaseMemBlock(polled.Block);
+                }
+            }
+        } else if (polled.State == PicaBlockRequestState::Failed ||
+                   polled.State == PicaBlockRequestState::Invalid) {
+            mHugeSlabPrewarmToken = 0U;
+            mSlabPrewarmFailed = true;
+        }
+    }
+    if (!mSlabPrewarmFailed) {
+        if (mSmallSlabPrewarmToken == 0U && mReadySmallImageSlabs.size() < mTargetReadySmallSlabs) {
+            mSmallSlabPrewarmToken = mDevice->RequestBlockAsync(
+                kImageSlabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
+                "bg prewarm image slab");
+        }
+        if (mHugeSlabPrewarmToken == 0U && mReadyHugeImageSlabs.size() < mTargetReadyHugeSlabs) {
+            mHugeSlabPrewarmToken = mDevice->RequestBlockAsync(
+                kHugeImageSlabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
+                "bg prewarm huge image slab");
+        }
+    }
+}
+
+void PicaResources::NotifySlabPrewarmer() noexcept {
+    mSlabPrewarmFailed = false;
+    PollAsyncSlabPrewarms();
 }
 
 DkMemBlock PicaResources::TryTakePrewarmedImageSlab(uint8_t tier) noexcept {
+    PollAsyncSlabPrewarms();
+    auto& q = tier == 2U ? mReadyHugeImageSlabs : mReadySmallImageSlabs;
     DkMemBlock block = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(mSlabPrewarmMutex);
-        auto& q = tier == 2U ? mReadyHugeImageSlabs : mReadySmallImageSlabs;
-        if (!q.empty()) {
-            block = q.back();
-            q.pop_back();
-        }
+    if (!q.empty()) {
+        block = q.back();
+        q.pop_back();
     }
     return block;
+}
+
+void PicaResources::ReleaseMemBlock(DkMemBlock block) noexcept {
+    if (block == nullptr) {
+        return;
+    }
+    if (!mShuttingDown && mDevice != nullptr) {
+        mDevice->DeferDestroyBlock(block);
+    } else {
+        Device::DestroyBlock(block);
+    }
+}
+
+PicaResources::ImageSlabBlock PicaResources::TryAllocateImageBlockNonBlocking(
+    uint32_t bytes, uint32_t alignment) noexcept {
+    if (mDevice == nullptr || bytes == 0U || bytes > kImageSlabMaxAlloc) {
+        return {};
+    }
+    alignment = std::max<uint32_t>(alignment, 256U);
+    const uint8_t tier = bytes > kHugeImageThreshold ? 2U : (bytes >= kLargeImageThreshold ? 1U : 0U);
+    const uint32_t slabBytes = tier == 2U ? kHugeImageSlabBytes : kImageSlabBytes;
+    const auto poolFor = [&](uint8_t t) noexcept -> SlabPool& {
+        return t == 2U ? mHugeImageSlabPool : (t == 1U ? mLargeImageSlabPool : mImageSlabPool);
+    };
+    const auto slabsFor = [&](uint8_t t) noexcept -> std::vector<DkMemBlock>& {
+        return t == 2U ? mHugeImageSlabs : (t == 1U ? mLargeImageSlabs : mImageSlabs);
+    };
+    const auto emptyFor = [&](uint8_t t) noexcept -> std::vector<uint64_t>& {
+        return t == 2U ? mHugeImageSlabEmptySince : (t == 1U ? mLargeImageSlabEmptySince : mImageSlabEmptySince);
+    };
+    auto& pool = poolFor(tier);
+    auto& slabs = slabsFor(tier);
+    auto& emptySince = emptyFor(tier);
+    SlabAllocation alloc = pool.TryAllocate(bytes, alignment);
+    if (!alloc.Valid()) {
+        DkMemBlock slab = nullptr;
+        if (tier < 2U) {
+            const uint8_t otherTier = tier == 0U ? 1U : 0U;
+            auto& otherPool = poolFor(otherTier);
+            auto& otherSlabs = slabsFor(otherTier);
+            auto& otherEmptySince = emptyFor(otherTier);
+            const size_t otherWarm = otherTier == 0U ? mWarmImageSlabs : mWarmLargeImageSlabs;
+            if (otherPool.ActiveSlabCount() > otherWarm) {
+                for (uint32_t i = 0U; i < otherSlabs.size(); ++i) {
+                    if (otherSlabs[i] == nullptr || !otherPool.IsSlabEmpty(i)) continue;
+                    bool inRetired = false;
+                    for (const RetiredImage& retired : mRetiredImages) {
+                        if (retired.Allocation.PoolTier == otherTier &&
+                            retired.Allocation.Slab.Valid() &&
+                            retired.Allocation.Slab.SlabIndex == i) {
+                            inRetired = true;
+                            break;
+                        }
+                    }
+                    if (!inRetired && otherPool.ReclaimEmptySlab(i)) {
+                        slab = otherSlabs[i];
+                        otherSlabs[i] = nullptr;
+                        otherEmptySince[i] = ~0ULL;
+                        break;
+                    }
+                }
+            }
+        }
+        if (slab == nullptr) {
+            slab = TryTakePrewarmedImageSlab(tier);
+        }
+        if (slab != nullptr) {
+            const uint32_t slabIdx = pool.AddSlab(slabBytes);
+            if (slabIdx < slabs.size()) {
+                slabs[slabIdx] = slab;
+                emptySince[slabIdx] = ~0ULL;
+            } else {
+                slabs.push_back(slab);
+                emptySince.push_back(~0ULL);
+            }
+            alloc = pool.TryAllocate(bytes, alignment);
+            NotifySlabPrewarmer();
+        } else {
+            NotifySlabPrewarmer();
+        }
+    }
+    if (alloc.Valid()) {
+        if (alloc.SlabIndex < emptySince.size()) {
+            emptySince[alloc.SlabIndex] = ~0ULL;
+        }
+        return {slabs[alloc.SlabIndex], alloc, tier};
+    }
+    return {};
 }
 
 PicaResources::ImageSlabBlock PicaResources::AllocateImageBlock(uint32_t bytes, uint32_t alignment, const char* what) {
@@ -1388,79 +1508,35 @@ PicaResources::ImageSlabBlock PicaResources::AllocateImageBlock(uint32_t bytes, 
     }
     alignment = std::max<uint32_t>(alignment, 256U);
     if (bytes <= kImageSlabMaxAlloc) {
+        if (ImageSlabBlock nonBlocking = TryAllocateImageBlockNonBlocking(bytes, alignment); nonBlocking.Valid()) {
+            return nonBlocking;
+        }
         const uint8_t tier = bytes > kHugeImageThreshold ? 2U : (bytes >= kLargeImageThreshold ? 1U : 0U);
         const uint32_t slabBytes = tier == 2U ? kHugeImageSlabBytes : kImageSlabBytes;
-        const auto poolFor = [&](uint8_t t) noexcept -> SlabPool& {
-            return t == 2U ? mHugeImageSlabPool : (t == 1U ? mLargeImageSlabPool : mImageSlabPool);
-        };
-        const auto slabsFor = [&](uint8_t t) noexcept -> std::vector<DkMemBlock>& {
-            return t == 2U ? mHugeImageSlabs : (t == 1U ? mLargeImageSlabs : mImageSlabs);
-        };
-        const auto emptyFor = [&](uint8_t t) noexcept -> std::vector<uint64_t>& {
-            return t == 2U ? mHugeImageSlabEmptySince : (t == 1U ? mLargeImageSlabEmptySince : mImageSlabEmptySince);
-        };
-        auto& pool = poolFor(tier);
-        auto& slabs = slabsFor(tier);
-        auto& emptySince = emptyFor(tier);
-        SlabAllocation alloc = pool.TryAllocate(bytes, alignment);
-        if (!alloc.Valid()) {
-            // Reuse an already-empty 16 MiB slab across equal-sized tiers
-            // (small <-> large) before allocating a fresh DkMemBlock, avoiding
-            // newlib memalign arena fragmentation from repeated destroy/create.
-            DkMemBlock slab = nullptr;
-            if (tier < 2U) {
-                const uint8_t otherTier = tier == 0U ? 1U : 0U;
-                auto& otherPool = poolFor(otherTier);
-                auto& otherSlabs = slabsFor(otherTier);
-                auto& otherEmptySince = emptyFor(otherTier);
-                const size_t otherWarm = otherTier == 0U ? mWarmImageSlabs : mWarmLargeImageSlabs;
-                if (otherPool.ActiveSlabCount() > otherWarm) {
-                    for (uint32_t i = 0U; i < otherSlabs.size(); ++i) {
-                        if (otherSlabs[i] == nullptr || !otherPool.IsSlabEmpty(i)) continue;
-                        bool inRetired = false;
-                        for (const RetiredImage& retired : mRetiredImages) {
-                            if (retired.Allocation.PoolTier == otherTier &&
-                                retired.Allocation.Slab.Valid() &&
-                                retired.Allocation.Slab.SlabIndex == i) {
-                                inRetired = true;
-                                break;
-                            }
-                        }
-                        if (!inRetired && otherPool.ReclaimEmptySlab(i)) {
-                            slab = otherSlabs[i];
-                            otherSlabs[i] = nullptr;
-                            otherEmptySince[i] = ~0ULL;
-                            break;
-                        }
-                    }
+        auto& pool = tier == 2U ? mHugeImageSlabPool : (tier == 1U ? mLargeImageSlabPool : mImageSlabPool);
+        auto& slabs = tier == 2U ? mHugeImageSlabs : (tier == 1U ? mLargeImageSlabs : mImageSlabs);
+        auto& emptySince =
+            tier == 2U ? mHugeImageSlabEmptySince : (tier == 1U ? mLargeImageSlabEmptySince : mImageSlabEmptySince);
+        const char* label = tier == 2U ? "huge image slab"
+                                       : (tier == 1U ? "large image slab" : "image slab");
+        DkMemBlock slab = mDevice->MakeBlock(slabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, label);
+        NotifySlabPrewarmer();
+        if (slab != nullptr) {
+            const uint32_t slabIdx = pool.AddSlab(slabBytes);
+            if (slabIdx < slabs.size()) {
+                slabs[slabIdx] = slab;
+                emptySince[slabIdx] = ~0ULL;
+            } else {
+                slabs.push_back(slab);
+                emptySince.push_back(~0ULL);
+            }
+            const SlabAllocation alloc = pool.TryAllocate(bytes, alignment);
+            if (alloc.Valid()) {
+                if (alloc.SlabIndex < emptySince.size()) {
+                    emptySince[alloc.SlabIndex] = ~0ULL;
                 }
+                return {slabs[alloc.SlabIndex], alloc, tier};
             }
-            if (slab == nullptr) {
-                slab = TryTakePrewarmedImageSlab(tier);
-            }
-            if (slab == nullptr) {
-                const char* label = tier == 2U ? "huge image slab"
-                                               : (tier == 1U ? "large image slab" : "image slab");
-                slab = mDevice->MakeBlock(slabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, label);
-            }
-            NotifySlabPrewarmer();
-            if (slab != nullptr) {
-                const uint32_t slabIdx = pool.AddSlab(slabBytes);
-                if (slabIdx < slabs.size()) {
-                    slabs[slabIdx] = slab;
-                    emptySince[slabIdx] = ~0ULL;
-                } else {
-                    slabs.push_back(slab);
-                    emptySince.push_back(~0ULL);
-                }
-                alloc = pool.TryAllocate(bytes, alignment);
-            }
-        }
-        if (alloc.Valid()) {
-            if (alloc.SlabIndex < emptySince.size()) {
-                emptySince[alloc.SlabIndex] = ~0ULL;
-            }
-            return {slabs[alloc.SlabIndex], alloc, tier};
         }
     }
     DkMemBlock dedicated = mDevice->MakeBlock(bytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, what);
@@ -1477,7 +1553,7 @@ void PicaResources::FreeImageBlock(const ImageSlabBlock& block) noexcept {
             mImageSlabPool.Free(block.Slab);
         }
     } else if (block.Memory != nullptr) {
-        Device::DestroyBlock(block.Memory);
+        ReleaseMemBlock(block.Memory);
     }
 }
 
@@ -1570,8 +1646,8 @@ uint32_t PicaResources::SamplerSlot(const PicaSamplerKey& key) {
     return slot;
 }
 
-bool PicaResources::CreateImage(Texture& texture, DkImageFormat format, uint32_t width, uint32_t height,
-                                uint32_t levels) {
+void PicaResources::BuildImageLayout(DkImageFormat format, uint32_t width, uint32_t height, uint32_t levels,
+                                     DkImageLayout& layoutOut) const noexcept {
     DkImageLayoutMaker maker;
     dkImageLayoutMakerDefaults(&maker, mDevice->Handle());
     maker.format = format;
@@ -1589,8 +1665,58 @@ bool PicaResources::CreateImage(Texture& texture, DkImageFormat format, uint32_t
         maker.flags |= DkImageFlags_CustomTileSize;
         maker.tileSize = static_cast<DkTileSize>(PicaDekoTileHeightShift(rows));
     }
+    dkImageLayoutInitialize(&layoutOut, &maker);
+}
+
+void PicaResources::WriteReplacementImageDescriptor(
+    const Texture& texture, ::Sm3dl::Renderer::AzaharTexturePixelFormat format,
+    bool expandToRgba8) noexcept {
+    DkImageView imageView;
+    dkImageViewDefaults(&imageView, &texture.Image);
+    imageView.mipLevelOffset = 0U;
+    imageView.mipLevelCount = texture.MipLevels;
+    if (!expandToRgba8) {
+        switch (format) {
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::R8Alpha:
+                imageView.swizzle[0] = DkImageSwizzle_Zero;
+                imageView.swizzle[1] = DkImageSwizzle_Zero;
+                imageView.swizzle[2] = DkImageSwizzle_Zero;
+                imageView.swizzle[3] = DkImageSwizzle_Red;
+                break;
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::R8WhiteAlpha:
+                imageView.swizzle[0] = DkImageSwizzle_One;
+                imageView.swizzle[1] = DkImageSwizzle_One;
+                imageView.swizzle[2] = DkImageSwizzle_One;
+                imageView.swizzle[3] = DkImageSwizzle_Red;
+                break;
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::R8Luminance:
+                imageView.swizzle[0] = DkImageSwizzle_Red;
+                imageView.swizzle[1] = DkImageSwizzle_Red;
+                imageView.swizzle[2] = DkImageSwizzle_Red;
+                imageView.swizzle[3] = DkImageSwizzle_One;
+                break;
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Rg8LuminanceAlpha:
+                imageView.swizzle[0] = DkImageSwizzle_Red;
+                imageView.swizzle[1] = DkImageSwizzle_Red;
+                imageView.swizzle[2] = DkImageSwizzle_Red;
+                imageView.swizzle[3] = DkImageSwizzle_Green;
+                break;
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc1Rgb:
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc3Rgba:
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc7Rgba:
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Rgba8: break;
+        }
+    }
+    DkImageDescriptor descriptor;
+    dkImageDescriptorInitialize(&descriptor, &imageView, false, false);
+    std::memcpy(&mImageDescriptors[texture.ImageSlot], &descriptor, sizeof(descriptor));
+    mDescriptorWritten = true;
+}
+
+bool PicaResources::CreateImage(Texture& texture, DkImageFormat format, uint32_t width, uint32_t height,
+                                uint32_t levels) {
     DkImageLayout layout;
-    dkImageLayoutInitialize(&layout, &maker);
+    BuildImageLayout(format, width, height, levels, layout);
     const uint64_t size = dkImageLayoutGetSize(&layout);
     const uint32_t alignment = dkImageLayoutGetAlignment(&layout);
     if (size > 0xFFFFFFFFULL - DK_MEMBLOCK_ALIGNMENT) {
@@ -1617,17 +1743,22 @@ bool PicaResources::CreateImage(Texture& texture, DkImageFormat format, uint32_t
     return true;
 }
 
-void PicaResources::UploadLevel(const Texture& texture, uint32_t level, uint32_t width, uint32_t height,
-                                DkGpuAddr source) {
+void PicaResources::UploadLevelRect(const Texture& texture, uint32_t level, uint32_t xOffset, uint32_t yOffset,
+                                    uint32_t width, uint32_t height, DkGpuAddr source) {
     DkImageView view;
     dkImageViewDefaults(&view, &texture.Image);
     view.mipLevelOffset = static_cast<uint8_t>(level);
     view.mipLevelCount = 1U;
     const DkCopyBuf copy = {source, 0U, 0U};
-    const DkImageRect rect = {0U, 0U, 0U, width, height, 1U};
+    const DkImageRect rect = {xOffset, yOffset, 0U, width, height, 1U};
     dkCmdBufCopyBufferToImage(mDevice->Cmd(), &copy, &view, &rect, 0U);
     mImageUploaded = true;
     mDevice->Checkpoint("texture", (static_cast<uint64_t>(width) << 16U) | height, level);
+}
+
+void PicaResources::UploadLevel(const Texture& texture, uint32_t level, uint32_t width, uint32_t height,
+                                DkGpuAddr source) {
+    UploadLevelRect(texture, level, 0U, 0U, width, height, source);
 }
 
 void PicaResources::Destroy(Texture& texture) noexcept {
@@ -1709,7 +1840,7 @@ bool PicaResources::AcquireLargeStaging(uint32_t bytes, const char* what, void*&
         const size_t replaceIdx = SelectReplaceableLargeStagingSlot(mLargeStagingMetaScratch, mFrame, kFramesInFlight);
         if (replaceIdx < mLargeStagingPool.size()) {
             if (mLargeStagingPool[replaceIdx].Block != nullptr) {
-                Device::DestroyBlock(mLargeStagingPool[replaceIdx].Block);
+                ReleaseMemBlock(mLargeStagingPool[replaceIdx].Block);
             }
             mLargeStagingPool[replaceIdx] = {block, alignedBytes, mFrame, bytes};
         } else {
@@ -1769,7 +1900,7 @@ void PicaResources::CollectRetiredImages(uint64_t frame) {
             IsLargeStagingSlotGpuFree(entry.LastUsedFrame, frame, kFramesInFlight) &&
             IsLargeStagingSlotIdleExpired(entry.LastUsedFrame, frame, kLargeStagingIdleFrames)) {
             if (entry.Block != nullptr) {
-                Device::DestroyBlock(entry.Block);
+                ReleaseMemBlock(entry.Block);
             }
         } else {
             *keepStaging++ = entry;
@@ -1787,7 +1918,7 @@ void PicaResources::CollectRetiredImages(uint64_t frame) {
             break;
         }
         if (mLargeStagingPool[evictIdx].Block != nullptr) {
-            Device::DestroyBlock(mLargeStagingPool[evictIdx].Block);
+            ReleaseMemBlock(mLargeStagingPool[evictIdx].Block);
         }
         mLargeStagingPool.erase(mLargeStagingPool.begin() + static_cast<std::ptrdiff_t>(evictIdx));
     }
@@ -1906,7 +2037,7 @@ void PicaResources::CollectRetiredGeometry(uint64_t frame) {
                 mGeometrySlabPool.Free(it->Slab);
             }
             if (it->DedicatedMemory != nullptr) {
-                Device::DestroyBlock(it->DedicatedMemory);
+                ReleaseMemBlock(it->DedicatedMemory);
                 mDedicatedGeometryBytes -= std::min<uint64_t>(mDedicatedGeometryBytes, it->DedicatedBytes);
             }
         } else {
@@ -1919,6 +2050,8 @@ void PicaResources::CollectRetiredGeometry(uint64_t frame) {
 void PicaResources::BeginFrame(uint64_t frame) {
     mFrame = frame;
     mToppedUpWarmSlabThisFrame = TopUpOneWarmSlab();
+    PollAsyncSlabPrewarms();
+    PollStripStagingRing();
     mLastVertexUniforms.ClearExternalPointers();
     mLastStreamedVertexUniforms.Invalidate();
     mLastFragmentUniforms.ClearExternalPointers();
@@ -1995,6 +2128,7 @@ void PicaResources::BeginFrame(uint64_t frame) {
                     ++it;
                 }
             }
+            ClearPendingStripUploads(/*retireForGpu=*/true);
             ClearPreUploadedReplacements(/*retireForGpu=*/true);
             for (auto it = mScaleForceStatic.begin(); it != mScaleForceStatic.end();) {
                 if (it->first.PackSourceId != 0U) {
@@ -2042,6 +2176,7 @@ void PicaResources::BeginFrame(uint64_t frame) {
             mLastTexturePackGeneration = packRuntime.PackGeneration();
         }
         InvalidateTextureL1();
+        ClearPendingStripUploads(/*retireForGpu=*/true);
         ClearPreUploadedReplacements(/*retireForGpu=*/true);
         ClearSubTilePackImages(/*retireForGpu=*/true);
         for (auto& [key, tex] : mTextures) {
@@ -2058,6 +2193,7 @@ void PicaResources::BeginFrame(uint64_t frame) {
         if (mLastTexturePackGeneration != 0U && packGen != mLastTexturePackGeneration) {
             mPackMissQuarantine.Reset();
             InvalidateTextureL1();
+            ClearPendingStripUploads(/*retireForGpu=*/true);
             ClearPreUploadedReplacements(/*retireForGpu=*/true);
             ClearSubTilePackImages(/*retireForGpu=*/true);
             // Keep existing replacement GPU images bound while the newly selected
@@ -2081,6 +2217,7 @@ void PicaResources::BeginFrame(uint64_t frame) {
         if (rev != mLastColorTransformRevision) {
             mLastColorTransformRevision = rev;
             InvalidateTextureL1();
+            ClearPendingStripUploads(/*retireForGpu=*/true);
             ClearPreUploadedReplacements(/*retireForGpu=*/true);
             size_t evicted = 0U;
             for (auto it = mTextures.begin(); it != mTextures.end();) {
@@ -2174,6 +2311,14 @@ void PicaResources::BeginFrame(uint64_t frame) {
         mScaleForceStaticBytes > kPicaScaleForceStaticBudgetBytes ||
         mScaleForceStatic.size() > kPicaScaleForceStaticMaxEntries || (frame % 30U) == 0U) {
         Evict();
+    }
+    if (!mPendingStripUploads.empty() && mFrameTexturePackActive) {
+        const bool stripBoosted =
+            TexturePackLivePreviewBoost() || Deko3dOpaqueBlackoutActive() || hiddenTransitionSync;
+        AdvancePendingStripUploads(
+            stripBoosted ? kPicaStripFrameBoostBudgetNs : kPicaStripFrameBudgetNs,
+            stripBoosted ? kPicaStripMaxLargeStripsBoost : kPicaStripMaxLargeStripsPerFrame,
+            /*allowBootEntries=*/true);
     }
     // Pre-pass dynamic ScaleForce hoist: advance one active progressive band
     // (or pending HD sub-tile pack retry) at Frame Start so EnsureFrame() runs
@@ -2476,7 +2621,7 @@ void PicaResources::Evict() {
                     }
                 }
                 if (!inRetired && pool.ReclaimEmptySlab(i)) {
-                    Device::DestroyBlock(slabs[i]);
+                    ReleaseMemBlock(slabs[i]);
                     slabs[i] = nullptr;
                     emptySince[i] = ~0ULL;
                 }
@@ -2510,7 +2655,7 @@ void PicaResources::Evict() {
                 }
             }
             if (!inRetired && mGeometrySlabPool.ReclaimEmptySlab(i)) {
-                Device::DestroyBlock(mGeometrySlabs[i].Block);
+                ReleaseMemBlock(mGeometrySlabs[i].Block);
                 mGeometrySlabs[i] = {};
             }
         }
@@ -5850,6 +5995,429 @@ DkResHandle PicaResources::UploadEtc2(const Renderer3ds::PicaTextureView& view, 
     return dkMakeTextureHandle(insertedTex->ImageSlot, samplerSlot);
 }
 
+void PicaResources::PollStripStagingRing() noexcept {
+    if (mDevice == nullptr || mShuttingDown || mStripStagingBlock != nullptr || mStripStagingFailed) {
+        return;
+    }
+    if (mStripStagingToken != 0U) {
+        const auto polled = mDevice->PollBlockAsync(mStripStagingToken);
+        if (polled.State == PicaBlockRequestState::Ready) {
+            mStripStagingToken = 0U;
+            if (polled.Block != nullptr) {
+                mStripStagingBlock = polled.Block;
+                mStripStagingCpu = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(mStripStagingBlock));
+                mStripStagingGpu = dkMemBlockGetGpuAddr(mStripStagingBlock);
+                mStripStagingTracker.Reset();
+            } else {
+                mStripStagingFailed = true;
+                ClearPendingStripUploads(/*retireForGpu=*/true);
+            }
+        } else if (polled.State == PicaBlockRequestState::Failed ||
+                   polled.State == PicaBlockRequestState::Invalid) {
+            mStripStagingToken = 0U;
+            mStripStagingFailed = true;
+            ClearPendingStripUploads(/*retireForGpu=*/true);
+        }
+        return;
+    }
+    if (mStripStagingTotalBytes == 0U) {
+        mStripStagingTotalBytes = kPicaStripStagingRingSlots * kPicaStripStagingSlotBytes;
+    }
+    mStripStagingToken = mDevice->RequestBlockAsync(
+        mStripStagingTotalBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuUncached,
+        "strip staging ring");
+    if (mStripStagingToken == 0U) {
+        mStripStagingFailed = true;
+    }
+}
+
+void PicaResources::AbandonPendingStripUpload(PendingStripUpload& entry, bool retireForGpu) noexcept {
+    if (entry.BlockToken != 0U && mDevice != nullptr) {
+        mDevice->AbandonBlockAsync(entry.BlockToken);
+        entry.BlockToken = 0U;
+    }
+    if (entry.Tex.Allocation.Valid() ||
+        (entry.Tex.ImageSlot >= kReservedImages && entry.Tex.ImageSlot < kMaxImages)) {
+        mTextureBytes -= std::min(mTextureBytes, entry.Tex.Bytes);
+        mStats.TextureBytes = mTextureBytes;
+        // If any strip was already submitted to the GPU on a previous frame,
+        // retire the image for kFramesInFlight so in-flight CopyBufferToImage
+        // commands never touch freed memory.
+        if (retireForGpu && entry.Cursor.StripsSubmitted != 0U) {
+            RetireImage(entry.Tex, mFrame);
+        } else {
+            Destroy(entry.Tex);
+        }
+    }
+    entry.Replacement.reset();
+    entry.Phase = PicaStripUploadPhase::Abandoned;
+    ++mStats.StripUploadsAbandoned;
+}
+
+void PicaResources::ClearPendingStripUploads(bool retireForGpu) noexcept {
+    for (PendingStripUpload& entry : mPendingStripUploads) {
+        AbandonPendingStripUpload(entry, retireForGpu);
+    }
+    mPendingStripUploads.clear();
+}
+
+bool PicaResources::EnqueuePendingStripUpload(
+    const std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement>& replacementPtr,
+    DkImageFormat dkFormat, uint32_t levels, uint32_t elemBytes, bool isBootPreUpload) {
+    if (replacementPtr == nullptr || mDevice == nullptr || mStripStagingFailed) {
+        return false;
+    }
+    const auto& replacement = *replacementPtr;
+    if (replacement.SourceId == 0U || replacement.Width == 0U || replacement.Height == 0U || levels == 0U) {
+        return false;
+    }
+    const uint8_t replacementFormat = static_cast<uint8_t>(replacement.Format);
+    for (auto it = mPendingStripUploads.begin(); it != mPendingStripUploads.end(); ++it) {
+        if (it->SourceId == replacement.SourceId) {
+            if (it->Generation == replacement.Generation && it->Width == replacement.Width &&
+                it->Height == replacement.Height && it->Levels == levels &&
+                it->ReplacementFormat == replacementFormat) {
+                it->LastRequestedFrame = mFrame;
+                if (!isBootPreUpload) {
+                    it->IsBootPreUpload = false;
+                }
+                return true;
+            }
+            AbandonPendingStripUpload(*it, /*retireForGpu=*/true);
+            mPendingStripUploads.erase(it);
+            break;
+        }
+    }
+    if (mPendingStripUploads.size() >= kPicaMaxPendingStripUploads) {
+        if (!isBootPreUpload) {
+            for (auto it = mPendingStripUploads.begin(); it != mPendingStripUploads.end(); ++it) {
+                if (it->IsBootPreUpload) {
+                    AbandonPendingStripUpload(*it, /*retireForGpu=*/true);
+                    mPendingStripUploads.erase(it);
+                    break;
+                }
+            }
+        }
+        if (mPendingStripUploads.size() >= kPicaMaxPendingStripUploads) {
+            return false;
+        }
+    }
+
+    PendingStripUpload entry{};
+    if (!entry.Cursor.Init(replacement.Width, replacement.Height, levels, replacement.IsBlockCompressed(),
+                           elemBytes, kPicaStripUploadBaseRows, kPicaStripStagingSlotBytes)) {
+        return false;
+    }
+    BuildImageLayout(dkFormat, replacement.Width, replacement.Height, levels, entry.Layout);
+    const uint64_t imageSize64 = dkImageLayoutGetSize(&entry.Layout);
+    const uint32_t imageAlign = dkImageLayoutGetAlignment(&entry.Layout);
+    if (imageSize64 == 0U || imageSize64 > 0xFFFFFFFFULL - DK_MEMBLOCK_ALIGNMENT) {
+        return false;
+    }
+    entry.SourceId = replacement.SourceId;
+    entry.Generation = replacement.Generation;
+    entry.NativeHash = replacement.NativeHash;
+    entry.Replacement = replacementPtr;
+    entry.DkFormat = dkFormat;
+    entry.ImageBytes = static_cast<uint32_t>(imageSize64);
+    entry.ImageAlignment = std::max<uint32_t>(imageAlign, 256U);
+    entry.Width = replacement.Width;
+    entry.Height = replacement.Height;
+    entry.Levels = levels;
+    entry.ReplacementFormat = replacementFormat;
+    entry.IsBlockCompressed = replacement.IsBlockCompressed();
+    entry.IsBootPreUpload = isBootPreUpload;
+    entry.ColorTransformApplied = replacement.ColorTransformApplied;
+    entry.OpaqueAlpha = replacement.OpaqueAlpha;
+    entry.FirstRequestedFrame = mFrame;
+    entry.LastRequestedFrame = mFrame;
+
+    const auto initTexFromAlloc = [&](const ImageSlabBlock& alloc) noexcept -> bool {
+        const uint32_t slot = mImageSlots.Allocate();
+        if (slot >= kMaxImages) {
+            FreeImageBlock(alloc);
+            return false;
+        }
+        entry.Tex = {};
+        entry.Tex.Allocation = alloc;
+        dkImageInitialize(&entry.Tex.Image, &entry.Layout, alloc.Memory, alloc.Offset());
+        entry.Tex.Format = dkFormat;
+        entry.Tex.Width = static_cast<uint16_t>(std::min<uint32_t>(entry.Width, 65535U));
+        entry.Tex.Height = static_cast<uint16_t>(std::min<uint32_t>(entry.Height, 65535U));
+        entry.Tex.MipLevels = static_cast<uint8_t>(std::min<uint32_t>(entry.Levels, 255U));
+        entry.Tex.ImageSlot = slot;
+        entry.Tex.Bytes = alloc.Slab.Valid() ? alloc.Slab.Size : AlignUp(entry.ImageBytes, DK_MEMBLOCK_ALIGNMENT);
+        entry.Tex.ReplacementWidth = entry.Width;
+        entry.Tex.ReplacementHeight = entry.Height;
+        entry.Tex.ReplacementLevels = static_cast<uint8_t>(entry.Levels);
+        entry.Tex.PackSourceId = entry.SourceId;
+        entry.Tex.PackHash = entry.NativeHash;
+        entry.Tex.ColorTransformMatched = entry.ColorTransformApplied;
+        entry.Tex.OpaqueAlpha = entry.OpaqueAlpha;
+        entry.Tex.LastUsedFrame = mFrame;
+        mTextureBytes += entry.Tex.Bytes;
+        mStats.TextureBytes = mTextureBytes;
+        return true;
+    };
+
+    if (entry.ImageBytes <= kImageSlabMaxAlloc) {
+        if (ImageSlabBlock alloc = TryAllocateImageBlockNonBlocking(entry.ImageBytes, entry.ImageAlignment);
+            alloc.Valid()) {
+            if (!initTexFromAlloc(alloc)) {
+                return false;
+            }
+            entry.Phase = PicaStripUploadPhase::Uploading;
+        } else {
+            const uint8_t tier =
+                entry.ImageBytes > kHugeImageThreshold ? 2U : (entry.ImageBytes >= kLargeImageThreshold ? 1U : 0U);
+            const bool canWaitOnSlab = !mSlabPrewarmFailed && (tier < 2U ? mTargetReadySmallSlabs > 0U
+                                                                         : mTargetReadyHugeSlabs > 0U);
+            if (canWaitOnSlab) {
+                entry.DedicatedBlock = false;
+                entry.SlabTier = tier;
+                entry.Phase = PicaStripUploadPhase::WaitingForSlab;
+                NotifySlabPrewarmer();
+            } else {
+                entry.DedicatedBlock = true;
+                entry.BlockToken = mDevice->RequestBlockAsync(
+                    AlignUp(entry.ImageBytes, DK_MEMBLOCK_ALIGNMENT),
+                    DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "async replacement image");
+                if (entry.BlockToken == 0U) {
+                    return false;
+                }
+                entry.Phase = PicaStripUploadPhase::WaitingForBlock;
+            }
+        }
+    } else {
+        entry.DedicatedBlock = true;
+        entry.BlockToken = mDevice->RequestBlockAsync(
+            AlignUp(entry.ImageBytes, DK_MEMBLOCK_ALIGNMENT),
+            DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "async replacement image");
+        if (entry.BlockToken == 0U) {
+            return false;
+        }
+        entry.Phase = PicaStripUploadPhase::WaitingForBlock;
+    }
+
+    PollStripStagingRing();
+    mPendingStripUploads.push_back(std::move(entry));
+    ++mStats.StripUploadsStarted;
+    return true;
+}
+
+void PicaResources::AdvancePendingStripUploads(uint64_t budgetNs, uint32_t maxLargeStrips, bool allowBootEntries) {
+    if (mPendingStripUploads.empty() || mDevice == nullptr || !mDevice->FrameOpen() || budgetNs == 0U) {
+        return;
+    }
+    PollStripStagingRing();
+    PollAsyncSlabPrewarms();
+
+    // 1. Prune stale/idle entries and promote WaitingForBlock/WaitingForSlab -> Uploading.
+    for (size_t i = 0U; i < mPendingStripUploads.size();) {
+        PendingStripUpload& entry = mPendingStripUploads[i];
+        const bool idleExpired =
+            entry.IsBootPreUpload ? (mFrame > entry.FirstRequestedFrame + 600U)
+                                  : (mFrame > entry.LastRequestedFrame + kPicaStripAbandonIdleFrames);
+        if (idleExpired || entry.Replacement == nullptr) {
+            AbandonPendingStripUpload(entry, /*retireForGpu=*/true);
+            mPendingStripUploads.erase(mPendingStripUploads.begin() + static_cast<std::ptrdiff_t>(i));
+            continue;
+        }
+        if (entry.Phase == PicaStripUploadPhase::WaitingForBlock) {
+            const auto polled = mDevice->PollBlockAsync(entry.BlockToken);
+            if (polled.State == PicaBlockRequestState::Ready) {
+                entry.BlockToken = 0U;
+                if (polled.Block == nullptr) {
+                    AbandonPendingStripUpload(entry, /*retireForGpu=*/false);
+                    mPendingStripUploads.erase(mPendingStripUploads.begin() + static_cast<std::ptrdiff_t>(i));
+                    continue;
+                }
+                const uint32_t slot = mImageSlots.Allocate();
+                if (slot >= kMaxImages) {
+                    ReleaseMemBlock(polled.Block);
+                    AbandonPendingStripUpload(entry, /*retireForGpu=*/false);
+                    mPendingStripUploads.erase(mPendingStripUploads.begin() + static_cast<std::ptrdiff_t>(i));
+                    continue;
+                }
+                entry.Tex = {};
+                entry.Tex.Allocation = {polled.Block, {}, 0U};
+                dkImageInitialize(&entry.Tex.Image, &entry.Layout, polled.Block, 0U);
+                entry.Tex.Format = entry.DkFormat;
+                entry.Tex.Width = static_cast<uint16_t>(std::min<uint32_t>(entry.Width, 65535U));
+                entry.Tex.Height = static_cast<uint16_t>(std::min<uint32_t>(entry.Height, 65535U));
+                entry.Tex.MipLevels = static_cast<uint8_t>(std::min<uint32_t>(entry.Levels, 255U));
+                entry.Tex.ImageSlot = slot;
+                entry.Tex.Bytes = AlignUp(entry.ImageBytes, DK_MEMBLOCK_ALIGNMENT);
+                entry.Tex.ReplacementWidth = entry.Width;
+                entry.Tex.ReplacementHeight = entry.Height;
+                entry.Tex.ReplacementLevels = static_cast<uint8_t>(entry.Levels);
+                entry.Tex.PackSourceId = entry.SourceId;
+                entry.Tex.PackHash = entry.NativeHash;
+                entry.Tex.ColorTransformMatched = entry.ColorTransformApplied;
+                entry.Tex.OpaqueAlpha = entry.OpaqueAlpha;
+                entry.Tex.LastUsedFrame = mFrame;
+                mTextureBytes += entry.Tex.Bytes;
+                mStats.TextureBytes = mTextureBytes;
+                entry.Phase = PicaStripUploadPhase::Uploading;
+            } else if (polled.State == PicaBlockRequestState::Failed ||
+                       polled.State == PicaBlockRequestState::Invalid) {
+                entry.BlockToken = 0U;
+                AbandonPendingStripUpload(entry, /*retireForGpu=*/false);
+                mPendingStripUploads.erase(mPendingStripUploads.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
+        } else if (entry.Phase == PicaStripUploadPhase::WaitingForSlab) {
+            if (ImageSlabBlock alloc = TryAllocateImageBlockNonBlocking(entry.ImageBytes, entry.ImageAlignment);
+                alloc.Valid()) {
+                const uint32_t slot = mImageSlots.Allocate();
+                if (slot >= kMaxImages) {
+                    FreeImageBlock(alloc);
+                    AbandonPendingStripUpload(entry, /*retireForGpu=*/false);
+                    mPendingStripUploads.erase(mPendingStripUploads.begin() + static_cast<std::ptrdiff_t>(i));
+                    continue;
+                }
+                entry.Tex = {};
+                entry.Tex.Allocation = alloc;
+                dkImageInitialize(&entry.Tex.Image, &entry.Layout, alloc.Memory, alloc.Offset());
+                entry.Tex.Format = entry.DkFormat;
+                entry.Tex.Width = static_cast<uint16_t>(std::min<uint32_t>(entry.Width, 65535U));
+                entry.Tex.Height = static_cast<uint16_t>(std::min<uint32_t>(entry.Height, 65535U));
+                entry.Tex.MipLevels = static_cast<uint8_t>(std::min<uint32_t>(entry.Levels, 255U));
+                entry.Tex.ImageSlot = slot;
+                entry.Tex.Bytes = alloc.Slab.Size;
+                entry.Tex.ReplacementWidth = entry.Width;
+                entry.Tex.ReplacementHeight = entry.Height;
+                entry.Tex.ReplacementLevels = static_cast<uint8_t>(entry.Levels);
+                entry.Tex.PackSourceId = entry.SourceId;
+                entry.Tex.PackHash = entry.NativeHash;
+                entry.Tex.ColorTransformMatched = entry.ColorTransformApplied;
+                entry.Tex.OpaqueAlpha = entry.OpaqueAlpha;
+                entry.Tex.LastUsedFrame = mFrame;
+                mTextureBytes += entry.Tex.Bytes;
+                mStats.TextureBytes = mTextureBytes;
+                entry.Phase = PicaStripUploadPhase::Uploading;
+            } else if (mSlabPrewarmFailed) {
+                AbandonPendingStripUpload(entry, /*retireForGpu=*/false);
+                mPendingStripUploads.erase(mPendingStripUploads.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
+        }
+        ++i;
+    }
+
+    if (mPendingStripUploads.empty() || mStripStagingBlock == nullptr || mStripStagingCpu == nullptr) {
+        return;
+    }
+    uint32_t ringSlot = 0U;
+    if (!mStripStagingTracker.AcquireSlotForFrame(mFrame, kFramesInFlight, ringSlot)) {
+        return;
+    }
+    const uint32_t slotBaseOffset = ringSlot * kPicaStripStagingSlotBytes;
+    const uint32_t blockSize = dkMemBlockGetSize(mStripStagingBlock);
+    PicaStripFrameBudget frameBudget{};
+    frameBudget.Reset(/*boosted=*/false, budgetNs, kPicaStripStagingSlotBytes,
+                      mStripStagingTracker.SlotUsedBytes(ringSlot), maxLargeStrips);
+
+    // 2. Advance live-demand entries first (pass 0), then boot pre-uploads (pass 1).
+    for (int pass = 0; pass < (allowBootEntries ? 2 : 1); ++pass) {
+        const bool wantBoot = (pass == 1);
+        for (size_t i = 0U; i < mPendingStripUploads.size();) {
+            PendingStripUpload& entry = mPendingStripUploads[i];
+            if (entry.Phase != PicaStripUploadPhase::Uploading || entry.IsBootPreUpload != wantBoot) {
+                ++i;
+                continue;
+            }
+            bool budgetExhausted = false;
+            bool entryFailed = false;
+            PicaTextureStripSlice strip{};
+            while (entry.Cursor.PeekNextStrip(strip)) {
+                uint32_t sliceOffset = 0U;
+                if (!frameBudget.CanRecordStrip(strip.ByteSize, sliceOffset)) {
+                    budgetExhausted = true;
+                    break;
+                }
+                std::span<const uint8_t> srcSpan;
+                if (strip.MipLevel == 0U) {
+                    srcSpan = entry.Replacement->BasePixelSpan();
+                } else {
+                    const auto* extraMips = entry.Replacement->ExtraMipsPtr();
+                    if (extraMips != nullptr && (strip.MipLevel - 1U) < extraMips->size()) {
+                        srcSpan = (*extraMips)[strip.MipLevel - 1U];
+                    }
+                }
+                if (strip.SrcByteOffset > srcSpan.size() ||
+                    strip.ByteSize > srcSpan.size() - strip.SrcByteOffset) {
+                    entryFailed = true;
+                    break;
+                }
+                const auto stripStart = std::chrono::steady_clock::now();
+                const uint32_t absOffset = slotBaseOffset + sliceOffset;
+                std::memcpy(mStripStagingCpu + absOffset, srcSpan.data() + strip.SrcByteOffset, strip.ByteSize);
+                const uint32_t maxFlush = blockSize > absOffset ? (blockSize - absOffset) : 0U;
+                const uint32_t flushBytes = std::min<uint32_t>(AlignUp(strip.ByteSize, 64U), maxFlush);
+                if (flushBytes != 0U) {
+                    dkMemBlockFlushCpuCache(mStripStagingBlock, absOffset, flushBytes);
+                }
+                UploadLevelRect(entry.Tex, strip.MipLevel, 0U, strip.YOffset, strip.MipWidth, strip.Height,
+                                mStripStagingGpu + absOffset);
+                const uint64_t elapsedNs = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - stripStart)
+                        .count());
+                frameBudget.RecordStrip(sliceOffset, strip.ByteSize, elapsedNs);
+                mStripStagingTracker.NoteSlotUsedBytes(ringSlot, frameBudget.UsedBytes);
+                mReplacementUploadNsThisFrame += elapsedNs;
+                if (!mTextureCreateTimerActive) {
+                    mStats.TextureCreateNanoseconds += elapsedNs;
+                }
+                mReplacementBytesThisFrame += strip.ByteSize;
+                mStats.TextureUploadBytes += strip.ByteSize;
+                mStats.TextureReplacementBytes += strip.ByteSize;
+                ++mStats.StripsRecorded;
+                entry.Cursor.CommitStrip(strip);
+            }
+            if (entryFailed) {
+                AbandonPendingStripUpload(entry, /*retireForGpu=*/true);
+                mPendingStripUploads.erase(mPendingStripUploads.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
+            if (entry.Cursor.IsReadyToPublish()) {
+                // Atomic publish gate: only write descriptor and insert into
+                // mPreUploadedReplacements AFTER the final strip completes.
+                WriteReplacementImageDescriptor(
+                    entry.Tex, static_cast<::Sm3dl::Renderer::AzaharTexturePixelFormat>(entry.ReplacementFormat),
+                    /*expandToRgba8=*/false);
+                entry.Tex.LastUsedFrame = mFrame;
+                if (const auto oldIt = mPreUploadedReplacements.find(entry.SourceId);
+                    oldIt != mPreUploadedReplacements.end()) {
+                    mTextureBytes -= std::min(mTextureBytes, oldIt->second.Tex.Bytes);
+                    RetireImage(oldIt->second.Tex, std::min(oldIt->second.Tex.LastUsedFrame, mFrame));
+                    mPreUploadedReplacements.erase(oldIt);
+                    mStats.TextureBytes = mTextureBytes;
+                }
+                mPreUploadedReplacements.emplace(
+                    entry.SourceId,
+                    PreUploadedReplacement{entry.Tex, entry.Generation, entry.ReplacementFormat,
+                                           entry.ColorTransformApplied});
+                entry.Tex.Allocation = {};
+                entry.Tex.ImageSlot = 0U;
+                entry.Replacement.reset();
+                entry.Phase = PicaStripUploadPhase::Completed;
+                ++mStats.StripUploadsCompleted;
+                mPendingStripUploads.erase(mPendingStripUploads.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
+            if (budgetExhausted) {
+                break;
+            }
+            ++i;
+        }
+    }
+    if (HasLivePendingStripUploads()) {
+        NoteReplacementUploadDeferredThisFrame();
+    }
+}
+
 void PicaResources::ClearPreUploadedReplacements(bool retireForGpu) noexcept {
     for (auto& [sourceId, entry] : mPreUploadedReplacements) {
         mTextureBytes -= std::min(mTextureBytes, entry.Tex.Bytes);
@@ -5879,11 +6447,12 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
         return;
     }
     if (mPreUploadGeneration != 0U && mPreUploadGeneration != packGen) {
+        ClearPendingStripUploads(/*retireForGpu=*/true);
         ClearPreUploadedReplacements(/*retireForGpu=*/true);
     }
     mPreUploadGeneration = packGen;
     constexpr size_t kMaxPreUploadedTextures = 256U;
-    constexpr uint64_t kMaxSinglePreUploadBytes = 16ULL << 20;
+    constexpr uint64_t kMaxSinglePreUploadBytes = 24ULL << 20;
     if (mPreUploadedReplacements.size() >= kMaxPreUploadedTextures ||
         mTextureBytes + (8ULL << 20) >= mBudgetBytes ||
         (mReplacementUploadNsThisFrame + mNativeTexCreateNsThisFrame) >= budgetNs) {
@@ -5974,6 +6543,20 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
             mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
             continue;
         }
+        if (!mStripStagingFailed &&
+            ShouldUsePicaStripReplacementUpload(replacement.Width, replacement.Height, stagingBytes,
+                                                /*hasRenderThreadTransform=*/false, /*expandToRgba8=*/false,
+                                                replacement.SourceId)) {
+            if (EnqueuePendingStripUpload(replacementPtr, dkFormat, levels,
+                                          isBlockCompressed ? srcBlockBytes : srcBpp, /*isBootPreUpload=*/true)) {
+                mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
+            }
+            continue;
+        }
+        if (stagingBytes > (16ULL << 20)) {
+            mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
+            continue;
+        }
         const uint64_t elapsedNs = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - startTime).count());
         if (uploadedCount > 0U && (elapsedNs >= budgetNs || uploadedBytes + stagingBytes > budgetBytes)) {
@@ -6022,44 +6605,7 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
         for (uint32_t level = 0U; level < levels; ++level) {
             UploadLevel(texture, level, mips[level].Width, mips[level].Height, stagingGpu + mips[level].Offset);
         }
-        DkImageView imageView;
-        dkImageViewDefaults(&imageView, &texture.Image);
-        imageView.mipLevelOffset = 0U;
-        imageView.mipLevelCount = static_cast<uint8_t>(levels);
-        switch (replacement.Format) {
-            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::R8Alpha:
-                imageView.swizzle[0] = DkImageSwizzle_Zero;
-                imageView.swizzle[1] = DkImageSwizzle_Zero;
-                imageView.swizzle[2] = DkImageSwizzle_Zero;
-                imageView.swizzle[3] = DkImageSwizzle_Red;
-                break;
-            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::R8WhiteAlpha:
-                imageView.swizzle[0] = DkImageSwizzle_One;
-                imageView.swizzle[1] = DkImageSwizzle_One;
-                imageView.swizzle[2] = DkImageSwizzle_One;
-                imageView.swizzle[3] = DkImageSwizzle_Red;
-                break;
-            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::R8Luminance:
-                imageView.swizzle[0] = DkImageSwizzle_Red;
-                imageView.swizzle[1] = DkImageSwizzle_Red;
-                imageView.swizzle[2] = DkImageSwizzle_Red;
-                imageView.swizzle[3] = DkImageSwizzle_One;
-                break;
-            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Rg8LuminanceAlpha:
-                imageView.swizzle[0] = DkImageSwizzle_Red;
-                imageView.swizzle[1] = DkImageSwizzle_Red;
-                imageView.swizzle[2] = DkImageSwizzle_Red;
-                imageView.swizzle[3] = DkImageSwizzle_Green;
-                break;
-            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc1Rgb:
-            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc3Rgba:
-            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc7Rgba:
-            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Rgba8: break;
-        }
-        DkImageDescriptor descriptor;
-        dkImageDescriptorInitialize(&descriptor, &imageView, false, false);
-        std::memcpy(&mImageDescriptors[texture.ImageSlot], &descriptor, sizeof(descriptor));
-        mDescriptorWritten = true;
+        WriteReplacementImageDescriptor(texture, replacement.Format, /*expandToRgba8=*/false);
         texture.ReplacementWidth = replacement.Width;
         texture.ReplacementHeight = replacement.Height;
         texture.ReplacementLevels = static_cast<uint8_t>(levels);
@@ -6085,6 +6631,14 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
         }
     }
     mPreUploadedReplacementScratch.clear();
+    if (!mPendingStripUploads.empty()) {
+        const uint64_t elapsedNs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - startTime).count());
+        if (elapsedNs < budgetNs) {
+            const uint64_t remainingNs = std::min<uint64_t>(budgetNs - elapsedNs, kPicaStripFrameBudgetNs);
+            AdvancePendingStripUploads(remainingNs, kPicaStripMaxLargeStripsPerFrame, /*allowBootEntries=*/true);
+        }
+    }
 }
 
 DkResHandle PicaResources::UploadReplacement(
@@ -6152,6 +6706,15 @@ DkResHandle PicaResources::UploadReplacement(
                 const auto* extraMips = replacement.ExtraMipsPtr();
                 if (extraMips == nullptr || extraMips->size() < static_cast<size_t>(expectedLevels - 1U)) {
                     expectedLevels = 1U;
+                } else {
+                    for (uint32_t level = 1U; level < expectedLevels; ++level) {
+                        const uint32_t mw = std::max<uint32_t>(1U, replacement.Width >> level);
+                        const uint32_t mh = std::max<uint32_t>(1U, replacement.Height >> level);
+                        if ((*extraMips)[level - 1U].size() < replacement.ExpectedLevelBytes(mw, mh)) {
+                            expectedLevels = level;
+                            break;
+                        }
+                    }
                 }
             }
             if (!ctNeedsRenderThread && !nonZeroBorder &&
@@ -6241,14 +6804,22 @@ DkResHandle PicaResources::UploadReplacement(
                                                             : kNormalReplacementUploadBudgetNs)));
     const uint64_t usedBytesThisFrame =
         boostedBase ? mReplacementBytesThisFrame : (mReplacementBytesThisFrame + mUpscaleBytesThisFrame);
-    if (!bypassUploadCapBase &&
+    // Large replacements (>= 512x512 or >= 512 KiB) stream incrementally via
+    // multi-frame horizontal strips + async block allocation instead of stalling
+    // a single frame; let them reach the strip enqueue check below without being
+    // blocked by the single-shot byte/time gate.
+    const bool potentialStripUpload =
+        !mStripStagingFailed && replacement.SourceId != 0U &&
+        (srcBaseBytes >= kPicaStripUploadMinBytes ||
+         (replacement.Width >= kPicaStripUploadMinDim && replacement.Height >= kPicaStripUploadMinDim));
+    if (!potentialStripUpload && !bypassUploadCapBase &&
         ShouldDeferOptionalTextureUpload(/*boosted=*/transitionUploadBoost, mNativeTexCreateNsThisFrame,
                                          mGeometryUploadBytesThisFrame, mConsecutiveOptionalDeferFrames)) {
         mOptionalUploadDeferredThisFrame = true;
         NoteReplacementUploadDeferredThisFrame();
         return 0U;
     }
-    if (!bypassUploadCapBase &&
+    if (!potentialStripUpload && !bypassUploadCapBase &&
         !AllowsReplacementTextureUpload(usedBytesThisFrame, srcBaseBytes, replacementBytesPerFrame,
                                         usedUploadNsThisFrame, replacementUploadBudgetNs)) {
         if (mReplacementBytesThisFrame == 0U && mReplacementUploadNsThisFrame == 0U) {
@@ -6379,6 +6950,16 @@ DkResHandle PicaResources::UploadReplacement(
             }
         }
     }
+    if (!mStripStagingFailed &&
+        ShouldUsePicaStripReplacementUpload(replacement.Width, replacement.Height, stagingBytes,
+                                            runRenderThreadColorTransform, expandToRgba8,
+                                            replacement.SourceId)) {
+        (void)EnqueuePendingStripUpload(replacementPtr, dkFormat, levels,
+                                        isBlockCompressed ? srcBlockBytes : uploadBpp,
+                                        /*isBootPreUpload=*/false);
+        NoteReplacementUploadDeferredThisFrame();
+        return 0U;
+    }
     const bool bypassUploadCap =
         ShouldBypassReplacementUploadCap(livePreviewBoosted, preferSyncPack, curtainDrain, is2dUi, stagingBytes,
                                          usedUploadNsThisFrame);
@@ -6386,6 +6967,13 @@ DkResHandle PicaResources::UploadReplacement(
         (bypassUploadCap || transitionUploadBoost)
             ? mReplacementBytesThisFrame
             : (mReplacementBytesThisFrame + mUpscaleBytesThisFrame);
+    if (potentialStripUpload && !bypassUploadCap &&
+        ShouldDeferOptionalTextureUpload(/*boosted=*/transitionUploadBoost, mNativeTexCreateNsThisFrame,
+                                         mGeometryUploadBytesThisFrame, mConsecutiveOptionalDeferFrames)) {
+        mOptionalUploadDeferredThisFrame = true;
+        NoteReplacementUploadDeferredThisFrame();
+        return 0U;
+    }
     if (!bypassUploadCap &&
         !AllowsReplacementTextureUpload(usedBytesFull, stagingBytes, replacementBytesPerFrame,
                                         usedUploadNsThisFrame, replacementUploadBudgetNs)) {
@@ -6506,46 +7094,7 @@ DkResHandle PicaResources::UploadReplacement(
     texture.ReplacementHeight = replacement.Height;
     texture.ReplacementLevels = static_cast<uint8_t>(levels);
     texture.PackSourceId = replacement.SourceId;
-    DkImageView imageView;
-    dkImageViewDefaults(&imageView, &texture.Image);
-    imageView.mipLevelOffset = 0U;
-    imageView.mipLevelCount = static_cast<uint8_t>(levels);
-    if (!expandToRgba8) {
-        switch (replacement.Format) {
-            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::R8Alpha:
-                imageView.swizzle[0] = DkImageSwizzle_Zero;
-                imageView.swizzle[1] = DkImageSwizzle_Zero;
-                imageView.swizzle[2] = DkImageSwizzle_Zero;
-                imageView.swizzle[3] = DkImageSwizzle_Red;
-                break;
-            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::R8WhiteAlpha:
-                imageView.swizzle[0] = DkImageSwizzle_One;
-                imageView.swizzle[1] = DkImageSwizzle_One;
-                imageView.swizzle[2] = DkImageSwizzle_One;
-                imageView.swizzle[3] = DkImageSwizzle_Red;
-                break;
-            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::R8Luminance:
-                imageView.swizzle[0] = DkImageSwizzle_Red;
-                imageView.swizzle[1] = DkImageSwizzle_Red;
-                imageView.swizzle[2] = DkImageSwizzle_Red;
-                imageView.swizzle[3] = DkImageSwizzle_One;
-                break;
-            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Rg8LuminanceAlpha:
-                imageView.swizzle[0] = DkImageSwizzle_Red;
-                imageView.swizzle[1] = DkImageSwizzle_Red;
-                imageView.swizzle[2] = DkImageSwizzle_Red;
-                imageView.swizzle[3] = DkImageSwizzle_Green;
-                break;
-            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc1Rgb:
-            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc3Rgba:
-            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc7Rgba:
-            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Rgba8: break;
-        }
-    }
-    DkImageDescriptor descriptor;
-    dkImageDescriptorInitialize(&descriptor, &imageView, false, false);
-    std::memcpy(&mImageDescriptors[texture.ImageSlot], &descriptor, sizeof(descriptor));
-    mDescriptorWritten = true;
+    WriteReplacementImageDescriptor(texture, replacement.Format, expandToRgba8);
     texture.LastUsedFrame = mFrame;
     mTextureBytes += texture.Bytes;
     mReplacementBytesThisFrame += stagingBytes;

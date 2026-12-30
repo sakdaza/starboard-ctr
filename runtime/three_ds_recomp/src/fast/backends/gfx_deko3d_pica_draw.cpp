@@ -3204,9 +3204,8 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     // polygon-offset draws (DepthRange == -1, small NearPlane) apply their
     // exact Z24S8 LSB offset in hardware before Early-Z and ZCULL.
     const bool enableDepthBias = draw.DepthOnly || depthViewport.UseDepthBias;
-    const float depthBiasUnits =
-        (depthViewport.UseDepthBias ? depthViewport.DepthBiasUnits * mDepthBiasScale : 0.0F) +
-        (draw.DepthOnly ? Renderer3ds::kPicaDepthOnlyBiasUnits : 0.0F);
+    const float depthBiasUnits = Deko3d::ComputeDeko3dDepthBiasConstantFactor(
+        depthViewport, mDepthBiasScale, draw.DepthOnly);
     if (depthViewport.UseDepthBias) {
         ++mCounters.PicaDepthBiasFoldedDraws;
     }

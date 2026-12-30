@@ -532,8 +532,13 @@ int RunBuild(const std::filesystem::path& romfsPath,
         const uint64_t codeSize = std::filesystem::is_regular_file(codePath, ec)
                                       ? std::filesystem::file_size(codePath, ec)
                                       : 0U;
+        const uint64_t extraStatesFingerprint =
+            extraFragmentStatesPath.empty()
+                ? 0ULL
+                : Sm3dlNativeGame::ComputeExtraFragmentStatesFingerprint(extraFragmentStatesPath);
         const std::string stamp = Sm3dlNativeGame::BuildShaderPrecompileStamp(
-            SM3DL_UAM_IDENTITY, fastMath, romfsSize, codeSize);
+            SM3DL_UAM_IDENTITY, fastMath, romfsSize, codeSize,
+            Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion, extraStatesFingerprint);
         std::filesystem::create_directories(outStampPath.parent_path(), ec);
         std::ofstream sf(outStampPath, std::ios::binary | std::ios::trunc);
         if (!sf || !(sf << stamp)) {

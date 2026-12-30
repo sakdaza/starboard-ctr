@@ -35,6 +35,7 @@
 #include <unordered_map>
 #include <cstring>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <cstdio>
@@ -15065,11 +15066,17 @@ int main() {
                      .Folded,
             "Wave 30B: PlanPicaViewportDepth(allowDepthBiasFold=true) must reject non-Z24, W-buf, shadow, hook, non-unit range, >1/64, NaN");
 
-    // 2. Depth-bias fold & scale config parsers.
-    static_assert(ParseDeko3dDepthBiasFoldConfig(false, "1") == 0U);
+    // 2. Depth-bias fold & scale config parsers (Wave 31A: default fold=1, calibrated scale=0.5F).
+    static_assert(kDefaultDeko3dDepthBiasFoldMode == 1U);
+    static_assert(kDefaultDeko3dDepthBiasScale == 0.5F);
+    static_assert(ParseDeko3dDepthBiasFoldConfig(false, "0") == 1U);
+    static_assert(ParseDeko3dDepthBiasFoldConfig(false, "1") == 1U);
     static_assert(ParseDeko3dDepthBiasFoldConfig(true, "0") == 0U);
     static_assert(ParseDeko3dDepthBiasFoldConfig(true, "off") == 0U);
     static_assert(ParseDeko3dDepthBiasFoldConfig(true, "false") == 0U);
+    static_assert(ParseDeko3dDepthBiasFoldConfig(true, "no") == 0U);
+    static_assert(ParseDeko3dDepthBiasFoldConfig(true, "disable") == 0U);
+    static_assert(ParseDeko3dDepthBiasFoldConfig(true, "disabled") == 0U);
     static_assert(ParseDeko3dDepthBiasFoldConfig(true, "") == 1U);
     static_assert(ParseDeko3dDepthBiasFoldConfig(true, "1") == 1U);
     static_assert(ParseDeko3dDepthBiasFoldConfig(true, "  ON \n# comment") == 1U);
@@ -15077,16 +15084,38 @@ int main() {
     static_assert(ParseDeko3dDepthBiasFoldConfig(true, "2") == 2U);
     static_assert(ParseDeko3dDepthBiasFoldConfig(true, "barrier") == 2U);
     static_assert(ParseDeko3dDepthBiasFoldConfig(true, "KEEP_BARRIER\r\n") == 2U);
-    Require(ParseDeko3dDepthBiasScaleConfig(false, "0.5") == 1.0F &&
-                ParseDeko3dDepthBiasScaleConfig(true, "") == 1.0F &&
-                ParseDeko3dDepthBiasScaleConfig(true, "1.0") == 1.0F &&
-                std::fabs(ParseDeko3dDepthBiasScaleConfig(true, " 0.5 \n") - 0.5F) < 1e-6F &&
-                std::fabs(ParseDeko3dDepthBiasScaleConfig(true, "-1.0") - (-1.0F)) < 1e-6F &&
+    Require(ParseDeko3dDepthBiasScaleConfig(false, "1.0") == 0.5F &&
+                ParseDeko3dDepthBiasScaleConfig(true, "") == 0.5F &&
+                ParseDeko3dDepthBiasScaleConfig(true, "0.5") == 0.5F &&
+                std::fabs(ParseDeko3dDepthBiasScaleConfig(true, " 1.0 \n") - 1.0F) < 1e-6F &&
+                std::fabs(ParseDeko3dDepthBiasScaleConfig(true, "-0.5") - (-0.5F)) < 1e-6F &&
                 std::fabs(ParseDeko3dDepthBiasScaleConfig(true, "2.0") - 2.0F) < 1e-6F &&
-                ParseDeko3dDepthBiasScaleConfig(true, "0") == 1.0F &&
-                ParseDeko3dDepthBiasScaleConfig(true, "32.0") == 1.0F &&
-                ParseDeko3dDepthBiasScaleConfig(true, "not_a_number") == 1.0F,
-            "Wave 30B: ParseDeko3dDepthBiasScaleConfig must parse valid non-zero scales and default invalid inputs to 1.0");
+                ParseDeko3dDepthBiasScaleConfig(true, "0") == 0.5F &&
+                ParseDeko3dDepthBiasScaleConfig(true, "32.0") == 0.5F &&
+                ParseDeko3dDepthBiasScaleConfig(true, "not_a_number") == 0.5F,
+            "Wave 31A: ParseDeko3dDepthBiasScaleConfig must default to calibrated 0.5F and allow valid overrides");
+
+    // 2b. Calibrated GM20B depth-bias math: silicon probe U=+1024 -> +2048 Z24 ULPs,
+    // so NearPlane=+2048/2^24 with default scale 0.5F yields constantFactor=+1024.0F,
+    // NearPlane=-256/2^24 yields -128.0F, and DepthOnly adds kPicaDepthOnlyBiasUnits unscaled.
+    {
+        const auto foldPos2048 = PlanPicaViewportDepth(
+            -1.0F, 2048.0F / kPicaZ24DepthBiasUnitsPerUnit, true, 0U, false, false, true, true, true);
+        const float cfPos2048 = ComputeDeko3dDepthBiasConstantFactor(foldPos2048, kDefaultDeko3dDepthBiasScale, false);
+        const float cfNeg256 = ComputeDeko3dDepthBiasConstantFactor(foldNeg256, kDefaultDeko3dDepthBiasScale, false);
+        const float cfNegMax = ComputeDeko3dDepthBiasConstantFactor(foldNegMax, kDefaultDeko3dDepthBiasScale, false);
+        const float cfDepthOnly = ComputeDeko3dDepthBiasConstantFactor(foldNeg256, kDefaultDeko3dDepthBiasScale, true);
+        const auto noBiasPlan = PlanPicaViewportDepth(-1.0F, 0.0F, true, 0U, false, false, true, true, true);
+        const float cfPlainDepthOnly = ComputeDeko3dDepthBiasConstantFactor(noBiasPlan, kDefaultDeko3dDepthBiasScale, true);
+        Require(foldPos2048.Folded && foldPos2048.UseDepthBias &&
+                    std::fabs(foldPos2048.DepthBiasUnits - 2048.0F) < 1e-3F &&
+                    std::fabs(cfPos2048 - 1024.0F) < 1e-3F &&
+                    std::fabs(cfNeg256 - (-128.0F)) < 1e-3F &&
+                    std::fabs(cfNegMax - (-131072.0F)) < 1e-1F &&
+                    std::fabs(cfDepthOnly - (-128.0F + Fast::Renderer3ds::kPicaDepthOnlyBiasUnits)) < 1e-2F &&
+                    std::fabs(cfPlainDepthOnly - Fast::Renderer3ds::kPicaDepthOnlyBiasUnits) < 1e-3F,
+                "Wave 31A: ComputeDeko3dDepthBiasConstantFactor must apply calibrated 0.5F scale with verified sign");
+    }
 
     // 3. Cutout two-pass dry-run eligibility census when config is off.
     PicaCutoutTwoPassInfo cutoutInfo{};
@@ -15150,6 +15179,327 @@ int main() {
                 plainExplicitStr.find("explicit_depth=1") != std::string::npos,
             "Wave 30B: FormatFragmentPackMissRegs must detect fog GLSL/flags, fog_flip, and explicit_depth=1");
     std::puts("sm3dl_deko3d_backend_tests: Wave 30B depth-bias fold + dry-run cutout + miss-regs: ok");
+  }
+  // Wave 31A: Async block service queue (PicaBlockServiceQueue) and multi-frame
+  // horizontal strip texture upload planner (strip geometry, completion gating,
+  // abandon/cancel safety, staging ring tracking, and per-frame budget clamping).
+  {
+    using namespace Fast::Deko3d;
+
+    // 1. PicaBlockServiceQueue deterministic lifecycle & priority checks.
+    {
+        PicaBlockServiceQueue<uint64_t> q;
+        Require(q.RequestBlock(0U, 0U, "zero") == 0U, "zero-byte block request must return token 0");
+
+        // Request -> Pending -> Allocate -> Ready -> Poll transfers ownership -> second Poll Invalid.
+        const uint64_t tok1 = q.RequestBlock(16U << 20, 0x3U, "tex1");
+        Require(tok1 != 0U && q.PollBlock(tok1).State == PicaBlockRequestState::Pending,
+                "newly requested block must be Pending");
+        PicaBlockServiceQueue<uint64_t>::WorkItem item{};
+        Require(q.TryPopWork(item) && item.Action == PicaBlockServiceQueue<uint64_t>::WorkItem::Kind::Allocate &&
+                    item.Alloc.Token == tok1 && item.Alloc.Bytes == (16U << 20) && item.Alloc.Flags == 0x3U,
+                "worker must pop pending allocation request");
+        Require(q.CompleteRequest(tok1, 0x1001ULL), "CompleteRequest for live token must succeed");
+        const auto res1 = q.PollBlock(tok1);
+        Require(res1.State == PicaBlockRequestState::Ready && res1.Block == 0x1001ULL &&
+                    q.PollBlock(tok1).State == PicaBlockRequestState::Invalid,
+                "PollBlock must transfer ownership once and erase token");
+
+        // Deferred destroys MUST run ahead of new allocations.
+        const uint64_t tok2 = q.RequestBlock(8U << 20, 0x1U, "tex2");
+        q.DeferDestroy(0x1001ULL);
+        Require(q.TryPopWork(item) && item.Action == PicaBlockServiceQueue<uint64_t>::WorkItem::Kind::Destroy &&
+                    item.BlockToDestroy == 0x1001ULL,
+                "DeferDestroy must take priority over pending allocations");
+        q.NoteDestroyCompleted();
+        Require(q.TryPopWork(item) && item.Action == PicaBlockServiceQueue<uint64_t>::WorkItem::Kind::Allocate &&
+                    item.Alloc.Token == tok2,
+                "allocation must run after deferred destroy drains");
+        Require(q.CompleteRequest(tok2, 0ULL), "failed allocation (null handle) must be stored as Failed");
+        Require(q.PollBlock(tok2).State == PicaBlockRequestState::Failed &&
+                    q.PollBlock(tok2).State == PicaBlockRequestState::Invalid,
+                "failed allocation must report Failed once and erase token");
+
+        // Abandon before pickup skips allocation completely.
+        const uint64_t tokSkip = q.RequestBlock(4U << 20, 0x1U, "skip");
+        q.AbandonBlock(tokSkip);
+        Require(q.PollBlock(tokSkip).State == PicaBlockRequestState::Invalid && !q.TryPopWork(item),
+                "abandoned queued token must never reach allocator");
+
+        // Abandon while in-flight: CompleteRequest returns false so worker destroys immediately.
+        const uint64_t tokFlight = q.RequestBlock(4U << 20, 0x1U, "inflight");
+        Require(q.TryPopWork(item) && item.Alloc.Token == tokFlight, "pop in-flight token");
+        q.AbandonBlock(tokFlight);
+        Require(!q.CompleteRequest(tokFlight, 0x2002ULL),
+                "CompleteRequest must return false for in-flight abandoned token so worker destroys it");
+        q.NoteDestroyCompleted();
+        Require(q.PollBlock(tokFlight).State == PicaBlockRequestState::Invalid,
+                "in-flight abandoned token must report Invalid on poll");
+
+        // Abandon while Ready: block moves into destroy queue so main thread never destroys synchronously.
+        const uint64_t tokReady = q.RequestBlock(4U << 20, 0x1U, "ready_abandon");
+        Require(q.TryPopWork(item) && item.Alloc.Token == tokReady, "pop ready-abandon token");
+        Require(q.CompleteRequest(tokReady, 0x3003ULL), "complete ready-abandon token");
+        q.AbandonBlock(tokReady);
+        Require(q.PendingDestroyCount() == 1U &&
+                    q.TryPopWork(item) && item.Action == PicaBlockServiceQueue<uint64_t>::WorkItem::Kind::Destroy &&
+                    item.BlockToDestroy == 0x3003ULL,
+                "AbandonBlock on Ready request must defer block destruction to worker");
+        q.NoteDestroyCompleted();
+
+        // Shutdown drain collects both queued destroys and unclaimed Ready blocks with zero leaks.
+        const uint64_t tokLeak = q.RequestBlock(2U << 20, 0x1U, "unclaimed");
+        Require(q.TryPopWork(item) && item.Alloc.Token == tokLeak, "pop unclaimed");
+        Require(q.CompleteRequest(tokLeak, 0x4004ULL), "complete unclaimed");
+        q.DeferDestroy(0x5005ULL);
+        q.RequestStop();
+        Require(q.RequestBlock(1U << 20, 0x1U, "after_stop") == 0U,
+                "RequestBlock after RequestStop must return 0");
+        std::vector<uint64_t> drained;
+        q.DrainRemainingForShutdown(drained);
+        Require(drained.size() == 2U &&
+                    ((drained[0] == 0x5005ULL && drained[1] == 0x4004ULL) ||
+                     (drained[0] == 0x4004ULL && drained[1] == 0x5005ULL)),
+                "DrainRemainingForShutdown must recover every queued destroy and unclaimed ready block");
+        Require(q.PendingDestroyCount() == 0U && q.ActiveRequestCount() == 0U,
+                "DrainRemainingForShutdown must leave queue empty");
+    }
+
+    // 2. PicaBlockServiceQueue multithreaded stress test (zero leaks/races under ASan+UBSan).
+    {
+        PicaBlockServiceQueue<uint64_t> q;
+        std::atomic<uint64_t> nextId{1U};
+        std::atomic<uint64_t> allocCount{0U};
+        std::atomic<uint64_t> destroyCount{0U};
+        std::thread worker([&]() {
+            PicaBlockServiceQueue<uint64_t>::WorkItem item{};
+            while (q.WaitForWork(item)) {
+                if (item.Action == PicaBlockServiceQueue<uint64_t>::WorkItem::Kind::Destroy) {
+                    destroyCount.fetch_add(1U, std::memory_order_relaxed);
+                    q.NoteDestroyCompleted();
+                } else if (item.Action == PicaBlockServiceQueue<uint64_t>::WorkItem::Kind::Allocate) {
+                    const uint64_t blk = nextId.fetch_add(1U, std::memory_order_relaxed);
+                    allocCount.fetch_add(1U, std::memory_order_relaxed);
+                    if (!q.CompleteRequest(item.Alloc.Token, blk)) {
+                        destroyCount.fetch_add(1U, std::memory_order_relaxed);
+                        q.NoteDestroyCompleted();
+                    }
+                }
+            }
+        });
+        std::vector<uint64_t> tokens;
+        tokens.reserve(200U);
+        for (uint32_t i = 0U; i < 200U; ++i) {
+            const uint64_t tok = q.RequestBlock((i + 1U) * 65536U, 0x1U, "stress");
+            Require(tok != 0U, "stress RequestBlock must succeed");
+            if ((i % 5U) == 0U) {
+                q.AbandonBlock(tok);
+            } else {
+                tokens.push_back(tok);
+            }
+            if ((i % 7U) == 0U && !tokens.empty()) {
+                const uint64_t checkTok = tokens.front();
+                const auto res = q.PollBlock(checkTok);
+                if (res.State == PicaBlockRequestState::Ready) {
+                    q.DeferDestroy(res.Block);
+                    tokens.erase(tokens.begin());
+                }
+            }
+        }
+        // Abandon half of the remaining tokens, poll/drain the rest.
+        for (size_t i = 0U; i < tokens.size(); ++i) {
+            if ((i & 1U) == 0U) {
+                q.AbandonBlock(tokens[i]);
+            } else {
+                for (int spin = 0; spin < 50000; ++spin) {
+                    const auto res = q.PollBlock(tokens[i]);
+                    if (res.State == PicaBlockRequestState::Ready) {
+                        q.DeferDestroy(res.Block);
+                        break;
+                    }
+                    if (res.State == PicaBlockRequestState::Invalid || res.State == PicaBlockRequestState::Failed) {
+                        break;
+                    }
+                    std::this_thread::yield();
+                }
+            }
+        }
+        q.RequestStop();
+        worker.join();
+        std::vector<uint64_t> leftovers;
+        q.DrainRemainingForShutdown(leftovers);
+        destroyCount.fetch_add(leftovers.size(), std::memory_order_relaxed);
+        Require(allocCount.load() > 0U && allocCount.load() == destroyCount.load(),
+                "Wave 31A: multithreaded PicaBlockServiceQueue must destroy 100% of allocated blocks with zero leaks");
+    }
+
+    // 3. Eligibility threshold: small UI textures stay immediate; large (>=512x512 or >=512 KiB) strip-upload.
+    {
+        static_assert(!ShouldUsePicaStripReplacementUpload(64U, 64U, 16384U, false, false, 1U));
+        static_assert(!ShouldUsePicaStripReplacementUpload(256U, 256U, 349525U, false, false, 1U));
+        static_assert(!ShouldUsePicaStripReplacementUpload(256U, 256U, 87381U, false, false, 1U));
+        static_assert(!ShouldUsePicaStripReplacementUpload(512U, 128U, 65536U, false, false, 1U));
+        static_assert(ShouldUsePicaStripReplacementUpload(512U, 256U, 512U << 10, false, false, 1U));
+        static_assert(ShouldUsePicaStripReplacementUpload(512U, 512U, 256U << 10, false, false, 1U));
+        static_assert(ShouldUsePicaStripReplacementUpload(512U, 512U, 1U << 20, false, false, 1U));
+        static_assert(ShouldUsePicaStripReplacementUpload(1024U, 1024U, 5U << 20, false, false, 1U));
+        static_assert(ShouldUsePicaStripReplacementUpload(2048U, 2048U, 21U << 20, false, false, 1U));
+        static_assert(ShouldUsePicaStripReplacementUpload(2048U, 1000U, 2048000U, false, false, 1U));
+        static_assert(ShouldUsePicaStripReplacementUpload(1004U, 1004U, 1008016U, false, false, 1U));
+        static_assert(!ShouldUsePicaStripReplacementUpload(2048U, 2048U, 16U << 20, true, false, 1U));
+        static_assert(!ShouldUsePicaStripReplacementUpload(2048U, 2048U, 16U << 20, false, true, 1U));
+        static_assert(!ShouldUsePicaStripReplacementUpload(2048U, 2048U, 16U << 20, false, false, 0U));
+    }
+
+    // 4. Strip geometry planning & bit-exact coverage + strict completion gating
+    //    across all 5 silicon-probed shapes (POT & non-POT RGBA8 and BC7, multi-mip, and 4K clamping).
+    {
+        auto verifyStripPlan = [](const char* label, uint32_t w, uint32_t h, uint32_t levels,
+                                  bool isBc, uint32_t elemBytes, uint32_t expectedMinStrips) {
+            PicaStripUploadCursor cursor{};
+            Require(cursor.Init(w, h, levels, isBc, elemBytes, kPicaStripUploadBaseRows, kPicaStripStagingSlotBytes),
+                    label);
+            Require(!cursor.IsReadyToPublish(), "cursor must not be publishable before strips run");
+
+            // Build deterministic per-mip source buffers and blank destination buffers.
+            std::vector<std::vector<uint8_t>> srcMips(levels);
+            std::vector<std::vector<uint8_t>> dstMips(levels);
+            std::vector<std::vector<uint8_t>> touchCount(levels);
+            uint64_t expectedTotalBytes = 0U;
+            for (uint32_t lv = 0U; lv < levels; ++lv) {
+                const uint32_t mw = std::max(1U, w >> lv);
+                const uint32_t mh = std::max(1U, h >> lv);
+                const uint32_t rowStride = isBc ? (((mw + 3U) / 4U) * elemBytes) : (mw * elemBytes);
+                const uint32_t rowCount = isBc ? ((mh + 3U) / 4U) : mh;
+                const uint32_t mipBytes = rowStride * rowCount;
+                srcMips[lv].resize(mipBytes);
+                dstMips[lv].assign(mipBytes, 0x55U);
+                touchCount[lv].assign(mipBytes, 0U);
+                for (uint32_t i = 0U; i < mipBytes; ++i) {
+                    srcMips[lv][i] = static_cast<uint8_t>(((i * 131U) ^ (lv * 17U) ^ (i >> 8U)) & 0xFFU);
+                }
+                expectedTotalBytes += mipBytes;
+            }
+
+            uint32_t stripCount = 0U;
+            PicaTextureStripSlice slice{};
+            while (cursor.PeekNextStrip(slice)) {
+                Require(!cursor.IsReadyToPublish(), "must NOT be ready to publish before final strip commits");
+                Require(slice.MipLevel < levels && slice.Height > 0U && slice.ByteSize > 0U &&
+                            slice.ByteSize <= kPicaStripStagingSlotBytes,
+                        "strip slice bounds and ring-slot fit");
+                if (isBc) {
+                    Require((slice.YOffset % 4U) == 0U, "BC strip YOffset must be 4-row aligned");
+                    if (!slice.IsLastOfMip) {
+                        Require((slice.Height % 4U) == 0U, "interior BC strip height must be 4-row aligned");
+                    }
+                }
+                auto& src = srcMips[slice.MipLevel];
+                auto& dst = dstMips[slice.MipLevel];
+                auto& touched = touchCount[slice.MipLevel];
+                Require(slice.SrcByteOffset <= src.size() && slice.ByteSize <= src.size() - slice.SrcByteOffset,
+                        "strip byte slice must stay within source mip buffer");
+                for (uint32_t i = 0U; i < slice.ByteSize; ++i) {
+                    const uint32_t off = slice.SrcByteOffset + i;
+                    Require(touched[off] == 0U, "strips must never overlap");
+                    touched[off] = 1U;
+                    dst[off] = src[off];
+                }
+                cursor.CommitStrip(slice);
+                ++stripCount;
+                if (!slice.IsFinalStrip) {
+                    Require(!cursor.IsReadyToPublish(),
+                            "completion gate must stay closed after non-final strip");
+                }
+            }
+            Require(cursor.IsReadyToPublish() && cursor.Completed &&
+                        stripCount >= expectedMinStrips &&
+                        cursor.StripsSubmitted == stripCount &&
+                        cursor.BytesUploaded == expectedTotalBytes &&
+                        !cursor.PeekNextStrip(slice),
+                    "cursor must complete with exact strip count and byte sum");
+            for (uint32_t lv = 0U; lv < levels; ++lv) {
+                Require(dstMips[lv] == srcMips[lv], "reconstructed mip must be bit-exact");
+                for (uint8_t t : touchCount[lv]) {
+                    Require(t == 1U, "every byte of every mip must be written exactly once");
+                }
+            }
+        };
+
+        verifyStripPlan("rgba8_2048x2048", 2048U, 2048U, 1U, false, 4U, 8U);
+        verifyStripPlan("rgba8_2048x1024_3mips", 2048U, 1024U, 3U, false, 4U, 7U);
+        verifyStripPlan("bc7_2048x2048_11mips", 2048U, 2048U, 11U, true, 16U, 16U);
+        verifyStripPlan("bc7_2048x1000", 2048U, 1000U, 1U, true, 16U, 4U);
+        verifyStripPlan("bc7_1004x1004_10mips", 1004U, 1004U, 10U, true, 16U, 13U);
+        verifyStripPlan("bc1_1004x1004_4mips", 1004U, 1004U, 4U, true, 8U, 7U);
+        verifyStripPlan("rgba8_4096x4096_clamped", 4096U, 4096U, 1U, false, 4U, 32U);
+
+        // Verify exact last-strip geometry of non-POT BC7 2048x1000 and 1004x1004.
+        PicaStripUploadCursor bcNonPot{};
+        Require(bcNonPot.Init(2048U, 1000U, 1U, true, 16U), "init 2048x1000 BC7");
+        PicaTextureStripSlice s{};
+        std::vector<PicaTextureStripSlice> slices;
+        while (bcNonPot.PeekNextStrip(s)) {
+            slices.push_back(s);
+            bcNonPot.CommitStrip(s);
+        }
+        Require(slices.size() == 4U &&
+                    slices[0].YOffset == 0U && slices[0].Height == 256U &&
+                    slices[1].YOffset == 256U && slices[1].Height == 256U &&
+                    slices[2].YOffset == 512U && slices[2].Height == 256U &&
+                    slices[3].YOffset == 768U && slices[3].Height == 232U &&
+                    slices[3].ByteSize == 58U * 512U * 16U && slices[3].IsFinalStrip,
+                "Wave 31A: 2048x1000 BC7 must split into 256, 256, 256, 232 rows (58 block rows)");
+    }
+
+    // 5. Per-frame budget clamping & multi-frame staging ring tracker.
+    {
+        // Forward progress for a full 2 MiB strip (2048x256 RGBA8) on an empty frame,
+        // then reject any further strip on the same frame.
+        PicaStripFrameBudget b{};
+        b.Reset(/*boosted=*/false);
+        uint32_t off = 999U;
+        Require(b.CanRecordStrip(2U << 20, off) && off == 0U,
+                "empty frame must allow one 2 MiB strip for guaranteed forward progress");
+        b.RecordStrip(off, 2U << 20, 400'000ULL);
+        Require(!b.CanRecordStrip(64U, off),
+                "frame must reject additional strips once 2 MiB staging slot is full");
+
+        // Time budget clamping (<= 1.0 ms): stop after cumulative elapsed >= 1.0 ms.
+        b.Reset(/*boosted=*/false);
+        Require(b.CanRecordStrip(512U << 10, off) && off == 0U, "strip 0 allowed");
+        b.RecordStrip(off, 512U << 10, 600'000ULL);
+        Require(b.CanRecordStrip(512U << 10, off) && off == (512U << 10), "strip 1 allowed under 1.0 ms");
+        b.RecordStrip(off, 512U << 10, 500'000ULL);
+        Require(!b.CanRecordStrip(4096U, off), "must clamp once frame upload time >= 1.0 ms");
+
+        // Large-strip count clamping (<= 2 large strips/frame), while small tail mips still pack.
+        b.Reset(/*boosted=*/false);
+        Require(b.CanRecordStrip(512U << 10, off) && off == 0U, "large 0");
+        b.RecordStrip(off, 512U << 10, 100'000ULL);
+        Require(b.CanRecordStrip(512U << 10, off) && off == (512U << 10), "large 1");
+        b.RecordStrip(off, 512U << 10, 100'000ULL);
+        Require(!b.CanRecordStrip(512U << 10, off), "3rd large strip must be clamped");
+        Require(b.CanRecordStrip(100U, off) && off == (1U << 20), "tiny tail mip still packs under 1.0 ms");
+        b.RecordStrip(off, 100U, 5'000ULL);
+        Require(b.CanRecordStrip(100U, off) && off == (1U << 20) + kPicaStripStagingAlignment,
+                "next slice offset must align to kPicaStripStagingAlignment (256 B)");
+
+        // 3-slot staging ring tracker with kFramesInFlight=2 never collides with in-flight slots.
+        PicaStripStagingRingTracker<3U> ring{};
+        uint32_t s0 = 99U, s0Again = 99U, s1 = 99U, s2 = 99U, s3 = 99U;
+        Require(ring.AcquireSlotForFrame(10U, 2U, s0) && s0 == 0U, "frame 10 acquires slot 0");
+        ring.NoteSlotUsedBytes(s0, 4096U);
+        Require(ring.AcquireSlotForFrame(10U, 2U, s0Again) && s0Again == 0U && ring.SlotUsedBytes(s0Again) == 4096U,
+                "same frame reuses slot 0 preserving bump offset");
+        Require(ring.AcquireSlotForFrame(11U, 2U, s1) && s1 == 1U && ring.SlotUsedBytes(s1) == 0U,
+                "frame 11 acquires distinct slot 1");
+        Require(ring.AcquireSlotForFrame(12U, 2U, s2) && s2 == 0U && ring.SlotUsedBytes(s2) == 0U,
+                "frame 12 safely recycles GPU-free slot 0 (10 + 2 <= 12) and resets offset");
+        Require(ring.AcquireSlotForFrame(13U, 2U, s3) && s3 == 1U,
+                "frame 13 safely recycles GPU-free slot 1 (11 + 2 <= 13)");
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Wave 31A async block service + strip upload planner: ok");
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;

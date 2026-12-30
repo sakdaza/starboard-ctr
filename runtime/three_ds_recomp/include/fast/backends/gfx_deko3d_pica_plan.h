@@ -21,11 +21,13 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -2530,13 +2532,20 @@ struct PicaZcullTracker {
 
 // Maximum |NearPlane| for folding PICA polygon-offset draws (DepthRange == -1,
 // small non-zero NearPlane) into hardware dkCmdBufSetDepthBias on Z24S8.
-// On Maxwell GM20B, libdeko3d's dkCmdBufSetDepthBias scales constantFactor by
-// 2.0 before writing NV9097_SET_DEPTH_BIAS, so 1.0 constantFactor unit equals
-// 1 / 2^24 (exact Z24S8 LSB, hardware-clamped to [0, 1] before Early-Z/ZCULL).
+// Calibrated on real GM20B Tegra X1 silicon (depth_bias_calib=PASS):
+// dkCmdBufSetDepthBias constantFactor U=+1024 shifts Z24S8 depth by exactly
+// +2048 ULPs (samples[n-1=0 n=4096 n+1=0], r = 2^-23 = 2 Z24 ULPs, same sign
+// as gl_FragCoord.z + NearPlane) and clamps out-of-range depth to [0, 1]
+// instead of discarding (z0 U=-1024 eq=4096, z1 U=+1024 eq=4096).
+// DepthBiasUnits stores the exact Z24S8 ULP offset (nearPlane * 2^24), and
+// multiplying by kDefaultDeko3dDepthBiasScale (0.5F) produces the exact GM20B
+// constantFactor = nearPlane * 2^23 for 1:1 Z24S8 ULP equivalence.
 inline constexpr float kPicaMaxFoldedDepthBiasNearPlane =
     Renderer3ds::kPicaMaxFoldedDepthBiasNearPlane;
 inline constexpr float kPicaZ24DepthBiasUnitsPerUnit =
     Renderer3ds::kPicaZ24DepthBiasUnitsPerUnit;
+inline constexpr uint8_t kDefaultDeko3dDepthBiasFoldMode = 1U;
+inline constexpr float kDefaultDeko3dDepthBiasScale = 0.5F;
 
 struct PicaViewportDepthPlan {
     bool Folded = false;
@@ -2547,6 +2556,15 @@ struct PicaViewportDepthPlan {
 
     bool operator==(const PicaViewportDepthPlan&) const = default;
 };
+
+// Computes the exact constantFactor passed to dkCmdBufSetDepthBias from a
+// PicaViewportDepthPlan, the calibrated GM20B scale (default 0.5F), and
+// optional depth-only prepass bias.
+[[nodiscard]] constexpr float ComputeDeko3dDepthBiasConstantFactor(
+    const PicaViewportDepthPlan& plan, float scale, bool depthOnly = false) noexcept {
+    return (plan.UseDepthBias ? plan.DepthBiasUnits * scale : 0.0F) +
+           (depthOnly ? Renderer3ds::kPicaDepthOnlyBiasUnits : 0.0F);
+}
 
 // Folds PICA affine Z-buffer transform (pica_depth = -u * depthRange + nearPlane,
 // u = -z/w in [0, 1]) into DkViewport::near = nearPlane, far = nearPlane - depthRange
@@ -7635,13 +7653,13 @@ struct PicaNormquatGsCensus {
 };
 
 // Parses config/deko3d_depth_bias_fold (first line, case-insensitive):
-//   absent / "0" / "off" / "false" / "no" -> 0 (off, default)
-//   empty / "1" / "on" / "true" / "yes" / "fold" -> 1 (fold + drop ZCULL barrier)
+//   "0" / "off" / "false" / "no" / "disable" / "disabled" -> 0 (off)
+//   absent / empty / "1" / "on" / "true" / "yes" / "fold" -> 1 (fold + drop ZCULL barrier, default)
 //   "2" / "barrier" / "keep_barrier" -> 2 (fold + keep ZCULL barrier for A/B)
 [[nodiscard]] constexpr uint8_t ParseDeko3dDepthBiasFoldConfig(
     bool filePresent, std::string_view text) noexcept {
     if (!filePresent) {
-        return 0U;
+        return kDefaultDeko3dDepthBiasFoldMode;
     }
     std::string_view line = TrimAsciiWhitespace(text);
     const size_t newline = line.find_first_of("\r\n");
@@ -7649,7 +7667,7 @@ struct PicaNormquatGsCensus {
         line = TrimAsciiWhitespace(line.substr(0U, newline));
     }
     if (line.empty()) {
-        return 1U;
+        return kDefaultDeko3dDepthBiasFoldMode;
     }
     const auto is = [&](std::string_view token) noexcept -> bool {
         if (line.size() != token.size()) {
@@ -7667,17 +7685,21 @@ struct PicaNormquatGsCensus {
     if (is("2") || is("barrier") || is("keep_barrier")) {
         return 2U;
     }
+    if (is("0") || is("off") || is("false") || is("no") || is("disable") || is("disabled")) {
+        return 0U;
+    }
     if (is("1") || is("on") || is("true") || is("yes") || is("enable") || is("enabled") || is("fold")) {
         return 1U;
     }
-    return 0U;
+    return kDefaultDeko3dDepthBiasFoldMode;
 }
 
-// Parses config/deko3d_depth_bias_scale (default 1.0F; finite non-zero float in [-16, 16]).
+// Parses config/deko3d_depth_bias_scale (default 0.5F, GM20B Z24 calibrated;
+// finite non-zero float in [-16, 16]).
 [[nodiscard]] inline float ParseDeko3dDepthBiasScaleConfig(
     bool filePresent, std::string_view text) noexcept {
     if (!filePresent) {
-        return 1.0F;
+        return kDefaultDeko3dDepthBiasScale;
     }
     std::string_view line = TrimAsciiWhitespace(text);
     const size_t newline = line.find_first_of("\r\n");
@@ -7685,14 +7707,14 @@ struct PicaNormquatGsCensus {
         line = TrimAsciiWhitespace(line.substr(0U, newline));
     }
     if (line.empty() || line.size() >= 64U) {
-        return 1.0F;
+        return kDefaultDeko3dDepthBiasScale;
     }
     char buf[64]{};
     std::memcpy(buf, line.data(), line.size());
     char* endPtr = nullptr;
     const float parsed = std::strtof(buf, &endPtr);
     if (endPtr == buf || !std::isfinite(parsed) || parsed == 0.0F || std::fabs(parsed) > 16.0F) {
-        return 1.0F;
+        return kDefaultDeko3dDepthBiasScale;
     }
     return parsed;
 }
@@ -8490,6 +8512,618 @@ class PicaUniformStreamReuseCache {
 
     std::array<Way, Ways> mWays{};
     size_t mMru = 0U;
+};
+
+// ---- Wave 31A: async block service queue & multi-frame strip upload planner ----
+
+enum class PicaBlockRequestState : uint8_t {
+    Invalid = 0U,
+    Pending = 1U,
+    Ready = 2U,
+    Failed = 3U,
+};
+
+struct PicaBlockServiceStats {
+    uint64_t Requested = 0U;
+    uint64_t Completed = 0U;
+    uint64_t Failed = 0U;
+    uint64_t Abandoned = 0U;
+    uint64_t DeferredDestroys = 0U;
+    uint64_t DestroysCompleted = 0U;
+};
+
+// Thread-safe queue decoupling GPU memory block creation and destruction from
+// the main render thread. The mutex is only ever held for O(1) queue/map
+// updates (never across dkMemBlockCreate / dkMemBlockDestroy).
+//
+// Invariants:
+//   - Deferred destroys always run ahead of new allocations on the worker so
+//     freed address space and heap capacity are reclaimed first.
+//   - AbandonBlock on a Pending request before pickup skips allocation entirely;
+//     AbandonBlock on an in-flight request instructs CompleteRequest to return
+//     false so the worker destroys the block immediately on the background thread;
+//     AbandonBlock on a Ready request moves the block into the destroy queue so
+//     the caller thread never blocks on block teardown.
+//   - DrainRemainingForShutdown collects every queued destroy and unclaimed
+//     ready block after the worker thread stops so teardown leaks zero blocks.
+template <typename BlockHandle>
+class PicaBlockServiceQueue {
+  public:
+    struct RequestDesc {
+        uint64_t Token = 0U;
+        uint32_t Bytes = 0U;
+        uint32_t Flags = 0U;
+        const char* Label = nullptr;
+    };
+
+    struct PollResult {
+        PicaBlockRequestState State = PicaBlockRequestState::Invalid;
+        BlockHandle Block{};
+    };
+
+    struct WorkItem {
+        enum class Kind : uint8_t { None = 0U, Destroy = 1U, Allocate = 2U };
+        Kind Action = Kind::None;
+        BlockHandle BlockToDestroy{};
+        RequestDesc Alloc{};
+    };
+
+    uint64_t RequestBlock(uint32_t bytes, uint32_t flags, const char* label = nullptr) {
+        if (bytes == 0U) {
+            return 0U;
+        }
+        uint64_t token = 0U;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            if (mStopped) {
+                return 0U;
+            }
+            token = ++mNextToken;
+            if (token == 0U) {
+                token = ++mNextToken;
+            }
+            Entry entry{};
+            entry.Desc = {token, bytes, flags, label};
+            entry.State = PicaBlockRequestState::Pending;
+            mEntries.emplace(token, entry);
+            mPendingOrder.push_back(token);
+            ++mStats.Requested;
+        }
+        mCv.notify_one();
+        return token;
+    }
+
+    PollResult PollBlock(uint64_t token) {
+        if (token == 0U) {
+            return {PicaBlockRequestState::Invalid, BlockHandle{}};
+        }
+        std::lock_guard<std::mutex> lock(mMutex);
+        const auto it = mEntries.find(token);
+        if (it == mEntries.end() || it->second.Abandoned) {
+            return {PicaBlockRequestState::Invalid, BlockHandle{}};
+        }
+        if (it->second.State == PicaBlockRequestState::Pending) {
+            return {PicaBlockRequestState::Pending, BlockHandle{}};
+        }
+        if (it->second.State == PicaBlockRequestState::Ready) {
+            BlockHandle block = it->second.Block;
+            mEntries.erase(it);
+            return {PicaBlockRequestState::Ready, block};
+        }
+        mEntries.erase(it);
+        return {PicaBlockRequestState::Failed, BlockHandle{}};
+    }
+
+    void AbandonBlock(uint64_t token) {
+        if (token == 0U) {
+            return;
+        }
+        bool notifyWorker = false;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            const auto it = mEntries.find(token);
+            if (it == mEntries.end()) {
+                return;
+            }
+            if (it->second.State == PicaBlockRequestState::Ready) {
+                if (it->second.Block != BlockHandle{}) {
+                    mDestroyQueue.push_back(it->second.Block);
+                    ++mStats.DeferredDestroys;
+                    notifyWorker = true;
+                }
+                ++mStats.Abandoned;
+                mEntries.erase(it);
+            } else if (it->second.State == PicaBlockRequestState::Failed) {
+                mEntries.erase(it);
+            } else if (!it->second.Abandoned) {
+                it->second.Abandoned = true;
+                ++mStats.Abandoned;
+                if (!it->second.InFlight) {
+                    // Worker will skip this token when popping mPendingOrder.
+                    notifyWorker = true;
+                }
+            }
+        }
+        if (notifyWorker) {
+            mCv.notify_one();
+        }
+    }
+
+    void DeferDestroy(BlockHandle block) {
+        if (block == BlockHandle{}) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            mDestroyQueue.push_back(block);
+            ++mStats.DeferredDestroys;
+        }
+        mCv.notify_one();
+    }
+
+    bool TryPopWork(WorkItem& out) {
+        std::lock_guard<std::mutex> lock(mMutex);
+        return PopWorkLocked(out);
+    }
+
+    bool WaitForWork(WorkItem& out) {
+        std::unique_lock<std::mutex> lock(mMutex);
+        while (true) {
+            if (PopWorkLocked(out)) {
+                return true;
+            }
+            if (mStopped) {
+                out = {};
+                return false;
+            }
+            mCv.wait(lock);
+        }
+    }
+
+    // Called by the worker after allocating a block for `token`.
+    // Returns true if the queue stored the result; returns false if the request
+    // was abandoned or stopped while in flight, in which case the worker MUST
+    // immediately destroy `block` (if non-null) and call NoteDestroyCompleted().
+    bool CompleteRequest(uint64_t token, BlockHandle block) {
+        std::lock_guard<std::mutex> lock(mMutex);
+        const auto it = mEntries.find(token);
+        if (it == mEntries.end()) {
+            if (block != BlockHandle{}) {
+                ++mStats.DeferredDestroys;
+            }
+            return false;
+        }
+        if (it->second.Abandoned || mStopped) {
+            mEntries.erase(it);
+            if (block != BlockHandle{}) {
+                ++mStats.DeferredDestroys;
+            }
+            return false;
+        }
+        it->second.InFlight = false;
+        if (block != BlockHandle{}) {
+            it->second.State = PicaBlockRequestState::Ready;
+            it->second.Block = block;
+            ++mStats.Completed;
+        } else {
+            it->second.State = PicaBlockRequestState::Failed;
+            ++mStats.Failed;
+        }
+        return true;
+    }
+
+    void NoteDestroyCompleted() {
+        std::lock_guard<std::mutex> lock(mMutex);
+        ++mStats.DestroysCompleted;
+    }
+
+    void RequestStop() {
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            mStopped = true;
+        }
+        mCv.notify_all();
+    }
+
+    void DrainRemainingForShutdown(std::vector<BlockHandle>& blocksToDestroy) {
+        std::lock_guard<std::mutex> lock(mMutex);
+        while (!mDestroyQueue.empty()) {
+            if (mDestroyQueue.front() != BlockHandle{}) {
+                blocksToDestroy.push_back(mDestroyQueue.front());
+            }
+            mDestroyQueue.pop_front();
+        }
+        for (auto& [token, entry] : mEntries) {
+            (void)token;
+            if (entry.State == PicaBlockRequestState::Ready && entry.Block != BlockHandle{}) {
+                blocksToDestroy.push_back(entry.Block);
+            }
+        }
+        mEntries.clear();
+        mPendingOrder.clear();
+    }
+
+    void Reset() {
+        std::lock_guard<std::mutex> lock(mMutex);
+        mStopped = false;
+        mEntries.clear();
+        mPendingOrder.clear();
+        mDestroyQueue.clear();
+        mStats = {};
+    }
+
+    [[nodiscard]] PicaBlockServiceStats Stats() const {
+        std::lock_guard<std::mutex> lock(mMutex);
+        return mStats;
+    }
+
+    [[nodiscard]] size_t PendingDestroyCount() const {
+        std::lock_guard<std::mutex> lock(mMutex);
+        return mDestroyQueue.size();
+    }
+
+    [[nodiscard]] size_t ActiveRequestCount() const {
+        std::lock_guard<std::mutex> lock(mMutex);
+        return mEntries.size();
+    }
+
+  private:
+    struct Entry {
+        RequestDesc Desc{};
+        PicaBlockRequestState State = PicaBlockRequestState::Pending;
+        BlockHandle Block{};
+        bool InFlight = false;
+        bool Abandoned = false;
+    };
+
+    bool PopWorkLocked(WorkItem& out) {
+        out = {};
+        if (!mDestroyQueue.empty()) {
+            out.Action = WorkItem::Kind::Destroy;
+            out.BlockToDestroy = mDestroyQueue.front();
+            mDestroyQueue.pop_front();
+            return true;
+        }
+        while (!mPendingOrder.empty()) {
+            const uint64_t token = mPendingOrder.front();
+            mPendingOrder.pop_front();
+            const auto it = mEntries.find(token);
+            if (it == mEntries.end()) {
+                continue;
+            }
+            if (it->second.Abandoned || mStopped) {
+                mEntries.erase(it);
+                continue;
+            }
+            it->second.InFlight = true;
+            out.Action = WorkItem::Kind::Allocate;
+            out.Alloc = it->second.Desc;
+            return true;
+        }
+        return false;
+    }
+
+    mutable std::mutex mMutex;
+    std::condition_variable mCv;
+    std::unordered_map<uint64_t, Entry> mEntries;
+    std::deque<uint64_t> mPendingOrder;
+    std::deque<BlockHandle> mDestroyQueue;
+    uint64_t mNextToken = 0U;
+    bool mStopped = false;
+    PicaBlockServiceStats mStats{};
+};
+
+// Large replacement textures (>= 512x512 or >= 512 KiB staged) stream via
+// bounded horizontal row strips into a reusable staging ring; small textures
+// (< 512 KiB and smaller than 512x512, e.g. UI icons / small sprites) stay on
+// the immediate single-shot upload path so UI renders on Frame 1.
+inline constexpr uint32_t kPicaStripUploadMinDim = 512U;
+inline constexpr uint64_t kPicaStripUploadMinBytes = 512ULL << 10;
+inline constexpr uint32_t kPicaStripUploadBaseRows = 256U;
+inline constexpr uint32_t kPicaStripStagingSlotBytes = 2U << 20;
+inline constexpr uint32_t kPicaStripStagingRingSlots = 3U;
+inline constexpr uint32_t kPicaStripStagingAlignment = 256U;
+inline constexpr uint64_t kPicaStripFrameBudgetNs = 1'000'000ULL;
+inline constexpr uint64_t kPicaStripFrameBoostBudgetNs = 2'000'000ULL;
+inline constexpr uint32_t kPicaStripMaxLargeStripsPerFrame = 2U;
+inline constexpr uint32_t kPicaStripMaxLargeStripsBoost = 4U;
+inline constexpr uint32_t kPicaStripLargeStripBytes = 512U << 10;
+inline constexpr uint32_t kPicaStripMaxTotalStripsPerFrame = 16U;
+inline constexpr uint64_t kPicaStripAbandonIdleFrames = 180U;
+inline constexpr size_t kPicaMaxPendingStripUploads = 8U;
+
+[[nodiscard]] constexpr bool ShouldUsePicaStripReplacementUpload(
+    uint32_t width, uint32_t height, uint64_t totalStagingBytes,
+    bool hasRenderThreadTransform, bool expandToRgba8, uint64_t sourceId) noexcept {
+    if (sourceId == 0U || width == 0U || height == 0U || totalStagingBytes == 0U ||
+        hasRenderThreadTransform || expandToRgba8) {
+        return false;
+    }
+    return totalStagingBytes >= kPicaStripUploadMinBytes ||
+           (width >= kPicaStripUploadMinDim && height >= kPicaStripUploadMinDim);
+}
+
+// Computes the horizontal strip height (in texel rows) for a single mip level:
+//   - Always <= baseStripRows (default 256) and sized so one strip fits in
+//     maxStripBytes (default 2 MiB, >= 1 row or >= 4 rows for BC).
+//   - Always a non-zero multiple of 4 rows for 4x4 block-compressed formats
+//     (BC1/BC3/BC7/ETC2), matching the 7/7 bit-exact strip_copy_probe pattern
+//     verified on GM20B Tegra X1 silicon.
+[[nodiscard]] inline uint32_t ComputePicaMipStripHeight(
+    uint32_t mipWidth, uint32_t mipHeight, bool isBlockCompressed, uint32_t elemBytes,
+    uint32_t baseStripRows = kPicaStripUploadBaseRows,
+    uint32_t maxStripBytes = kPicaStripStagingSlotBytes) noexcept {
+    if (mipWidth == 0U || mipHeight == 0U || elemBytes == 0U) {
+        return 0U;
+    }
+    const uint64_t rowStride = isBlockCompressed
+                                   ? (((static_cast<uint64_t>(mipWidth) + 3ULL) / 4ULL) *
+                                      static_cast<uint64_t>(elemBytes))
+                                   : (static_cast<uint64_t>(mipWidth) * static_cast<uint64_t>(elemBytes));
+    if (rowStride == 0U) {
+        return 0U;
+    }
+    uint32_t stripRows = std::max<uint32_t>(isBlockCompressed ? 4U : 1U, baseStripRows);
+    if (isBlockCompressed) {
+        stripRows = (stripRows + 3U) & ~3U;
+        const uint64_t maxBlockRows =
+            std::max<uint64_t>(1ULL, static_cast<uint64_t>(maxStripBytes) / rowStride);
+        const uint64_t maxPixelRows = maxBlockRows * 4ULL;
+        if (static_cast<uint64_t>(stripRows) > maxPixelRows) {
+            stripRows = static_cast<uint32_t>(maxPixelRows);
+        }
+    } else {
+        const uint64_t maxPixelRows =
+            std::max<uint64_t>(1ULL, static_cast<uint64_t>(maxStripBytes) / rowStride);
+        if (static_cast<uint64_t>(stripRows) > maxPixelRows) {
+            stripRows = static_cast<uint32_t>(maxPixelRows);
+        }
+    }
+    return std::max<uint32_t>(isBlockCompressed ? 4U : 1U, stripRows);
+}
+
+struct PicaTextureStripSlice {
+    uint32_t MipLevel = 0U;
+    uint32_t MipWidth = 0U;
+    uint32_t MipHeight = 0U;
+    uint32_t YOffset = 0U;
+    uint32_t Height = 0U;
+    uint32_t SrcByteOffset = 0U;
+    uint32_t ByteSize = 0U;
+    uint32_t RowStride = 0U;
+    bool IsLastOfMip = false;
+    bool IsFinalStrip = false;
+};
+
+enum class PicaStripUploadPhase : uint8_t {
+    WaitingForBlock = 0U,
+    WaitingForSlab = 1U,
+    Uploading = 2U,
+    Completed = 3U,
+    Abandoned = 4U,
+    Failed = 5U,
+};
+
+struct PicaStripUploadCursor {
+    uint32_t BaseWidth = 0U;
+    uint32_t BaseHeight = 0U;
+    uint32_t MipLevels = 0U;
+    uint32_t ElemBytes = 0U;
+    bool IsBlockCompressed = false;
+    uint32_t BaseStripRows = kPicaStripUploadBaseRows;
+    uint32_t MaxStripBytes = kPicaStripStagingSlotBytes;
+
+    uint32_t NextMip = 0U;
+    uint32_t NextY = 0U;
+    uint32_t StripsSubmitted = 0U;
+    uint64_t BytesUploaded = 0U;
+    bool Completed = false;
+
+    bool Init(uint32_t width, uint32_t height, uint32_t mipLevels, bool isBlockCompressed,
+              uint32_t elemBytes, uint32_t baseStripRows = kPicaStripUploadBaseRows,
+              uint32_t maxStripBytes = kPicaStripStagingSlotBytes) noexcept {
+        if (width == 0U || height == 0U || mipLevels == 0U || mipLevels > kMaxPicaMipLevels ||
+            elemBytes == 0U || maxStripBytes == 0U) {
+            *this = {};
+            return false;
+        }
+        if (isBlockCompressed && elemBytes != 8U && elemBytes != 16U) {
+            *this = {};
+            return false;
+        }
+        if (!isBlockCompressed && elemBytes != 1U && elemBytes != 2U && elemBytes != 4U) {
+            *this = {};
+            return false;
+        }
+        BaseWidth = width;
+        BaseHeight = height;
+        MipLevels = mipLevels;
+        ElemBytes = elemBytes;
+        IsBlockCompressed = isBlockCompressed;
+        BaseStripRows = std::max<uint32_t>(isBlockCompressed ? 4U : 1U, baseStripRows);
+        MaxStripBytes = maxStripBytes;
+        NextMip = 0U;
+        NextY = 0U;
+        StripsSubmitted = 0U;
+        BytesUploaded = 0U;
+        Completed = false;
+        return true;
+    }
+
+    [[nodiscard]] bool PeekNextStrip(PicaTextureStripSlice& out) const noexcept {
+        out = {};
+        if (Completed || MipLevels == 0U || NextMip >= MipLevels || BaseWidth == 0U || BaseHeight == 0U) {
+            return false;
+        }
+        const uint32_t mw = std::max<uint32_t>(1U, BaseWidth >> NextMip);
+        const uint32_t mh = std::max<uint32_t>(1U, BaseHeight >> NextMip);
+        if (NextY >= mh) {
+            return false;
+        }
+        const uint64_t rowStride64 =
+            IsBlockCompressed
+                ? (((static_cast<uint64_t>(mw) + 3ULL) / 4ULL) * static_cast<uint64_t>(ElemBytes))
+                : (static_cast<uint64_t>(mw) * static_cast<uint64_t>(ElemBytes));
+        const uint32_t stripH =
+            ComputePicaMipStripHeight(mw, mh, IsBlockCompressed, ElemBytes, BaseStripRows, MaxStripBytes);
+        if (rowStride64 == 0U || rowStride64 > UINT32_MAX || stripH == 0U) {
+            return false;
+        }
+        const uint32_t sh = std::min<uint32_t>(stripH, mh - NextY);
+        const uint64_t srcRowIndex = IsBlockCompressed ? (static_cast<uint64_t>(NextY) / 4ULL)
+                                                       : static_cast<uint64_t>(NextY);
+        const uint64_t stripRowCount = IsBlockCompressed ? ((static_cast<uint64_t>(sh) + 3ULL) / 4ULL)
+                                                         : static_cast<uint64_t>(sh);
+        const uint64_t srcOffset64 = srcRowIndex * rowStride64;
+        const uint64_t byteSize64 = stripRowCount * rowStride64;
+        if (srcOffset64 > UINT32_MAX || byteSize64 == 0U || byteSize64 > UINT32_MAX) {
+            return false;
+        }
+        out.MipLevel = NextMip;
+        out.MipWidth = mw;
+        out.MipHeight = mh;
+        out.YOffset = NextY;
+        out.Height = sh;
+        out.SrcByteOffset = static_cast<uint32_t>(srcOffset64);
+        out.ByteSize = static_cast<uint32_t>(byteSize64);
+        out.RowStride = static_cast<uint32_t>(rowStride64);
+        out.IsLastOfMip = (NextY + sh >= mh);
+        out.IsFinalStrip = out.IsLastOfMip && (NextMip + 1U >= MipLevels);
+        return true;
+    }
+
+    void CommitStrip(const PicaTextureStripSlice& strip) noexcept {
+        if (Completed) {
+            return;
+        }
+        ++StripsSubmitted;
+        BytesUploaded += strip.ByteSize;
+        if (strip.IsLastOfMip) {
+            ++NextMip;
+            NextY = 0U;
+            if (NextMip >= MipLevels) {
+                Completed = true;
+            }
+        } else {
+            NextY = strip.YOffset + strip.Height;
+        }
+    }
+
+    // Strictly false until every strip of every mip level has been committed so
+    // no half-uploaded texture is ever published to the descriptor table.
+    [[nodiscard]] bool IsReadyToPublish() const noexcept { return Completed; }
+};
+
+struct PicaStripFrameBudget {
+    uint64_t MaxNs = kPicaStripFrameBudgetNs;
+    uint32_t MaxBytes = kPicaStripStagingSlotBytes;
+    uint32_t MaxLargeStrips = kPicaStripMaxLargeStripsPerFrame;
+    uint32_t MaxTotalStrips = kPicaStripMaxTotalStripsPerFrame;
+    uint32_t LargeStripBytes = kPicaStripLargeStripBytes;
+    uint32_t Alignment = kPicaStripStagingAlignment;
+
+    uint64_t UsedNs = 0U;
+    uint32_t UsedBytes = 0U;
+    uint32_t LargeStripsDone = 0U;
+    uint32_t TotalStripsDone = 0U;
+
+    void Reset(bool boosted = false, uint64_t customMaxNs = 0U, uint32_t customMaxBytes = 0U,
+               uint32_t initialUsedBytes = 0U, uint32_t customMaxLargeStrips = 0U) noexcept {
+        MaxNs = customMaxNs != 0U ? customMaxNs
+                                  : (boosted ? kPicaStripFrameBoostBudgetNs : kPicaStripFrameBudgetNs);
+        MaxBytes = customMaxBytes != 0U ? customMaxBytes : kPicaStripStagingSlotBytes;
+        MaxLargeStrips = customMaxLargeStrips != 0U
+                             ? customMaxLargeStrips
+                             : (boosted ? kPicaStripMaxLargeStripsBoost : kPicaStripMaxLargeStripsPerFrame);
+        MaxTotalStrips = boosted ? (kPicaStripMaxTotalStripsPerFrame * 2U) : kPicaStripMaxTotalStripsPerFrame;
+        UsedNs = 0U;
+        UsedBytes = initialUsedBytes;
+        LargeStripsDone = 0U;
+        TotalStripsDone = 0U;
+    }
+
+    [[nodiscard]] bool CanRecordStrip(uint32_t stripBytes, uint32_t& outAlignedOffset) const noexcept {
+        if (stripBytes == 0U || Alignment == 0U) {
+            return false;
+        }
+        const uint64_t aligned = (static_cast<uint64_t>(UsedBytes) + (Alignment - 1U)) &
+                                 ~static_cast<uint64_t>(Alignment - 1U);
+        if (aligned > MaxBytes || stripBytes > MaxBytes - static_cast<uint32_t>(aligned)) {
+            return false;
+        }
+        if (TotalStripsDone > 0U) {
+            if (UsedNs >= MaxNs || TotalStripsDone >= MaxTotalStrips) {
+                return false;
+            }
+            if (stripBytes >= LargeStripBytes && LargeStripsDone >= MaxLargeStrips) {
+                return false;
+            }
+        }
+        outAlignedOffset = static_cast<uint32_t>(aligned);
+        return true;
+    }
+
+    void RecordStrip(uint32_t alignedOffset, uint32_t stripBytes, uint64_t elapsedNs) noexcept {
+        UsedBytes = alignedOffset + stripBytes;
+        UsedNs += elapsedNs;
+        ++TotalStripsDone;
+        if (stripBytes >= LargeStripBytes) {
+            ++LargeStripsDone;
+        }
+    }
+};
+
+// Tracks multi-frame GPU-safe ownership of the fixed-size strip staging ring
+// slots (kPicaStripStagingRingSlots >= kFramesInFlight + 1).
+template <uint32_t RingSlots = kPicaStripStagingRingSlots>
+class PicaStripStagingRingTracker {
+  public:
+    static_assert(RingSlots >= 2U);
+
+    void Reset() noexcept {
+        for (auto& slot : mSlots) {
+            slot = {};
+        }
+    }
+
+    [[nodiscard]] bool AcquireSlotForFrame(uint64_t frame, uint64_t framesInFlight,
+                                           uint32_t& outSlotIndex) noexcept {
+        for (uint32_t i = 0U; i < RingSlots; ++i) {
+            if (mSlots[i].Used && mSlots[i].LastUsedFrame == frame) {
+                outSlotIndex = i;
+                return true;
+            }
+        }
+        for (uint32_t i = 0U; i < RingSlots; ++i) {
+            if (!mSlots[i].Used || (mSlots[i].LastUsedFrame + framesInFlight <= frame)) {
+                mSlots[i].Used = true;
+                mSlots[i].LastUsedFrame = frame;
+                mSlots[i].UsedBytes = 0U;
+                outSlotIndex = i;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] uint32_t SlotUsedBytes(uint32_t slotIndex) const noexcept {
+        return slotIndex < RingSlots ? mSlots[slotIndex].UsedBytes : 0U;
+    }
+
+    void NoteSlotUsedBytes(uint32_t slotIndex, uint32_t usedBytes) noexcept {
+        if (slotIndex < RingSlots) {
+            mSlots[slotIndex].UsedBytes = usedBytes;
+        }
+    }
+
+  private:
+    struct SlotState {
+        bool Used = false;
+        uint64_t LastUsedFrame = 0U;
+        uint32_t UsedBytes = 0U;
+    };
+
+    std::array<SlotState, RingSlots> mSlots{};
 };
 
 } // namespace Fast::Deko3d

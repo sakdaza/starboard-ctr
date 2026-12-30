@@ -484,6 +484,82 @@ void Device::DestroyBlock(DkMemBlock block) noexcept {
     dkMemBlockDestroy(block);
 }
 
+void Device::StartBlockService() noexcept {
+    StopBlockService();
+    if (mDevice == nullptr) {
+        return;
+    }
+    mBlockService.Reset();
+    mBlockServiceRunning.store(true, std::memory_order_release);
+    mBlockServiceThread = std::thread(&Device::BlockServiceLoop, this);
+}
+
+void Device::StopBlockService() noexcept {
+    mBlockServiceRunning.store(false, std::memory_order_release);
+    mBlockService.RequestStop();
+    if (mBlockServiceThread.joinable()) {
+        mBlockServiceThread.join();
+    }
+    std::vector<DkMemBlock> leftovers;
+    mBlockService.DrainRemainingForShutdown(leftovers);
+    for (DkMemBlock block : leftovers) {
+        DestroyBlock(block);
+    }
+}
+
+void Device::BlockServiceLoop() noexcept {
+    // Park async dkMemBlockCreate / dkMemBlockDestroy at low priority on Core 1
+    // so GPU page-table allocation and teardown never preempt rendering on Core 2.
+    if (R_FAILED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1U << 1))) {
+        (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x6U);
+    }
+    (void)svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
+    PicaBlockServiceQueue<DkMemBlock>::WorkItem item{};
+    while (mBlockService.WaitForWork(item)) {
+        if (item.Action == PicaBlockServiceQueue<DkMemBlock>::WorkItem::Kind::Destroy) {
+            DestroyBlock(item.BlockToDestroy);
+            mBlockService.NoteDestroyCompleted();
+        } else if (item.Action == PicaBlockServiceQueue<DkMemBlock>::WorkItem::Kind::Allocate) {
+            DkMemBlock block = MakeDeviceBlock(mDevice, item.Alloc.Bytes, item.Alloc.Flags, item.Alloc.Label);
+            if (!mBlockService.CompleteRequest(item.Alloc.Token, block) && block != nullptr) {
+                DestroyBlock(block);
+                mBlockService.NoteDestroyCompleted();
+            }
+        }
+    }
+}
+
+uint64_t Device::RequestBlockAsync(uint32_t size, uint32_t flags, const char* what) {
+    if (mDevice == nullptr || size == 0U || !mBlockServiceRunning.load(std::memory_order_acquire)) {
+        return 0U;
+    }
+    const uint32_t aligned = AlignUp(size, DK_MEMBLOCK_ALIGNMENT);
+    return mBlockService.RequestBlock(aligned, flags, what);
+}
+
+PicaBlockServiceQueue<DkMemBlock>::PollResult Device::PollBlockAsync(uint64_t token) {
+    return mBlockService.PollBlock(token);
+}
+
+void Device::AbandonBlockAsync(uint64_t token) {
+    mBlockService.AbandonBlock(token);
+}
+
+void Device::DeferDestroyBlock(DkMemBlock block) noexcept {
+    if (block == nullptr) {
+        return;
+    }
+    if (mBlockServiceRunning.load(std::memory_order_acquire)) {
+        mBlockService.DeferDestroy(block);
+        return;
+    }
+    DestroyBlock(block);
+}
+
+PicaBlockServiceStats Device::BlockServiceStats() const {
+    return mBlockService.Stats();
+}
+
 bool EarlyBootStart(uint32_t canvasWidth, uint32_t canvasHeight) noexcept {
     if (canvasWidth == 0U || canvasHeight == 0U) {
         return false;
@@ -999,6 +1075,7 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
         Log("present thread on (config/deko3d_present_thread)%s",
             mMailbox ? ", mailbox (config/deko3d_present_mailbox)" : "");
     }
+    StartBlockService();
     gPerfSyncCheck.store(mSyncCheck, std::memory_order_relaxed);
     gPerfLive.store(true, std::memory_order_release);
     Log("deko3d: ready (window image %u KiB x %u, %u frames in flight, zcull %s)", imageSize >> 10, mSwapchainCount,
@@ -1343,6 +1420,7 @@ void Device::Destroy() noexcept {
     if (mQueue != nullptr && !dkQueueIsInErrorState(mQueue)) {
         dkQueueWaitIdle(mQueue);
     }
+    StopBlockService();
     {
         const std::lock_guard<std::mutex> lock(mThumbMutex);
         mThumbCaptureRequested.store(false, std::memory_order_release);

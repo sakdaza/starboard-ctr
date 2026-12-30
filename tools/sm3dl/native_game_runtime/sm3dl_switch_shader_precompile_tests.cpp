@@ -2517,6 +2517,43 @@ void RunSyntheticTests() {
                 "Wave 30B: ResolveShaderPrecompileCodeBinPath must fall back to manifestDir/code.bin if base is absent");
     }
 
+    // Wave 31A: ExtractStaticSm3dlShadersWithOptions must produce identical
+    // StateKeys / translated job keys and GLSL regardless of PicaDepthBiasFoldMode 0 vs 1.
+    {
+        const std::filesystem::path foldInvDir = tmpDir / "depth_bias_fold_inv";
+        std::filesystem::create_directories(foldInvDir, ec);
+        const std::filesystem::path extraStatesFile = tmpDir / "depth_bias_fold_inv_extra.txt";
+        {
+            std::ofstream f(extraStatesFile, std::ios::binary | std::ios::trunc);
+            f << "080=1 0c0=1 0c2=0\n"
+              << "080=1 0e0=5 0c0=1 0c2=0 explicit_depth=1\n"
+              << "080=3 104=61 0c0=1 0c2=0 depth_write=0\n";
+        }
+        const uint8_t prevMode = Fast::Renderer3ds::PicaDepthBiasFoldMode();
+        std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> jobsMode0;
+        std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> jobsMode1;
+        Sm3dlNativeGame::StaticPrecompileExtractOptions opts{};
+        opts.FastMathDialect = Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV11;
+        opts.ExtraFragmentStatesPath = extraStatesFile;
+        opts.SingleThreaded = true;
+        std::string extractErr;
+        Fast::Renderer3ds::SetPicaDepthBiasFoldMode(0U);
+        const bool ok0 = Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
+            foldInvDir, {}, jobsMode0, opts, nullptr, &extractErr);
+        Fast::Renderer3ds::SetPicaDepthBiasFoldMode(1U);
+        const bool ok1 = Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
+            foldInvDir, {}, jobsMode1, opts, nullptr, &extractErr);
+        Fast::Renderer3ds::SetPicaDepthBiasFoldMode(prevMode);
+        Require(ok0 && ok1 && !jobsMode0.empty() && jobsMode0.size() == jobsMode1.size(),
+                "Wave 31A: ExtractStaticSm3dlShadersWithOptions must succeed with identical job counts across fold mode 0 vs 1");
+        for (size_t i = 0U; i < jobsMode0.size(); ++i) {
+            Require(jobsMode0[i].Stage == jobsMode1[i].Stage &&
+                        jobsMode0[i].Key == jobsMode1[i].Key &&
+                        jobsMode0[i].Glsl == jobsMode1[i].Glsl,
+                    "Wave 31A: ExtractStaticSm3dlShadersWithOptions must emit identical shader keys and GLSL across fold mode 0 vs 1");
+        }
+    }
+
     std::filesystem::remove_all(tmpDir, ec);
 }
 

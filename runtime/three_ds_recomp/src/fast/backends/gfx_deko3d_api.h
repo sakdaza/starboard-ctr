@@ -486,8 +486,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mPicaNormquatAlignGeometry = nullptr; // embedded normquat alignment GS
     uint8_t mNormquatGsMode = Deko3d::kDeko3dNormquatGsModeAuto; // config/deko3d_normquat_gs
     bool mCutoutPrepass = false; // config/deko3d_cutout_prepass (two-pass early-Z alpha cutouts; off by default)
-    uint8_t mDepthBiasFoldMode = 0U; // config/deko3d_depth_bias_fold (0=off, 1=fold, 2=fold+keep zcull barrier)
-    float mDepthBiasScale = 1.0F;    // config/deko3d_depth_bias_scale (default 1.0F)
+    uint8_t mDepthBiasFoldMode = Deko3d::kDefaultDeko3dDepthBiasFoldMode; // config/deko3d_depth_bias_fold (0=off, 1=fold [default], 2=fold+keep zcull barrier)
+    float mDepthBiasScale = Deko3d::kDefaultDeko3dDepthBiasScale;         // config/deko3d_depth_bias_scale (default 0.5F, GM20B Z24 calibrated)
     // config/deko3d_index_base_reuse: indexed PICA draws above the bound index
     // address use firstIndex instead of a new dkCmdBufBindIdxBuffer ("0": one
     // bind per index address, for hardware A/B).
