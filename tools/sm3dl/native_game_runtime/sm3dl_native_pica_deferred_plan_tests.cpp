@@ -2223,6 +2223,38 @@ void TestWave38GuardedPrimaryAlphaCache() {
     }
 }
 
+void TestWave40OutOfLineShaderSourceCacheLifecycle() {
+    Sm3dlPicaDrawSubmission sub = MakeSubmission(700U, 0U, 0x18000000U, false);
+    Sm3dlPicaVulkanShaderSourceCache cache;
+    Sm3dlPicaVulkanDrawPlan plan;
+    std::string err;
+    Require(BuildSm3dlPicaVulkanDrawPlan(sub, plan, &err, &cache), err);
+    Require(!cache.VertexStructuralStates.empty(),
+            "Wave 40: populated shader cache must hold VertexStructuralStates");
+
+    // Copy construct, copy assign, move construct, and move assign must all invoke
+    // out-of-line special members cleanly with valid shared_ptr reference counts.
+    Sm3dlPicaVulkanShaderSourceCache copied(cache);
+    Require(copied.VertexStructuralStates.size() == cache.VertexStructuralStates.size(),
+            "Wave 40: copy-constructed cache preserves VertexStructuralStates");
+    Sm3dlPicaVulkanShaderSourceCache assigned;
+    assigned = copied;
+    Require(assigned.VertexStructuralStates.size() == cache.VertexStructuralStates.size(),
+            "Wave 40: copy-assigned cache preserves VertexStructuralStates");
+    Sm3dlPicaVulkanShaderSourceCache moved(std::move(assigned));
+    Require(moved.VertexStructuralStates.size() == cache.VertexStructuralStates.size(),
+            "Wave 40: move-constructed cache preserves VertexStructuralStates");
+    Sm3dlPicaVulkanShaderSourceCache moveAssigned;
+    moveAssigned = std::move(moved);
+    Require(moveAssigned.VertexStructuralStates.size() == cache.VertexStructuralStates.size(),
+            "Wave 40: move-assigned cache preserves VertexStructuralStates");
+
+    Sm3dlPicaVulkanDrawPlan plan2;
+    Require(BuildSm3dlPicaVulkanDrawPlan(sub, plan2, &err, &moveAssigned), err);
+    Require(moveAssigned.VertexHits >= 1U,
+            "Wave 40: moved cache continues serving hits cleanly");
+}
+
 int main() {
     TestPlanBuildAllocations();
     TestResolvedFrameOutlivesItsBatch(true);
@@ -2241,6 +2273,7 @@ int main() {
     TestPredecodeBurstAndIncrementalPromptness();
     TestWave37PrimaryAlphaCacheClearQuadAndEarlyConstWProbe();
     TestWave38GuardedPrimaryAlphaCache();
+    TestWave40OutOfLineShaderSourceCacheLifecycle();
     std::cout << "sm3dl_native_pica_deferred_plan_tests: ok\n";
     return 0;
 }

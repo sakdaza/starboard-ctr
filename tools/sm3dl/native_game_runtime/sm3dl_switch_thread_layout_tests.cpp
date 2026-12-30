@@ -1,6 +1,7 @@
 // Switch thread policy (sm3dl_switch_thread_layout.h): role ->
 // priority/cores per layout, parsing of config/thread_layout.
 #include "sm3dl_switch_thread_layout.h"
+#include "sm3dl_switch_threads.h"
 #include "../../../runtime/three_ds_recomp/include/fast/backends/pica_ab_cycle.h"
 
 #include <cstdlib>
@@ -212,6 +213,47 @@ void TestAbCyclePlan0() {
             "ab_cycle must recognize variant name plan0");
 }
 
+void TestWorkerThreadAccounting() {
+    size_t live = 0U;
+
+    // 1. Nested libnx threadCreate -> RunThreadEntry -> pthread_wrapper -> RunPlaced ->
+    //    normal return -> pthread_exit(): must count +1 on enter, -1 on RunPlaced exit,
+    //    and treat any subsequent pthread_key destructor or RunThreadEntry unwind as no-op.
+    SwitchWorkerAccountingState pthreadState{};
+    Require(TryAcquireSwitchWorkerAccounting(pthreadState, live) && live == 1U &&
+                pthreadState.ThreadAccounted && pthreadState.ThreadRegistered,
+            "RunThreadEntry acquire counts worker once");
+    Require(!TryAcquireSwitchWorkerAccounting(pthreadState, live) && live == 1U,
+            "nested RunPlaced acquire must not double-count");
+    Require(TryReleaseSwitchWorkerAccounting(pthreadState, live) && live == 0U &&
+                !pthreadState.ThreadAccounted && !pthreadState.ThreadRegistered,
+            "RunPlaced exit guard must release nested worker accounting before pthread_exit");
+    Require(!TryReleaseSwitchWorkerAccounting(pthreadState, live) && live == 0U,
+            "idempotent second release (pthread_key destructor / RunThreadEntry) must be a no-op");
+
+    // 2. Explicit pthread_exit() skipping RunPlaced's stack unwind: pthread_key destructor releases.
+    SwitchWorkerAccountingState explicitExitState{};
+    Require(TryAcquireSwitchWorkerAccounting(explicitExitState, live) && live == 1U,
+            "explicit pthread_exit worker acquires once");
+    Require(!TryAcquireSwitchWorkerAccounting(explicitExitState, live) && live == 1U,
+            "nested acquire stays 1");
+    Require(TryReleaseSwitchWorkerAccounting(explicitExitState, live) && live == 0U &&
+                !explicitExitState.ThreadAccounted,
+            "pthread_key destructor releases worker on explicit pthread_exit");
+
+    // 3. Direct threadCreate (non-pthread) + concurrent workers: exact +N -> 0.
+    SwitchWorkerAccountingState directA{}, directB{};
+    Require(TryAcquireSwitchWorkerAccounting(directA, live) &&
+                TryAcquireSwitchWorkerAccounting(directB, live) && live == 2U,
+            "two direct workers count as 2");
+    Require(TryReleaseSwitchWorkerAccounting(directA, live) && live == 1U,
+            "releasing first direct worker leaves 1");
+    Require(TryReleaseSwitchWorkerAccounting(directB, live) && live == 0U,
+            "releasing second direct worker leaves 0");
+    Require(!TryReleaseSwitchWorkerAccounting(directB, live) && live == 0U,
+            "releasing already-released worker never underflows");
+}
+
 } // namespace
 
 int main() {
@@ -220,6 +262,7 @@ int main() {
     TestLayouts();
     TestProcessMask();
     TestAbCyclePlan0();
+    TestWorkerThreadAccounting();
     std::cout << "sm3dl_switch_thread_layout_tests: ok\n";
     return 0;
 }

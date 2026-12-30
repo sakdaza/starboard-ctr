@@ -670,12 +670,21 @@ NativeA32WindowSession::~NativeA32WindowSession() {
 void NativeA32WindowSession::StopRendering() noexcept {
   if (renderingStopped) return;
   renderingStopped = true;
-  CancelPendingPrePrepare();
+  // Wake any wait on prePrepareDoneCv before joining renderStream, then join
+  // the render thread BEFORE resetting async pre-prepare scratch buffers so
+  // neither thread can race on asyncCompletedStep / asyncPreparedTransition.
+  {
+    std::lock_guard lock(prePrepareMutex);
+    prePrepareClosed = true;
+  }
+  prePrepareCv.notify_all();
+  prePrepareDoneCv.notify_all();
   // No queued command starts any more; the one running finishes (and draws
   // no further sample: ExecuteVisualSample checks the stream); the worker is
   // joined. The GL context stays where it was, as before: teardown after
   // this point issues no rendering.
   const size_t discarded = renderStream.Shutdown();
+  CancelPendingPrePrepare();
 #if defined(__SWITCH__)
   Sm3dlNativeGame::ShutdownSwitchApmAsyncDispatcher();
 #endif
@@ -835,8 +844,9 @@ void RunSm3dlNativeA32Window(const Sm3dlNativeGameLaunch &launch) {
       }
     }
   } overlayShutdownGuard;
-  Sm3dlA32Window::NativeA32WindowSession session(launch);
-  session.Run();
+  auto session =
+      std::make_unique<Sm3dlA32Window::NativeA32WindowSession>(launch);
+  session->Run();
 }
 
 namespace Sm3dlNativeGame {

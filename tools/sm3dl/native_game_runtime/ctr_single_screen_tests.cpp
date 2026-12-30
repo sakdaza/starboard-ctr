@@ -12414,6 +12414,50 @@ int main() {
                 finishLowerPass();
             }
 
+            // 5g-rtt) Wave 40: a 256x512 or 512x256 fullscreen textured quad sampling a live tracked
+            //         offscreen RTT (both secondary upper-sized 240x400 RTTs and smaller offscreen RTTs)
+            //         must NOT falsely trip isCaptureFadeQuad / UpperOpaqueFullscreenFadeActive (which
+            //         would stall DRS); sampling a non-RTT capture texture of the same size MUST still trip it.
+            {
+                constexpr uint32_t kOffscreenRttAddr = 0x18600000U;
+                constexpr uint32_t kNonRttCaptureAddr = 0x14000000U;
+                for (const uint32_t texDimReg :
+                     {uint32_t{(256U << 16U) | 512U}, uint32_t{(512U << 16U) | 256U}}) {
+                    for (const bool smallOffscreen : {false, true}) {
+                        // Render to the live RTT first so CtrWidescreenFilter tracks it this pass.
+                        Sm3dlPicaDrawPacket rttDraw = upperDraw;
+                        rttDraw.Registers[0x11DU] = kOffscreenRttAddr >> 3U;
+                        if (smallOffscreen) {
+                            rttDraw.Registers[0x11EU] = 128U | (127U << 12U) | (1U << 24U);
+                        }
+                        Require(wf.SubmitDrawPacket(rttDraw, &err), err);
+
+                        auto liveRttComposite = makeUpperFullQuad(false, 255U);
+                        liveRttComposite.Registers[0x080U] = 1U; // Tex0 enabled
+                        liveRttComposite.Registers[0x082U] = texDimReg;
+                        liveRttComposite.Registers[0x085U] = kOffscreenRttAddr >> 3U;
+                        liveRttComposite.Registers[0x102U] = 3U; // LogicOp::Copy
+                        runPost3dQuad(liveRttComposite);
+                        Require(!wf.UpperOpaqueFullscreenFadeActive() &&
+                                    !wf.UpperFullscreenFadeActive() &&
+                                    !wf.UpperSolidBlackoutActive(),
+                                "Wave 40: fullscreen 256x512/512x256 composite sampling tracked live RTT must NOT latch opaque fullscreen fade");
+                        finishLowerPass();
+                    }
+
+                    // Negative control: identical quad sampling a non-RTT capture buffer still latches fade!
+                    auto captureFade = makeUpperFullQuad(false, 255U);
+                    captureFade.Registers[0x080U] = 1U;
+                    captureFade.Registers[0x082U] = texDimReg;
+                    captureFade.Registers[0x085U] = kNonRttCaptureAddr >> 3U;
+                    captureFade.Registers[0x102U] = 3U;
+                    runPost3dQuad(captureFade);
+                    Require(wf.UpperOpaqueFullscreenFadeActive() && wf.UpperFullscreenFadeActive(),
+                            "Wave 40 control: non-RTT 256x512/512x256 capture fade quad still latches opaque fullscreen fade");
+                    finishLowerPass();
+                }
+            }
+
             // 5h) Start-of-pass black clear BEFORE 3D draws on a consecutive upper-only frame
             //     (without an intervening lower transfer) must NOT inherit the prior frame's 3D flag.
             {

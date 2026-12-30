@@ -2525,7 +2525,10 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
             } else {
                 ++mCounters.PicaAlphaPromoNoStageDraws;
             }
-        } else if (alphaEval.Outcome == Deko3d::PicaAlphaTestOutcome::Dynamic && anyOpaqueTexPhase2) {
+        } else if (alphaEval.Outcome == Deko3d::PicaAlphaTestOutcome::Dynamic &&
+                   draw.TevProgram != nullptr &&
+                   Deko3d::PicaTevAlphaAllReadTexturesOpaque(*draw.TevProgram,
+                                                             mDrawResources.TextureOpaqueAlpha)) {
             ++mCounters.PicaAlphaPromoTexOpaqueNoEzDraws;
             if (!primTevReadsSrc0) {
                 ++mCounters.PicaAlphaPromoWhyNoRead;
@@ -4903,7 +4906,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
 
 bool GfxRenderingAPIDeko3d::RenderPicaHalfResAo(uint32_t depthSlot, const PicaTargetExtent& extent,
                                                 const PicaTargetExtent& alloc, PicaAoPlan* planOut,
-                                                bool depthIsMsaa) {
+                                                bool depthIsMsaa, bool depthAlreadyDrained) {
     const DkShader* aoShader = depthIsMsaa ? mScanoutAoMsaaFragment : mScanoutAoFragment;
     if (mScanoutVertex == nullptr || aoShader == nullptr || depthSlot >= PicaResources::kMaxImages ||
         alloc.Width == 0U || alloc.Height == 0U) {
@@ -4940,14 +4943,16 @@ bool GfxRenderingAPIDeko3d::RenderPicaHalfResAo(uint32_t depthSlot, const PicaTa
     BindMultisampleMode(1U);
     const bool descriptorWritten = mResources.TakeDescriptorWritten();
     const bool codeWritten = mShaders.TakeCodeWritten();
-    const Deko3d::PicaPostFxBarrierPlan preAo =
-        Deko3d::PlanPicaPostFxBarrier(descriptorWritten, codeWritten);
-    if (preAo.EmitPreWfi) {
-        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+    const Deko3d::PicaOptionalPostFxBarrierPlan preAo =
+        Deko3d::PlanPicaHalfResAoPreBarrier(depthAlreadyDrained, descriptorWritten, codeWritten);
+    if (preAo.EmitBarrier) {
+        if (preAo.Barrier.EmitPreWfi) {
+            dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+        }
+        dkCmdBufBarrier(cmd, static_cast<DkBarrier>(preAo.Barrier.Mode), preAo.Barrier.Flags);
+        mDevice.ClearRenderTargetDirty();
+        mDevice.ClearCompressedTargetDirty();
     }
-    dkCmdBufBarrier(cmd, static_cast<DkBarrier>(preAo.Mode), preAo.Flags);
-    mDevice.ClearRenderTargetDirty();
-    mDevice.ClearCompressedTargetDirty();
 
     const DkImageView* colors[] = {&mTargets.Ao().View};
     dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
@@ -6201,7 +6206,7 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         bool aoRendered = false;
         if (wantAo) {
             aoRendered = RenderPicaHalfResAo(fusedDepthMsaaSlot, target.Extent, target.Alloc, &aoPlan,
-                                             /*depthIsMsaa=*/true);
+                                             /*depthIsMsaa=*/true, /*depthAlreadyDrained=*/bloomRendered);
         }
         const StreamSpan params = mDevice.Stream(kPostUboBytes, DK_UNIFORM_BUF_ALIGNMENT);
         if (params.Cpu == nullptr) {
@@ -6411,14 +6416,18 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     bool aoRendered = false;
     if (wantAo || wantDepthCas) {
         bool depthReady = true;
+        bool depthResolvedForSampling = false;
         if (sceneDepth->MsaaSamples > 1U && sceneDepth->MsaaMemory != nullptr) {
             depthReady = ResolvePicaDepthMsaaForSampling(*sceneDepth, contentW, contentH);
+            depthResolvedForSampling = depthReady;
         }
         if (depthReady) {
             depthSampleSlot = mTargets.EnsureDepthSampleSlot(*sceneDepth);
             if (wantAo && depthSampleSlot != PicaResources::kMaxImages) {
-                aoRendered = RenderPicaHalfResAo(depthSampleSlot, target.Extent, target.Alloc, &aoPlan,
-                                                 /*depthIsMsaa=*/false);
+                aoRendered = RenderPicaHalfResAo(
+                    depthSampleSlot, target.Extent, target.Alloc, &aoPlan,
+                    /*depthIsMsaa=*/false,
+                    /*depthAlreadyDrained=*/(smaaRendered || bloomRendered || depthResolvedForSampling));
             }
         }
     }

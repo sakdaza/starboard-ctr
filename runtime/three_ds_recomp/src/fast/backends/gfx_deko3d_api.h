@@ -366,7 +366,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // (or scanout_post_msaa_fsh.glsl when depthIsMsaa is true).
     bool RenderPicaHalfResAo(uint32_t depthSlot, const Deko3d::PicaTargetExtent& extent,
                              const Deko3d::PicaTargetExtent& alloc, Deko3d::PicaAoPlan* planOut = nullptr,
-                             bool depthIsMsaa = false);
+                             bool depthIsMsaa = false, bool depthAlreadyDrained = false);
     // Hardware 2DMS -> 2D depth resolve pass: copies sample 0 of DepthMsaa into
     // 1x DepthStencil so Depth AO and casfar work alongside hardware 2x/4x/8x MSAA.
     bool ResolvePicaDepthMsaaForSampling(Deko3d::PicaDepthTarget& depth, uint32_t contentW, uint32_t contentH);

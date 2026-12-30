@@ -1357,6 +1357,13 @@ struct Sm3dlPicaVulkanCachedFixedBinding {
 };
 
 struct Sm3dlPicaVulkanShaderSourceCache {
+    Sm3dlPicaVulkanShaderSourceCache();
+    ~Sm3dlPicaVulkanShaderSourceCache();
+    Sm3dlPicaVulkanShaderSourceCache(const Sm3dlPicaVulkanShaderSourceCache&);
+    Sm3dlPicaVulkanShaderSourceCache& operator=(const Sm3dlPicaVulkanShaderSourceCache&);
+    Sm3dlPicaVulkanShaderSourceCache(Sm3dlPicaVulkanShaderSourceCache&&);
+    Sm3dlPicaVulkanShaderSourceCache& operator=(Sm3dlPicaVulkanShaderSourceCache&&);
+
     static constexpr size_t kStructuralL1Slots = 256U;
     static constexpr size_t kVertexPageL1Slots = 32U;
     static constexpr size_t kFragmentPageL1Slots = 64U;

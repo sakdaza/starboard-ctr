@@ -58,6 +58,39 @@ inline void BoostSwitchStepPrePreparePriority(uint32_t, bool) noexcept {}
 #endif
 
 // Pure, host-testable exit-time live-worker filtering & diagnostic formatting.
+struct SwitchWorkerAccountingState {
+    bool ThreadAccounted = false;
+    bool ThreadRegistered = false;
+};
+
+// Models libnx's nested threadCreate -> RunThreadEntry -> pthread_wrapper ->
+// RunPlaced -> pthread_exit() flow: acquiring twice on the same thread counts
+// once, and releasing from either RunPlaced's exit guard, a pthread_key
+// destructor, or RunThreadEntry's exit guard decrements and unregisters once.
+[[nodiscard]] constexpr bool TryAcquireSwitchWorkerAccounting(
+    SwitchWorkerAccountingState& threadState, size_t& liveWorkers) noexcept {
+    if (threadState.ThreadAccounted) {
+        return false;
+    }
+    threadState.ThreadAccounted = true;
+    threadState.ThreadRegistered = true;
+    ++liveWorkers;
+    return true;
+}
+
+[[nodiscard]] constexpr bool TryReleaseSwitchWorkerAccounting(
+    SwitchWorkerAccountingState& threadState, size_t& liveWorkers) noexcept {
+    if (!threadState.ThreadAccounted) {
+        return false;
+    }
+    threadState.ThreadAccounted = false;
+    threadState.ThreadRegistered = false;
+    if (liveWorkers > 0U) {
+        --liveWorkers;
+    }
+    return true;
+}
+
 struct SwitchLiveWorkerSnapshot {
     uint32_t ThreadHandle = 0U;
     SwitchThreadRole Role = SwitchThreadRole::Service;

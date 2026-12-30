@@ -164,24 +164,70 @@ void UnregisterCurrentThread() {
 }
 
 // Accounts for every live non-main worker thread across both pthread_create
-// and direct threadCreate with zero double-counting (even when libnx's
-// pthread_create delegates internally to threadCreate).
+// and direct threadCreate with zero double-counting and zero leaks.
+// libnx's pthread_create internally delegates to threadCreate(pthread_wrapper),
+// which invokes RunPlaced and then calls pthread_exit() -> svcExitThread()
+// without ever returning to RunThreadEntry. Releasing idempotently from both
+// RunPlaced's RAII guard and a pthread_key_t destructor (for explicit
+// pthread_exit() calls) ensures every exiting pthread decrements
+// gLiveWorkerThreads and releases its gRecords slot before svcExitThread().
+void AcquireCurrentWorkerAccounting() noexcept {
+    if (!tWorkerAccounted) {
+        tWorkerAccounted = true;
+        gLiveWorkerThreads.fetch_add(1U, std::memory_order_acq_rel);
+        RegisterCurrentThread(SwitchThreadRole::Service);
+    }
+}
+
+void ReleaseCurrentWorkerAccounting() noexcept {
+    if (tWorkerAccounted) {
+        UnregisterCurrentThread();
+        tWorkerAccounted = false;
+        gLiveWorkerThreads.fetch_sub(1U, std::memory_order_acq_rel);
+    }
+}
+
+pthread_once_t gWorkerExitKeyOnce = PTHREAD_ONCE_INIT;
+pthread_key_t gWorkerExitKey{};
+bool gWorkerExitKeyReady = false;
+
+void WorkerExitKeyDestructor(void*) {
+    ReleaseCurrentWorkerAccounting();
+}
+
+void InitWorkerExitKey() {
+    gWorkerExitKeyReady =
+        (pthread_key_create(&gWorkerExitKey, &WorkerExitKeyDestructor) == 0);
+}
+
+void ArmWorkerPthreadExitHook() noexcept {
+    pthread_once(&gWorkerExitKeyOnce, &InitWorkerExitKey);
+    if (gWorkerExitKeyReady) {
+        (void)pthread_setspecific(
+            gWorkerExitKey, reinterpret_cast<void*>(static_cast<uintptr_t>(1U)));
+    }
+}
+
+void DisarmWorkerPthreadExitHook() noexcept {
+    if (gWorkerExitKeyReady) {
+        (void)pthread_setspecific(gWorkerExitKey, nullptr);
+    }
+}
+
 struct ScopedWorkerThreadAccounting {
-    bool Owned = false;
-    ScopedWorkerThreadAccounting() noexcept {
-        if (!tWorkerAccounted) {
-            tWorkerAccounted = true;
-            Owned = true;
-            gLiveWorkerThreads.fetch_add(1U, std::memory_order_acq_rel);
-            RegisterCurrentThread(SwitchThreadRole::Service);
+    bool PthreadExitHookArmed = false;
+    explicit ScopedWorkerThreadAccounting(bool armPthreadExitHook = false) noexcept
+        : PthreadExitHookArmed(armPthreadExitHook) {
+        AcquireCurrentWorkerAccounting();
+        if (PthreadExitHookArmed) {
+            ArmWorkerPthreadExitHook();
         }
     }
     ~ScopedWorkerThreadAccounting() noexcept {
-        if (Owned) {
-            UnregisterCurrentThread();
-            tWorkerAccounted = false;
-            gLiveWorkerThreads.fetch_sub(1U, std::memory_order_acq_rel);
+        if (PthreadExitHookArmed) {
+            DisarmWorkerPthreadExitHook();
         }
+        ReleaseCurrentWorkerAccounting();
     }
     ScopedWorkerThreadAccounting(const ScopedWorkerThreadAccounting&) = delete;
     ScopedWorkerThreadAccounting& operator=(const ScopedWorkerThreadAccounting&) = delete;
@@ -225,7 +271,7 @@ void* RunPlaced(void* raw) {
     const Trampoline trampoline = *static_cast<Trampoline*>(raw);
     delete static_cast<Trampoline*>(raw);
     MirrorTlsPointer();
-    ScopedWorkerThreadAccounting accounting;
+    ScopedWorkerThreadAccounting accounting(/*armPthreadExitHook=*/true);
     ApplyPlacement(SwitchThreadRole::Service, trampoline.AlternateCore);
     return trampoline.Start(trampoline.Argument);
 }

@@ -589,6 +589,24 @@ struct PicaAlphaByteRange {
     return false;
 }
 
+// Returns true iff TEV alpha reads at least one texture unit's alpha channel
+// (sources 3..5) and every texture unit read by TEV alpha is provably opaque.
+[[nodiscard]] inline bool PicaTevAlphaAllReadTexturesOpaque(
+    const Renderer3ds::PicaTevProgram& program,
+    const std::array<bool, 3>& textureOpaqueAlpha) noexcept {
+    bool readAny = false;
+    for (uint32_t slot = 0U; slot < 3U; ++slot) {
+        if (!PicaTevAlphaReadsSource(program, 3U + slot)) {
+            continue;
+        }
+        readAny = true;
+        if (!textureOpaqueAlpha[slot]) {
+            return false;
+        }
+    }
+    return readAny;
+}
+
 // Conservative alpha byte range of FragmentPrimaryColor.a (TEV src 1):
 //  - lighting disabled -> primary_fragment_color == vec4(0.0) -> {0, 0}
 //  - lighting enabled && (fresnelSel & 1) == 0 -> primary_fragment_color.a == 1.0 -> {254, 255}

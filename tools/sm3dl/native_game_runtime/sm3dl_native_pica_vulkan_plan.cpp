@@ -3443,4 +3443,15 @@ bool BuildSm3dlPicaVulkanPipelinePlan(
         submission, plan, error, shaderCache);
 }
 
+Sm3dlPicaVulkanShaderSourceCache::Sm3dlPicaVulkanShaderSourceCache() = default;
+Sm3dlPicaVulkanShaderSourceCache::~Sm3dlPicaVulkanShaderSourceCache() = default;
+Sm3dlPicaVulkanShaderSourceCache::Sm3dlPicaVulkanShaderSourceCache(
+    const Sm3dlPicaVulkanShaderSourceCache&) = default;
+Sm3dlPicaVulkanShaderSourceCache& Sm3dlPicaVulkanShaderSourceCache::operator=(
+    const Sm3dlPicaVulkanShaderSourceCache&) = default;
+Sm3dlPicaVulkanShaderSourceCache::Sm3dlPicaVulkanShaderSourceCache(
+    Sm3dlPicaVulkanShaderSourceCache&&) = default;
+Sm3dlPicaVulkanShaderSourceCache& Sm3dlPicaVulkanShaderSourceCache::operator=(
+    Sm3dlPicaVulkanShaderSourceCache&&) = default;
+
 } // namespace Sm3dlNativeGame

@@ -3233,6 +3233,8 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
                         replacement->ColorTransformRevision = 0U;
                         replacement->OpaqueAlpha =
                             bcFmt == AzaharTexturePixelFormat::Bc1Rgb ||
+                            (bcFmt == AzaharTexturePixelFormat::Bc3Rgba &&
+                             Bc3LevelsAlphaOpaque(*cached.BasePixels, cached.ExtraMips.get())) ||
                             (bcFmt == AzaharTexturePixelFormat::Bc7Rgba &&
                              Bc7LevelsAlphaOpaque(*cached.BasePixels, cached.ExtraMips.get()));
                         replacement->CompactPixels = std::move(cached.BasePixels);

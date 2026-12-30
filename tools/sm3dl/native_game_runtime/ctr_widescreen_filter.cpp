@@ -2606,8 +2606,12 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
         mUpperTransfersThisFrame = 0U;
     }
 
+    // Track every color target rendered to during this pass (including
+    // secondary upper-sized RTTs in multi-RT scenes, not only smaller
+    // offscreen targets) so fullscreen composites sampling a live RTT are
+    // never misclassified as frozen capture fades or pause dim scrims.
+    RecordOffscreenRttAddr(colorPhys);
     if (!IsUpperFramebufferDims(fbW, fbH)) {
-        RecordOffscreenRttAddr(colorPhys);
         return true;
     }
     mLastUpperFramebufferHeight = static_cast<uint16_t>(fbH);
@@ -2780,6 +2784,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                         const bool isCaptureFadeQuad =
                             mLowerHudSuppressOnFullscreenFade &&
                             texEnabled &&
+                            !samplesLiveRtt &&
                             ((tex0W == 256U && tex0H == 512U) || (tex0W == 512U && tex0H == 256U));
                         const bool isOpaqueBlackoutCover =
                             !texEnabled &&
@@ -3142,6 +3147,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 const bool isCaptureFadeQuad =
                     mLowerHudSuppressOnFullscreenFade &&
                     texEnabled &&
+                    !samplesLiveRtt &&
                     ((tex0W == 256U && tex0H == 512U) || (tex0W == 512U && tex0H == 256U));
                 const bool isNonBlendedOpaqueBlackout =
                     !texEnabled && !mUpperPauseMenuSeenThisPass &&

@@ -742,8 +742,9 @@ void TestSbtFormatAndDiskCache() {
 void TestBc7AlphaOpaqueDetection() {
     using namespace Sm3dl::Renderer;
 
-    // 1. Modes 0..3 have no alpha channel and must report opaque; modes 4/5/7
-    //    and the reserved 0 mode byte must conservatively report non-opaque.
+    // 1. Modes 0..3 have no alpha channel and must report opaque; zero-filled
+    //    modes 4/5/7 (all alpha endpoints 0) and reserved mode 8 (0x00) must
+    //    report non-opaque.
     for (uint8_t modeBit : std::array<uint8_t, 4>{0x01U, 0x02U, 0x04U, 0x08U}) {
         uint8_t blk[16] = {};
         blk[0] = modeBit;
@@ -752,7 +753,246 @@ void TestBc7AlphaOpaqueDetection() {
     for (uint8_t modeBit : std::array<uint8_t, 4>{0x00U, 0x10U, 0x20U, 0x80U}) {
         uint8_t blk[16] = {};
         blk[0] = modeBit;
-        Require(!Bc7BlockAlphaOpaque(blk), "BC7 modes 4/5/7 and 0 report non-opaque");
+        Require(!Bc7BlockAlphaOpaque(blk), "BC7 zeroed modes 4/5/7 and reserved 0 report non-opaque");
+    }
+
+    auto writeBits = [](uint8_t blk[16], uint32_t bitPos, uint32_t count, uint32_t val) {
+        for (uint32_t b = 0U; b < count; ++b) {
+            const uint32_t p = bitPos + b;
+            const uint8_t mask = static_cast<uint8_t>(1U << (p & 7U));
+            if (((val >> b) & 1U) != 0U) {
+                blk[p >> 3U] |= mask;
+            } else {
+                blk[p >> 3U] &= static_cast<uint8_t>(~mask);
+            }
+        }
+    };
+    auto refBc7Opaque = [](const uint8_t blk[16]) -> bool {
+        uint32_t dec[16] = {};
+        decode_bc7(blk, 4U, 4U, dec);
+        for (uint32_t i = 0U; i < 16U; ++i) {
+            if (((dec[i] >> 24U) & 0xFFU) != 255U) {
+                return false;
+            }
+        }
+        return true;
+    };
+    auto refBc3Opaque = [](const uint8_t blk[16]) -> bool {
+        uint32_t dec[16] = {};
+        decode_bc3(blk, 4L, 4L, dec);
+        for (uint32_t i = 0U; i < 16U; ++i) {
+            if (((dec[i] >> 24U) & 0xFFU) != 255U) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // 1b. BC7 Mode 4 (all 4 rotations x both idxSel: opaque endpoints, mixed endpoints,
+    //     non-opaque index at anchor 0 and texel 15, non-255 endpoints).
+    for (uint32_t rot = 0U; rot < 4U; ++rot) {
+        for (uint32_t idxSel = 0U; idxSel < 2U; ++idxSel) {
+            uint8_t blk[16] = {};
+            writeBits(blk, 0U, 5U, 0x10U);
+            writeBits(blk, 5U, 2U, rot);
+            writeBits(blk, 7U, 1U, idxSel);
+            const uint32_t epBase = (rot == 0U) ? 38U : (8U + (rot - 1U) * 10U);
+            const uint32_t epBits = (rot == 0U) ? 6U : 5U;
+            const uint32_t epMax = (1U << epBits) - 1U;
+            // Both endpoints max -> 255 regardless of indices.
+            writeBits(blk, epBase, epBits, epMax);
+            writeBits(blk, epBase + epBits, epBits, epMax);
+            Require(Bc7BlockAlphaOpaque(blk) && refBc7Opaque(blk),
+                    "BC7 mode 4 max endpoints report opaque across all rotations and idxSel");
+            // Mixed endpoints (255 and <255): all index 0 -> opaque; flip texel 15 -> non-opaque.
+            writeBits(blk, epBase + epBits, epBits, epMax - 1U);
+            Require(Bc7BlockAlphaOpaque(blk) == refBc7Opaque(blk) && Bc7BlockAlphaOpaque(blk),
+                    "BC7 mode 4 mixed endpoints with all index 0 report opaque");
+            const uint32_t useSet = (rot == 0U) ? (idxSel ^ 1U) : idxSel;
+            const uint32_t idxStart = (useSet == 0U) ? 50U : 81U;
+            const uint32_t idxBits = (useSet == 0U) ? 2U : 3U;
+            // Flip anchor 0 index to 1 (not 255 for 2-bit w=21 on 255/251 or 255/247).
+            writeBits(blk, idxStart, idxBits - 1U, 1U);
+            Require(Bc7BlockAlphaOpaque(blk) == refBc7Opaque(blk),
+                    "BC7 mode 4 anchor index flip matches reference decoder");
+            writeBits(blk, idxStart, idxBits - 1U, 0U);
+            // Flip texel 15 index to max -> endpoint 1 (<255) -> must be false.
+            const uint32_t tex15Pos = idxStart + (idxBits - 1U) + 14U * idxBits;
+            writeBits(blk, tex15Pos, idxBits, (1U << idxBits) - 1U);
+            Require(!Bc7BlockAlphaOpaque(blk) && !refBc7Opaque(blk),
+                    "BC7 mode 4 texel 15 selecting non-255 endpoint reports non-opaque");
+            // Neither endpoint 255 -> must be false.
+            writeBits(blk, epBase, epBits, epMax - 1U);
+            writeBits(blk, tex15Pos, idxBits, 0U);
+            Require(!Bc7BlockAlphaOpaque(blk) && !refBc7Opaque(blk),
+                    "BC7 mode 4 both endpoints < 255 reports non-opaque");
+        }
+    }
+
+    // 1c. BC7 Mode 5 (all 4 rotations: opaque, mixed, anchor/texel flips).
+    for (uint32_t rot = 0U; rot < 4U; ++rot) {
+        uint8_t blk[16] = {};
+        writeBits(blk, 0U, 6U, 0x20U);
+        writeBits(blk, 6U, 2U, rot);
+        const uint32_t epBase = (rot == 0U) ? 50U : (8U + (rot - 1U) * 14U);
+        const uint32_t epBits = (rot == 0U) ? 8U : 7U;
+        const uint32_t epMax = (1U << epBits) - 1U;
+        const uint32_t idxStart = (rot == 0U) ? 97U : 66U;
+        writeBits(blk, epBase, epBits, epMax);
+        writeBits(blk, epBase + epBits, epBits, epMax);
+        Require(Bc7BlockAlphaOpaque(blk) && refBc7Opaque(blk),
+                "BC7 mode 5 max endpoints report opaque across all rotations");
+        // Mixed: e0=255, e1=254 (rot==0) or 253 (rot>0); index 0 -> 255, index 3 -> <255.
+        writeBits(blk, epBase + epBits, epBits, epMax - 1U);
+        Require(Bc7BlockAlphaOpaque(blk) && refBc7Opaque(blk),
+                "BC7 mode 5 mixed endpoints with all index 0 report opaque");
+        writeBits(blk, idxStart + 1U + 14U * 2U, 2U, 3U);
+        Require(!Bc7BlockAlphaOpaque(blk) && !refBc7Opaque(blk),
+                "BC7 mode 5 texel 15 selecting non-255 endpoint reports non-opaque");
+    }
+
+    // 1d. BC7 Mode 7 (all 64 2-subset partitions & anchors).
+    for (uint32_t part = 0U; part < 64U; ++part) {
+        uint8_t blk[16] = {};
+        writeBits(blk, 0U, 8U, 0x80U);
+        writeBits(blk, 8U, 6U, part);
+        // Set all 4 alpha endpoints (bits 74..93) and all 4 P-bits (bits 94..97) to max -> 255.
+        writeBits(blk, 74U, 20U, 0xFFFFFU);
+        writeBits(blk, 94U, 4U, 0xFU);
+        Require(Bc7BlockAlphaOpaque(blk) && refBc7Opaque(blk),
+                "BC7 mode 7 all-255 endpoints report opaque for all 64 partitions");
+        // Drop subset 1 endpoint 1 P-bit (bit 97) -> a3 = 251 < 255; all indices 0 -> still opaque!
+        writeBits(blk, 97U, 1U, 0U);
+        Require(Bc7BlockAlphaOpaque(blk) && refBc7Opaque(blk),
+                "BC7 mode 7 mixed subset 1 with all index 0 reports opaque");
+        // Set all 30 index bits (98..127) to 1s -> non-anchor texels get index 3 (subset 1 gets 251) -> false!
+        writeBits(blk, 98U, 30U, 0x3FFFFFFFU);
+        Require(Bc7BlockAlphaOpaque(blk) == refBc7Opaque(blk),
+                "BC7 mode 7 non-zero index bits match reference decoder across all 64 partitions");
+        // Drop subset 0 both P-bits -> a0=251, a1=251 -> must be false even with all indices 0.
+        writeBits(blk, 94U, 2U, 0U);
+        writeBits(blk, 98U, 30U, 0U);
+        Require(!Bc7BlockAlphaOpaque(blk) && !refBc7Opaque(blk),
+                "BC7 mode 7 subset 0 both endpoints < 255 reports non-opaque");
+    }
+
+    // 1e. Deterministic PRNG fuzz across 2,000 BC7 blocks (modes 0..8) against decode_bc7.
+    {
+        uint64_t rng = 0x9E3779B97F4A7C15ULL;
+        auto nextU32 = [&]() -> uint32_t {
+            rng ^= rng >> 12U;
+            rng ^= rng << 25U;
+            rng ^= rng >> 27U;
+            return static_cast<uint32_t>((rng * 0x2545F4914F6CDD1DULL) >> 32U);
+        };
+        static constexpr uint8_t kModeHeads[9] = {
+            0x01U, 0x02U, 0x04U, 0x08U, 0x10U, 0x20U, 0x40U, 0x80U, 0x00U,
+        };
+        for (uint32_t iter = 0U; iter < 2000U; ++iter) {
+            uint8_t blk[16];
+            for (uint32_t b = 0U; b < 16U; ++b) {
+                const uint32_t r = nextU32();
+                // Bias half the iterations toward high endpoint bits to exercise borderline 255/254 cases.
+                blk[b] = ((iter & 1U) != 0U)
+                             ? static_cast<uint8_t>(r | (nextU32() & 0xFCU))
+                             : static_cast<uint8_t>(r & 0xFFU);
+            }
+            const uint8_t mh = kModeHeads[iter % 9U];
+            if (mh == 0U || mh == 0x80U) {
+                blk[0] = mh;
+            } else {
+                const uint8_t lowMask = static_cast<uint8_t>((mh << 1U) - 1U);
+                blk[0] = static_cast<uint8_t>((blk[0] & static_cast<uint8_t>(~lowMask)) | mh);
+            }
+            Require(Bc7BlockAlphaOpaque(blk) == refBc7Opaque(blk),
+                    "BC7 fuzz block opacity must match decode_bc7 bit-exactly");
+        }
+    }
+
+    // 1f. BC3 opacity prover (8-value, 6-value including pal[6]=0 & pal[7]=255, multi-mip, and fuzz).
+    {
+        std::vector<uint8_t> opaqueGrad(8U * 8U * 4U, 255U);
+        std::vector<uint8_t> transGrad(8U * 8U * 4U, 255U);
+        transGrad[3U] = 254U;
+        std::vector<uint8_t> bc3Opaque, bc3Trans;
+        Require(EncodeRgba8ToBc3(opaqueGrad.data(), 8U, 8U, bc3Opaque), "BC3 opaque encode");
+        Require(EncodeRgba8ToBc3(transGrad.data(), 8U, 8U, bc3Trans), "BC3 translucent encode");
+        Require(Bc3LevelsAlphaOpaque(bc3Opaque, nullptr), "BC3 encoded opaque reports true");
+        Require(!Bc3LevelsAlphaOpaque(bc3Trans, nullptr), "BC3 encoded alpha=254 reports false");
+        const std::vector<std::vector<uint8_t>> mipsOk{bc3Opaque};
+        const std::vector<std::vector<uint8_t>> mipsBad{bc3Trans};
+        Require(Bc3LevelsAlphaOpaque(bc3Opaque, &mipsOk), "BC3 all-opaque multi-mip reports true");
+        Require(!Bc3LevelsAlphaOpaque(bc3Opaque, &mipsBad), "BC3 translucent mip 1 reports false");
+        const std::vector<uint8_t> badLen(15U, 0xFFU);
+        Require(!Bc3LevelsAlphaOpaque({}, nullptr), "BC3 empty span reports false");
+        Require(!Bc3LevelsAlphaOpaque(badLen, nullptr), "BC3 non-16B-aligned span reports false");
+
+        // Soundness corner cases: a0=255, a1=255 takes 6-value branch where pal[6] == 0!
+        uint8_t bc3Corner[16] = {};
+        bc3Corner[0] = 255U;
+        bc3Corner[1] = 255U;
+        Require(Bc3BlockAlphaOpaque(bc3Corner) && refBc3Opaque(bc3Corner),
+                "BC3 a0=255,a1=255 all index 0 reports opaque");
+        bc3Corner[2] = 6U; // texel 0 -> index 6 -> alpha 0!
+        Require(!Bc3BlockAlphaOpaque(bc3Corner) && !refBc3Opaque(bc3Corner),
+                "BC3 a0=255,a1=255 with index 6 (pal[6]==0) MUST report non-opaque");
+        bc3Corner[2] = 7U; // texel 0 -> index 7 -> alpha 255!
+        Require(Bc3BlockAlphaOpaque(bc3Corner) && refBc3Opaque(bc3Corner),
+                "BC3 a0=255,a1=255 with index 7 (pal[7]==255) reports opaque");
+
+        // a0=0, a1=0 with all 16 indices == 7 (pal[7]==255) -> opaque; flip one to 0 -> false.
+        std::memset(bc3Corner, 0, sizeof(bc3Corner));
+        std::memset(bc3Corner + 2U, 0xFF, 6U); // all 48 index bits = 1 -> all 16 indices == 7
+        Require(Bc3BlockAlphaOpaque(bc3Corner) && refBc3Opaque(bc3Corner),
+                "BC3 a0=0,a1=0 with all indices 7 (pal[7]==255) reports opaque");
+        bc3Corner[7] &= 0x1FU; // texel 15 -> index 0 (alpha 0)
+        Require(!Bc3BlockAlphaOpaque(bc3Corner) && !refBc3Opaque(bc3Corner),
+                "BC3 a0=0,a1=0 with texel 15 index 0 reports non-opaque");
+
+        // a0=255, a1=254 (8-value branch): all index 0 -> opaque; index 2 -> 254 -> false.
+        std::memset(bc3Corner, 0, sizeof(bc3Corner));
+        bc3Corner[0] = 255U;
+        bc3Corner[1] = 254U;
+        Require(Bc3BlockAlphaOpaque(bc3Corner) && refBc3Opaque(bc3Corner),
+                "BC3 a0=255,a1=254 all index 0 reports opaque");
+        bc3Corner[2] = 2U;
+        Require(!Bc3BlockAlphaOpaque(bc3Corner) && !refBc3Opaque(bc3Corner),
+                "BC3 a0=255,a1=254 with index 2 (254) reports non-opaque");
+
+        // 1,000-block BC3 PRNG fuzz against decode_bc3.
+        uint64_t rng = 0xD1B54A32D192ED03ULL;
+        auto nextU32 = [&]() -> uint32_t {
+            rng ^= rng >> 12U;
+            rng ^= rng << 25U;
+            rng ^= rng >> 27U;
+            return static_cast<uint32_t>((rng * 0x2545F4914F6CDD1DULL) >> 32U);
+        };
+        for (uint32_t iter = 0U; iter < 1000U; ++iter) {
+            uint8_t blk[16] = {};
+            const uint32_t modePick = iter % 5U;
+            if (modePick == 0U) {
+                blk[0] = 255U;
+                blk[1] = static_cast<uint8_t>(253U + (nextU32() % 3U));
+            } else if (modePick == 1U) {
+                blk[0] = static_cast<uint8_t>(nextU32() & 0xFFU);
+                blk[1] = 255U;
+            } else if (modePick == 2U) {
+                blk[0] = static_cast<uint8_t>(nextU32() & 0xFFU);
+                blk[1] = static_cast<uint8_t>(nextU32() & 0xFFU);
+            } else if (modePick == 3U) {
+                blk[0] = 0U;
+                blk[1] = 0U;
+            } else {
+                blk[0] = 255U;
+                blk[1] = 255U;
+            }
+            for (uint32_t b = 2U; b < 8U; ++b) {
+                blk[b] = (modePick == 3U) ? static_cast<uint8_t>(0xFFU ^ ((nextU32() & 31U) == 0U ? 1U : 0U))
+                                          : static_cast<uint8_t>(nextU32() & 0xFFU);
+            }
+            Require(Bc3BlockAlphaOpaque(blk) == refBc3Opaque(blk),
+                    "BC3 fuzz block opacity must match decode_bc3 bit-exactly");
+        }
     }
 
     // 2. Mode 6 non-constant opaque (a0=255, a1=255): must report opaque.

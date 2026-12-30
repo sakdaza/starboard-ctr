@@ -2146,6 +2146,26 @@ struct PicaPostFxBarrierPlan {
     return {true, kDekoBarrierFull, flags};
 }
 
+struct PicaOptionalPostFxBarrierPlan {
+    bool EmitBarrier = true;
+    PicaPostFxBarrierPlan Barrier{};
+};
+
+// Pre-pass barrier for RenderPicaHalfResAo. Half-res AO reads ONLY the scene
+// depth target (2D or 2DMS) and writes ONLY mTargets.Ao() (disjoint from Bloom
+// and SMAA surfaces). When an earlier pass in ApplyTargetFxaa (RenderPicaBloom,
+// RenderPicaSmaa, interleaved SMAA+Bloom, or ResolvePicaDepthMsaaForSampling)
+// already drained the depth target with DkBarrier_Full + Image and no new
+// descriptors or shader code were written since, the second DkBarrier_Full WFI
+// is redundant and eliding it lets GM20B overlap Bloom/SMAA tail work with AO.
+[[nodiscard]] constexpr PicaOptionalPostFxBarrierPlan PlanPicaHalfResAoPreBarrier(
+    bool depthAlreadyDrained, bool descriptorWritten, bool codeWritten) noexcept {
+    if (depthAlreadyDrained && !descriptorWritten && !codeWritten) {
+        return {false, {false, kDekoBarrierFull, kDekoInvalidateImage}};
+    }
+    return {true, PlanPicaPostFxBarrier(descriptorWritten, codeWritten)};
+}
+
 // ---- Wave C2: barriers between passes of one GPU-only post-FX chain --------
 //
 // Covers the barriers INSIDE RenderPicaBloom, RenderPicaSmaa and
@@ -3516,6 +3536,12 @@ constexpr uint32_t kEarlySubmitAdaptiveMinFrameDraws =
 constexpr uint64_t kEarlySubmitAdaptiveRaiseIdleNs = 500'000U;
 constexpr uint64_t kEarlySubmitAdaptiveMaxSampleBusyNs = 33'333'333U;
 constexpr uint64_t kEarlySubmitAdaptiveBarrierSlackNs = 250'000U;
+// Unaligned mid-scene splits incur one extra flush/sync barrier (~0.25-0.35 ms)
+// that is already included in BusyNs. During the initial unaligned probe window,
+// allow up to half the realized idle savings (capped at 0.60 ms) while still
+// enforcing the full BusyNs net-win guard; steady-state windows keep strict
+// kEarlySubmitAdaptiveBarrierSlackNs (0.25 ms).
+constexpr uint64_t kEarlySubmitAdaptiveUnalignedBarrierCapNs = 600'000U;
 constexpr uint64_t kEarlySubmitAdaptiveBusySlackNs = 500'000U;
 constexpr uint64_t kEarlySubmitAdaptiveMinIdleGainNs = 200'000U;
 constexpr uint32_t kEarlySubmitAdaptiveHoldoffBaseFrames = 300U;
@@ -3641,14 +3667,23 @@ class EarlySubmitAdaptiveController {
             mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
             return EarlySubmitAdaptiveEvent::FallbackUnaligned;
         }
-        if (means.BarrierNs > mReference.BarrierNs + kEarlySubmitAdaptiveBarrierSlackNs) {
+        const uint64_t needGain = std::max(kEarlySubmitAdaptiveMinIdleGainNs, mBaseline.IdleNs / 4U);
+        const bool idleDroppedEnough = (means.IdleNs + needGain <= mBaseline.IdleNs);
+        const uint64_t gain = idleDroppedEnough ? (mBaseline.IdleNs - means.IdleNs) : 0U;
+        uint64_t barrierSlack = kEarlySubmitAdaptiveBarrierSlackNs;
+        if (mUnalignedFallback && mProbe && idleDroppedEnough) {
+            const uint64_t proportionalCap =
+                std::min(kEarlySubmitAdaptiveUnalignedBarrierCapNs, gain / 2U);
+            if (proportionalCap > barrierSlack) {
+                barrierSlack = proportionalCap;
+            }
+        }
+        if (means.BarrierNs > mReference.BarrierNs + barrierSlack) {
             return RollBack(EarlySubmitAdaptiveEvent::RollbackBarrier);
         }
-        const uint64_t needGain = std::max(kEarlySubmitAdaptiveMinIdleGainNs, mBaseline.IdleNs / 4U);
-        if (means.IdleNs + needGain > mBaseline.IdleNs) {
+        if (!idleDroppedEnough) {
             return RollBack(EarlySubmitAdaptiveEvent::RollbackIdle);
         }
-        const uint64_t gain = mBaseline.IdleNs - means.IdleNs;
         if (means.BusyNs > mReference.BusyNs + std::max(kEarlySubmitAdaptiveBusySlackNs, gain / 2U)) {
             return RollBack(EarlySubmitAdaptiveEvent::RollbackBusy);
         }

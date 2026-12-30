@@ -217,11 +217,16 @@ struct SbtLoadedTexture {
 [[nodiscard]] bool Rgba8HasNonOpaqueAlphaScalar(const uint8_t* rgba8, uint32_t width, uint32_t height) noexcept;
 [[nodiscard]] bool Rgba8HasNonOpaqueAlphaNeon(const uint8_t* rgba8, uint32_t width, uint32_t height) noexcept;
 [[nodiscard]] bool Rgba8HasNonOpaqueAlpha(const uint8_t* rgba8, uint32_t width, uint32_t height) noexcept;
-// True iff every texel in the BC7 block/mip chain decodes to exact alpha 255
-// (handles modes 0-3, mode 6 with a0=a1=255, and constant even-channel mode 6
-// blocks such as a0=255, a1=254 with index 7).
+// True iff every texel in the BC7/BC3 block or mip chain decodes to exact
+// alpha 255 (handles all BC7 modes 0-7 including channel rotation, index
+// selection, and 2-subset partitions, plus both 8-value and 6-value BC3 alpha
+// encodings).
 [[nodiscard]] bool Bc7BlockAlphaOpaque(const uint8_t block[16]) noexcept;
 [[nodiscard]] bool Bc7LevelsAlphaOpaque(
+    std::span<const uint8_t> base,
+    const std::vector<std::vector<uint8_t>>* extraMips = nullptr) noexcept;
+[[nodiscard]] bool Bc3BlockAlphaOpaque(const uint8_t block[16]) noexcept;
+[[nodiscard]] bool Bc3LevelsAlphaOpaque(
     std::span<const uint8_t> base,
     const std::vector<std::vector<uint8_t>>* extraMips = nullptr) noexcept;
 

@@ -17700,6 +17700,158 @@ int main() {
     }
     std::puts("sm3dl_deko3d_backend_tests: Wave 38 balanced Auto early-submit + guarded alpha provenance: ok");
   }
+
+  // ---- Wave 40: unaligned early-submit probe barrier tolerance, AO pre-barrier elision, TEV-alpha opaque telemetry ----
+  {
+    using namespace Fast::Deko3d;
+    // 40A: Unaligned early-submit probe allows barrier rise up to min(0.60 ms, idleGain / 2)
+    //      when idle dropped enough and BusyNs net-win guard passes; steady-state and aligned
+    //      windows keep strict 0.25 ms slack.
+    {
+      auto makeUnalignedProbe = []() {
+        EarlySubmitAdaptiveController c;
+        // Raise from 1 -> 2 parts on single-RT heavy scene (2.24 ms idle, 12.69 ms busy, 0.03 ms barrier).
+        for (uint32_t i = 0U; i < kEarlySubmitAdaptiveWindowFrames; ++i) {
+          (void)c.Observe({183U, 2'240'000ULL, 12'690'000ULL, 30'000ULL, false});
+        }
+        Require(c.MaxParts() == 2U && !c.UnalignedFallback(), "Wave 40A setup: raised to 2 parts");
+        for (uint32_t i = 0U; i < kEarlySubmitAdaptiveSettleFrames; ++i) {
+          (void)c.Observe({183U, 2'240'000ULL, 12'690'000ULL, 30'000ULL, true});
+        }
+        EarlySubmitAdaptiveEvent ev = EarlySubmitAdaptiveEvent::None;
+        for (uint32_t i = 0U; i < kEarlySubmitAdaptiveWindowFrames; ++i) {
+          ev = c.Observe({183U, 2'240'000ULL, 12'690'000ULL, 30'000ULL, true});
+        }
+        Require(ev == EarlySubmitAdaptiveEvent::FallbackUnaligned && c.UnalignedFallback() && c.Probing(),
+                "Wave 40A setup: entered unaligned probe");
+        for (uint32_t i = 0U; i < kEarlySubmitAdaptiveSettleFrames; ++i) {
+          (void)c.Observe({183U, 610'000ULL, 12'790'000ULL, 320'000ULL, false});
+        }
+        return c;
+      };
+
+      // Positive: real-Switch outdoor trace (idle 2.24->0.61 ms, busy 12.69->12.79 ms, barrier 0.03->0.32 ms)
+      // must confirm (not rollback on +0.29 ms barrier) and keep on steady state, then rollback on post-probe spike.
+      {
+        EarlySubmitAdaptiveController c = makeUnalignedProbe();
+        EarlySubmitAdaptiveEvent ev = EarlySubmitAdaptiveEvent::None;
+        for (uint32_t i = 0U; i < kEarlySubmitAdaptiveWindowFrames; ++i) {
+          ev = c.Observe({183U, 610'000ULL, 12'790'000ULL, 320'000ULL, false});
+        }
+        Require(ev == EarlySubmitAdaptiveEvent::Confirmed && c.MaxParts() == 2U && c.UnalignedFallback() &&
+                    !c.Probing(),
+                "Wave 40A: unaligned probe confirms when +0.29 ms barrier buys -1.63 ms idle with net busy win");
+        for (uint32_t i = 0U; i < kEarlySubmitAdaptiveWindowFrames; ++i) {
+          ev = c.Observe({183U, 620'000ULL, 12'800'000ULL, 330'000ULL, false});
+        }
+        Require(ev == EarlySubmitAdaptiveEvent::Kept && c.MaxParts() == 2U && c.UnalignedFallback(),
+                "Wave 40A: confirmed unaligned 2-part stays kept in steady state");
+        // Negative (post-probe): further +0.30 ms barrier rise (0.33 -> 0.63 ms > 0.25 ms strict) rolls back!
+        for (uint32_t i = 0U; i < kEarlySubmitAdaptiveWindowFrames; ++i) {
+          ev = c.Observe({183U, 620'000ULL, 12'800'000ULL, 630'000ULL, false});
+        }
+        Require(ev == EarlySubmitAdaptiveEvent::RollbackBarrier && c.MaxParts() == 1U && !c.UnalignedFallback(),
+                "Wave 40A negative: post-probe barrier rise > 0.25 ms rolls back cleanly");
+      }
+
+      // Negative: unaligned probe barrier rise above 0.60 ms hard cap rolls back even with huge idle savings.
+      {
+        EarlySubmitAdaptiveController c = makeUnalignedProbe();
+        EarlySubmitAdaptiveEvent ev = EarlySubmitAdaptiveEvent::None;
+        for (uint32_t i = 0U; i < kEarlySubmitAdaptiveWindowFrames; ++i) {
+          ev = c.Observe({183U, 200'000ULL, 12'750'000ULL, 660'000ULL, false});
+        }
+        Require(ev == EarlySubmitAdaptiveEvent::RollbackBarrier && c.MaxParts() == 1U && !c.UnalignedFallback(),
+                "Wave 40A negative: unaligned probe barrier rise > 0.60 ms cap rolls back");
+      }
+
+      // Negative: unaligned probe without sufficient idle drop enforces strict 0.25 ms barrier limit.
+      {
+        EarlySubmitAdaptiveController c = makeUnalignedProbe();
+        EarlySubmitAdaptiveEvent ev = EarlySubmitAdaptiveEvent::None;
+        for (uint32_t i = 0U; i < kEarlySubmitAdaptiveWindowFrames; ++i) {
+          ev = c.Observe({183U, 2'100'000ULL, 12'750'000ULL, 320'000ULL, false});
+        }
+        Require(ev == EarlySubmitAdaptiveEvent::RollbackBarrier && c.MaxParts() == 1U,
+                "Wave 40A negative: unaligned probe without idle gain rejects +0.29 ms barrier rise");
+      }
+
+      // Negative: aligned probe (not unaligned fallback) keeps strict 0.25 ms barrier slack.
+      {
+        EarlySubmitAdaptiveController c;
+        for (uint32_t i = 0U; i < kEarlySubmitAdaptiveWindowFrames; ++i) {
+          (void)c.Observe({183U, 2'240'000ULL, 12'690'000ULL, 30'000ULL, false});
+        }
+        for (uint32_t i = 0U; i < kEarlySubmitAdaptiveSettleFrames; ++i) {
+          (void)c.Observe({183U, 610'000ULL, 12'790'000ULL, 320'000ULL, false});
+        }
+        EarlySubmitAdaptiveEvent ev = EarlySubmitAdaptiveEvent::None;
+        for (uint32_t i = 0U; i < kEarlySubmitAdaptiveWindowFrames; ++i) {
+          ev = c.Observe({183U, 610'000ULL, 12'790'000ULL, 320'000ULL, false});
+        }
+        Require(ev == EarlySubmitAdaptiveEvent::RollbackBarrier && c.MaxParts() == 1U,
+                "Wave 40A negative: aligned probe keeps strict 0.25 ms barrier slack");
+      }
+    }
+
+    // 40B: PlanPicaHalfResAoPreBarrier elides redundant DkBarrier_Full when depth was already drained
+    //      by Bloom/SMAA/DepthResolve and no descriptors or shader code were written since.
+    {
+      const auto elided = PlanPicaHalfResAoPreBarrier(/*depthAlreadyDrained=*/true, false, false);
+      Require(!elided.EmitBarrier,
+              "Wave 40B: half-res AO elides redundant pre-barrier when depth already drained and clean");
+      const auto undrained = PlanPicaHalfResAoPreBarrier(/*depthAlreadyDrained=*/false, false, false);
+      Require(undrained.EmitBarrier && !undrained.Barrier.EmitPreWfi &&
+                  undrained.Barrier.Mode == kDekoBarrierFull &&
+                  undrained.Barrier.Flags == kDekoInvalidateImage,
+              "Wave 40B negative: undrained depth emits DkBarrier_Full + Image");
+      const auto descDirty = PlanPicaHalfResAoPreBarrier(/*depthAlreadyDrained=*/true, true, false);
+      Require(descDirty.EmitBarrier && descDirty.Barrier.EmitPreWfi &&
+                  (descDirty.Barrier.Flags & (kDekoInvalidateImage | kDekoInvalidateL2Cache |
+                                              kDekoInvalidateDescriptors)) ==
+                      (kDekoInvalidateImage | kDekoInvalidateL2Cache | kDekoInvalidateDescriptors),
+              "Wave 40B negative: descriptor write forces full pre-WFI + L2 + Descriptors barrier");
+      const auto codeDirty = PlanPicaHalfResAoPreBarrier(/*depthAlreadyDrained=*/true, false, true);
+      Require(codeDirty.EmitBarrier && codeDirty.Barrier.EmitPreWfi &&
+                  (codeDirty.Barrier.Flags & (kDekoInvalidateImage | kDekoInvalidateL2Cache |
+                                              kDekoInvalidateShader)) ==
+                      (kDekoInvalidateImage | kDekoInvalidateL2Cache | kDekoInvalidateShader),
+              "Wave 40B negative: shader code write forces full pre-WFI + L2 + Shader barrier");
+    }
+
+    // 40C: PicaTevAlphaAllReadTexturesOpaque only returns true when TEV alpha reads at least one
+    //      texture alpha source (3..5) and every texture read by TEV alpha is opaque.
+    {
+      Fast::Renderer3ds::PicaTevProgram prog{};
+      // Stage 0: alpha = Modulate(Tex0.a, PrimaryColor.a) -> src0=3 (Tex0), src1=0 (PrimaryColor), op=1 (Modulate).
+      prog.Stages[0][0] = (3U << 16U) | (0U << 20U);
+      prog.Stages[0][1] = 0U; // operand 0 (Alpha) for all inputs
+      prog.Stages[0][2] = (1U << 16U); // colorOp=0 (Replace), alphaOp=1 (Modulate)
+      // Stages 1..5: passthrough Prev (15) with Replace (0).
+      for (size_t s = 1U; s < prog.Stages.size(); ++s) {
+        prog.Stages[s][0] = (15U << 16U);
+        prog.Stages[s][2] = 0U;
+      }
+      Require(PicaTevAlphaAllReadTexturesOpaque(prog, {true, false, false}),
+              "Wave 40C: opaque Tex0 read by TEV alpha reports true even when unread Tex1 is non-opaque");
+      Require(!PicaTevAlphaAllReadTexturesOpaque(prog, {false, true, true}),
+              "Wave 40C negative: cutout Tex0 read by TEV alpha reports false even when unread Tex1/Tex2 are opaque");
+      // Stage 1 also modulates Tex1.a -> both Tex0 and Tex1 must be opaque.
+      prog.Stages[1][0] = (15U << 16U) | (4U << 20U);
+      prog.Stages[1][2] = (1U << 16U);
+      Require(!PicaTevAlphaAllReadTexturesOpaque(prog, {true, false, false}) &&
+                  PicaTevAlphaAllReadTexturesOpaque(prog, {true, true, false}),
+              "Wave 40C: multi-texture TEV alpha requires every read texture to be opaque");
+      // No texture read by TEV alpha (PrimaryColor only) -> false.
+      prog.Stages[0][0] = (0U << 16U);
+      prog.Stages[0][2] = 0U;
+      prog.Stages[1][0] = (15U << 16U);
+      prog.Stages[1][2] = 0U;
+      Require(!PicaTevAlphaAllReadTexturesOpaque(prog, {true, true, true}),
+              "Wave 40C negative: textureless TEV alpha reports false");
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Wave 40 unaligned probe + AO pre-barrier + TEV-alpha opaque telemetry: ok");
+  }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;
 }

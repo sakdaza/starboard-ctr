@@ -309,10 +309,96 @@ inline void EncodeBc3AlphaBlockScalar(const uint8_t a[16], uint8_t out8[8]) noex
     }
 }
 
+inline constexpr uint8_t kBc7Weights2[4] = {0U, 21U, 43U, 64U};
+
+inline constexpr uint8_t kBc7Weights3[8] = {0U, 9U, 18U, 27U, 37U, 46U, 55U, 64U};
+
 inline constexpr uint8_t kBc7Weights4[16] = {
     0U, 4U, 9U, 13U, 17U, 21U, 26U, 30U,
     34U, 38U, 43U, 47U, 51U, 55U, 60U, 64U,
 };
+
+inline constexpr uint16_t kBc7Partition2[64] = {
+    0xCCCCU, 0x8888U, 0xEEEEU, 0xECC8U, 0xC880U, 0xFEECU, 0xFEC8U, 0xEC80U,
+    0xC800U, 0xFFECU, 0xFE80U, 0xE800U, 0xFFE8U, 0xFF00U, 0xFFF0U, 0xF000U,
+    0xF710U, 0x008EU, 0x7100U, 0x08CEU, 0x008CU, 0x7310U, 0x3100U, 0x8CCEU,
+    0x088CU, 0x3110U, 0x6666U, 0x366CU, 0x17E8U, 0x0FF0U, 0x718EU, 0x399CU,
+    0xAAAAU, 0xF0F0U, 0x5A5AU, 0x33CCU, 0x3C3CU, 0x55AAU, 0x9696U, 0xA55AU,
+    0x73CEU, 0x13C8U, 0x324CU, 0x3BDCU, 0x6996U, 0xC33CU, 0x9966U, 0x0660U,
+    0x0272U, 0x04E4U, 0x4E40U, 0x2720U, 0xC936U, 0x936CU, 0x39C6U, 0x639CU,
+    0x9336U, 0x9CC6U, 0x817EU, 0xE718U, 0xCCF0U, 0x0FCCU, 0x7744U, 0xEE22U,
+};
+
+inline constexpr uint8_t kBc7Anchor2[64] = {
+    15U, 15U, 15U, 15U, 15U, 15U, 15U, 15U,
+    15U, 15U, 15U, 15U, 15U, 15U, 15U, 15U,
+    15U,  2U,  8U,  2U,  2U,  8U,  8U, 15U,
+     2U,  8U,  2U,  2U,  8U,  8U,  2U,  2U,
+    15U, 15U,  6U,  8U,  2U,  8U, 15U, 15U,
+     2U,  8U,  2U,  2U,  2U, 15U, 15U,  6U,
+     6U,  2U,  6U,  8U, 15U, 15U,  2U,  2U,
+    15U, 15U, 15U, 15U, 15U,  2U,  2U, 15U,
+};
+
+[[nodiscard]] constexpr uint32_t ReadBc7Bits(uint64_t lo, uint64_t hi, uint32_t bitPos,
+                                             uint32_t count) noexcept {
+    const uint32_t mask = (1U << count) - 1U;
+    if (bitPos + count <= 64U) {
+        return static_cast<uint32_t>((lo >> bitPos) & mask);
+    }
+    if (bitPos >= 64U) {
+        return static_cast<uint32_t>((hi >> (bitPos - 64U)) & mask);
+    }
+    const uint32_t loBits = 64U - bitPos;
+    const uint64_t combined = (lo >> bitPos) | (hi << loBits);
+    return static_cast<uint32_t>(combined & mask);
+}
+
+[[nodiscard]] constexpr uint32_t ExpandBc7Quantized(uint32_t v, uint32_t bits) noexcept {
+    const uint32_t shifted = (v << (8U - bits)) & 0xFFU;
+    return shifted | (shifted >> bits);
+}
+
+[[nodiscard]] inline uint32_t BuildBc7OpaqueIndexMask(uint32_t e0, uint32_t e1,
+                                                      const uint8_t* weights,
+                                                      uint32_t count) noexcept {
+    uint32_t mask = 0U;
+    for (uint32_t k = 0U; k < count; ++k) {
+        const uint32_t w = weights[k];
+        if ((((64U - w) * e0 + w * e1 + 32U) >> 6U) == 255U) {
+            mask |= 1U << k;
+        }
+    }
+    return mask;
+}
+
+[[nodiscard]] inline bool CheckBc7SingleSubsetOpaqueIndices(uint64_t lo, uint64_t hi,
+                                                            uint32_t e0, uint32_t e1,
+                                                            uint32_t idxBitStart,
+                                                            uint32_t idxBits) noexcept {
+    if (e0 == 255U && e1 == 255U) {
+        return true;
+    }
+    if (e0 != 255U && e1 != 255U) {
+        return false; // Interpolation never exceeds max(e0, e1).
+    }
+    const uint8_t* weights = idxBits == 2U ? kBc7Weights2 : (idxBits == 3U ? kBc7Weights3 : kBc7Weights4);
+    const uint32_t opaqueIdx = BuildBc7OpaqueIndexMask(e0, e1, weights, 1U << idxBits);
+    uint32_t bitPos = idxBitStart;
+    const uint32_t anchorIdx = ReadBc7Bits(lo, hi, bitPos, idxBits - 1U);
+    if (((opaqueIdx >> anchorIdx) & 1U) == 0U) {
+        return false;
+    }
+    bitPos += idxBits - 1U;
+    for (uint32_t i = 1U; i < 16U; ++i) {
+        const uint32_t idx = ReadBc7Bits(lo, hi, bitPos, idxBits);
+        if (((opaqueIdx >> idx) & 1U) == 0U) {
+            return false;
+        }
+        bitPos += idxBits;
+    }
+    return true;
+}
 
 inline constexpr int32_t kBc7MidSum4[15] = {
     4, 13, 22, 30, 38, 47, 56, 64, 72, 81, 90, 98, 106, 115, 124,
@@ -1075,37 +1161,110 @@ bool Bc7BlockAlphaOpaque(const uint8_t block[16]) noexcept {
         return false;
     }
     const uint8_t mode = block[0];
-    if ((mode & 0x7FU) != 0x40U) {
-        // Modes 0-3 have no alpha channel (decoder supplies 255). Modes 4/5/7
-        // and the reserved 0 mode byte are conservatively treated as non-opaque.
-        return (mode & 0x0FU) != 0U;
+    if ((mode & 0x0FU) != 0U) {
+        // Modes 0-3 have no alpha channel (decoder supplies exact 255).
+        return true;
+    }
+    if (mode == 0U) {
+        // Reserved mode 8 decodes to (0, 0, 0, 0).
+        return false;
     }
     const uint64_t lo = LoadLe64(block);
     const uint64_t hi = LoadLe64(block + 8U);
-    const uint32_t a0 =
-        (static_cast<uint32_t>((lo >> 49U) & 0x7FU) << 1U) | static_cast<uint32_t>(lo >> 63U);
-    const uint32_t a1 =
-        (static_cast<uint32_t>((lo >> 56U) & 0x7FU) << 1U) | static_cast<uint32_t>(hi & 1U);
-    if (a0 == 255U && a1 == 255U) {
+    if ((mode & 0x7FU) == 0x40U) {
+        // Mode 6: 1 subset, 7-bit RGBA + per-endpoint P-bit (8 bits), 4-bit indices.
+        const uint32_t a0 =
+            (static_cast<uint32_t>((lo >> 49U) & 0x7FU) << 1U) | static_cast<uint32_t>(lo >> 63U);
+        const uint32_t a1 =
+            (static_cast<uint32_t>((lo >> 56U) & 0x7FU) << 1U) | static_cast<uint32_t>(hi & 1U);
+        if (a0 == 255U && a1 == 255U) {
+            return true;
+        }
+        if (a0 != 255U && a1 != 255U) {
+            return false; // Interpolation never exceeds max(a0, a1).
+        }
+        const uint32_t opaqueIdx = BuildBc7OpaqueIndexMask(a0, a1, kBc7Weights4, 16U);
+        if (((opaqueIdx >> ((hi >> 1U) & 7U)) & 1U) == 0U) {
+            return false; // Anchor texel (3-bit index).
+        }
+        for (uint32_t i = 1U; i < 16U; ++i) {
+            if (((opaqueIdx >> ((hi >> (i * 4U)) & 15U)) & 1U) == 0U) {
+                return false;
+            }
+        }
         return true;
     }
-    if (a0 != 255U && a1 != 255U) {
-        return false; // Interpolation never exceeds max(a0, a1).
-    }
-    uint32_t opaqueIdx = 0U;
-    for (uint32_t k = 0U; k < 16U; ++k) {
-        const uint32_t w = kBc7Weights4[k];
-        if ((((64U - w) * a0 + w * a1 + 32U) >> 6U) == 255U) {
-            opaqueIdx |= 1U << k;
+    if ((mode & 0x1FU) == 0x10U) {
+        // Mode 4: 1 subset, 2-bit rotation (bits 5..6), 1-bit index selection (bit 7),
+        // 5-bit RGB (bits 8..37), 6-bit A (bits 38..49),
+        // index set 0 (2-bit, bits 50..80), index set 1 (3-bit, bits 81..127).
+        const uint32_t rotation = ReadBc7Bits(lo, hi, 5U, 2U);
+        const uint32_t idxSel = ReadBc7Bits(lo, hi, 7U, 1U);
+        uint32_t e0 = 0U;
+        uint32_t e1 = 0U;
+        uint32_t useSet = 0U;
+        if (rotation == 0U) {
+            e0 = ExpandBc7Quantized(ReadBc7Bits(lo, hi, 38U, 6U), 6U);
+            e1 = ExpandBc7Quantized(ReadBc7Bits(lo, hi, 44U, 6U), 6U);
+            useSet = idxSel ^ 1U;
+        } else {
+            const uint32_t base = 8U + (rotation - 1U) * 10U;
+            e0 = ExpandBc7Quantized(ReadBc7Bits(lo, hi, base, 5U), 5U);
+            e1 = ExpandBc7Quantized(ReadBc7Bits(lo, hi, base + 5U, 5U), 5U);
+            useSet = idxSel;
         }
+        return CheckBc7SingleSubsetOpaqueIndices(lo, hi, e0, e1,
+                                                 useSet == 0U ? 50U : 81U,
+                                                 useSet == 0U ? 2U : 3U);
     }
-    if (((opaqueIdx >> ((hi >> 1U) & 7U)) & 1U) == 0U) {
-        return false; // Anchor texel (3-bit index).
+    if ((mode & 0x3FU) == 0x20U) {
+        // Mode 5: 1 subset, 2-bit rotation (bits 6..7), 7-bit RGB (bits 8..49),
+        // 8-bit A (bits 50..65), index set 0 (2-bit, bits 66..96), index set 1 (2-bit, bits 97..127).
+        const uint32_t rotation = ReadBc7Bits(lo, hi, 6U, 2U);
+        uint32_t e0 = 0U;
+        uint32_t e1 = 0U;
+        uint32_t idxStart = 0U;
+        if (rotation == 0U) {
+            e0 = ReadBc7Bits(lo, hi, 50U, 8U);
+            e1 = ReadBc7Bits(lo, hi, 58U, 8U);
+            idxStart = 97U;
+        } else {
+            const uint32_t base = 8U + (rotation - 1U) * 14U;
+            e0 = ExpandBc7Quantized(ReadBc7Bits(lo, hi, base, 7U), 7U);
+            e1 = ExpandBc7Quantized(ReadBc7Bits(lo, hi, base + 7U, 7U), 7U);
+            idxStart = 66U;
+        }
+        return CheckBc7SingleSubsetOpaqueIndices(lo, hi, e0, e1, idxStart, 2U);
     }
-    for (uint32_t i = 1U; i < 16U; ++i) {
-        if (((opaqueIdx >> ((hi >> (i * 4U)) & 15U)) & 1U) == 0U) {
+    // Mode 7 (mode == 0x80): 2 subsets, 6-bit partition (bits 8..13),
+    // 5-bit RGB (bits 14..73), 5-bit A (bits 74..93), 4 endpoint P-bits (bits 94..97),
+    // 2-bit indices with 2 anchors (bits 98..127).
+    const uint32_t partition = ReadBc7Bits(lo, hi, 8U, 6U);
+    const uint32_t a0 = ExpandBc7Quantized((ReadBc7Bits(lo, hi, 74U, 5U) << 1U) | ReadBc7Bits(lo, hi, 94U, 1U), 6U);
+    const uint32_t a1 = ExpandBc7Quantized((ReadBc7Bits(lo, hi, 79U, 5U) << 1U) | ReadBc7Bits(lo, hi, 95U, 1U), 6U);
+    const uint32_t a2 = ExpandBc7Quantized((ReadBc7Bits(lo, hi, 84U, 5U) << 1U) | ReadBc7Bits(lo, hi, 96U, 1U), 6U);
+    const uint32_t a3 = ExpandBc7Quantized((ReadBc7Bits(lo, hi, 89U, 5U) << 1U) | ReadBc7Bits(lo, hi, 97U, 1U), 6U);
+    if (a0 == 255U && a1 == 255U && a2 == 255U && a3 == 255U) {
+        return true;
+    }
+    if ((a0 != 255U && a1 != 255U) || (a2 != 255U && a3 != 255U)) {
+        return false; // Every 2-subset partition has at least one texel in each subset.
+    }
+    const uint32_t opaqueIdx[2] = {
+        BuildBc7OpaqueIndexMask(a0, a1, kBc7Weights2, 4U),
+        BuildBc7OpaqueIndexMask(a2, a3, kBc7Weights2, 4U),
+    };
+    const uint16_t partMask = kBc7Partition2[partition];
+    const uint32_t anchor1 = kBc7Anchor2[partition];
+    uint32_t bitPos = 98U;
+    for (uint32_t i = 0U; i < 16U; ++i) {
+        const uint32_t subset = (partMask >> i) & 1U;
+        const uint32_t numBits = (i == 0U || i == anchor1) ? 1U : 2U;
+        const uint32_t idx = ReadBc7Bits(lo, hi, bitPos, numBits);
+        if (((opaqueIdx[subset] >> idx) & 1U) == 0U) {
             return false;
         }
+        bitPos += numBits;
     }
     return true;
 }
@@ -1118,6 +1277,74 @@ bool Bc7LevelsAlphaOpaque(std::span<const uint8_t> base,
         }
         for (size_t off = 0U; off < level.size(); off += 16U) {
             if (!Bc7BlockAlphaOpaque(level.data() + off)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!levelOpaque(base)) {
+        return false;
+    }
+    if (extraMips != nullptr) {
+        for (const auto& mip : *extraMips) {
+            if (!levelOpaque(mip)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool Bc3BlockAlphaOpaque(const uint8_t block[16]) noexcept {
+    if (block == nullptr) {
+        return false;
+    }
+    const uint32_t a0 = block[0];
+    const uint32_t a1 = block[1];
+    uint32_t pal[8];
+    pal[0] = a0;
+    pal[1] = a1;
+    if (a0 > a1) {
+        pal[2] = (a0 * 6U + a1 * 1U) / 7U;
+        pal[3] = (a0 * 5U + a1 * 2U) / 7U;
+        pal[4] = (a0 * 4U + a1 * 3U) / 7U;
+        pal[5] = (a0 * 3U + a1 * 4U) / 7U;
+        pal[6] = (a0 * 2U + a1 * 5U) / 7U;
+        pal[7] = (a0 * 1U + a1 * 6U) / 7U;
+    } else {
+        pal[2] = (a0 * 4U + a1 * 1U) / 5U;
+        pal[3] = (a0 * 3U + a1 * 2U) / 5U;
+        pal[4] = (a0 * 2U + a1 * 3U) / 5U;
+        pal[5] = (a0 * 1U + a1 * 4U) / 5U;
+        pal[6] = 0U;
+        pal[7] = 255U;
+    }
+    uint32_t opaqueMask = 0U;
+    for (uint32_t k = 0U; k < 8U; ++k) {
+        if (pal[k] == 255U) {
+            opaqueMask |= 1U << k;
+        }
+    }
+    if (opaqueMask == 0U) {
+        return false;
+    }
+    uint64_t idxBits = LoadLe64(block) >> 16U;
+    for (uint32_t i = 0U; i < 16U; ++i, idxBits >>= 3U) {
+        if (((opaqueMask >> (idxBits & 7U)) & 1U) == 0U) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Bc3LevelsAlphaOpaque(std::span<const uint8_t> base,
+                          const std::vector<std::vector<uint8_t>>* extraMips) noexcept {
+    const auto levelOpaque = [](std::span<const uint8_t> level) noexcept {
+        if (level.empty() || (level.size() % 16U) != 0U) {
+            return false;
+        }
+        for (size_t off = 0U; off < level.size(); off += 16U) {
+            if (!Bc3BlockAlphaOpaque(level.data() + off)) {
                 return false;
             }
         }
