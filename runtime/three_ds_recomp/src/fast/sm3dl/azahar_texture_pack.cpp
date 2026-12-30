@@ -243,6 +243,12 @@ uint32_t DetectHdTwoZoneAlphaPlateau(const std::array<uint64_t, 256>& hdHist) no
 bool PatchMissingAlphaAtlasGlyphs(uint8_t* hdRgba, uint32_t hdW, uint32_t hdH,
                                   uint8_t nativeFormat, uint16_t nativeW, uint16_t nativeH,
                                   std::span<const uint8_t> nativeBytes, bool flipPngFiles) {
+    // Disabled for custom TTF HD Thai font packs (ChakraPetch/Mitr/Sarabun/Itim):
+    // 1x native-mask support clamping and plateau remapping blur/clip 4x TTF glyph strokes
+    // whenever the HD font style or weight differs from the 1x RegionBoot A4 bitmap.
+    (void)hdRgba; (void)hdW; (void)hdH; (void)nativeFormat;
+    (void)nativeW; (void)nativeH; (void)nativeBytes; (void)flipPngFiles;
+    return false;
     if (hdRgba == nullptr || nativeW < 32U || nativeH < 32U || nativeBytes.empty() ||
         !IsAlphaAtlasNativeFormat(nativeFormat) || hdW < static_cast<uint32_t>(nativeW) * 2U ||
         hdH < static_cast<uint32_t>(nativeH) * 2U || (hdW % nativeW) != 0U || (hdH % nativeH) != 0U) {
