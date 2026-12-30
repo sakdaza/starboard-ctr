@@ -137,8 +137,11 @@ struct Deko3dBackendCounters {
     uint64_t PicaScaleForcePasses = 0; // GPU single-pass xBRZ Freescale texture upscale passes
     uint64_t PicaNoHudPostPasses = 0; // remaster passes run at a HUD-less frame's display transfer
     uint64_t PicaPostCompositeArms = 0; // post passes armed by a fullscreen scene composite
-    uint64_t PicaDepthProbeFrames = 0; // top-screen 3D frames that recorded async GPU depth probes
-    uint64_t PicaDepthProbeDraws = 0;  // total hardware SamplesPassed probe draws recorded
+    uint64_t PicaDepthProbeFrames = 0;    // top-screen 3D frames that recorded async GPU depth probes
+    uint64_t PicaDepthProbeDraws = 0;     // total hardware SamplesPassed probe draws recorded
+    uint64_t PicaDepthProbeVisible = 0;   // completed GPU depth probes resolved as visible
+    uint64_t PicaDepthProbeOccluded = 0;  // completed GPU depth probes resolved as occluded
+    uint64_t PicaDepthProbeCalibZero = 0; // completed probe polls whose calibration draw returned 0 samples
     uint64_t PicaFills = 0;
     uint64_t PicaClears = 0;
     uint64_t UiDraws = 0;           // TopScreen UI triangles lists drawn

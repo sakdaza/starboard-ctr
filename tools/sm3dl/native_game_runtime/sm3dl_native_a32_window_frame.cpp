@@ -3364,19 +3364,20 @@ bool NativeA32WindowSession::RunFrame() {
     Sm3dlNativeGame::SharedHidEdgeCaptureRuntime().Reset(0U);
   }
   bool committedEdgeStepThisPass = false;
-  if (const auto &depthProbeHooks = StarboardCtr::GetTitleHooks().DepthProbes;
-      depthProbeHooks.Enabled()) {
-    std::array<Fast::PicaDepthProbeResult, Fast::kMaxPicaDepthProbes> readyProbes{};
-    const size_t readyCount =
-        api.TakeReadyPicaDepthProbes(readyProbes.data(), readyProbes.size());
-    if (readyCount > 0U) {
+  const auto deliverDepthProbeResults = [&]() {
+    if (const auto &depthProbeHooks = StarboardCtr::GetTitleHooks().DepthProbes;
+        depthProbeHooks.Enabled()) {
+      std::array<Fast::PicaDepthProbeResult, Fast::kMaxPicaDepthProbes> readyProbes{};
+      const size_t readyCount =
+          api.TakeReadyPicaDepthProbes(readyProbes.data(), readyProbes.size());
       depthProbeHooks.OnResultsReady(
           MakeTitleCheatMemory(process.Memory()), readyProbes.data(), readyCount);
     }
-  }
+  };
   if (continuedGuestRefresh) {
     ++guestRefreshesRunThisPass;
     const uint64_t completionBefore = currentTopTransferCompletionId();
+    deliverDepthProbeResults();
     Sm3dlNativeGame::HangWatch::Mark(Sm3dlNativeGame::HangWatch::Stage::GuestRefresh);
     RunGuestRefresh(hostFrameGuestStart, /*loadBoostCatchingUp=*/true,
                     /*pair30HzStep=*/false, hostFrameGuestDeadlinePtr,
@@ -3485,6 +3486,7 @@ bool NativeA32WindowSession::RunFrame() {
       if (!UpdateGuestServicesForRefresh(inputFrame)) {
         break;
       }
+      deliverDepthProbeResults();
       Sm3dlNativeGame::HangWatch::Mark(Sm3dlNativeGame::HangWatch::Stage::GuestRefresh);
       halfStepArmed = halfStepPass;
       RunGuestRefresh(hostFrameGuestStart, loadBoostCatchingUp, pairPlan.Active,

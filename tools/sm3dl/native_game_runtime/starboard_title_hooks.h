@@ -305,8 +305,11 @@ struct TitleCheatsProvider {
 // whose CPU code tests 3D depth occlusion (e.g. lens flare / corona probes)
 // against the top-screen 3D depth buffer. Invoked on the Game thread with
 // zero GPU pipeline stalls:
-//  - OnResultsReady: delivers the latest completed GPU probe batch into guest
-//    memory before guest simulation runs.
+//  - OnResultsReady: called immediately before every guest refresh step,
+//    delivering the latest completed GPU probe batch into guest memory (or
+//    count == 0 when no new GPU fence completed since the previous refresh,
+//    so titles can re-apply cached verdicts cleanly without churning guest
+//    VRAM).
 //  - CollectProbes: gathers up to Fast::kMaxPicaDepthProbes (8) screen-space
 //    depth probes for the next rendered top-screen 3D frame.
 struct TitleDepthProbeHooks {

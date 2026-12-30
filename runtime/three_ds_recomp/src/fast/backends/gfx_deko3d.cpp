@@ -1615,9 +1615,12 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                     static_cast<unsigned long long>(mCounters.PicaFastMsaaNoGiVibPasses));
     }
     if (mCounters.PicaDepthProbeFrames != 0U) {
-        Deko3d::Log("pica depth probes (%s): frames=%llu draws=%llu", when,
+        Deko3d::Log("pica depth probes (%s): frames=%llu draws=%llu vis=%llu occ=%llu calib0=%llu", when,
                     static_cast<unsigned long long>(mCounters.PicaDepthProbeFrames),
-                    static_cast<unsigned long long>(mCounters.PicaDepthProbeDraws));
+                    static_cast<unsigned long long>(mCounters.PicaDepthProbeDraws),
+                    static_cast<unsigned long long>(mCounters.PicaDepthProbeVisible),
+                    static_cast<unsigned long long>(mCounters.PicaDepthProbeOccluded),
+                    static_cast<unsigned long long>(mCounters.PicaDepthProbeCalibZero));
     }
     const uint64_t smaaFastPasses = mCounters.PicaFusedSmaaPostFastGi1Passes +
                                     mCounters.PicaFusedSmaaPostFastGi2Passes +

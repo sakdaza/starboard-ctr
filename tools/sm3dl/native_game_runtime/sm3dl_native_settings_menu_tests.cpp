@@ -7742,6 +7742,104 @@ int main() {
         StarboardCtr::SetTitleHooks(savedHooks);
     }
 
+    // Wave 44A: Dotted carousel vertical alignment (centered chevrons, uniform capsule height,
+    // balanced value text and tucked pips at both 720p handheld and 1080p docked).
+    {
+        for (const auto [w, h] : std::array<std::pair<float, float>, 2>{{{1280.0F, 720.0F}, {1920.0F, 1080.0F}}}) {
+            const MenuLayoutMetrics m = ComputeMenuLayoutMetrics(w, h, true, 8U, 7U);
+            const float controlPillH = std::round(m.RowHeight * 0.64F);
+            const float valueSize = std::round(std::min(m.RowHeight * 0.39F, h * 0.0235F));
+            const float midY = 240.0F;
+
+            const StepperCapsuleLayout plain = ComputeStepperCapsuleLayout(midY, controlPillH, valueSize, false);
+            const StepperCapsuleLayout dotted = ComputeStepperCapsuleLayout(midY, controlPillH, valueSize, true);
+
+            Require(std::fabs(plain.CapsuleHeight - controlPillH) < 1e-3F &&
+                        std::fabs(dotted.CapsuleHeight - plain.CapsuleHeight) < 1e-3F,
+                    "Wave 44A: dotted and non-dotted carousel capsules share uniform controlPillH");
+            Require(std::fabs(plain.ChevronCenterY - midY) < 1e-3F &&
+                        std::fabs(dotted.ChevronCenterY - midY) < 1e-3F,
+                    "Wave 44A: left/right chevrons stay vertically centered at midY with and without pips");
+            Require(std::fabs(plain.TextCenterY - midY) < 1e-3F,
+                    "Wave 44A: non-dotted stepper value text stays exactly on midY");
+            Require(std::fabs(dotted.BaseValueSize - valueSize) < 1e-3F,
+                    "Wave 44A: dotted stepper preserves full valueSize typography at 720p and 1080p");
+
+            const float textTop = std::round(dotted.TextCenterY - dotted.BaseValueSize * 0.50F);
+            const float textBottom = textTop + dotted.BaseValueSize;
+            Require(textTop >= dotted.CapsuleMinY + 3.0F,
+                    "Wave 44A: dotted stepper value text keeps clean top clearance inside capsule");
+            Require(textBottom <= dotted.PipTopY - 3.0F,
+                    "Wave 44A: dotted stepper value text clears page dots cleanly without overlap");
+            Require(dotted.PipHeight >= 2.0F &&
+                        dotted.PipTopY + dotted.PipHeight <= dotted.CapsuleMaxY - 2.0F,
+                    "Wave 44A: page dots stay cleanly tucked inside capsule bottom rim");
+            // Value text lift must stay subtle (much tighter than the old 0.16 * stepH shift).
+            const float lift = midY - dotted.TextCenterY;
+            Require(lift >= 1.5F && lift <= dotted.CapsuleHeight * 0.085F,
+                    "Wave 44A: dotted stepper value text stays closely aligned with sibling rows");
+        }
+    }
+
+    // Wave 44A: Unified sub-page navigation row classification and live summaries
+    // (Graphics, HD textures with packs, HUD, Button mapping, Sticks, Updates).
+    {
+        Row subGraphics;
+        subGraphics.Key = "subpage_graphics";
+        subGraphics.OpensSubPage = "graphics";
+        Row subHud;
+        subHud.Key = "subpage_hud";
+        subHud.OpensSubPage = "hud";
+        Row hdTextures;
+        hdTextures.Key = "hd_textures";
+        Row buttonMap;
+        buttonMap.Key = "button_mapping";
+        Row editMiis;
+        editMiis.Key = "edit_miis";
+        Row checkUpdates;
+        checkUpdates.Key = "check_updates";
+        Row resetAll;
+        resetAll.Key = "reset_all_settings";
+        Row colorProfile;
+        colorProfile.Key = "color_profile";
+
+        Require(IsSubPageNavStyleRow(subGraphics, false) &&
+                    IsSubPageNavStyleRow(subHud, false) &&
+                    IsSubPageNavStyleRow(hdTextures, true) &&
+                    IsSubPageNavStyleRow(buttonMap, false),
+                "Wave 44A: Graphics, HUD, HD textures (with packs), and Button mapping share sub-page nav style");
+        Require(!IsSubPageNavStyleRow(hdTextures, false) &&
+                    !IsSubPageNavStyleRow(editMiis, true) &&
+                    !IsSubPageNavStyleRow(checkUpdates, true) &&
+                    !IsSubPageNavStyleRow(resetAll, true) &&
+                    !IsSubPageNavStyleRow(colorProfile, true),
+                "Wave 44A: missing-pack HD textures, external OS applets, actions, and steppers stay distinct");
+
+        // HD textures live sub-page summary (single pack, multi-pack, half, off, all disabled).
+        Require(FormatHdTexturesSubPageSummary(2, 1U, 1U) == "Full",
+                "Wave 44A: single enabled Full pack summarizes as 'Full'");
+        Require(FormatHdTexturesSubPageSummary(1, 1U, 1U) == "Half",
+                "Wave 44A: single enabled Half pack summarizes as 'Half'");
+        Require(FormatHdTexturesSubPageSummary(0, 1U, 1U) == "Off" &&
+                    FormatHdTexturesSubPageSummary(2, 0U, 2U) == "Off" &&
+                    FormatHdTexturesSubPageSummary(2, 0U, 0U) == "Off",
+                "Wave 44A: master Off or zero enabled packs summarizes as 'Off'");
+        Require(FormatHdTexturesSubPageSummary(2, 1U, 2U) == "Full (1/2)" &&
+                    FormatHdTexturesSubPageSummary(1, 2U, 3U) == "Half (2/3)",
+                "Wave 44A: multi-pack summary reports quality and active pack ratio");
+
+        // Button mapping live sub-page summary.
+        Require(std::string(FormatButtonMappingSubPageSummary(
+                    ButtonMappingPreset::Default, ButtonMappingPreset::Default, "generic")) == "Default",
+                "Wave 44A: matching default button preset summarizes as 'Default'");
+        Require(std::string(FormatButtonMappingSubPageSummary(
+                    std::nullopt, ButtonMappingPreset::Default, "generic")) == "Custom",
+                "Wave 44A: customized button layout summarizes as 'Custom'");
+        Require(std::string(FormatButtonMappingSubPageSummary(
+                    ButtonMappingPreset::Classic, ButtonMappingPreset::Default, "generic")) == "Classic",
+                "Wave 44A: non-default named preset summarizes with its preset label");
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");
     return gFailures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

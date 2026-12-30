@@ -3158,4 +3158,101 @@ struct RewindFilmstripLayout {
     return std::string(canonicalKey);
 }
 
+// Vertical layout metrics for a Multi-Option Stepper capsule. Keeps capsule
+// height uniform with sibling controls and always centers left/right chevrons
+// on the row midline (midY), while gently balancing value text against
+// discrete step pips tucked near the capsule's bottom edge.
+struct StepperCapsuleLayout {
+    float CapsuleHeight = 0.0F;
+    float CapsuleMinY = 0.0F;
+    float CapsuleMaxY = 0.0F;
+    float ChevronCenterY = 0.0F;
+    float TextCenterY = 0.0F;
+    float BaseValueSize = 0.0F;
+    float PipHeight = 0.0F;
+    float PipTopY = 0.0F;
+};
+
+[[nodiscard]] inline StepperCapsuleLayout ComputeStepperCapsuleLayout(
+    float midY, float controlPillH, float valueSize, bool hasPips) noexcept {
+    StepperCapsuleLayout out{};
+    out.CapsuleHeight = std::max(16.0F, std::round(controlPillH));
+    out.CapsuleMinY = std::round(midY - out.CapsuleHeight * 0.5F);
+    out.CapsuleMaxY = std::round(midY + out.CapsuleHeight * 0.5F);
+    out.ChevronCenterY = midY;
+    out.BaseValueSize = valueSize;
+    if (!hasPips) {
+        out.TextCenterY = midY;
+        out.PipHeight = 0.0F;
+        out.PipTopY = out.CapsuleMaxY;
+        return out;
+    }
+    out.PipHeight = std::max(2.0F, std::round(out.CapsuleHeight * 0.060F));
+    const float pipBottomPad = std::max(2.0F, std::round(out.CapsuleHeight * 0.065F));
+    out.PipTopY = std::round(out.CapsuleMaxY - out.PipHeight - pipBottomPad);
+    const float availTextH = std::max(10.0F, out.PipTopY - out.CapsuleMinY);
+    out.BaseValueSize = std::max(10.0F, std::min(valueSize, std::floor(availTextH - 2.0F)));
+    out.TextCenterY = (out.CapsuleMinY + out.PipTopY) * 0.5F;
+    return out;
+}
+
+// True when a settings row navigates into an in-menu sub-page or modal
+// sub-screen and should render with the unified plain-summary + '>' chevron
+// navigation style (consistent across Display, Controls, and System).
+// External OS applets (edit_miis), trigger actions (check_updates,
+// reset_all_settings, rebuild_shader_cache), and missing-pack status pills
+// stay distinct action/status controls.
+[[nodiscard]] inline bool IsSubPageNavStyleRow(
+    const Row& row, bool hasDiscoveredTexturePacks) noexcept {
+    if (row.IsSubPageLink()) return true;
+    if (row.Key == "hd_textures") return hasDiscoveredTexturePacks;
+    if (row.Key == "button_mapping") return true;
+    return false;
+}
+
+// Concise English quality token ("Off", "Half", or "Full") and active pack
+// count for the `Display -> HD textures >` sub-page navigation row.
+struct HdTexturesSummaryParts {
+    const char* QualityToken = "Off";
+    size_t EnabledCount = 0U;
+    size_t TotalCount = 0U;
+};
+
+[[nodiscard]] inline HdTexturesSummaryParts ResolveHdTexturesSubPageSummary(
+    int qualityMode, size_t enabledPackCount, size_t totalPackCount) noexcept {
+    HdTexturesSummaryParts out{};
+    out.TotalCount = totalPackCount;
+    if (qualityMode <= 0 || enabledPackCount == 0U || totalPackCount == 0U) {
+        out.QualityToken = "Off";
+        out.EnabledCount = 0U;
+        return out;
+    }
+    out.EnabledCount = std::min(enabledPackCount, totalPackCount);
+    out.QualityToken = (qualityMode == 1) ? "Half" : "Full";
+    return out;
+}
+
+[[nodiscard]] inline std::string FormatHdTexturesSubPageSummary(
+    int qualityMode, size_t enabledPackCount, size_t totalPackCount) {
+    const auto parts = ResolveHdTexturesSubPageSummary(
+        qualityMode, enabledPackCount, totalPackCount);
+    if (parts.EnabledCount == 0U || parts.TotalCount <= 1U) {
+        return parts.QualityToken;
+    }
+    return std::string(parts.QualityToken) + " (" +
+           std::to_string(parts.EnabledCount) + "/" +
+           std::to_string(parts.TotalCount) + ")";
+}
+
+// Concise English preset/status summary for the `Controls -> Button mapping >`
+// sub-page navigation row ("Default", "Custom", or active alternate preset).
+[[nodiscard]] inline const char* FormatButtonMappingSubPageSummary(
+    std::optional<ButtonMappingPreset> activePreset,
+    ButtonMappingPreset defaultPreset,
+    std::string_view titleSlug) noexcept {
+    if (!activePreset.has_value()) return "Custom";
+    if (*activePreset == defaultPreset) return "Default";
+    return ButtonMappingPresetLabelForSlug(*activePreset, titleSlug);
+}
+
 } // namespace Sm3dlNativeGame::SettingsMenu

@@ -7511,12 +7511,22 @@ void GfxRenderingAPIDeko3d::PollCompletedPicaDepthProbes() {
     const uint64_t calibSamples = readReport(kMaxPicaDepthProbes);
     const uint32_t samplesPerPixel = InferPicaDepthProbeSamplesPerPixel(
         calibSamples, slot.CalibPixelCount, slot.TargetMsaaSamples);
+    if (samplesPerPixel == 0U) {
+        ++mCounters.PicaDepthProbeCalibZero;
+    }
     std::array<PicaDepthProbeResult, kMaxPicaDepthProbes> resolved{};
     const uint32_t count = std::min<uint32_t>(slot.ProbeCount, static_cast<uint32_t>(kMaxPicaDepthProbes));
     for (uint32_t i = 0U; i < count; ++i) {
         const uint64_t passed = slot.Plans[i].InBounds ? readReport(i) : 0ULL;
         resolved[i] = ResolvePicaDepthProbeResult(
             slot.Requests[i], slot.Plans[i], passed, samplesPerPixel, slot.DeviceFrame);
+        if (resolved[i].Valid) {
+            if (resolved[i].Visible) {
+                ++mCounters.PicaDepthProbeVisible;
+            } else {
+                ++mCounters.PicaDepthProbeOccluded;
+            }
+        }
     }
     const std::lock_guard<std::mutex> lock(mDepthProbeMutex);
     for (uint32_t i = 0U; i < count; ++i) {

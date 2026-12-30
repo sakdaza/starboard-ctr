@@ -587,9 +587,11 @@ void DrawDownChevron(ImDrawList* list, ImVec2 center, float size, ImU32 colour,
     list->AddPolyline(pts, 3, colour, ImDrawFlags_None, std::max(1.5F, thickness));
 }
 
-std::string LocalizeSubPageSummary(const State& state, std::string_view key,
-                                   std::string_view uiLang, bool updateAvailable,
-                                   bool restartReady, bool* outBadgeDot) {
+std::string LocalizeSubPageSummary(
+    const State& state, std::string_view key, std::string_view uiLang,
+    bool updateAvailable, bool restartReady,
+    const std::vector<Sm3dl::Renderer::AzaharDiscoveredTexturePack>& discoveredTexturePacks,
+    bool* outBadgeDot) {
     if (outBadgeDot != nullptr) *outBadgeDot = false;
     if (key == "subpage_graphics") {
         const auto tokens = CollectGraphicsSummaryTokens(state.TheMenu);
@@ -606,8 +608,40 @@ std::string LocalizeSubPageSummary(const State& state, std::string_view key,
                std::string(TranslateUiView(tokens[1], uiLang)) + ", +" +
                std::to_string(tokens.size() - 2U);
     }
+    if (key == "hd_textures") {
+        int qualityMode = 2;
+        if (const Row* hdRow = state.TheMenu.Find("hd_textures"); hdRow != nullptr) {
+            qualityMode = std::clamp(hdRow->Current, 0, 2);
+        }
+        size_t enabledCount = 0U;
+        for (const auto& pack : discoveredTexturePacks) {
+            if (pack.Enabled) ++enabledCount;
+        }
+        const auto parts = ResolveHdTexturesSubPageSummary(
+            qualityMode, enabledCount, discoveredTexturePacks.size());
+        std::string out(TranslateUiView(parts.QualityToken, uiLang));
+        if (parts.EnabledCount > 0U && parts.TotalCount >= 2U) {
+            out += " (";
+            out += std::to_string(parts.EnabledCount);
+            out += "/";
+            out += std::to_string(parts.TotalCount);
+            out += ")";
+        }
+        return out;
+    }
     if (key == "subpage_hud") {
         return std::string(TranslateUiView(FormatHudSubPageSummary(state.TheMenu), uiLang));
+    }
+    if (key == "button_mapping") {
+        if (state.ControlConfig != nullptr) {
+            const auto cfg = state.ControlConfig->Snapshot().Config;
+            const auto activePreset = DetectActiveButtonMappingPreset(cfg);
+            const auto defaultPreset = DefaultTitleButtonMappingPreset();
+            const char* token = FormatButtonMappingSubPageSummary(
+                activePreset, defaultPreset, StarboardCtr::GetTitleHooks().Identity.Slug);
+            return std::string(TranslateUiView(token, uiLang));
+        }
+        return std::string(TranslateUiView("Default", uiLang));
     }
     if (key == "subpage_controls_tuning") {
         return TranslateUiDynamic(FormatControlsTuningSubPageSummary(state.TheMenu), uiLang);
@@ -2159,10 +2193,11 @@ void DrawMenuImpl(State& state, float width, float height) {
         }
 
         // 0. Native Switch / iOS `>` Drill-Down Sub-Page Row (live concise summary + crisp vector chevron).
-        if (row.IsSubPageLink()) {
+        if (IsSubPageNavStyleRow(row, !discoveredTexturePacks.empty())) {
             bool badgeDot = false;
             const std::string summary = LocalizeSubPageSummary(
-                state, row.Key, uiLang, updaterHasAvailable, updaterRestartReady, &badgeDot);
+                state, row.Key, uiLang, updaterHasAvailable, updaterRestartReady,
+                discoveredTexturePacks, &badgeDot);
             const float chevSz = std::max(9.0F, std::round(rowH * 0.25F));
             const float chevCx = std::round(controlRight - chevSz * 0.34F);
             const ImU32 chevCol = selected ? ScaleAlpha(kSelectRim, pageAlpha)
@@ -2241,13 +2276,9 @@ void DrawMenuImpl(State& state, float width, float height) {
             chipText = TranslateUiCStr(value.Name.c_str(), uiLang);
         }
         bool missingTexturePack = false;
-        if (row.Key == "hd_textures") {
-            if (!HasTexturePacksInstalled(discoveredTexturePacks)) {
-                missingTexturePack = true;
-                chipText = TranslateUiCStr("No pack", uiLang);
-            } else {
-                chipText = TranslateUiCStr("Open", uiLang);
-            }
+        if (row.Key == "hd_textures" && !HasTexturePacksInstalled(discoveredTexturePacks)) {
+            missingTexturePack = true;
+            chipText = TranslateUiCStr("No pack", uiLang);
         }
         if (row.Key == "gw_cheat_mismatch") {
             missingTexturePack = true;
@@ -2427,22 +2458,16 @@ void DrawMenuImpl(State& state, float width, float height) {
                          ScaleAlpha(selected ? kSelectedText : kControlText, rowAlpha), chipText);
             continue;
         }
-        const bool hdTexturesSubmenu =
-            (row.Key == "hd_textures" && !discoveredTexturePacks.empty());
-        if (row.Values.size() == 1U || row.Key == "edit_miis" || row.Key == "check_updates" ||
-            hdTexturesSubmenu) {
+        if (row.Values.size() == 1U || row.Key == "edit_miis" || row.Key == "check_updates") {
             ImU32 btnFill = selected ? kOther : kControlSurface;
             ImU32 btnBorder = selected ? WithAlpha(kOther, 220) : kDivider;
             ImU32 btnText = selected ? ContrastTextOn(kOther) : kControlText;
             const bool miiOpening =
                 (row.Key == "edit_miis") && (state.MiiEditorPendingFrames > 0 || state.MiiEditorRequested);
-            const bool isOpenAction =
-                (row.Key == "edit_miis" || row.Key == "button_mapping" || hdTexturesSubmenu) && !miiOpening;
+            const bool isOpenAction = (row.Key == "edit_miis") && !miiOpening;
             const char* btnLabel =
                 miiOpening ? TranslateUiCStr("Opening...", uiLang)
-                           : ((row.Key == "edit_miis" || row.Key == "button_mapping")
-                                  ? TranslateUiCStr("Open", uiLang)
-                                  : chipText);
+                           : (row.Key == "edit_miis" ? TranslateUiCStr("Open", uiLang) : chipText);
             if (row.Key == "reset_all_settings") {
                 const ImU32 dangerCol = IM_COL32(214, 62, 62, 255);
                 btnFill = selected ? dangerCol : kControlSurface;
@@ -2519,11 +2544,13 @@ void DrawMenuImpl(State& state, float width, float height) {
             continue;
         }
 
-        // 5. Multi-Option Stepper (uniform controlPillH + crisp vector chevrons + discrete step bar).
+        // 5. Multi-Option Stepper (uniform controlPillH + centered chevrons + tucked step pips).
         const bool hasPips = row.Values.size() >= 3U && row.Values.size() <= 8U;
-        const float stepH = hasPips ? std::round(rowH * 0.68F) : controlPillH;
-        const ImVec2 sMin(controlRight - controlW, std::round(midY - stepH * 0.5F));
-        const ImVec2 sMax(controlRight, std::round(midY + stepH * 0.5F));
+        const StepperCapsuleLayout stepLayout =
+            ComputeStepperCapsuleLayout(midY, controlPillH, valueSize, hasPips);
+        const float stepH = stepLayout.CapsuleHeight;
+        const ImVec2 sMin(controlRight - controlW, stepLayout.CapsuleMinY);
+        const ImVec2 sMax(controlRight, stepLayout.CapsuleMaxY);
         const float sRad = std::round(stepH * 0.28F);
         list->AddRectFilled(sMin, sMax,
                             ScaleAlpha(selected && !disabled ? kControlSurfaceSel : kControlSurface, rowAlpha), sRad);
@@ -2538,13 +2565,14 @@ void DrawMenuImpl(State& state, float width, float height) {
         const ImU32 activeChev = ScaleAlpha(selected && !disabled ? kSelectRim : ScaleAlpha(kControlText, 0.48F),
                                             rowAlpha);
         const ImU32 mutedChev = ScaleAlpha(kControlText, 0.16F * rowAlpha);
-        const float textCenterY = hasPips ? (midY - stepH * 0.16F) : midY;
+        const float chevCenterY = stepLayout.ChevronCenterY;
+        const float textCenterY = stepLayout.TextCenterY;
         const float lx = sMin.x + chevPad + chevW * 0.5F;
-        DrawChevron(list, ImVec2(lx, textCenterY), chevSz, false, canStep ? activeChev : mutedChev, chevStroke);
+        DrawChevron(list, ImVec2(lx, chevCenterY), chevSz, false, canStep ? activeChev : mutedChev, chevStroke);
         const float rx = sMax.x - chevPad - chevW * 0.5F;
-        DrawChevron(list, ImVec2(rx, textCenterY), chevSz, true, canStep ? activeChev : mutedChev, chevStroke);
+        DrawChevron(list, ImVec2(rx, chevCenterY), chevSz, true, canStep ? activeChev : mutedChev, chevStroke);
 
-        const float baseStepValSz = hasPips ? std::round(valueSize * 0.86F) : valueSize;
+        const float baseStepValSz = stepLayout.BaseValueSize;
         const bool hasSwatch = (value.SwatchRgba32 != 0U);
         const float swatchR = hasSwatch ? std::max(4.0F, std::round(baseStepValSz * 0.34F)) : 0.0F;
         const float swatchGap = hasSwatch ? std::max(5.0F, std::round(baseStepValSz * 0.34F)) : 0.0F;
@@ -2577,13 +2605,13 @@ void DrawMenuImpl(State& state, float width, float height) {
 
         if (hasPips) {
             const size_t n = row.Values.size();
-            const float pipH = std::max(2.0F, std::round(stepH * 0.060F));
+            const float pipH = stepLayout.PipHeight;
             const float pipGap = std::max(3.5F, std::round(stepH * 0.105F));
             const float pipSpanW = std::min(controlW * 0.58F, static_cast<float>(n) * stepH * 0.50F);
             const float pipW = std::max(6.0F, (pipSpanW - pipGap * static_cast<float>(n - 1U)) / static_cast<float>(n));
             const float totalPipW = pipW * static_cast<float>(n) + pipGap * static_cast<float>(n - 1U);
             float px = std::round((sMin.x + sMax.x - totalPipW) * 0.5F);
-            const float py = std::round(sMax.y - pipH - std::max(4.5F, stepH * 0.12F));
+            const float py = stepLayout.PipTopY;
             for (size_t p = 0U; p < n; ++p) {
                 const bool cur = static_cast<int>(p) == row.Current;
                 const ImU32 pipCol = ScaleAlpha(
