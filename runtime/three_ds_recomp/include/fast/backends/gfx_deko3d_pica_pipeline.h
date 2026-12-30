@@ -787,6 +787,44 @@ struct PicaAlphaByteRange {
             }
             return kUnknown;
         }
+        case Renderer3ds::PicaPrimaryColorAlphaKind::UniformTimesUniform: {
+            float u1 = 0.0F;
+            float u2 = 0.0F;
+            if (ReadPicaVertexUniformFloat(vertexUniformBytes, provenance.UniformRow,
+                                           provenance.UniformComp, u1) &&
+                ReadPicaVertexUniformFloat(vertexUniformBytes, provenance.Uniform2Row,
+                                           provenance.Uniform2Comp, u2)) {
+                const float prodF = std::abs(u1) * std::abs(u2);
+                const double prod =
+                    std::abs(static_cast<double>(u1)) *
+                    std::abs(static_cast<double>(u2));
+                if (std::isfinite(prodF) && prod >= 0.999) {
+                    return kOpaquePrimary;
+                }
+            }
+            return kUnknown;
+        }
+        case Renderer3ds::PicaPrimaryColorAlphaKind::InputTimesTwoUniforms: {
+            float u1 = 0.0F;
+            float u2 = 0.0F;
+            if (hasVertexInputMinAbs && std::isfinite(vertexInputMinAbs) &&
+                vertexInputMinAbs > 0.0F &&
+                ReadPicaVertexUniformFloat(vertexUniformBytes, provenance.UniformRow,
+                                           provenance.UniformComp, u1) &&
+                ReadPicaVertexUniformFloat(vertexUniformBytes, provenance.Uniform2Row,
+                                           provenance.Uniform2Comp, u2) &&
+                u1 != 0.0F && u2 != 0.0F) {
+                const float uProdF = std::abs(u1) * std::abs(u2);
+                const double prod =
+                    static_cast<double>(vertexInputMinAbs) *
+                    std::abs(static_cast<double>(u1)) *
+                    std::abs(static_cast<double>(u2));
+                if (std::isfinite(uProdF) && std::isfinite(prod) && prod >= 0.999) {
+                    return kOpaquePrimary;
+                }
+            }
+            return kUnknown;
+        }
         case Renderer3ds::PicaPrimaryColorAlphaKind::Unknown:
         default:
             return kUnknown;

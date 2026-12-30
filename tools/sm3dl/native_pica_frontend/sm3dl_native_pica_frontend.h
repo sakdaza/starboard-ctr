@@ -1670,6 +1670,16 @@ class Sm3dlNativePicaFrontend {
     [[nodiscard]] uint64_t PagedGeometryFloatCopyBytes() const noexcept {
         return mGeometryFloatWriter.BytesCopied();
     }
+    struct TransitionCacheStats {
+        uint64_t LutTransitionHits = 0;
+        uint64_t LutTransitionMisses = 0;
+        uint64_t ProgramTableTransitionHits = 0;
+        uint64_t ProgramTableTransitionMisses = 0;
+    };
+    [[nodiscard]] TransitionCacheStats GetTransitionCacheStats() const noexcept {
+        return {mLutTransitionHits, mLutTransitionMisses,
+                mProgramTableTransitionHits, mProgramTableTransitionMisses};
+    }
     [[nodiscard]] uint64_t PagedStateCopyBytes() const noexcept {
         return PagedRegisterCopyBytes() + PagedVertexFloatCopyBytes() +
                PagedGeometryFloatCopyBytes();
@@ -1855,7 +1865,7 @@ class Sm3dlNativePicaFrontend {
         uint64_t Prefilter = 0;
         std::shared_ptr<const Sm3dlPicaLightingLutState> State;
     };
-    std::array<LightingLutHashMemo, 16> mLightingLutHashMemo{};
+    std::array<LightingLutHashMemo, 64> mLightingLutHashMemo{};
     size_t mLightingLutHashMemoNext = 0;
     // Uploads kept instead of applied while *mLightingLuts is a snapshot of
     // known hash (mLightingLutsCanonical): table, start position and word
@@ -1882,9 +1892,10 @@ class Sm3dlNativePicaFrontend {
         std::shared_ptr<Sm3dlPicaLightingLutState> To;
         std::array<uint64_t, 4> ToLanes{};
     };
-    static constexpr size_t kLutTransitionBuckets = 128U;
-    std::array<LightingLutTransition, 48> mLutTransitions{};
+    static constexpr size_t kLutTransitionBuckets = 512U;
+    std::array<LightingLutTransition, 192> mLutTransitions{};
     std::array<uint8_t, kLutTransitionBuckets> mLutTransitionIndex{};
+    static_assert(std::tuple_size_v<decltype(mLutTransitions)> <= 255U);
     size_t mLutTransitionNext = 0;
     // Program and operand-descriptor tables seen (one table per content, so
     // a content has one mutation identity while it is kept here), and from
@@ -1902,9 +1913,9 @@ class Sm3dlNativePicaFrontend {
         std::vector<uint32_t> Words;
         ProgramTable To;
     };
-    static constexpr size_t kMaximumProgramTableContents = 64U;
-    static constexpr size_t kMaximumProgramTableTransitions = 192U;
-    static constexpr size_t kProgramTableTransitionBuckets = 512U;
+    static constexpr size_t kMaximumProgramTableContents = 256U;
+    static constexpr size_t kMaximumProgramTableTransitions = 512U;
+    static constexpr size_t kProgramTableTransitionBuckets = 1024U;
     std::vector<ProgramTableContent> mProgramTableContents;
     size_t mProgramTableContentNext = 0;
     std::vector<ProgramTableTransition> mProgramTableTransitions;

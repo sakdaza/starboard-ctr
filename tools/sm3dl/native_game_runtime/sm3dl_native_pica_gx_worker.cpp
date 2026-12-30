@@ -43,9 +43,12 @@ inline uint64_t NanosecondsSince(GxClockStamp start) noexcept {
 NativePicaGxWorker::NativePicaGxWorker(Sm3dlNativePicaFrontend& frontend)
     : mFrontend(frontend) {
     // The game thread waits for this worker before it changes guest memory's
-    // tables (sm3dl_native_guest_memory_exclusive.h).
+    // tables (sm3dl_native_guest_memory_exclusive.h). When parked at a
+    // GuestWriteGate the worker is already asleep without touching memory.
     SetGuestMemoryTableChangeHook(
-        [](void* user) { static_cast<NativePicaGxWorker*>(user)->WaitIdle(); },
+        [](void* user) {
+            static_cast<NativePicaGxWorker*>(user)->WaitIdleOrGate();
+        },
         this);
 }
 
@@ -101,6 +104,9 @@ void NativePicaGxWorker::Submit(NativePicaGxJob job) {
             mThreadId = mThread.get_id();
         }
         mPending.fetch_add(1U, std::memory_order_release);
+        if (job.GuestWriteGate) {
+            mQueuedGates.fetch_add(1U, std::memory_order_release);
+        }
         mJobs.push_back(std::move(job));
     }
     mWork.notify_one();
@@ -117,8 +123,15 @@ void NativePicaGxWorker::SubmitBatch(std::span<NativePicaGxJob> jobs) {
             mThreadId = mThread.get_id();
         }
         mPending.fetch_add(jobs.size(), std::memory_order_release);
+        uint32_t gateCount = 0U;
         for (auto& job : jobs) {
+            if (job.GuestWriteGate) {
+                ++gateCount;
+            }
             mJobs.push_back(std::move(job));
+        }
+        if (gateCount != 0U) {
+            mQueuedGates.fetch_add(gateCount, std::memory_order_release);
         }
     }
     mWork.notify_one();
@@ -140,6 +153,81 @@ void NativePicaGxWorker::WaitIdle() {
     });
     ++mStats.Waits;
     mStats.WaitNanoseconds += NanosecondsSince(start);
+}
+
+void NativePicaGxWorker::WaitIdleOrGate() {
+    if (mPending.load(std::memory_order_acquire) == 0U ||
+        mGatePending.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (std::this_thread::get_id() == mThreadId) {
+        return;
+    }
+    const auto start = GxClockNow();
+    std::unique_lock lock(mMutex);
+    mIdle.wait(lock, [this] {
+        return mPending.load(std::memory_order_acquire) == 0U ||
+               mGatePending.load(std::memory_order_acquire);
+    });
+    ++mStats.Waits;
+    mStats.WaitNanoseconds += NanosecondsSince(start);
+}
+
+bool NativePicaGxWorker::HasPendingGateOverlap(
+    uint32_t address, uint32_t size) const noexcept {
+    if (mQueuedGates.load(std::memory_order_acquire) == 0U || size == 0U) {
+        return false;
+    }
+    const uint64_t reqStart = address;
+    const uint64_t reqEnd = reqStart + size;
+    const auto overlaps = [reqStart, reqEnd](uint32_t dstAddr, uint32_t dstSize,
+                                             bool dstUnknown) noexcept -> bool {
+        if (dstUnknown) {
+            return true;
+        }
+        if (dstSize == 0U) {
+            return false;
+        }
+        const uint64_t dstStart = dstAddr;
+        const uint64_t dstEnd = dstStart + dstSize;
+        return reqStart < dstEnd && dstStart < reqEnd;
+    };
+    std::lock_guard lock(mMutex);
+    if (mGatePending.load(std::memory_order_relaxed) &&
+        overlaps(mActiveGateDestAddress, mActiveGateDestSize,
+                 mActiveGateDestUnknown)) {
+        return true;
+    }
+    for (const auto& job : mJobs) {
+        if (job.GuestWriteGate &&
+            overlaps(job.GateDestAddress, job.GateDestSize,
+                     job.GateDestUnknown)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void NativePicaGxWorker::ReleaseGate() {
+    bool notifyIdle = false;
+    {
+        std::lock_guard lock(mMutex);
+        if (!mGatePending.load(std::memory_order_relaxed)) {
+            return;
+        }
+        mActiveGateDestAddress = 0U;
+        mActiveGateDestSize = 0U;
+        mActiveGateDestUnknown = false;
+        mGatePending.store(false, std::memory_order_release);
+        mQueuedGates.fetch_sub(1U, std::memory_order_acq_rel);
+        if (mPending.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
+            notifyIdle = true;
+        }
+    }
+    mWork.notify_one();
+    if (notifyIdle) {
+        mIdle.notify_all();
+    }
 }
 
 void NativePicaGxWorker::TakeFinished(
@@ -169,12 +257,50 @@ void NativePicaGxWorker::Loop() {
     PlaceSwitchThread(SwitchThreadRole::PicaFrontend);
     std::unique_lock lock(mMutex);
     for (;;) {
-        mWork.wait(lock, [this] { return mStop || !mJobs.empty(); });
+        mWork.wait(lock, [this] {
+            return mStop ||
+                   (!mJobs.empty() &&
+                    !mGatePending.load(std::memory_order_relaxed));
+        });
         if (mJobs.empty()) {
             return;  // stopping, nothing queued
         }
+        if (mStop && mGatePending.load(std::memory_order_relaxed)) {
+            return;
+        }
         NativePicaGxJob job = std::move(mJobs.front());
         mJobs.pop_front();
+        if (job.GuestWriteGate) {
+            NativePicaGxFinishedJob finished;
+            finished.Packet = job.Packet;
+            finished.GuestWriteGate = true;
+            finished.CompositionDomain = job.CompositionDomain;
+            finished.Submitted = true;
+            mActiveGateDestAddress = job.GateDestAddress;
+            mActiveGateDestSize = job.GateDestSize;
+            mActiveGateDestUnknown = job.GateDestUnknown;
+            mFinished.push_back(std::move(finished));
+            mFinishedPending.store(true, std::memory_order_release);
+            ++mStats.Jobs;
+            ++mStats.GuestWriteGates;
+            mGatePending.store(true, std::memory_order_release);
+            mAttention.store(true, std::memory_order_release);
+            mIdle.notify_all();
+            mWork.wait(lock, [this] {
+                return mStop || !mGatePending.load(std::memory_order_relaxed);
+            });
+            if (mStop && mGatePending.load(std::memory_order_relaxed)) {
+                mActiveGateDestAddress = 0U;
+                mActiveGateDestSize = 0U;
+                mActiveGateDestUnknown = false;
+                mGatePending.store(false, std::memory_order_release);
+                mQueuedGates.fetch_sub(1U, std::memory_order_acq_rel);
+                mPending.fetch_sub(1U, std::memory_order_acq_rel);
+                mIdle.notify_all();
+                return;
+            }
+            continue;
+        }
         lock.unlock();
 
         const auto start = GxClockNow();
@@ -234,6 +360,7 @@ void NativePicaGxWorker::Loop() {
         const bool commandList =
             (job.Packet.Control & 0xFFU) ==
             static_cast<uint32_t>(Sm3dlGspCommandId::SubmitCommandList);
+        const auto transitionStats = mFrontend.GetTransitionCacheStats();
 
         const uint32_t finishedCmdId = finished.Packet.Control & 0xFFU;
         const bool needsHostAttentionNow =
@@ -263,6 +390,17 @@ void NativePicaGxWorker::Loop() {
         ++mStats.Jobs;
         mStats.CommandLists += commandList ? 1U : 0U;
         mStats.WorkNanoseconds += nanoseconds;
+        if (commandList) {
+            mStats.CommandListWorkNanoseconds += nanoseconds;
+        } else {
+            mStats.OtherWorkNanoseconds += nanoseconds;
+        }
+        mStats.LutTransitionHits = transitionStats.LutTransitionHits;
+        mStats.LutTransitionMisses = transitionStats.LutTransitionMisses;
+        mStats.ProgramTableTransitionHits =
+            transitionStats.ProgramTableTransitionHits;
+        mStats.ProgramTableTransitionMisses =
+            transitionStats.ProgramTableTransitionMisses;
         if (needsHostAttentionNow || mJobs.empty()) {
             mAttention.store(true, std::memory_order_release);
         }

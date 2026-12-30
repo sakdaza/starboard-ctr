@@ -67,6 +67,7 @@ struct PicaVertexProgramCpuTaint {
     std::array<uint8_t, 96> ColorComponents{};
     std::array<uint8_t, 96> NonColorComponents{};
     bool ComponentMasksKnown = false;
+    [[nodiscard]] bool operator==(const PicaVertexProgramCpuTaint&) const noexcept = default;
 };
 
 enum class PicaOutputComponentProvenanceKind : uint8_t {
@@ -75,6 +76,8 @@ enum class PicaOutputComponentProvenanceKind : uint8_t {
     Uniform = 2,
     Input = 3,
     InputTimesUniform = 4,
+    UniformTimesUniform = 5,
+    InputTimesTwoUniforms = 6,
 };
 
 struct PicaOutputComponentProvenance {
@@ -84,6 +87,8 @@ struct PicaOutputComponentProvenance {
     uint8_t InputComp = 0U;
     uint8_t UniformRow = 0U;
     uint8_t UniformComp = 0U;
+    uint8_t Uniform2Row = 0U;
+    uint8_t Uniform2Comp = 0U;
 
     [[nodiscard]] constexpr bool operator==(
         const PicaOutputComponentProvenance&) const noexcept = default;
@@ -3217,10 +3222,30 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
                 const auto b = readLane(inst.Src[1], c);
                 if (a.Kind == Kind::Input && b.Kind == Kind::Uniform) {
                     computed[c] = {Kind::InputTimesUniform, a.InputReg, a.InputComp,
-                                   b.UniformRow, b.UniformComp};
+                                   b.UniformRow, b.UniformComp, 0U, 0U};
                 } else if (a.Kind == Kind::Uniform && b.Kind == Kind::Input) {
                     computed[c] = {Kind::InputTimesUniform, b.InputReg, b.InputComp,
+                                   a.UniformRow, a.UniformComp, 0U, 0U};
+                } else if (a.Kind == Kind::Uniform && b.Kind == Kind::Uniform) {
+                    computed[c] = {Kind::UniformTimesUniform, 0U, 0U,
+                                   a.UniformRow, a.UniformComp,
+                                   b.UniformRow, b.UniformComp};
+                } else if (a.Kind == Kind::InputTimesUniform && b.Kind == Kind::Uniform) {
+                    computed[c] = {Kind::InputTimesTwoUniforms, a.InputReg, a.InputComp,
+                                   a.UniformRow, a.UniformComp,
+                                   b.UniformRow, b.UniformComp};
+                } else if (a.Kind == Kind::Uniform && b.Kind == Kind::InputTimesUniform) {
+                    computed[c] = {Kind::InputTimesTwoUniforms, b.InputReg, b.InputComp,
+                                   b.UniformRow, b.UniformComp,
                                    a.UniformRow, a.UniformComp};
+                } else if (a.Kind == Kind::Input && b.Kind == Kind::UniformTimesUniform) {
+                    computed[c] = {Kind::InputTimesTwoUniforms, a.InputReg, a.InputComp,
+                                   b.UniformRow, b.UniformComp,
+                                   b.Uniform2Row, b.Uniform2Comp};
+                } else if (a.Kind == Kind::UniformTimesUniform && b.Kind == Kind::Input) {
+                    computed[c] = {Kind::InputTimesTwoUniforms, b.InputReg, b.InputComp,
+                                   a.UniformRow, a.UniformComp,
+                                   a.Uniform2Row, a.Uniform2Comp};
                 }
             }
         }

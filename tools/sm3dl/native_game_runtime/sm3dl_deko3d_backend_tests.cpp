@@ -15734,6 +15734,42 @@ int main() {
     Require(EvaluatePicaPrimaryColorAlphaRange(Prov{ProvKind::Input, 2U, 3U, 0U, 0U}, vtxUbo, /*hasMinAbs=*/false, 1.0F)
                     .MinByte == 0,
             "uncached streamed geometry (hasMinAbs=false) -> unknown");
+
+    // Wave 32B: UniformTimesUniform, InputTimesTwoUniforms, and missing-.w (1.0F) expansion.
+    setVtxUniform(14U, 3U, 1.0F);
+    setVtxUniform(15U, 3U, 1.0F);
+    const Prov provUU{ProvKind::UniformTimesUniform, 0U, 0U, 14U, 3U, 15U, 3U};
+    Require(EvaluatePicaPrimaryColorAlphaRange(provUU, vtxUbo, false, 0.0F).MinByte == 254,
+            "Wave 32B: UniformTimesUniform 1.0 * 1.0 -> opaque");
+    setVtxUniform(14U, 3U, -2.0F);
+    setVtxUniform(15U, 3U, -0.5F);
+    Require(EvaluatePicaPrimaryColorAlphaRange(provUU, vtxUbo, false, 0.0F).MinByte == 254,
+            "Wave 32B: UniformTimesUniform (-2.0) * (-0.5) -> opaque");
+    setVtxUniform(15U, 3U, 0.49F);
+    Require(EvaluatePicaPrimaryColorAlphaRange(provUU, vtxUbo, false, 0.0F).MinByte == 0,
+            "Wave 32B: UniformTimesUniform |-2.0 * 0.49| = 0.98 < 0.999 -> unknown");
+    setVtxUniform(14U, 3U, std::numeric_limits<float>::infinity());
+    setVtxUniform(15U, 3U, 1.0F);
+    Require(EvaluatePicaPrimaryColorAlphaRange(provUU, vtxUbo, false, 0.0F).MinByte == 0,
+            "Wave 32B: UniformTimesUniform Inf * 1.0 -> unknown");
+
+    const Prov provIUU{ProvKind::InputTimesTwoUniforms, 2U, 3U, 14U, 3U, 15U, 3U};
+    setVtxUniform(14U, 3U, 1.0F / 255.0F);
+    setVtxUniform(15U, 3U, 1.0F);
+    Require(EvaluatePicaPrimaryColorAlphaRange(provIUU, vtxUbo, true, 255.0F).MinByte == 254,
+            "Wave 32B: InputTimesTwoUniforms 255 * (1/255) * 1.0 -> opaque");
+    Require(EvaluatePicaPrimaryColorAlphaRange(provIUU, vtxUbo, true, 254.0F).MinByte == 0,
+            "Wave 32B: InputTimesTwoUniforms 254 * (1/255) * 1.0 < 0.999 -> unknown");
+    setVtxUniform(15U, 3U, 0.99F);
+    Require(EvaluatePicaPrimaryColorAlphaRange(provIUU, vtxUbo, true, 255.0F).MinByte == 0,
+            "Wave 32B: InputTimesTwoUniforms 255 * (1/255) * 0.99 -> unknown");
+    // Missing .w lane (3-component attribute -> hardware fills .w = 1.0F) with u1*u2 = 1.0.
+    setVtxUniform(14U, 3U, 1.0F);
+    setVtxUniform(15U, 3U, 1.0F);
+    Require(EvaluatePicaPrimaryColorAlphaRange(provIUU, vtxUbo, true, 1.0F).MinByte == 254,
+            "Wave 32B: missing-.w 1.0F * 1.0 * 1.0 -> opaque");
+    Require(EvaluatePicaPrimaryColorAlphaRange(provIUU, vtxUbo, false, 1.0F).MinByte == 0,
+            "Wave 32B: InputTimesTwoUniforms hasMinAbs=false -> unknown");
     std::puts("sm3dl_deko3d_backend_tests: Wave 31B PrimaryColor.a & FragmentPrimaryColor.a Early-Z: ok");
   }
   // Wave 31C: Per-class anisotropy + 0.0 world LOD bias + config parsers +

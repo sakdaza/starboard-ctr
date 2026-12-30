@@ -84,6 +84,10 @@ struct NdcBoundsResult {
     float MaxY = 0.0F;
     bool Valid = false;
     bool ConstantW = true;
+    // True when a requireConstantW probe proved W is not constant across the
+    // draw and exited early without computing full NDC bounds. Safe to return
+    // on requireConstantW == true cache hits, skipped when requireConstantW == false.
+    bool NonConstantW = false;
 };
 
 struct ShaderProgramView {

@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +29,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -7187,6 +7189,235 @@ int main() {
         Require(picaAsync.Jobs.empty() && filled() && memory.Read8(0x10000001, &countAfter) &&
                     countAfter == countBefore + 4U,
                 "a memory fill was not handled synchronously while the worker refuses requests");
+
+        // Wave 32B: Real multi-threaded NativePicaGxWorker end-to-end GuestWriteGate
+        // verification through TriggerCmdReqQueue, DeliverFinishedPicaJobs, and
+        // SynchronizePicaAsync:
+        //  1) [Fill1, RequestDma(src -> dst), Fill2] queued without WaitIdle()
+        //     executes in strict FIFO order (DMA writes before Fill2 overwrites,
+        //     and SynchronizePicaAsync drains multiple gates with zero deadlock).
+        //  2) Entry delivery inside TriggerCmdReqQueue drains when HasGatePending().
+        //  3) RequestDma overwriting a subsequent SubmitCommandList buffer in the
+        //     same burst detects destination overlap and synchronizes before reading
+        //     the command-list words.
+        {
+            struct GateOrderSink final : Sm3dlPicaPacketSink {
+                bool SubmitHardwareRegisterWrite(const Sm3dlPicaHardwareRegisterWrite&,
+                                                 std::string*) override {
+                    return true;
+                }
+                bool SubmitDrawPacket(const Sm3dlPicaDrawPacket&, std::string*) override {
+                    return true;
+                }
+                bool SubmitMemoryFill(const Sm3dlPicaMemoryFillCommand& cmd,
+                                      bool* deferredToGpu, std::string*) override {
+                    if (SlowMs != 0) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(SlowMs));
+                    }
+                    Fills.push_back(cmd.Fills[0].Value);
+                    *deferredToGpu = true;
+                    return true;
+                }
+                int SlowMs = 0;
+                std::vector<uint32_t> Fills;
+            };
+            GateOrderSink gateSink;
+            Sm3dlNativePicaFrontend gateFrontend(&gateSink);
+            NativePicaGxWorker realWorker(gateFrontend);
+            realWorker.SetEnabled(true);
+
+            NativeA32Memory gateMem;
+            std::string gateMapErr;
+            Require(gateMem.MapRegion({"tls", 0x1FF82000U, 0x1000U, true, false, {}}, &gateMapErr) &&
+                        gateMem.MapRegion({"linear", 0x14000000U, 0x10000U, true, false, {}}, &gateMapErr),
+                    gateMapErr);
+            NativeA32CtrHostConfig gateCfg = MakeConfig();
+            gateCfg.PicaFrontend = &gateFrontend;
+            gateCfg.PicaAsync = &realWorker;
+            NativeA32CtrHostServices gateHost(gateCfg);
+            const sm3dl::recomp::a32::Registry gateRegistry{};
+            NativeA32Process gateProcess(gateRegistry, gateHost);
+            NativeA32HostContext gCtx{gateProcess, 0};
+            sm3dl::recomp::a32::GuestState gState{};
+            gState.thread_pointer = 0x1FF82000U;
+            // Open srv: -> gsp::Gpu -> AcquireRight -> RegisterInterruptRelayQueue on gateHost.
+            uint32_t gateSrv = 0U;
+            constexpr uint32_t kGateScratch = 0x14000400U;
+            Require(gateMem.WriteBytes(kGateScratch,
+                                       std::span<const uint8_t>(
+                                           reinterpret_cast<const uint8_t*>("srv:\0"), 5U)),
+                    "cannot write srv: name");
+            gState.r[1] = kGateScratch;
+            Require(gateHost.HandleSvc(0x2D, gState, gateMem, gCtx).Action == NativeA32HostAction::Resume &&
+                        gState.r[0] == 0U && gState.r[1] != 0U,
+                    "gateHost ConnectToPort srv: failed");
+            gateSrv = gState.r[1];
+            Require(gateMem.Write32(0x1FF82080, 0x00010002U) &&
+                        gateMem.Write32(0x1FF82084, 0x00000020U),
+                    "cannot prepare gateHost srv:RegisterClient");
+            gState.r[0] = gateSrv;
+            Require(gateHost.HandleSvc(0x32, gState, gateMem, gCtx).Action == NativeA32HostAction::Resume,
+                    "gateHost srv:RegisterClient failed");
+            Require(gateMem.Write32(0x1FF82080, 0x00050100U) &&
+                        gateMem.Write32(0x1FF82084, 0x3A707367U) && // "gsp:"
+                        gateMem.Write32(0x1FF82088, 0x7570473AU) && // ":Gpu"
+                        gateMem.Write32(0x1FF8208C, 8U),
+                    "cannot prepare gateHost srv:GetServiceHandle gsp::Gpu");
+            gState.r[0] = gateSrv;
+            Require(gateHost.HandleSvc(0x32, gState, gateMem, gCtx).Action == NativeA32HostAction::Resume,
+                    "gateHost srv:GetServiceHandle gsp::Gpu failed");
+            uint32_t gateGspSession = 0U;
+            Require(gateMem.Read32(0x1FF8208C, &gateGspSession) && gateGspSession != 0U,
+                    "gateHost gsp::Gpu handle missing");
+            Require(gateMem.Write32(0x1FF82080, 0x00160042U) &&
+                        gateMem.Write32(0x1FF82084, 0U) &&
+                        gateMem.Write32(0x1FF82088, 0U) &&
+                        gateMem.Write32(0x1FF8208C, 0xFFFF8001U),
+                    "cannot prepare gateHost GSP:AcquireRight");
+            gState.r[0] = gateGspSession;
+            Require(gateHost.HandleSvc(0x32, gState, gateMem, gCtx).Action == NativeA32HostAction::Resume,
+                    "gateHost GSP:AcquireRight failed");
+            gState.r[1] = 0U;
+            Require(gateHost.HandleSvc(0x17, gState, gateMem, gCtx).Action == NativeA32HostAction::Resume,
+                    "gateHost CreateEvent failed");
+            const uint32_t gateGspEvent = gState.r[1];
+            Require(gateMem.Write32(0x1FF82080, 0x00130042U) &&
+                        gateMem.Write32(0x1FF82084, 1U) &&
+                        gateMem.Write32(0x1FF82088, 0U) &&
+                        gateMem.Write32(0x1FF8208C, gateGspEvent),
+                    "cannot prepare gateHost GSP:RegisterInterruptRelayQueue");
+            gState.r[0] = gateGspSession;
+            Require(gateHost.HandleSvc(0x32, gState, gateMem, gCtx).Action == NativeA32HostAction::Resume,
+                    "gateHost GSP:RegisterInterruptRelayQueue failed");
+            uint32_t gateGspShmem = 0U;
+            Require(gateMem.Read32(0x1FF82090, &gateGspShmem) && gateGspShmem != 0U,
+                    "gateHost GSP shared memory handle missing");
+            constexpr uint32_t kGateShmemAddr = 0x10000000U;
+            gState.r[0] = gateGspShmem;
+            gState.r[1] = kGateShmemAddr;
+            gState.r[2] = 3U;
+            gState.r[3] = kGateShmemAddr;
+            Require(gateHost.HandleSvc(0x1F, gState, gateMem, gCtx).Action == NativeA32HostAction::Resume,
+                    "gateHost MapMemoryBlock failed");
+
+            const uint32_t gateCmdQueue = kGateShmemAddr + 0x800U;
+            const uint32_t gateSrc = 0x14001000U;
+            const uint32_t gateDst = 0x14002000U;
+            const uint32_t gateFillStart = 0x14003000U;
+            const uint32_t gateFillDst = gateDst;
+            const uint32_t gateCmdListAddr = gateDst + 0x100U;
+            Require(gateMem.Write32(gateSrc, 0xCAFEBABEU) &&
+                        gateMem.Write32(gateDst, 0x00000000U),
+                    "cannot init gate DMA test buffers");
+
+            // Burst 1: [MemoryFill(0xA1), RequestDma(gateSrc -> gateDst, 4B),
+            //           MemoryFill(gateFillDst, 0xB2), RequestDma(gateSrc -> gateDst+16, 4B)]
+            // SlowMs=10 ensures realWorker is busy when RequestDma arrives so it queues
+            // as a GuestWriteGate without stalling TriggerCmdReqQueue.
+            gateSink.SlowMs = 10;
+            const uint64_t waitsBefore = realWorker.Stats().Waits;
+            const uint64_t gatesBefore = realWorker.Stats().GuestWriteGates;
+            const uint32_t qCmd0 = gateCmdQueue + 0x20U;
+            const uint32_t qCmd1 = gateCmdQueue + 0x40U;
+            const uint32_t qCmd2 = gateCmdQueue + 0x60U;
+            const uint32_t qCmd3 = gateCmdQueue + 0x80U;
+            Require(gateMem.Write32(gateCmdQueue, 0x00000400U) &&
+                        // Cmd 0: MemoryFill(0xA1A1A1A1) at gateFillStart
+                        gateMem.Write32(qCmd0 + 0U, 0x00000002U) &&
+                        gateMem.Write32(qCmd0 + 4U, gateFillStart) &&
+                        gateMem.Write32(qCmd0 + 8U, 0xA1A1A1A1U) &&
+                        gateMem.Write32(qCmd0 + 12U, gateFillStart + 0x10U) &&
+                        gateMem.Write32(qCmd0 + 16U, 0U) && gateMem.Write32(qCmd0 + 20U, 0U) &&
+                        gateMem.Write32(qCmd0 + 24U, 0U) && gateMem.Write32(qCmd0 + 28U, 0x00000201U) &&
+                        // Cmd 1: RequestDma(gateSrc -> gateDst, 4B)
+                        gateMem.Write32(qCmd1 + 0U, 0x01000000U) &&
+                        gateMem.Write32(qCmd1 + 4U, gateSrc) &&
+                        gateMem.Write32(qCmd1 + 8U, gateDst) &&
+                        gateMem.Write32(qCmd1 + 12U, 4U) &&
+                        // Cmd 2: MemoryFill(0xB2B2B2B2) at gateFillDst (same address as DMA dst!)
+                        // Must be gated behind Cmd 1 so DMA writes 0xCAFEBABE first and Fill2
+                        // overwrites it with 0xB2B2B2B2 in strict FIFO order.
+                        gateMem.Write32(qCmd2 + 0U, 0x00000002U) &&
+                        gateMem.Write32(qCmd2 + 4U, gateFillDst) &&
+                        gateMem.Write32(qCmd2 + 8U, 0xB2B2B2B2U) &&
+                        gateMem.Write32(qCmd2 + 12U, gateFillDst + 0x10U) &&
+                        gateMem.Write32(qCmd2 + 16U, 0U) && gateMem.Write32(qCmd2 + 20U, 0U) &&
+                        gateMem.Write32(qCmd2 + 24U, 0U) && gateMem.Write32(qCmd2 + 28U, 0x00000201U) &&
+                        // Cmd 3: RequestDma(gateSrc -> gateDst+16, 4B)
+                        gateMem.Write32(qCmd3 + 0U, 0x01000000U) &&
+                        gateMem.Write32(qCmd3 + 4U, gateSrc) &&
+                        gateMem.Write32(qCmd3 + 8U, gateDst + 16U) &&
+                        gateMem.Write32(qCmd3 + 12U, 4U) &&
+                        gateMem.Write32(0x1FF82080, 0x000C0000U),
+                    "cannot prepare multi-gate GSP burst");
+            gState.r[0] = gateGspSession;
+            Require(gateHost.HandleSvc(0x32, gState, gateMem, gCtx).Action == NativeA32HostAction::Resume,
+                    "multi-gate TriggerCmdReqQueue did not resume");
+            Require(realWorker.Stats().Waits == waitsBefore,
+                    "TriggerCmdReqQueue stalled on WaitIdle() instead of queuing GuestWriteGate");
+
+            // Wait for first gate to park, then submit a trivial CacheFlush burst to
+            // verify entry delivery triggers on HasGatePending()!
+            realWorker.WaitIdleOrGate();
+            Require(realWorker.HasGatePending(), "worker must park at first GuestWriteGate");
+            Require(gateMem.Write32(gateCmdQueue, 0x00000100U) &&
+                        gateMem.Write32(qCmd0 + 0U, 0x00000005U) &&
+                        gateMem.Write32(0x1FF82080, 0x000C0000U),
+                    "cannot prepare entry-delivery CacheFlush");
+            gState.r[0] = gateGspSession;
+            Require(gateHost.HandleSvc(0x32, gState, gateMem, gCtx).Action == NativeA32HostAction::Resume,
+                    "entry-delivery TriggerCmdReqQueue did not resume");
+            // Entry delivery executed Cmd 1 (DMA -> 0xCAFEBABE) and released gate 1!
+            // SynchronizePicaAsync drains remaining gates (Cmd 2 gated fill + Cmd 3 DMA) with zero deadlock.
+            gateSink.SlowMs = 0;
+            (void)gateHost.SynchronizePicaAsync(gateMem);
+            uint32_t wordAtDst = 0U;
+            uint32_t wordAtDst16 = 0U;
+            Require(gateMem.Read32(gateDst, &wordAtDst) && wordAtDst == 0xB2B2B2B2U &&
+                        gateMem.Read32(gateDst + 16U, &wordAtDst16) && wordAtDst16 == 0xCAFEBABEU,
+                    "multi-gate FIFO guest write order violated (Fill2 must overwrite DMA1, DMA2 must write dst+16)");
+            Require(realWorker.Stats().GuestWriteGates >= gatesBefore + 3U &&
+                        !realWorker.Busy() && !realWorker.HasGatePending() && !realWorker.HasQueuedGate(),
+                    "SynchronizePicaAsync did not cleanly drain all queued GuestWriteGates");
+
+            // Burst 2: RequestDma writing an overlapping SubmitCommandList address in the
+            // same burst must automatically synchronize before reading the command-list words.
+            Require(gateMem.Write32(gateSrc, 0x00000000U) &&
+                        gateMem.Write32(gateSrc + 4U, 0x000F023DU) && // PICA final/NOP header
+                        gateMem.Write32(gateCmdListAddr, 0xDEADBEEFU) &&
+                        gateMem.Write32(gateCmdListAddr + 4U, 0xDEADBEEFU),
+                    "cannot prepare overlapping DMA->CL buffers");
+            Require(gateMem.Write32(gateCmdQueue, 0x00000300U) &&
+                        // Cmd 0: Fill to make worker busy
+                        gateMem.Write32(qCmd0 + 0U, 0x00000002U) &&
+                        gateMem.Write32(qCmd0 + 4U, gateFillStart) &&
+                        gateMem.Write32(qCmd0 + 8U, 0xC3C3C3C3U) &&
+                        gateMem.Write32(qCmd0 + 12U, gateFillStart + 0x10U) &&
+                        gateMem.Write32(qCmd0 + 16U, 0U) && gateMem.Write32(qCmd0 + 20U, 0U) &&
+                        gateMem.Write32(qCmd0 + 24U, 0U) && gateMem.Write32(qCmd0 + 28U, 0x00000201U) &&
+                        // Cmd 1: RequestDma(gateSrc -> gateCmdListAddr, 8B)
+                        gateMem.Write32(qCmd1 + 0U, 0x01000000U) &&
+                        gateMem.Write32(qCmd1 + 4U, gateSrc) &&
+                        gateMem.Write32(qCmd1 + 8U, gateCmdListAddr) &&
+                        gateMem.Write32(qCmd1 + 12U, 8U) &&
+                        // Cmd 2: SubmitCommandList(gateCmdListAddr, 8B)
+                        gateMem.Write32(qCmd2 + 0U, 0x00000001U) &&
+                        gateMem.Write32(qCmd2 + 4U, gateCmdListAddr) &&
+                        gateMem.Write32(qCmd2 + 8U, 8U) &&
+                        gateMem.Write32(qCmd2 + 12U, 0U) &&
+                        gateMem.Write32(0x1FF82080, 0x000C0000U),
+                    "cannot prepare overlapping DMA->SubmitCommandList burst");
+            gState.r[0] = gateGspSession;
+            Require(gateHost.HandleSvc(0x32, gState, gateMem, gCtx).Action == NativeA32HostAction::Resume,
+                    "overlapping DMA->SubmitCommandList did not resume");
+            (void)gateHost.SynchronizePicaAsync(gateMem);
+            uint32_t clWord0 = 0U;
+            uint32_t clWord1 = 0U;
+            Require(gateMem.Read32(gateCmdListAddr, &clWord0) && clWord0 == 0x00000000U &&
+                        gateMem.Read32(gateCmdListAddr + 4U, &clWord1) && clWord1 == 0x000F023DU,
+                    "overlapping DMA->SubmitCommandList did not synchronize before reading CL words");
+        }
+
         // Leave the relay queue as the rest of this test expects it.
         Require(memory.Write8(0x10000001, countBefore), "cannot restore the GSP interrupt count");
     }

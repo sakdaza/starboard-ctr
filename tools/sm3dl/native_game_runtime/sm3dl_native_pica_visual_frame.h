@@ -76,6 +76,11 @@ class Sm3dlPicaPlanVector : public std::vector<Sm3dlPicaVulkanDrawPlan> {
 
 struct Sm3dlPicaVisualFrame {
     uint64_t Sequence = 0;
+    // Process-unique non-zero frame identity (0 = unset/synthetic) used by
+    // SampleVisualFrameViewWithMatching to verify recycled draw slots hold
+    // verbatim vertex-uniform pages from this frame without relying on raw
+    // pointer equality.
+    uint64_t Serial = 0;
     Sm3dlPicaDisplayTransferSubmission TopTransfer;
     Sm3dlPicaPlanVector Draws;
     std::vector<uint64_t> StrictDrawIdentities;
@@ -127,6 +132,12 @@ struct Sm3dlPicaVisualDrawView {
     // Bit p (0..23) clear guarantees VertexUniforms->Floats[p*4..p*4+3] are +0.0f
     // when VertexUniforms is engaged, letting frame reuse skip all-zero pages.
     uint32_t VertexUniformNonZeroPageMask = 0x00FFFFFFU;
+    // Process-unique frame serial, draw index, and bitmask of pages 0..21
+    // (0x003FFFFFU) currently stored in VertexUniforms->Floats verbatim from
+    // that draw's VertexShader.Uniforms.Floats (0 = none/invalid).
+    uint64_t VerbatimSerial = 0U;
+    uint32_t VerbatimIndex = 0U;
+    uint32_t VerbatimPages = 0U;
     bool HasVertexBindingOverrides = false;
 
     Sm3dlPicaVulkanDrawOverrides Overrides() const;
@@ -228,6 +239,13 @@ bool Sm3dlPicaVisualRigidMatrixBlendEnabled();
 // Override for host tests (-1 = configured value, 0 = off, 1 = on).
 void SetSm3dlPicaVisualRigidMatrixBlendOverride(int mode) noexcept;
 void SetSm3dlPicaVisualCarryCameraRowsOverride(int mode) noexcept;
+// Process-unique monotonic non-zero serial for Sm3dlPicaVisualFrame::Serial.
+[[nodiscard]] uint64_t NextSm3dlPicaVisualFrameSerial() noexcept;
+// Verification toggle (also enabled by SM3DL_VERIFY_VERBATIM_SKIP=1 on host):
+// memcmp every vertex-uniform page skipped by VerbatimPages against the source
+// draw and abort on any single-bit mismatch.
+void SetSm3dlPicaVisualVerifyVerbatimSkip(bool enabled) noexcept;
+[[nodiscard]] bool Sm3dlPicaVisualVerifyVerbatimSkip() noexcept;
 void SetSm3dlPicaVisualCarryRowsProjectionOverride(int mode) noexcept;  // tests: 0 off, 1 on, -1 config
 void SetSm3dlPicaVisualCarryParticlesOverride(int mode) noexcept;
 // B48 carry of unpaired draws (config/interp_carry_rows, config/interp_carry_particles; on by default, "0" turns each

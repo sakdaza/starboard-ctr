@@ -2308,17 +2308,26 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     const bool anyOpaqueTexPhase2 =
         mDrawResources.TextureOpaqueAlpha[0] || mDrawResources.TextureOpaqueAlpha[1] ||
         mDrawResources.TextureOpaqueAlpha[2];
+    bool primTevReadsSrc0 = false;
+    bool primNeedsInput = false;
+    bool primHasMinAbs = false;
+    float primMinAbs = 0.0F;
+    bool primOpaque = false;
     if (canEvalAlphaTest && !noColorShader &&
         alphaEval.Outcome == Deko3d::PicaAlphaTestOutcome::Dynamic &&
         draw.TevProgram != nullptr) {
         Deko3d::PicaAlphaByteRange primaryAlphaRange{0, 255};
         const auto& primProv = draw.PrimaryColorAlphaProvenance;
+        primTevReadsSrc0 = Deko3d::PicaTevAlphaReadsSource(*draw.TevProgram, 0U);
+        primNeedsInput =
+            primProv.Kind == Renderer3ds::PicaPrimaryColorAlphaKind::Input ||
+            primProv.Kind == Renderer3ds::PicaPrimaryColorAlphaKind::InputTimesUniform ||
+            primProv.Kind == Renderer3ds::PicaPrimaryColorAlphaKind::InputTimesTwoUniforms;
         if (primProv.Kind != Renderer3ds::PicaPrimaryColorAlphaKind::Unknown &&
-            Deko3d::PicaTevAlphaReadsSource(*draw.TevProgram, 0U)) {
+            primTevReadsSrc0) {
             float minAbs = 0.0F;
             bool hasMinAbs = false;
-            if (primProv.Kind == Renderer3ds::PicaPrimaryColorAlphaKind::Input ||
-                primProv.Kind == Renderer3ds::PicaPrimaryColorAlphaKind::InputTimesUniform) {
+            if (primNeedsInput) {
                 const Renderer3ds::PicaVertexAttributeView* matchedAttr = nullptr;
                 for (const auto& attr : draw.VertexAttributes) {
                     if (attr.Location == primProv.InputReg) {
@@ -2326,7 +2335,14 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
                         break;
                     }
                 }
-                if (matchedAttr != nullptr && primProv.InputComp < matchedAttr->ComponentCount) {
+                if (matchedAttr != nullptr && primProv.InputComp == 3U &&
+                    matchedAttr->ComponentCount < 4U) {
+                    // FillDkVertexInputState maps 1/2/3-component attributes to
+                    // DkVtxAttribSize_{1,2,3}x*, where HW vertex fetch fills
+                    // the missing .w lane (component 3) with exact 1.0F.
+                    minAbs = 1.0F;
+                    hasMinAbs = true;
+                } else if (matchedAttr != nullptr && primProv.InputComp < matchedAttr->ComponentCount) {
                     const Renderer3ds::PicaVertexBindingView* matchedBinding = nullptr;
                     for (const auto& b : draw.VertexBindings) {
                         if (b.Binding == matchedAttr->Binding) {
@@ -2379,14 +2395,16 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
                     }
                 }
             }
+            primHasMinAbs = hasMinAbs;
+            primMinAbs = minAbs;
             primaryAlphaRange = Deko3d::EvaluatePicaPrimaryColorAlphaRange(
                 primProv, draw.VertexUniformBytes, hasMinAbs, minAbs);
         }
-        const bool primaryOpaque = (primaryAlphaRange.MinByte >= 254);
-        if (primaryOpaque) {
+        primOpaque = (primaryAlphaRange.MinByte >= 254);
+        if (primOpaque) {
             ++mCounters.PicaAlphaPromoPrimaryOpaqueDraws;
         }
-        if (anyOpaqueTexPhase2 || primaryOpaque) {
+        if (anyOpaqueTexPhase2 || primOpaque) {
             alphaEval = Deko3d::EvaluatePicaAlphaTestOutcome(
                 draw.AlphaTestEnabled, draw.AlphaCompare, draw.AlphaReference,
                 draw.TevProgram, draw.FragmentUniformBytes, draw.FragmentUniformBytesCompact,
@@ -2432,6 +2450,18 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
             }
         } else if (alphaEval.Outcome == Deko3d::PicaAlphaTestOutcome::Dynamic && anyOpaqueTexPhase2) {
             ++mCounters.PicaAlphaPromoTexOpaqueNoEzDraws;
+            if (!primTevReadsSrc0) {
+                ++mCounters.PicaAlphaPromoWhyNoRead;
+            } else if (draw.PrimaryColorAlphaProvenance.Kind ==
+                       Renderer3ds::PicaPrimaryColorAlphaKind::Unknown) {
+                ++mCounters.PicaAlphaPromoWhyUnknown;
+            } else if (primNeedsInput && !primHasMinAbs) {
+                ++mCounters.PicaAlphaPromoWhyInputNoAttr;
+            } else if (primNeedsInput && primMinAbs < 0.999F) {
+                ++mCounters.PicaAlphaPromoWhyInputLt1;
+            } else if (!primOpaque) {
+                ++mCounters.PicaAlphaPromoWhyUniformLt1;
+            }
         }
     }
     if (mResources.HasPendingScaleForceJobs()) [[unlikely]] {

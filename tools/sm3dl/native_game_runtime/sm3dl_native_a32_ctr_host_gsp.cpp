@@ -239,6 +239,49 @@ size_t NativeA32CtrHostServices::DeliverFinishedPicaJobs(
     size_t delivered = 0U;
     bool sawDeferredRawCopy = false;
     for (const auto& finished : finishedJobs) {
+        if (finished.GuestWriteGate) {
+            struct GateReleaseGuard {
+                NativeA32CtrPicaAsync* Async = nullptr;
+                ~GateReleaseGuard() {
+                    if (Async != nullptr) {
+                        Async->ReleaseGate();
+                    }
+                }
+            } releaseGate{mConfig.PicaAsync};
+            if (sawDeferredRawCopy && mConfig.OnDeferredRawTextureCopy) {
+                std::string drainError;
+                if (!mConfig.OnDeferredRawTextureCopy(&drainError)) {
+                    finishedJobs.clear();
+                    throw std::runtime_error(
+                        "GX deferred raw copy drain failed before gated write: " +
+                        drainError);
+                }
+                sawDeferredRawCopy = false;
+            }
+            if (mConfig.PicaFrontend != nullptr &&
+                finished.CompositionDomain.has_value()) {
+                mConfig.PicaFrontend->SetCommandListCompositionDomain(
+                    *finished.CompositionDomain);
+            }
+            NativeA32CtrPicaSubmissionResult gateResult;
+            std::string picaError;
+            const bool gateOk =
+                SubmitPicaGspCommand(finished.Packet, {}, &gateResult,
+                                     &picaError) &&
+                FinishGspCommandPacket(memory, finished.Packet, gateResult,
+                                       nullptr, &picaError,
+                                       /*cpuFillDone=*/false, {},
+                                       /*allowRawCopyDrain=*/true);
+            if (!gateOk) {
+                const uint32_t failedId = finished.Packet.Control & 0xFFU;
+                finishedJobs.clear();
+                throw std::runtime_error(
+                    "GX request " + std::to_string(failedId) +
+                    " run at guest write gate failed: " + picaError);
+            }
+            ++delivered;
+            continue;
+        }
         const uint32_t cmdId = finished.Packet.Control & 0xFFU;
         const bool needsCpuRead =
             cmdId == static_cast<uint32_t>(Sm3dlGspCommandId::RequestDma) ||
@@ -322,8 +365,17 @@ size_t NativeA32CtrHostServices::SynchronizePicaAsync(NativeA32Memory& memory) {
     if (mConfig.PicaAsync == nullptr) {
         return 0U;
     }
-    mConfig.PicaAsync->WaitIdle();
-    return DeliverFinishedPicaJobs(memory);
+    size_t totalDelivered = 0U;
+    for (;;) {
+        mConfig.PicaAsync->WaitIdleOrGate();
+        const bool wasGated = mConfig.PicaAsync->HasGatePending();
+        totalDelivered += DeliverFinishedPicaJobs(memory);
+        if (!wasGated && !mConfig.PicaAsync->Busy() &&
+            !mConfig.PicaAsync->FinishedPending()) {
+            break;
+        }
+    }
+    return totalDelivered;
 #endif
 }
 
@@ -482,16 +534,44 @@ NativeA32HostResult NativeA32CtrHostServices::HandleGspRequest(
             thread_local std::vector<NativePicaGxJob> pendingGxBatch;
             pendingGxBatch.clear();
             bool sawTextureCopyInBurst = false;
+            bool sawGateInBurst = false;
             const auto flushGxBatch = [&] {
                 if (!pendingGxBatch.empty() && mConfig.PicaAsync != nullptr) {
                     memory.DrainPendingGpuPageRegistrations();
                     mConfig.PicaAsync->SubmitBatch(pendingGxBatch);
                     pendingGxBatch.clear();
                 }
+                sawGateInBurst = false;
+            };
+            const auto pendingBurstGateOverlaps = [&](uint32_t addr,
+                                                      uint32_t size) noexcept -> bool {
+                if (size == 0U) {
+                    return false;
+                }
+                const uint64_t reqStart = addr;
+                const uint64_t reqEnd = reqStart + size;
+                for (const auto& queued : pendingGxBatch) {
+                    if (!queued.GuestWriteGate) {
+                        continue;
+                    }
+                    if (queued.GateDestUnknown) {
+                        return true;
+                    }
+                    if (queued.GateDestSize == 0U) {
+                        continue;
+                    }
+                    const uint64_t dstStart = queued.GateDestAddress;
+                    const uint64_t dstEnd = dstStart + queued.GateDestSize;
+                    if (reqStart < dstEnd && dstStart < reqEnd) {
+                        return true;
+                    }
+                }
+                return false;
             };
             if (submitted && commandCount != 0U && status == 0U &&
                 shouldStop == 0U && mConfig.PicaAsync != nullptr &&
-                !mConfig.PicaAsync->Busy()) {
+                (!mConfig.PicaAsync->Busy() ||
+                 mConfig.PicaAsync->HasGatePending())) {
                 DeliverFinishedPicaJobs(memory);
             }
 #endif
@@ -548,6 +628,16 @@ NativeA32HostResult NativeA32CtrHostServices::HandleGspRequest(
                         listSize > 0x01000000U) {
                         submitted = false;
                     } else {
+#if !defined(SM3DL_CTR_HOST_SERVICE_PICA_ONLY)
+                        if (mConfig.PicaAsync != nullptr &&
+                            (sawGateInBurst || mConfig.PicaAsync->HasQueuedGate()) &&
+                            (pendingBurstGateOverlaps(listAddress, listSize) ||
+                             mConfig.PicaAsync->HasPendingGateOverlap(listAddress,
+                                                                      listSize))) {
+                            flushGxBatch();
+                            SynchronizePicaAsync(memory);
+                        }
+#endif
                         commandListWords = listSize / 4U;
                         if (commandListWords != 0U) {
 #if !defined(SM3DL_CTR_HOST_SERVICE_PICA_ONLY)
@@ -775,16 +865,52 @@ NativeA32HostResult NativeA32CtrHostServices::HandleGspRequest(
                         }
                         if (submitted &&
                             commandId == static_cast<uint32_t>(Sm3dlGspCommandId::MemoryFill)) {
-                            // Written now, in the guest's order
-                            // (NativePicaGxJob::CpuFillDone).
-                            submitted = ExecuteGspMemoryFillPacket(memory, packet, &picaError);
-                            job.CpuFillDone = true;
+                            if ((sawGateInBurst ||
+                                 mConfig.PicaAsync->HasQueuedGate()) &&
+                                mConfig.PicaAsync->SupportsGuestWriteGate()) {
+                                // Preserve strict FIFO guest-memory write order
+                                // behind an in-flight guest-write gate without
+                                // stalling on WaitIdle().
+                                job.GuestWriteGate = true;
+                                job.GateDestUnknown = true;
+                                sawGateInBurst = true;
+                            } else {
+                                // Written now, in the guest's order
+                                // (NativePicaGxJob::CpuFillDone).
+                                submitted = ExecuteGspMemoryFillPacket(memory, packet, &picaError);
+                                job.CpuFillDone = true;
+                            }
                         }
                         if (submitted) {
                             job.CommandList = std::move(commandList);
                             job.CommandListWords = commandListWords;
                             pendingGxBatch.push_back(std::move(job));
                         }
+                        queuedToGxWorker = true;
+                    } else if (acceptsAsync &&
+                               mConfig.PicaAsync->SupportsGuestWriteGate() &&
+                               !(mConfig.HoldPicaAsyncOnTextureCopy &&
+                                 commandId == static_cast<uint32_t>(
+                                                  Sm3dlGspCommandId::TextureCopy)) &&
+                               (!pendingGxBatch.empty() ||
+                                mConfig.PicaAsync->Busy() ||
+                                mConfig.PicaAsync->FinishedPending())) {
+                        NativePicaGxJob gateJob;
+                        gateJob.Packet = packet;
+                        gateJob.GuestWriteGate = true;
+                        if (mConfig.PicaCompositionDomain != nullptr) {
+                            gateJob.CompositionDomain =
+                                *mConfig.PicaCompositionDomain;
+                        }
+                        if (commandId ==
+                            static_cast<uint32_t>(Sm3dlGspCommandId::RequestDma)) {
+                            gateJob.GateDestAddress = packet.Parameters[1];
+                            gateJob.GateDestSize = packet.Parameters[2];
+                        } else {
+                            gateJob.GateDestUnknown = true;
+                        }
+                        pendingGxBatch.push_back(std::move(gateJob));
+                        sawGateInBurst = true;
                         queuedToGxWorker = true;
                     } else {
                         flushGxBatch();

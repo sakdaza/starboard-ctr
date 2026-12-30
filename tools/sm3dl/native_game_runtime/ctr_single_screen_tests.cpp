@@ -12,6 +12,7 @@
 
 #include "ctr_single_screen.h"
 #include "ctr_widescreen_filter.h"
+#include "ctr_widescreen_measure.h"
 
 #include "ctr_title_profile.h"
 #include "pica_vertex_program_cpu.h"
@@ -15172,6 +15173,114 @@ int main() {
             const auto& midLower = viewFloats(mid.Draws[3]);
             Require(Near(midLower[87][3], 0.10F, 1e-3F),
                     "Wave 29A-3: lower-screen uniform-matrix 2D translation must interpolate at 60 Hz");
+        }
+
+        // Wave 32B: NdcBoundsMemoCache negative "not constant W" caching:
+        //  - requireConstantW=true miss on perspective varying-W draw caches NonConstantW=true
+        //  - repeated requireConstantW=true call gets instant cache HIT (evalCount == 0)
+        //  - subsequent requireConstantW=false call skips negative entry and computes full NDC bounds!
+        // Verified for both small draws (<= 64 vertices, content + version layers) and
+        // large draws (> 64 vertices, version-only layer).
+        {
+            using namespace CtrWidescreenMeasureDetail;
+            auto runNonConstWCase = [&](uint32_t vertexCount, const char* label) {
+                const uint32_t vtxOffset = 0x10000U + vertexCount * 0x100U;
+                const uint32_t vtxGuest = kGuestBase + vtxOffset;
+                const uint32_t vtxPhys = kPhysicalBase + vtxOffset;
+
+                // Simple vertex shader: o0 = v0 * c0
+                // where v0.w varies across vertices (perspective W = 1.0 .. 2.5).
+                Sm3dlPicaShaderState perspShader;
+                perspShader.Swizzles[0] = Asm::Descriptor("xyzw");
+                perspShader.SwizzleWordCount = 1U;
+                perspShader.Program[0] = Asm::F1(Asm::MUL, Asm::O(0), Asm::C(0), Asm::V(0), 0);
+                perspShader.Program[1] = Asm::F2(Asm::END, 0U, 0U);
+                perspShader.ProgramWordCount = 2U;
+
+                std::array<std::array<float, 4>, 96> floats{};
+                floats[0] = {1.0F, 1.0F, 1.0F, 1.0F};
+                std::array<std::array<uint8_t, 4>, 4> ints{};
+                std::array<bool, 16> bools{};
+                ShaderProgramView shaderView{};
+                shaderView.Program = std::span<const uint32_t>(
+                    perspShader.Program.data(), perspShader.ProgramWordCount);
+                shaderView.Swizzles = std::span<const uint32_t>(
+                    perspShader.Swizzles.data(), perspShader.SwizzleWordCount);
+                shaderView.ProgramIdentity = 0x51A001ULL + vertexCount;
+                shaderView.SwizzleIdentity = 0x51A002ULL + vertexCount;
+                shaderView.FloatUniforms = &floats;
+                shaderView.IntegerUniforms = &ints;
+                shaderView.BooleanUniforms = &bools;
+
+                // Write vertexCount float4 vertices into guest RAM with varying W.
+                std::vector<float> verts(static_cast<size_t>(vertexCount) * 4U, 0.0F);
+                for (uint32_t i = 0U; i < vertexCount; ++i) {
+                    const float t = static_cast<float>(i) / static_cast<float>(vertexCount - 1U);
+                    verts[i * 4U + 0U] = -0.5F + 1.0F * t;
+                    verts[i * 4U + 1U] = -0.4F + 0.8F * t;
+                    verts[i * 4U + 2U] = 0.5F;
+                    verts[i * 4U + 3U] = 1.0F + 1.5F * t; // varies 1.0 -> 2.5 (non-constant W)
+                }
+                Require(mem.WriteBytes(vtxGuest,
+                                       std::span<const uint8_t>(
+                                           reinterpret_cast<const uint8_t*>(verts.data()),
+                                           verts.size() * sizeof(float))),
+                        "Wave 32B: write varying-W vertices");
+
+                std::array<uint32_t, 0x300> regs{};
+                // Populate loader 0 PICA register word 2 (1 component, stride 16B) so
+                // Layer 1 version certification activates for both small and large draws.
+                regs[0x205U] = (1U << 28U) | (16U << 16U);
+                Sm3dlPicaDecodedDrawState st{};
+                st.VertexInput.PhysicalBaseAddress = vtxPhys;
+                st.VertexInput.VertexCount = vertexCount;
+                st.VertexInput.Indexed = false;
+                st.VertexInput.AttributeCount = 1U;
+                st.VertexInput.Attributes[0].Format = Sm3dlPicaVertexFormat::Float;
+                st.VertexInput.Attributes[0].ComponentCount = 4U;
+                st.VertexInput.Loaders[0].PhysicalAddress = vtxPhys;
+                st.VertexInput.Loaders[0].ByteStride = 16U;
+                st.VertexInput.Loaders[0].ComponentCount = 1U;
+                st.VertexInput.Loaders[0].Components[0] = 0U;
+                st.ShaderInterface.InputRegisterByAttribute[0] = 0U;
+                st.ShaderInterface.VertexMainOffset = 0U;
+                PositionRegInfo posInfo{};
+                posInfo.Register = 0U;
+                posInfo.Component = {0U, 1U, 2U, 3U};
+                posInfo.Found = true;
+                std::array<std::array<float, 4>, 16> defAttrs{};
+
+                NdcBoundsMemoCache cache;
+                cache.BeginBatch();
+                uint32_t evals1 = 0U;
+                const auto r1 = cache.Measure(regs, st, view, shaderView, defAttrs, posInfo,
+                                              /*currentFrame=*/1U, &evals1, /*requireConstantW=*/true);
+                Require(!r1.Valid && !r1.ConstantW && r1.NonConstantW,
+                        std::string("Wave 32B ") + label + ": first requireConstantW call must return NonConstantW");
+                const uint64_t hitsAfter1 = cache.Stats().Hits;
+                const uint64_t missesAfter1 = cache.Stats().Misses;
+
+                // Second requireConstantW=true call must hit cached negative entry with 0 evals!
+                uint32_t evals2 = 0U;
+                const auto r2 = cache.Measure(regs, st, view, shaderView, defAttrs, posInfo,
+                                              /*currentFrame=*/2U, &evals2, /*requireConstantW=*/true);
+                Require(!r2.Valid && !r2.ConstantW && r2.NonConstantW &&
+                            evals2 == 0U && cache.Stats().Hits == hitsAfter1 + 1U &&
+                            cache.Stats().Misses == missesAfter1,
+                        std::string("Wave 32B ") + label + ": second requireConstantW call must hit cached NonConstantW");
+
+                // Third call with requireConstantW=false must ignore the negative entry
+                // and compute exact valid NDC bounds!
+                uint32_t evals3 = 0U;
+                const auto r3 = cache.Measure(regs, st, view, shaderView, defAttrs, posInfo,
+                                              /*currentFrame=*/3U, &evals3, /*requireConstantW=*/false);
+                Require(r3.Valid && !r3.ConstantW && !r3.NonConstantW &&
+                            Near(r3.MinX, -0.5F, 1e-3F) && Near(r3.MaxX, 0.2F, 1e-3F) &&
+                            Near(r3.MinY, -0.4F, 1e-3F) && Near(r3.MaxY, 0.16F, 1e-3F),
+                        std::string("Wave 32B ") + label + ": requireConstantW=false must skip negative entry and return exact NDC bounds");
+            };
+            runNonConstWCase(12U, "small");
+            runNonConstWCase(96U, "large");
         }
     }
     std::cout << "ctr_single_screen_tests: ok\n";

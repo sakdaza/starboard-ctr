@@ -1895,9 +1895,10 @@ void NativeA32WindowSession::RunGuestRefresh(
     bool gxWorkerDelivered = false;
     if (gxWorker != nullptr) {
       if (guestAtWaitBoundary()) {
-        // Nothing else to do on this thread: wait for the worker.
+        // Nothing else to do on this thread: wait for the worker (or a
+        // guest-write gate that the game thread needs to run next).
         const auto waitStart = FastClockNow();
-        gxWorker->WaitIdle();
+        gxWorker->WaitIdleOrGate();
         phaseTiming.PicaSubmitWaitSeconds += FastSecondsSince(waitStart);
       }
     }

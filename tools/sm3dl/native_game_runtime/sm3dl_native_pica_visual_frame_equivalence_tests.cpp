@@ -314,6 +314,7 @@ struct Scene {
         const float t = static_cast<float>(Frame) * 0.05F;
         Sm3dlPicaVisualFrame frame;
         frame.Sequence = sequence;
+        frame.Serial = NextSm3dlPicaVisualFrameSerial();
         auto lights = std::make_shared<Fast::Renderer3ds::PicaScenePointLights>();
         lights->Count = 3;
         for (uint32_t i = 0; i < lights->Count; ++i) {
@@ -635,6 +636,7 @@ struct Coverage {
 
 void RunEquivalence(uint64_t seed, size_t frames, size_t targetDraws, bool chaos, Coverage& coverage,
                     bool crossThread = false) {
+    SetSm3dlPicaVisualVerifyVerbatimSkip(true);
     Rng rng(seed);
     Scene scene(rng, targetDraws);
     Ref::Transition reference;
@@ -2203,6 +2205,143 @@ int main(int argc, char** argv) {
         runCameraMemoCheck(false);
         SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
         std::puts("sm3dl_native_pica_visual_frame_equivalence_tests: Wave 31B camera-row memo: ok");
+    }
+    // Wave 32B: Sparse unchanged vertex-uniform page skip (VerbatimPages) across
+    // multi-frame recycled view buffers, verified with VerifyVerbatimSkip ON and
+    // compared bit-for-bit against cold single-shot sampling.
+    {
+        SetSm3dlPicaVisualVerifyVerbatimSkip(true);
+        auto runVerbatimSkipCheck = [](bool nw4cMode) {
+            SetSm3dlPicaVisualNw4cViewMatrixUniforms(nw4cMode);
+            SetSm3dlPicaVisualWeakPairPolicy(1);
+            SetSm3dlPicaVisualRigidMatrixBlendOverride(1);
+            auto prog = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+            prog->UsesWorldProjectionRows = nw4cMode;
+            prog->Hooks.Transform.ProjectionFirstUniform = nw4cMode ? 0x56U : 0U;
+            prog->Hooks.Transform.ViewFirstUniform = nw4cMode ? 0x5AU : 4U;
+            prog->Hooks.Transform.ModelFirstUniform = nw4cMode ? 3U : 8U;
+            prog->Hooks.Transform.ProjectionRowCount = 4U;
+            prog->Hooks.Transform.ViewRowCount = 3U;
+            prog->Hooks.Transform.ModelRowCount = 3U;
+
+            auto makeFrame = [&](uint64_t seq, float yaw, float tx, float dynVal,
+                                 bool flipPage5, bool includeDraw2) {
+                Sm3dlPicaVisualFrame f;
+                f.Sequence = seq;
+                f.Serial = NextSm3dlPicaVisualFrameSerial();
+                f.TopTransfer.InputPhysicalAddress = kTopColor;
+                const Rows view = Rotation(yaw, tx, 2.0F, -100.0F, 1);
+                const auto makeDraw = [&](uint32_t subId, uint64_t vKey, bool moveModel,
+                                          bool weakParticle) {
+                    Sm3dlPicaVulkanDrawPlan plan;
+                    plan.SubmissionId = subId;
+                    plan.VertexShader.StateKey = vKey;
+                    plan.FragmentShader.StateKey = 0x2200U + vKey;
+                    plan.VertexShader.TemporalProgram = prog;
+                    plan.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+                    plan.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+                    plan.State.Framebuffer.Width = 240U;
+                    plan.State.Framebuffer.Height = 400U;
+                    plan.State.Viewport.HalfWidth = 120.0F;
+                    plan.State.Viewport.HalfHeight = 200.0F;
+                    plan.State.Viewport.DepthRange = 1.0F;
+                    plan.Composition.Layer = Sm3dlPicaCompositionLayer::OpaqueWorld;
+                    plan.State.OutputMerger.Depth.TestEnabled = true;
+                    plan.State.OutputMerger.Depth.WriteEnabled = !weakParticle;
+                    plan.VertexCount = 12U;
+                    auto& fl = plan.VertexShader.Uniforms.Floats;
+                    // Populate pages 2..15 with steady material/lighting rows.
+                    for (size_t r = 8U; r < 64U; ++r) {
+                        fl[r] = {static_cast<float>(r) * 0.25F, static_cast<float>(vKey), 0.5F, 1.0F};
+                    }
+                    if (flipPage5) {
+                        fl[20] = {9.0F, 8.0F, 7.0F, 6.0F};
+                    }
+                    // Non-continuous tail rows (pages 22..23) change every frame; must never be skipped.
+                    fl[0x59U] = {static_cast<float>(seq), 0.0F, 0.0F, 1.0F};
+                    fl[0x5DU] = {static_cast<float>(seq) * 2.0F, 1.0F, 2.0F, 3.0F};
+                    if (nw4cMode) {
+                        fl[0x56U] = {1.5F, 0.0F, 0.0F, 0.0F};
+                        fl[0x57U] = {0.0F, 2.0F, 0.0F, 0.0F};
+                        fl[0x58U] = {0.0F, 0.0F, -1.01F, -0.2F};
+                        fl[0x59U] = {0.0F, 0.0F, -1.0F, 0.0F};
+                        Put(plan, 0x5AU, view);
+                        // Rigid matrix at rows 3..5 straddles page 0 (row 3) and page 1 (rows 4..5)!
+                        Put(plan, 3U, Rotation(moveModel ? yaw * 0.5F : 0.1F,
+                                               moveModel ? dynVal : 1.0F, 0.0F, 0.0F, 2));
+                    } else {
+                        fl[0] = {1.5F, 0.0F, 0.0F, 0.0F};
+                        fl[1] = {0.0F, 2.0F, 0.0F, 0.0F};
+                        fl[2] = {0.0F, 0.0F, -1.01F, -0.2F};
+                        fl[3] = {0.0F, 0.0F, -1.0F, 0.0F};
+                        Put(plan, 4U, view);
+                        Put(plan, 8U, Rotation(moveModel ? yaw * 0.5F : 0.1F,
+                                               moveModel ? dynVal : 1.0F, 0.0F, 0.0F, 2));
+                    }
+                    uint32_t nz = 0U;
+                    static const std::array<std::array<float, 4>, 4> zPage{};
+                    for (size_t p = 0U; p < 24U; ++p) {
+                        if (std::memcmp(&fl[p * 4U], zPage.data(), sizeof(zPage)) != 0) {
+                            nz |= uint32_t{1U} << p;
+                        }
+                    }
+                    plan.VertexFloatUniformNonZeroPageMask = nz;
+                    plan.DeferredMetaValid.Value = true;
+                    return plan;
+                };
+                // Draw 0: full-blend with straddling rigid matrix c3..c5 (pages 0..1).
+                f.Draws.push_back(makeDraw(1U, 10U, true, false));
+                // Draw 1: full-blend static world mesh (only camera moves; pages 2..15 static).
+                f.Draws.push_back(makeDraw(2U, 20U, false, false));
+                if (includeDraw2) {
+                    f.Draws.push_back(makeDraw(3U, 30U, false, true));
+                }
+                return f;
+            };
+
+            std::vector<Sm3dlPicaVisualFrame> seq;
+            seq.push_back(makeFrame(1U, 0.10F, 1.0F, 10.0F, false, true));
+            seq.push_back(makeFrame(2U, 0.15F, 1.5F, 10.5F, false, true));
+            seq.push_back(makeFrame(3U, 0.20F, 2.0F, 11.0F, true, false));  // page 5 changes, draw 2 disappears
+            seq.push_back(makeFrame(4U, 0.25F, 2.5F, 11.5F, true, true));   // draw 2 returns
+
+            Sm3dlPicaPreparedVisualTransition reusedTrans;
+            Sm3dlPicaVisualFrameViewSample reusedView;
+            bool sawVerbatimPopulated = false;
+            const std::array<float, 3> alphas{0.0F, 0.5F, 1.0F};
+            for (size_t idx = 1U; idx < seq.size(); ++idx) {
+                Require(reusedTrans.Prepare(seq[idx - 1U], seq[idx]),
+                        "verbatim skip transition prepare failed");
+                for (const float alpha : alphas) {
+                    Require(reusedTrans.Sample(seq[idx - 1U], seq[idx], alpha, reusedView),
+                            "verbatim skip reused sample failed");
+                    // Compare bit-for-bit against a brand-new cold view sample.
+                    Sm3dlPicaVisualFrameViewSample coldView;
+                    Require(reusedTrans.Sample(seq[idx - 1U], seq[idx], alpha, coldView),
+                            "verbatim skip cold sample failed");
+                    CompareSamples(reusedView, coldView,
+                                   "verbatim skip nw4c=" + std::to_string(nw4cMode ? 1 : 0) +
+                                       " step=" + std::to_string(idx) +
+                                       " alpha=" + std::to_string(alpha));
+                    for (const auto& dv : reusedView.Draws) {
+                        if (dv.VertexUniforms.has_value() && dv.VerbatimSerial != 0U &&
+                            (dv.VerbatimPages & 0x0000FFFCU) != 0U) {
+                            sawVerbatimPopulated = true;
+                        }
+                        // Pages 22..23 must NEVER appear in VerbatimPages.
+                        Require((dv.VerbatimPages & ~0x003FFFFFU) == 0U,
+                                "VerbatimPages must never include non-continuous pages 22..23");
+                    }
+                }
+            }
+            Require(sawVerbatimPopulated,
+                    "VerbatimPages must populate unchanged pages 2..15 across recycled samples");
+        };
+        runVerbatimSkipCheck(true);
+        runVerbatimSkipCheck(false);
+        SetSm3dlPicaVisualVerifyVerbatimSkip(false);
+        SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+        std::puts("sm3dl_native_pica_visual_frame_equivalence_tests: Wave 32B verbatim page skip: ok");
     }
     std::puts("sm3dl_native_pica_visual_frame_equivalence_tests: ok");
     return 0;

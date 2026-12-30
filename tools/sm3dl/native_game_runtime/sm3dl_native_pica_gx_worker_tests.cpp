@@ -226,6 +226,109 @@ int main() {
                     "suppressed DisplayTransfer must raise host Attention immediately while later jobs still run");
         }
 
+        // Wave 32B: GuestWriteGate strict ordering, WaitIdleOrGate(),
+        // GuestMemoryBeforeTableChange() while gated (zero deadlock),
+        // HasPendingGateOverlap(), multi-gate drain, and split stats.
+        {
+            Require(worker.SupportsGuestWriteGate(), "NativePicaGxWorker must support GuestWriteGate");
+            const size_t beforeValues = sink.Values.size();
+            const uint64_t gatesBefore = worker.Stats().GuestWriteGates;
+            sink.SlowMilliseconds = 10;
+
+            NativePicaGxJob gate1;
+            gate1.Packet.Control = static_cast<uint32_t>(Sm3dlGspCommandId::RequestDma);
+            gate1.Packet.Parameters = {0x14001000U, 0x14002000U, 0x400U, 0U, 0U, 0U, 0U};
+            gate1.GuestWriteGate = true;
+            gate1.GateDestAddress = 0x14002000U;
+            gate1.GateDestSize = 0x400U;
+
+            NativePicaGxJob gate2;
+            gate2.Packet.Control = static_cast<uint32_t>(Sm3dlGspCommandId::RequestDma);
+            gate2.Packet.Parameters = {0x14003000U, 0x14004000U, 0x200U, 0U, 0U, 0U, 0U};
+            gate2.GuestWriteGate = true;
+            gate2.GateDestAddress = 0x14004000U;
+            gate2.GateDestSize = 0x200U;
+
+            std::vector<NativePicaGxJob> batch;
+            batch.push_back(FillJob(4001U));
+            batch.push_back(gate1);
+            batch.push_back(FillJob(4002U));
+            batch.push_back(gate2);
+            batch.push_back(FillJob(4003U));
+            worker.SubmitBatch(batch);
+
+            // Check overlap detection while gates are queued/active.
+            Require(worker.HasQueuedGate(), "HasQueuedGate must be true with queued gates");
+            Require(worker.HasPendingGateOverlap(0x14002100U, 0x40U) &&
+                        worker.HasPendingGateOverlap(0x14004100U, 0x40U) &&
+                        !worker.HasPendingGateOverlap(0x14008000U, 0x100U),
+                    "HasPendingGateOverlap must detect exact overlapping vs disjoint spans");
+
+            // WaitIdleOrGate wakes at gate1 BEFORE Fill(4002) runs.
+            worker.WaitIdleOrGate();
+            Require(worker.HasGatePending() && worker.Busy() && worker.FinishedPending(),
+                    "worker must park at gate1 with HasGatePending and Busy true");
+            // Guest memory table change while gated must return immediately without deadlock.
+            GuestMemoryBeforeTableChange();
+            // Sleep briefly to prove worker does NOT advance past gate1 into Fill(4002).
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            {
+                std::lock_guard lock(sink.Mutex);
+                Require(sink.Values.size() == beforeValues + 1U && sink.Values.back() == 4001U,
+                        "worker executed post-gate job before ReleaseGate()");
+            }
+            finished.clear();
+            worker.TakeFinished(finished);
+            Require(finished.size() == 2U && !finished[0].GuestWriteGate && finished[1].GuestWriteGate &&
+                        finished[1].Packet.Parameters[1] == 0x14002000U,
+                    "TakeFinished at gate1 must yield [Fill(4001), gate1] in order");
+            // Record game-thread host write strictly between 4001 and 4002, then release gate1.
+            {
+                std::lock_guard lock(sink.Mutex);
+                sink.Values.push_back(9001U);
+            }
+            worker.ReleaseGate();
+
+            // Wait for gate2.
+            worker.WaitIdleOrGate();
+            Require(worker.HasGatePending(), "worker must park at gate2");
+            finished.clear();
+            worker.TakeFinished(finished);
+            Require(finished.size() == 2U && !finished[0].GuestWriteGate && finished[1].GuestWriteGate &&
+                        finished[1].Packet.Parameters[1] == 0x14004000U,
+                    "TakeFinished at gate2 must yield [Fill(4002), gate2] in order");
+            {
+                std::lock_guard lock(sink.Mutex);
+                sink.Values.push_back(9002U);
+            }
+            worker.ReleaseGate();
+
+            // Now WaitIdle drains Fill(4003) cleanly.
+            worker.WaitIdle();
+            Require(!worker.HasGatePending() && !worker.HasQueuedGate() && !worker.Busy(),
+                    "worker must be completely idle after releasing final gate");
+            sink.SlowMilliseconds = 0;
+            finished.clear();
+            worker.TakeFinished(finished);
+            Require(finished.size() == 1U && !finished[0].GuestWriteGate,
+                    "final Fill(4003) must finish after gate2 release");
+            {
+                std::lock_guard lock(sink.Mutex);
+                Require(sink.Values.size() == beforeValues + 5U &&
+                            sink.Values[beforeValues + 0U] == 4001U &&
+                            sink.Values[beforeValues + 1U] == 9001U &&
+                            sink.Values[beforeValues + 2U] == 4002U &&
+                            sink.Values[beforeValues + 3U] == 9002U &&
+                            sink.Values[beforeValues + 4U] == 4003U,
+                        "strict FIFO ordering across 2 gates violated");
+            }
+            const auto statsAfter = worker.Stats();
+            Require(statsAfter.GuestWriteGates == gatesBefore + 2U &&
+                        statsAfter.CommandListWorkNanoseconds + statsAfter.OtherWorkNanoseconds ==
+                            statsAfter.WorkNanoseconds,
+                    "GX worker split timing and gate counters must match");
+        }
+
         // Turned off: nothing is accepted, queued work is still finished.
         worker.Submit(FillJob(2000U));
         worker.SetEnabled(false);
@@ -235,6 +338,28 @@ int main() {
     }
     // The worker is gone: the hook is too (this must not touch freed memory).
     GuestMemoryBeforeTableChange();
+
+    // A worker destroyed while parked at a GuestWriteGate must exit promptly
+    // without deadlocking AND without executing any post-gate job!
+    {
+        const size_t beforeCount = sink.Values.size();
+        {
+            NativePicaGxWorker worker(*frontend);
+            worker.SetEnabled(true);
+            NativePicaGxJob gate;
+            gate.Packet.Control = static_cast<uint32_t>(Sm3dlGspCommandId::RequestDma);
+            gate.GuestWriteGate = true;
+            std::vector<NativePicaGxJob> batch;
+            batch.push_back(FillJob(5001U));
+            batch.push_back(gate);
+            batch.push_back(FillJob(5002U));
+            worker.SubmitBatch(batch);
+            worker.WaitIdleOrGate();
+            Require(worker.HasGatePending(), "worker must be parked at gate before destruction");
+        }
+        Require(sink.Values.size() == beforeCount + 1U && sink.Values.back() == 5001U,
+                "destroying a gated worker must exit cleanly without running post-gate jobs");
+    }
 
     // A worker destroyed with requests still queued runs or drops them
     // without hanging.

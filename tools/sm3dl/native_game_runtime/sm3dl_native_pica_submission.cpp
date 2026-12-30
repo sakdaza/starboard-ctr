@@ -3418,7 +3418,9 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawPacket(
 #else
     mCounters.Nanoseconds += RuntimeProfileElapsedNanoseconds(countersStart);
 #endif
-    PublishCountersLocked();
+    if (mCommandListBatchDepth == 0U) {
+        PublishCountersLocked();
+    }
     return submitted;
 }
 
@@ -3478,7 +3480,9 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawPacketSource(
 #else
     mCounters.Nanoseconds += RuntimeProfileElapsedNanoseconds(countersStart);
 #endif
-    PublishCountersLocked();
+    if (mCommandListBatchDepth == 0U) {
+        PublishCountersLocked();
+    }
     return submitted;
 }
 
@@ -3505,6 +3509,7 @@ void Sm3dlNativePicaSubmissionQueue::EndCommandListBatch() {
             FlushStagedDrawsLocked();
         }
         ++mSubmitEpoch;
+        PublishCountersLocked();
         gBatchLockedQueue = mPrevBatchLockedQueue;
         mPrevBatchLockedQueue = nullptr;
         mQueueMutex.unlock();

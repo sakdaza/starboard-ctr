@@ -1587,6 +1587,8 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 rawProv.InputComp,
                 rawProv.UniformRow,
                 rawProv.UniformComp,
+                rawProv.Uniform2Row,
+                rawProv.Uniform2Comp,
             };
             plan.VertexShader.PrimaryColorAlphaProvenance = provenance;
             if (vertexEntry != nullptr) {

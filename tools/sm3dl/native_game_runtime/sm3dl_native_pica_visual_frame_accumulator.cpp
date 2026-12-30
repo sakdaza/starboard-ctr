@@ -478,6 +478,7 @@ std::vector<Sm3dlPicaVisualFrame> Sm3dlPicaVisualFrameAccumulator::FinishFrames(
         const uint64_t end = ends[segment];
         Sm3dlPicaVisualFrame frame;
         frame.Sequence = mNextSequence++;
+        frame.Serial = NextSm3dlPicaVisualFrameSerial();
         frame.TopTransfer = tops[segment];
         const size_t firstDraw = draw;
         while (draw < mPendingDraws.size() && mPendingDraws[draw].SubmissionId <= end) ++draw;

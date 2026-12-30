@@ -8484,6 +8484,7 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
             const bool records = weakParticles || weakStencil;
             if (isFlat || weakPair || records) {
                 const uint8_t savedFragMask = delta.FragmentUniformsMask;
+                const uint32_t savedChangedPages = delta.ChangedVertexFloatPageMask;
                 if (isSpbd) {
                     const bool spbdStrict = !weakPair && !records && FlatBlendEnabled();
                     const bool spbdNeedsGeoCheck =
@@ -8497,6 +8498,7 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                     const bool keepViewport = spbdSameGeo && delta.Viewport;
                     const bool keepScissor = spbdSameGeo && delta.Scissor;
                     delta = {};
+                    delta.ChangedVertexFloatPageMask = savedChangedPages;
                     delta.FragmentUniforms = keepFrag;
                     delta.FragmentUniformsMask = keepFrag ? savedFragMask : 0U;
                     delta.BlendConstantColor = keepBlend;
@@ -8536,6 +8538,7 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                     const bool keepPerVert =
                         (flatPerVertex || flatColorPerVert) && !flatPositionRejected;
                     delta = {};
+                    delta.ChangedVertexFloatPageMask = savedChangedPages;
                     delta.VertexUniforms = cameraRows || positionRows;
                     delta.VertexUniformsCameraOnly = cameraRows;
                     delta.VertexUniformsPositionOnly = positionRows;
@@ -12206,7 +12209,15 @@ void ApplyRigidUniformMatrixGroups(
     const DrawUniformReads* precomputedReads = nullptr,
     int precomputedExactIndexedState = 0,
     const RowMask* precomputedExactIndexedReads = nullptr,
-    VisualCameraRowMemo* cameraMemo = nullptr) {
+    VisualCameraRowMemo* cameraMemo = nullptr,
+    uint32_t* outModifiedPages = nullptr) {
+    const auto markModified3 = [&](size_t start) noexcept {
+        if (outModifiedPages != nullptr) {
+            *outModifiedPages |=
+                (uint32_t{1U} << (start >> 2U)) |
+                (uint32_t{1U} << ((start + 2U) >> 2U));
+        }
+    };
     if (!RigidMatrixBlendEnabled()) return;
     if (!(alpha > 0.0F) || alpha == 1.0F) return;
     const auto& program = current.VertexShader.TemporalProgram;
@@ -12302,6 +12313,7 @@ void ApplyRigidUniformMatrixGroups(
         }
         if (InterpolateRigidTransform3x4Cached(&before[start], &after[start], alpha, alphaBits,
                                                &vertexUniforms.Floats[start])) {
+            markModified3(start);
             markHandled3(start);
             return true;
         }
@@ -12334,6 +12346,7 @@ void ApplyRigidUniformMatrixGroups(
                     if (cameraMemo->Dp4ViewUsedRigid) {
                         std::memcpy(&vertexUniforms.Floats[viewFirst],
                                     cameraMemo->Dp4ViewBlended.data(), 48U);
+                        markModified3(viewFirst);
                         markHandled3(viewFirst);
                     }
                     viewMemoHandled = true;
@@ -12974,6 +12987,7 @@ void ApplyRigidUniformMatrixGroups(
                         vertexUniforms.Floats[s] = e.PendingRows[i][0];
                         vertexUniforms.Floats[s + 1U] = e.PendingRows[i][1];
                         vertexUniforms.Floats[s + 2U] = e.PendingRows[i][2];
+                        markModified3(s);
                     }
                     for (size_t i = 0; i < e.PaletteSlotCount; ++i) {
                         markHandled3(e.PaletteSlots[i]);
@@ -13117,6 +13131,7 @@ void ApplyRigidUniformMatrixGroups(
                 vertexUniforms.Floats[w.Start] = w.Rows[0];
                 vertexUniforms.Floats[w.Start + 1U] = w.Rows[1];
                 vertexUniforms.Floats[w.Start + 2U] = w.Rows[2];
+                markModified3(w.Start);
             }
             for (size_t i = 0; i < paletteSlotCount; ++i) {
                 markHandled3(paletteSlots[i]);
@@ -13464,8 +13479,9 @@ void InterpolateFloatRowsFast(std::array<float, 4>* __restrict dst,
 
 void CopyFloatRowsSparse(std::array<float, 4>* __restrict dst,
                          const std::array<float, 4>* __restrict src,
-                         uint32_t srcMask, uint32_t dstDirtyMask) noexcept {
-    uint32_t copyPages = srcMask & 0x00FFFFFFU;
+                         uint32_t srcMask, uint32_t dstDirtyMask,
+                         uint32_t verbatimSkipPages = 0U) noexcept {
+    uint32_t copyPages = (srcMask & 0x00FFFFFFU) & ~verbatimSkipPages;
     uint32_t clearPages = (dstDirtyMask & ~srcMask) & 0x00FFFFFFU;
 #if defined(__aarch64__) && defined(__ARM_NEON)
     while (copyPages != 0U) {
@@ -13503,13 +13519,15 @@ void CopyFloatRowsSparse(std::array<float, 4>* __restrict dst,
 
 void CopyVertexUniformsSparse(Sm3dlPicaVertexUniformState& dst,
                               const Sm3dlPicaVertexUniformState& src,
-                              uint32_t srcMask, uint32_t dstDirtyMask) noexcept {
+                              uint32_t srcMask, uint32_t dstDirtyMask,
+                              uint32_t verbatimSkipPages = 0U) noexcept {
     dst.BooleanMask = src.BooleanMask;
     dst.FlipViewport = src.FlipViewport;
     dst.CanonicalizeNormquat = src.CanonicalizeNormquat;
     dst.PaddingZero = src.PaddingZero;
     dst.Integers = src.Integers;
-    CopyFloatRowsSparse(dst.Floats.data(), src.Floats.data(), srcMask, dstDirtyMask);
+    CopyFloatRowsSparse(dst.Floats.data(), src.Floats.data(), srcMask, dstDirtyMask,
+                        verbatimSkipPages);
 }
 
 void InterpolateFloatRowsFastMasked(
@@ -13517,11 +13535,13 @@ void InterpolateFloatRowsFastMasked(
     const std::array<float, 4>* __restrict before,
     const std::array<float, 4>* __restrict after,
     bool nw4cView, float alpha, uint32_t activePages,
-    uint32_t dstDirtyMask, uint32_t changedPages = 0x00FFFFFFU) noexcept {
+    uint32_t dstDirtyMask, uint32_t changedPages = 0x00FFFFFFU,
+    uint32_t verbatimSkipPages = 0U,
+    bool* outHadNonFinite = nullptr) noexcept {
     const uint32_t fullMask = nw4cView ? 0x007FFFFFU : 0x003FFFFFU;
     uint32_t activeFull = activePages & fullMask;
     uint32_t changedFull = activeFull & changedPages;
-    uint32_t unchangedFull = activeFull & ~changedPages;
+    uint32_t unchangedFull = (activeFull & ~changedPages) & ~verbatimSkipPages;
     uint32_t clearFull = (dstDirtyMask & ~activePages) & fullMask;
     const size_t limit = nw4cView ? size_t{0x5DU} : size_t{0x5CU};
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -13681,6 +13701,9 @@ void InterpolateFloatRowsFastMasked(
     const bool hasNonFinite = (anyNonFinite & kFloatSignBit64) != 0ULL;
 #endif
     if (hasNonFinite) [[unlikely]] {
+        if (outHadNonFinite != nullptr) {
+            *outHadNonFinite = true;
+        }
         uint32_t fixPages = activePages & 0x00FFFFFFU;
         while (fixPages != 0U) {
             const size_t base = static_cast<size_t>(std::countr_zero(fixPages)) << 2U;
@@ -13719,7 +13742,17 @@ void InterpolateVisualVertexUniforms(
     const std::array<uint64_t, 2>* changedRows = nullptr,
     int cachedExactIndexedState = 0,
     const std::array<uint64_t, 2>* cachedExactIndexedReads = nullptr,
-    VisualCameraRowMemo* cameraMemo = nullptr) {
+    VisualCameraRowMemo* cameraMemo = nullptr,
+    uint32_t verbatimSkipPages = 0U,
+    uint32_t* outModifiedPages = nullptr) {
+    const auto markModifiedRange = [&](size_t firstRow, size_t count) noexcept {
+        if (outModifiedPages != nullptr && count != 0U) {
+            const size_t endRow = std::min<size_t>(firstRow + count, 96U);
+            for (size_t r = firstRow; r < endRow; ++r) {
+                *outModifiedPages |= uint32_t{1U} << (r >> 2U);
+            }
+        }
+    };
     if (rowMask != nullptr) {
         // The changed position rows of a 2D layer draw (FlatPositionRows):
         // blended, never extrapolated; every other row keeps the newer
@@ -13734,7 +13767,7 @@ void InterpolateVisualVertexUniforms(
                         ? current.VertexFloatUniformNonZeroPageMask
                         : 0x00FFFFFFU;
                 CopyFloatRowsSparse(vertexUniforms.Floats.data(), after.data(),
-                                    curMask, *dstNonZeroPageMask);
+                                    curMask, *dstNonZeroPageMask, verbatimSkipPages);
             } else {
                 vertexUniforms.Floats = after;
             }
@@ -13750,6 +13783,9 @@ void InterpolateVisualVertexUniforms(
                     break;
                 }
                 if (SameFloatRowBits(before[index], after[index])) continue;
+                if (outModifiedPages != nullptr) {
+                    *outModifiedPages |= uint32_t{1U} << (index >> 2U);
+                }
                 for (size_t component = 0; component < 4; ++component)
                     vertexUniforms.Floats[index][component] = alpha == 0.0F ? before[index][component]
                         : alpha == 1.0F ? after[index][component]
@@ -13771,7 +13807,7 @@ void InterpolateVisualVertexUniforms(
                         ? current.VertexFloatUniformNonZeroPageMask
                         : 0x00FFFFFFU;
                 CopyFloatRowsSparse(vertexUniforms.Floats.data(), after.data(),
-                                    curMask, *dstNonZeroPageMask);
+                                    curMask, *dstNonZeroPageMask, verbatimSkipPages);
                 *dstNonZeroPageMask = curMask;
             } else {
                 vertexUniforms.Floats = after;
@@ -13827,6 +13863,7 @@ void InterpolateVisualVertexUniforms(
             };
             if (dp4Rows.HasProjection) {
                 const size_t projFirst = dp4Rows.ProjectionFirstRow;
+                markModifiedRange(projFirst, 4U);
                 if (cameraMemo != nullptr && projFirst + 4U <= vertexUniforms.Floats.size()) {
                     if (cameraMemo->HasDp4Proj &&
                         Sm3dlPicaBytesEqualFixed16<64U>(cameraMemo->Dp4ProjPrev.data(), &before[projFirst]) &&
@@ -13847,6 +13884,7 @@ void InterpolateVisualVertexUniforms(
             }
             if (dp4Rows.HasView) {
                 const size_t viewFirst = dp4Rows.ViewFirstRow;
+                markModifiedRange(viewFirst, 3U);
                 if (cameraMemo != nullptr && viewFirst + 3U <= vertexUniforms.Floats.size() &&
                     cameraMemo->HasDp4View &&
                     Sm3dlPicaBytesEqualFixed16<48U>(cameraMemo->Dp4ViewPrev.data(), &before[viewFirst]) &&
@@ -13889,7 +13927,8 @@ void InterpolateVisualVertexUniforms(
                 const uint32_t dstDirtyMask = *dstNonZeroPageMask;
                 const uint32_t fullMask = nw4cView ? 0x007FFFFFU : 0x003FFFFFU;
                 CopyFloatRowsSparse(vertexUniforms.Floats.data(), before.data(),
-                                    prevMask & fullMask, dstDirtyMask & fullMask);
+                                    prevMask & fullMask, dstDirtyMask & fullMask,
+                                    verbatimSkipPages & fullMask);
                 if (nw4cView) {
                     if ((activePages & (1U << 23U)) != 0U) {
                         vertexUniforms.Floats[92U] = before[92U];
@@ -13950,7 +13989,7 @@ void InterpolateVisualVertexUniforms(
                             ? current.VertexFloatUniformNonZeroPageMask
                             : 0x00FFFFFFU;
                     CopyFloatRowsSparse(vertexUniforms.Floats.data(), after.data(),
-                                        curMask, *dstNonZeroPageMask);
+                                        curMask, *dstNonZeroPageMask, verbatimSkipPages);
                     *dstNonZeroPageMask = curMask;
                 } else {
                     vertexUniforms.Floats = after;
@@ -13974,9 +14013,14 @@ void InterpolateVisualVertexUniforms(
                 Sm3dlPicaBytesEqualFixed16<112U>(cameraMemo->Nw4cCur.data(), &after[kCameraFirstRow]);
             const uint32_t effectiveChangedPages =
                 nw4cCamHit ? (changedPages & ~(1U << 22U)) : changedPages;
+            bool hadNonFinite = false;
             InterpolateFloatRowsFastMasked(
                 vertexUniforms.Floats.data(), before.data(), after.data(),
-                nw4cView, alpha, activePages, *dstNonZeroPageMask, effectiveChangedPages);
+                nw4cView, alpha, activePages, *dstNonZeroPageMask, effectiveChangedPages,
+                verbatimSkipPages, &hadNonFinite);
+            if (outModifiedPages != nullptr) {
+                *outModifiedPages |= changedPages | (hadNonFinite ? 0x003FFFFFU : 0U);
+            }
             if (nw4cCamHit) {
                 if ((changedPages & (1U << 22U)) != 0U) {
                     std::memcpy(&vertexUniforms.Floats[88U], &cameraMemo->Nw4cBlended[2U], 64U);
@@ -14008,11 +14052,15 @@ void InterpolateVisualVertexUniforms(
             if (dstNonZeroPageMask != nullptr) {
                 *dstNonZeroPageMask = 0x00FFFFFFU;
             }
+            if (outModifiedPages != nullptr) {
+                *outModifiedPages |= 0x003FFFFFU;
+            }
         }
     } else if (cameraRowsOnly && nw4cView &&
                vertexUniforms.Floats.data() != before.data() &&
                vertexUniforms.Floats.data() != after.data() &&
                limit > kCameraFirstRow) {
+        markModifiedRange(kCameraFirstRow, limit - kCameraFirstRow);
         const size_t camCount = limit - kCameraFirstRow;
         if (alpha == 0.0F) {
             std::memcpy(&vertexUniforms.Floats[kCameraFirstRow], &before[kCameraFirstRow],
@@ -14045,6 +14093,7 @@ void InterpolateVisualVertexUniforms(
     } else {
         const bool endpoint = alpha == 0.0F || alpha == 1.0F;
         const size_t firstRow = cameraRowsOnly ? kCameraFirstRow : 0U;
+        markModifiedRange(firstRow, limit > firstRow ? (limit - firstRow) : 0U);
         for (size_t index = firstRow; index < limit; ++index) {
             if (!nw4cView && index == 0x59U) {
                 if (!initializedFromCurrent) {
@@ -14150,6 +14199,7 @@ void InterpolateVisualVertexUniforms(
                 const auto own = ReadAffine(after, 3U);
                 const auto moved = MultiplyAffine(viewDelta, own);
                 if (FiniteAffine(moved)) {
+                    markModifiedRange(3U, 3U);
                     for (size_t r = 0U; r < 3U; ++r) {
                         for (size_t cCol = 0U; cCol < 4U; ++cCol) {
                             vertexUniforms.Floats[3U + r][cCol] =
@@ -14165,6 +14215,9 @@ void InterpolateVisualVertexUniforms(
     if (alpha > 1.0F) {
         if (dstNonZeroPageMask != nullptr) {
             *dstNonZeroPageMask = 0x00FFFFFFU;
+        }
+        if (outModifiedPages != nullptr) {
+            *outModifiedPages |= 0x003FFFFFU;
         }
         // Lead (extrapolation): only rows known to be transforms move on: the
         // camera rows (c86-c92) and the program's model-view and bone
@@ -14310,6 +14363,9 @@ void InterpolateVisualVertexUniforms(
                     current.State, current.FragmentShader.Uniforms.FragmentControl[2]);
                 Fast::Renderer3ds::InterpolatePicaTextureTranslations(
                     before, after, previousTranslations, currentTranslations, alpha, vertexUniforms.Floats);
+                if (outModifiedPages != nullptr) {
+                    *outModifiedPages |= (1U << 2U) | (1U << 3U) | (1U << 4U);
+                }
             }
         } else if (previousProgram->ProgramWords && previousProgram->SwizzleWords &&
                    currentProgram->ProgramWords && currentProgram->SwizzleWords &&
@@ -15519,6 +15575,9 @@ void InterpolateVisualVertexUniforms(
                                     if (populated) {
                                         Fast::Renderer3ds::InterpolatePicaTextureTranslations(
                                             before, after, beforeT, afterT, alpha, vertexUniforms.Floats);
+                                        if (outModifiedPages != nullptr && p.Row < 96U) {
+                                            *outModifiedPages |= uint32_t{1U} << (p.Row >> 2U);
+                                        }
                                     }
                                 }
                             }
@@ -15542,7 +15601,7 @@ void InterpolateVisualVertexUniforms(
                 hasPrecomputedReads ? &precomputedReads : nullptr,
                 precomputedExactIndexedState,
                 precomputedExactIndexedState > 0 ? &precomputedExactIndexedReads : nullptr,
-                cameraMemo);
+                cameraMemo, outModifiedPages);
         }
         return;
     }
@@ -15576,6 +15635,7 @@ void InterpolateVisualVertexUniforms(
                     vertexUniforms.Floats[firstRow + 0U] = out[0];
                     vertexUniforms.Floats[firstRow + 1U] = out[1];
                     vertexUniforms.Floats[firstRow + 2U] = out[2];
+                    markModifiedRange(firstRow, 3U);
                 }
             };
             slerpSlot(mvFirst);
@@ -15624,6 +15684,18 @@ void InterpolateVisualVertexUniforms(
         }
         if (!mvOk || !palOk) {
             fallbackCmbPerBoneSlerp();
+        } else if (outModifiedPages != nullptr) {
+            markModifiedRange(mvFirst, 3U);
+            if (layout.Palette.Valid()) {
+                uint32_t mask = *selected;
+                while (mask != 0U) {
+                    const size_t slot = static_cast<size_t>(std::countr_zero(mask));
+                    mask &= mask - 1U;
+                    if (slot < layout.Palette.MatrixCount) {
+                        markModifiedRange(static_cast<size_t>(layout.Palette.FirstUniform) + slot * 3U, 3U);
+                    }
+                }
+            }
         }
     }
 }
@@ -16310,6 +16382,7 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
                 if (WeakPairPolicy() != 0 &&
                     (weakPair || FlatLayerDraw(currentDraw) ||
                      WeakParticleDraw(previousDraw, currentDraw, match->Kind) || weakStencil)) {
+                    const uint32_t savedChangedPages = delta.ChangedVertexFloatPageMask;
                     const bool isFlat = FlatLayerDraw(currentDraw);
                     const bool weakRecords = WeakParticleDraw(previousDraw, currentDraw, match->Kind) || weakStencil;
                     const bool cameraRows = (weakPair || weakRecords) &&
@@ -16340,6 +16413,7 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
                     const bool keepPerVert =
                         (flatPerVertex || flatColorPerVert) && !flatPositionRejected;
                     delta = {};
+                    delta.ChangedVertexFloatPageMask = savedChangedPages;
                     delta.VertexUniforms = cameraRows || positionRows;
                     delta.VertexUniformsCameraOnly = cameraRows;
                     delta.VertexUniformsPositionOnly = positionRows;
@@ -16463,9 +16537,23 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
             ahead < currentDrawCount && matching.PreviousByCurrent[ahead].has_value() &&
             drawDeltas[ahead].VertexUniforms) {
             const auto& aheadCurrent = current.Draws[ahead];
-            const auto& aheadPrevious = previous.Draws[matching.PreviousByCurrent[ahead]->PreviousIndex];
-            PrefetchVisualPlanFloatPages(aheadCurrent, ActiveVertexFloatPageMask(aheadPrevious, aheadCurrent));
-            PrefetchVisualPlanFloatPages(aheadPrevious, drawDeltas[ahead].ChangedVertexFloatPageMask);
+            const size_t aheadPrevIdx = matching.PreviousByCurrent[ahead]->PreviousIndex;
+            const auto& aheadPrevious = previous.Draws[aheadPrevIdx];
+            const auto& aheadDelta = drawDeltas[ahead];
+            const auto& aheadSampled = output.Draws[ahead];
+            uint32_t aheadSkip = 0U;
+            if (aheadSampled.VertexUniforms.has_value() && aheadSampled.VerbatimSerial != 0U) {
+                if (aheadSampled.VerbatimSerial == current.Serial &&
+                    aheadSampled.VerbatimIndex == ahead) {
+                    aheadSkip = aheadSampled.VerbatimPages;
+                } else if (aheadSampled.VerbatimSerial == previous.Serial &&
+                           aheadSampled.VerbatimIndex == aheadPrevIdx) {
+                    aheadSkip = aheadSampled.VerbatimPages & ~aheadDelta.ChangedVertexFloatPageMask;
+                }
+            }
+            const uint32_t aheadActive = ActiveVertexFloatPageMask(aheadPrevious, aheadCurrent);
+            PrefetchVisualPlanFloatPages(aheadCurrent, aheadActive & ~aheadSkip);
+            PrefetchVisualPlanFloatPages(aheadPrevious, aheadDelta.ChangedVertexFloatPageMask);
         }
         const auto& currentDraw = current.Draws[currentIndex];
         auto& sampled = output.Draws[currentIndex];
@@ -16479,6 +16567,9 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
             sampled.Scissor.reset();
             sampled.BlendConstantColor.reset();
             sampled.LightBinding.reset();
+            sampled.VerbatimSerial = 0U;
+            sampled.VerbatimIndex = 0U;
+            sampled.VerbatimPages = 0U;
             if (!palettes.empty() && palettes.Draws[currentIndex].CarriedIndex >= 0) {
                 sampled.VertexUniforms.emplace(currentDraw.VertexShader.Uniforms);
                 sampled.VertexUniformNonZeroPageMask = 0x00FFFFFFU;
@@ -16509,8 +16600,62 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
         if (delta.VertexUniforms) {
             const VisualFactoredPalette* palette = palettes.empty() ? nullptr : &palettes.Draws[currentIndex];
             const auto* sharedMotion = palette != nullptr ? palettes.MotionOf(*palette) : nullptr;
+            const uint32_t curMask =
+                currentDraw.DeferredMetaValid.Value
+                    ? currentDraw.VertexFloatUniformNonZeroPageMask
+                    : 0x00FFFFFFU;
+            const uint32_t prevMask =
+                previousDraw.DeferredMetaValid.Value
+                    ? previousDraw.VertexFloatUniformNonZeroPageMask
+                    : 0x00FFFFFFU;
+            const bool reused = sampled.VertexUniforms.has_value();
+            const bool copiesPrevious =
+                !delta.VertexUniformsCameraOnly && !delta.VertexUniformsPositionOnly &&
+                alpha == 0.0F && VertexUniformBlendAllowed(currentDraw);
+            uint32_t verbatimSkipPages = 0U;
+            if (reused && sampled.VerbatimSerial != 0U) {
+                if (copiesPrevious) {
+                    if (sampled.VerbatimSerial == previous.Serial &&
+                        sampled.VerbatimIndex == match->PreviousIndex) {
+                        verbatimSkipPages = sampled.VerbatimPages & prevMask & 0x003FFFFFU;
+                    } else if (sampled.VerbatimSerial == current.Serial &&
+                               sampled.VerbatimIndex == currentIndex) {
+                        verbatimSkipPages =
+                            sampled.VerbatimPages & ~delta.ChangedVertexFloatPageMask &
+                            prevMask & 0x003FFFFFU;
+                    }
+                } else {
+                    if (sampled.VerbatimSerial == current.Serial &&
+                        sampled.VerbatimIndex == currentIndex) {
+                        verbatimSkipPages = sampled.VerbatimPages & curMask & 0x003FFFFFU;
+                    } else if (sampled.VerbatimSerial == previous.Serial &&
+                               sampled.VerbatimIndex == match->PreviousIndex) {
+                        verbatimSkipPages =
+                            sampled.VerbatimPages & ~delta.ChangedVertexFloatPageMask &
+                            curMask & 0x003FFFFFU;
+                    }
+                }
+            }
+            if (verbatimSkipPages != 0U && Sm3dlPicaVisualVerifyVerbatimSkip()) [[unlikely]] {
+                const auto& expectedFloats =
+                    copiesPrevious ? previousDraw.VertexShader.Uniforms.Floats
+                                   : currentDraw.VertexShader.Uniforms.Floats;
+                for (uint32_t bits = verbatimSkipPages; bits != 0U; bits &= bits - 1U) {
+                    const size_t base = static_cast<size_t>(std::countr_zero(bits)) << 2U;
+                    if (std::memcmp(sampled.VertexUniforms->Floats[base].data(),
+                                    expectedFloats[base].data(),
+                                    4U * sizeof(expectedFloats[0])) != 0) {
+                        std::fprintf(stderr,
+                                     "SM3DL_VERIFY_VERBATIM_SKIP mismatch draw=%zu page=%zu "
+                                     "alpha=%g copiesPrev=%d\n",
+                                     currentIndex, base >> 2U, static_cast<double>(alpha),
+                                     copiesPrevious ? 1 : 0);
+                        std::abort();
+                    }
+                }
+            }
+            uint32_t modifiedPages = 0U;
             if (!delta.VertexUniformsCameraOnly && !delta.VertexUniformsPositionOnly) {
-                const bool reused = sampled.VertexUniforms.has_value();
                 auto& vu = reused
                                ? *sampled.VertexUniforms
                                : sampled.VertexUniforms.emplace(Sm3dlPicaUninitializedTag{});
@@ -16528,20 +16673,16 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
                     nullptr, false, motionCachePtr, &nonZeroMask,
                     delta.ChangedVertexFloatPageMask, &delta.ChangedVertexFloatRows,
                     delta.ExactIndexedState, &delta.ExactIndexedReads,
-                    &cameraRowMemo);
+                    &cameraRowMemo, verbatimSkipPages, &modifiedPages);
                 sampled.VertexUniformNonZeroPageMask = nonZeroMask;
             } else {
-                const uint32_t curMask =
-                    currentDraw.DeferredMetaValid.Value
-                        ? currentDraw.VertexFloatUniformNonZeroPageMask
-                        : 0x00FFFFFFU;
-                const bool reused = sampled.VertexUniforms.has_value();
                 auto& vu = reused
                                ? *sampled.VertexUniforms
                                : sampled.VertexUniforms.emplace(Sm3dlPicaUninitializedTag{});
                 const uint32_t dstDirtyMask =
                     reused ? sampled.VertexUniformNonZeroPageMask : 0x00FFFFFFU;
-                CopyVertexUniformsSparse(vu, currentDraw.VertexShader.Uniforms, curMask, dstDirtyMask);
+                CopyVertexUniformsSparse(vu, currentDraw.VertexShader.Uniforms, curMask, dstDirtyMask,
+                                         verbatimSkipPages);
                 const std::array<uint64_t, 2>* positionRowsPtr = nullptr;
                 std::array<uint64_t, 2> flatRows{};
                 if (delta.VertexUniformsPositionOnly) {
@@ -16565,13 +16706,38 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
                     previousDraw, currentDraw, alpha, vu,
                     palette, sharedMotion, delta.VertexUniformsCameraOnly,
                     positionRowsPtr, true, motionCachePtr,
-                    nullptr, 0x00FFFFFFU, nullptr, 0, nullptr, &cameraRowMemo);
+                    nullptr, 0x00FFFFFFU, nullptr, 0, nullptr, &cameraRowMemo,
+                    0U, &modifiedPages);
                 sampled.VertexUniformNonZeroPageMask =
                     ActiveVertexFloatPageMask(previousDraw, currentDraw);
+            }
+            if (copiesPrevious) {
+                if (previous.Serial != 0U) {
+                    sampled.VerbatimSerial = previous.Serial;
+                    sampled.VerbatimIndex = static_cast<uint32_t>(match->PreviousIndex);
+                    sampled.VerbatimPages = prevMask & 0x003FFFFFU;
+                } else {
+                    sampled.VerbatimSerial = 0U;
+                    sampled.VerbatimIndex = 0U;
+                    sampled.VerbatimPages = 0U;
+                }
+            } else {
+                if (current.Serial != 0U) {
+                    sampled.VerbatimSerial = current.Serial;
+                    sampled.VerbatimIndex = static_cast<uint32_t>(currentIndex);
+                    sampled.VerbatimPages = (curMask & 0x003FFFFFU) & ~modifiedPages;
+                } else {
+                    sampled.VerbatimSerial = 0U;
+                    sampled.VerbatimIndex = 0U;
+                    sampled.VerbatimPages = 0U;
+                }
             }
         } else {
             sampled.VertexUniforms.reset();
             sampled.VertexUniformNonZeroPageMask = 0x00FFFFFFU;
+            sampled.VerbatimSerial = 0U;
+            sampled.VerbatimIndex = 0U;
+            sampled.VerbatimPages = 0U;
         }
         if (delta.FragmentUniforms) {
             const bool reused = sampled.FragmentUniforms.has_value();
@@ -20719,6 +20885,39 @@ bool Sm3dlPicaVisualCarryRowsProjectionEnabled() {
 
 bool Sm3dlPicaVisualCarryParticlesEnabled() {
     return CarryParticlesEnabled();
+}
+
+uint64_t NextSm3dlPicaVisualFrameSerial() noexcept {
+    static std::atomic<uint64_t> nextSerial{1U};
+    uint64_t serial = nextSerial.fetch_add(1U, std::memory_order_relaxed);
+    if (serial == 0U) {
+        serial = nextSerial.fetch_add(1U, std::memory_order_relaxed);
+    }
+    return serial;
+}
+
+namespace {
+std::atomic<int> gVerifyVerbatimSkipOverride{-1};
+}
+
+void SetSm3dlPicaVisualVerifyVerbatimSkip(bool enabled) noexcept {
+    gVerifyVerbatimSkipOverride.store(enabled ? 1 : 0, std::memory_order_relaxed);
+}
+
+bool Sm3dlPicaVisualVerifyVerbatimSkip() noexcept {
+    const int overrideMode = gVerifyVerbatimSkipOverride.load(std::memory_order_relaxed);
+    if (overrideMode >= 0) {
+        return overrideMode != 0;
+    }
+#if defined(__SWITCH__)
+    return false;
+#else
+    static const bool envEnabled = [] {
+        const char* value = std::getenv("SM3DL_VERIFY_VERBATIM_SKIP");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    return envEnabled;
+#endif
 }
 
 } // namespace Sm3dlNativeGame

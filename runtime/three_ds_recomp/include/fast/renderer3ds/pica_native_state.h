@@ -466,10 +466,12 @@ struct PicaFragmentFeatureView {
 // without guessing or scanning streamed vertex buffers.
 enum class PicaPrimaryColorAlphaKind : uint8_t {
     Unknown = 0,
-    Unmapped = 1,          // Semantic 11 absent -> vertex shader emits literal 1.0
-    Uniform = 2,           // Direct float uniform c[UniformRow][UniformComp] (AddrReg == 0)
-    Input = 3,             // Direct input attribute v[InputReg][InputComp]
-    InputTimesUniform = 4, // v[InputReg][InputComp] * c[UniformRow][UniformComp]
+    Unmapped = 1,              // Semantic 11 absent -> vertex shader emits literal 1.0
+    Uniform = 2,               // Direct float uniform c[UniformRow][UniformComp] (AddrReg == 0)
+    Input = 3,                 // Direct input attribute v[InputReg][InputComp]
+    InputTimesUniform = 4,     // v[InputReg][InputComp] * c[UniformRow][UniformComp]
+    UniformTimesUniform = 5,   // c[UniformRow][UniformComp] * c[Uniform2Row][Uniform2Comp]
+    InputTimesTwoUniforms = 6, // v[InputReg][InputComp] * c[UniformRow][UniformComp] * c[Uniform2Row][Uniform2Comp]
 };
 
 struct PicaPrimaryColorAlphaProvenance {
@@ -478,6 +480,8 @@ struct PicaPrimaryColorAlphaProvenance {
     uint8_t InputComp = 0U;
     uint8_t UniformRow = 0U;
     uint8_t UniformComp = 0U;
+    uint8_t Uniform2Row = 0U;
+    uint8_t Uniform2Comp = 0U;
 
     [[nodiscard]] constexpr bool operator==(
         const PicaPrimaryColorAlphaProvenance&) const noexcept = default;

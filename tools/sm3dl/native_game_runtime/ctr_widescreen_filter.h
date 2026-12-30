@@ -99,6 +99,15 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     [[nodiscard]] float WidescreenFactor() const noexcept { return mWideFactor; }
     [[nodiscard]] const CtrWidescreenFilterStats& Stats() const noexcept { return mStats; }
     [[nodiscard]] const CtrWidescreenMeasureDetail::MemoStats& MeasureMemoStats() const noexcept;
+    [[nodiscard]] CtrWidescreenMeasureDetail::MemoStats MeasureMemoStatsAtomic() const noexcept {
+        return {
+            mMeasureMemoStatsAtomic[0].load(std::memory_order_relaxed),
+            mMeasureMemoStatsAtomic[1].load(std::memory_order_relaxed),
+            mMeasureMemoStatsAtomic[2].load(std::memory_order_relaxed),
+            mMeasureMemoStatsAtomic[3].load(std::memory_order_relaxed),
+            mMeasureMemoStatsAtomic[4].load(std::memory_order_relaxed),
+        };
+    }
     void SetFlatRowsEnabled(bool enabled) noexcept { mFlatRows = enabled; }
     [[nodiscard]] bool FlatRowsActive() const noexcept;
     [[nodiscard]] uint64_t FlatRowsMemoHits() const noexcept;
@@ -798,6 +807,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     void BeginCommandListBatch() override;
     void EndCommandListBatch() override {
         FinalizeAlignedSubtitleDraws();
+        PublishMeasureMemoStatsAtomic();
         mQueue.EndCommandListBatch();
     }
     void SetNextRawCopyPreObserved(bool preObserved) noexcept override {
@@ -1648,6 +1658,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     // True while mInterleavedRightEyeColorPhys holds skipped right-eye state
     // (as opposed to clean Eye-1 depthless scratch/post contents).
     bool mInterleavedRightEyeColorDirty = false;
+    void PublishMeasureMemoStatsAtomic() noexcept;
+    std::array<std::atomic<uint64_t>, 5> mMeasureMemoStatsAtomic{};
     std::atomic<bool> mInterleavedRightEyeArmedAtomic{false};
     std::atomic<uint64_t> mDroppedRightEyeDrawsAtomic{0U};
     std::array<TaintedRightEyeRange, kMaxTaintedRightEyeRanges> mTaintedRightEyeRanges{};

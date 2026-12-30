@@ -24,6 +24,15 @@ const CtrWidescreenMeasureDetail::MemoStats& CtrWidescreenFilter::MeasureMemoSta
     return mMeasureMemo->Stats();
 }
 
+void CtrWidescreenFilter::PublishMeasureMemoStatsAtomic() noexcept {
+    const auto& s = mMeasureMemo->Stats();
+    mMeasureMemoStatsAtomic[0].store(s.Hits, std::memory_order_relaxed);
+    mMeasureMemoStatsAtomic[1].store(s.VersionHits, std::memory_order_relaxed);
+    mMeasureMemoStatsAtomic[2].store(s.ContentHits, std::memory_order_relaxed);
+    mMeasureMemoStatsAtomic[3].store(s.Misses, std::memory_order_relaxed);
+    mMeasureMemoStatsAtomic[4].store(s.LargeDraws, std::memory_order_relaxed);
+}
+
 bool CtrWidescreenFilter::FlatRowsActive() const noexcept {
     return mFlatRows != Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kFlat);
 }

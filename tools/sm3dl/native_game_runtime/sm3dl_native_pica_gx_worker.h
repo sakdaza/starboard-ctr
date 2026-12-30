@@ -63,6 +63,18 @@ struct NativePicaGxJob {
     // The raw-copy destination spans were already registered with the guest
     // write observer on the game thread before this job was queued.
     bool RawCopyObserved = false;
+    // Ordered guest-write gate: instead of stalling the game thread on
+    // WaitIdle() for a non-queueable request (e.g. RequestDma or unobserved
+    // TextureCopy), enqueue a barrier job. When the worker pops it, it
+    // publishes it to finished, parks on mWork without consuming later jobs,
+    // and wakes the game thread; DeliverFinishedPicaJobs executes the packet
+    // on the game thread and calls ReleaseGate().
+    bool GuestWriteGate = false;
+    // Optional destination guest-memory span for overlap checks against
+    // subsequent SubmitCommandList reads before the gate has run.
+    uint32_t GateDestAddress = 0U;
+    uint32_t GateDestSize = 0U;
+    bool GateDestUnknown = false;
 };
 
 struct NativePicaGxFinishedJob {
@@ -70,6 +82,10 @@ struct NativePicaGxFinishedJob {
     // The game thread already wrote this memory fill to guest memory when it
     // queued the request (NativePicaGxJob::CpuFillDone).
     bool CpuFillDone = false;
+    // True when this entry represents a parked GuestWriteGate job that must be
+    // executed on the game thread followed by ReleaseGate().
+    bool GuestWriteGate = false;
+    std::optional<Sm3dlPicaCompositionDomain> CompositionDomain;
     NativeA32CtrPicaSubmissionResult Result;
     // The interrupts the frontend left pending after the request.
     // The usual 0..8 interrupts live inline to avoid per-job heap allocations;
@@ -110,6 +126,25 @@ class NativeA32CtrPicaAsync {
     }
     // Returns when every queued request has been run.
     virtual void WaitIdle() = 0;
+    // Returns when either all queued requests have run OR the worker has
+    // parked at a GuestWriteGate waiting for game-thread execution.
+    virtual void WaitIdleOrGate() { WaitIdle(); }
+    [[nodiscard]] virtual bool SupportsGuestWriteGate() const noexcept {
+        return false;
+    }
+    [[nodiscard]] virtual bool HasGatePending() const noexcept {
+        return false;
+    }
+    [[nodiscard]] virtual bool HasQueuedGate() const noexcept {
+        return HasGatePending();
+    }
+    [[nodiscard]] virtual bool HasPendingGateOverlap(
+        uint32_t address, uint32_t size) const noexcept {
+        (void)address;
+        (void)size;
+        return HasQueuedGate();
+    }
+    virtual void ReleaseGate() {}
     [[nodiscard]] virtual bool Busy() const noexcept = 0;
     [[nodiscard]] virtual bool FinishedPending() const noexcept = 0;
     // Requests stay synchronous for this many guest refreshes from now.
@@ -122,6 +157,14 @@ struct NativePicaGxWorkerStats {
     uint64_t Jobs = 0;
     uint64_t CommandLists = 0;
     uint64_t WorkNanoseconds = 0;
+    uint64_t CommandListWorkNanoseconds = 0;
+    uint64_t OtherWorkNanoseconds = 0;
+    uint64_t GuestWriteGates = 0;
+    // Frontend transition-cache snapshots (cumulative monotonic counters).
+    uint64_t LutTransitionHits = 0;
+    uint64_t LutTransitionMisses = 0;
+    uint64_t ProgramTableTransitionHits = 0;
+    uint64_t ProgramTableTransitionMisses = 0;
     // Game-thread waits for the worker (WaitIdle with work pending).
     uint64_t Waits = 0;
     uint64_t WaitNanoseconds = 0;
@@ -201,6 +244,19 @@ class NativePicaGxWorker final : public NativeA32CtrPicaAsync {
     void Submit(NativePicaGxJob job) override;
     void SubmitBatch(std::span<NativePicaGxJob> jobs) override;
     void WaitIdle() override;
+    void WaitIdleOrGate() override;
+    [[nodiscard]] bool SupportsGuestWriteGate() const noexcept override {
+        return true;
+    }
+    [[nodiscard]] bool HasGatePending() const noexcept override {
+        return mGatePending.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool HasQueuedGate() const noexcept override {
+        return mQueuedGates.load(std::memory_order_acquire) != 0U;
+    }
+    [[nodiscard]] bool HasPendingGateOverlap(
+        uint32_t address, uint32_t size) const noexcept override;
+    void ReleaseGate() override;
     [[nodiscard]] bool Busy() const noexcept override {
         return mPending.load(std::memory_order_acquire) != 0U;
     }
@@ -230,6 +286,11 @@ class NativePicaGxWorker final : public NativeA32CtrPicaAsync {
     std::atomic<uint32_t> mPending{0U};  // queued or running
     std::atomic<bool> mFinishedPending{false};
     std::atomic<bool> mAttention{false};
+    std::atomic<bool> mGatePending{false};
+    std::atomic<uint32_t> mQueuedGates{0U};
+    uint32_t mActiveGateDestAddress = 0U;
+    uint32_t mActiveGateDestSize = 0U;
+    bool mActiveGateDestUnknown = false;
     std::atomic<uint32_t> mHoldRefreshes{0U};
     std::atomic<uint64_t> mHolds{0U};
     std::atomic<uint64_t> mHeldRefreshes{0U};

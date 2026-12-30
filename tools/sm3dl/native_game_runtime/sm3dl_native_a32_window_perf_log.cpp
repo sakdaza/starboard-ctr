@@ -104,11 +104,32 @@ void NativeA32WindowSession::FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api) {
           const auto gx = gxWorkerStorage->Stats();
           perf << " gx_jobs=" << (gx.Jobs - windowGx.Jobs) << " gx_work_ms="
                << (static_cast<double>(gx.WorkNanoseconds - windowGx.WorkNanoseconds) / 1.0e6 / hostFrames)
+               << " gx_cl_ms="
+               << (static_cast<double>(gx.CommandListWorkNanoseconds - windowGx.CommandListWorkNanoseconds) / 1.0e6 / hostFrames)
+               << " gx_other_ms="
+               << (static_cast<double>(gx.OtherWorkNanoseconds - windowGx.OtherWorkNanoseconds) / 1.0e6 / hostFrames)
+               << " gx_gates=" << (gx.GuestWriteGates - windowGx.GuestWriteGates)
+               << " gx_lut_tr=" << (gx.LutTransitionHits - windowGx.LutTransitionHits)
+               << '/' << (gx.LutTransitionMisses - windowGx.LutTransitionMisses)
+               << " gx_prog_tr=" << (gx.ProgramTableTransitionHits - windowGx.ProgramTableTransitionHits)
+               << '/' << (gx.ProgramTableTransitionMisses - windowGx.ProgramTableTransitionMisses)
                << " gx_wait_ms="
                << (static_cast<double>(gx.WaitNanoseconds - windowGx.WaitNanoseconds) / 1.0e6 / hostFrames)
                << " gx_holds=" << (gx.Holds - windowGx.Holds)
                << " gx_hold_refreshes=" << (gx.HoldRefreshes - windowGx.HoldRefreshes)
                << " gx_hold_early=" << (gx.EarlyReleases - windowGx.EarlyReleases);
+          if (widescreenFilterStorage.has_value()) {
+            static Sm3dlNativeGame::CtrWidescreenMeasureDetail::MemoStats windowWsMemo{};
+            const auto wsMemo = widescreenFilterStorage->MeasureMemoStatsAtomic();
+            const uint64_t wsHits = wsMemo.Hits >= windowWsMemo.Hits ? (wsMemo.Hits - windowWsMemo.Hits) : wsMemo.Hits;
+            const uint64_t wsMiss = wsMemo.Misses >= windowWsMemo.Misses ? (wsMemo.Misses - windowWsMemo.Misses) : wsMemo.Misses;
+            const uint64_t wsVer = wsMemo.VersionHits >= windowWsMemo.VersionHits ? (wsMemo.VersionHits - windowWsMemo.VersionHits) : wsMemo.VersionHits;
+            const uint64_t wsCon = wsMemo.ContentHits >= windowWsMemo.ContentHits ? (wsMemo.ContentHits - windowWsMemo.ContentHits) : wsMemo.ContentHits;
+            const uint64_t wsLg = wsMemo.LargeDraws >= windowWsMemo.LargeDraws ? (wsMemo.LargeDraws - windowWsMemo.LargeDraws) : wsMemo.LargeDraws;
+            perf << " ws_memo=" << wsHits << '/' << wsMiss
+                 << "(v=" << wsVer << ",c=" << wsCon << ",lg=" << wsLg << ')';
+            windowWsMemo = wsMemo;
+          }
           {
             static uint64_t windowFilterRightEyeDropped = 0U;
             const auto &eye = rightEyeSkip.GetStats();

@@ -1617,7 +1617,7 @@ void TestRandomEquivalenceAgainstReference() {
                 const auto resTaintRef = EvaluatePicaVertexProgramOnCpuReference(inRef, v);
                 Require(resTaintFast.Completed == resTaintRef.Completed && readsFast == readsRef &&
                             sameOutputs(resTaintFast.Outputs, resTaintRef.Outputs) &&
-                            std::memcmp(&taintFast, &taintRef, sizeof(taintFast)) == 0,
+                            taintFast == taintRef,
                         "Taint bit-for-bit mismatch (prog " + std::to_string(progIdx) + ")");
             }
         }
@@ -2656,13 +2656,25 @@ void TestPrimaryColorAlphaProvenance() {
                         .Kind == Kind::Unknown,
                 "unwritten output register must classify as Unknown (not Unmapped)");
 
-        // 6d. Non-Mov/Mul arithmetic (ADD, Uniform*Uniform, Input*Input).
+        // 6d. Non-Mov/Mul arithmetic (ADD, Input*Input, triple uniform product, MAD/MIN/MAX) -> Unknown;
+        //     Wave 32B sound Mul extensions: Uniform*Uniform and Input*Uniform*Uniform.
         Shader sAdd;
         const uint32_t dA = sAdd.Desc("xyzw");
         sAdd.Code = {F1(ADD, O(1), C(0), V(0), dA), F2(END, 0, 0)};
         Require(ClassifyPicaPrimaryColorAlphaProvenance(sAdd.Code, sAdd.Descriptors, 0U, 0U, false, true, 1U, 3U)
                         .Kind == Kind::Unknown,
                 "ADD must classify as Unknown");
+
+        Shader sMulII;
+        const uint32_t dII = sMulII.Desc("xyzw");
+        sMulII.Code = {
+            F1(MOV, R(0), V(1), 0, dII),
+            F1(MUL, O(1), V(2), R(0), dII),
+            F2(END, 0, 0),
+        };
+        Require(ClassifyPicaPrimaryColorAlphaProvenance(sMulII.Code, sMulII.Descriptors, 0U, 0U, false, true, 1U, 3U)
+                        .Kind == Kind::Unknown,
+                "Input*Input must classify as Unknown");
 
         Shader sMulUU;
         const uint32_t dUU = sMulUU.Desc("xyzw");
@@ -2671,9 +2683,84 @@ void TestPrimaryColorAlphaProvenance() {
             F1(MUL, O(1), C(1), R(0), dUU),
             F2(END, 0, 0),
         };
-        Require(ClassifyPicaPrimaryColorAlphaProvenance(sMulUU.Code, sMulUU.Descriptors, 0U, 0U, false, true, 1U, 3U)
+        const auto provUU =
+            ClassifyPicaPrimaryColorAlphaProvenance(sMulUU.Code, sMulUU.Descriptors, 0U, 0U, false, true, 1U, 3U);
+        Require(provUU.Kind == Kind::UniformTimesUniform && provUU.UniformRow == 1U && provUU.UniformComp == 3U &&
+                    provUU.Uniform2Row == 0U && provUU.Uniform2Comp == 3U,
+                "Wave 32B: Uniform*Uniform must classify as UniformTimesUniform");
+
+        // Triple uniform product still classifies as Unknown.
+        Shader sMulUUU;
+        const uint32_t dUUU = sMulUUU.Desc("xyzw");
+        sMulUUU.Code = {
+            F1(MOV, R(0), C(0), 0, dUUU),
+            F1(MUL, R(1), C(1), R(0), dUUU),
+            F1(MUL, O(1), C(2), R(1), dUUU),
+            F2(END, 0, 0),
+        };
+        Require(ClassifyPicaPrimaryColorAlphaProvenance(sMulUUU.Code, sMulUUU.Descriptors, 0U, 0U, false, true, 1U, 3U)
                         .Kind == Kind::Unknown,
-                "Uniform*Uniform must classify as Unknown");
+                "Uniform*Uniform*Uniform must classify as Unknown");
+
+        // All four Input * Uniform * Uniform operand associations classify as InputTimesTwoUniforms.
+        // Note: in PICA Format 1, src1 is 7-bit (can hold c0..c95) while src2 is 5-bit (v0..v15 / r0..r15),
+        // so moving a uniform into r2 exercises having a Uniform-provenance operand in src2.
+        {
+            Shader s1;
+            const uint32_t d = s1.Desc("xyzw");
+            s1.Code = {
+                F1(MOV, R(2), C(10), 0, d),
+                F1(MUL, R(0), V(3), R(2), d), // Input (src1) * Uniform (src2)
+                F1(MOV, R(3), C(11), 0, d),
+                F1(MUL, O(1), R(0), R(3), d), // (Input*Uniform) (src1) * Uniform (src2)
+                F2(END, 0, 0),
+            };
+            const auto p = ClassifyPicaPrimaryColorAlphaProvenance(s1.Code, s1.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(p.Kind == Kind::InputTimesTwoUniforms && p.InputReg == 3U && p.InputComp == 3U &&
+                        p.UniformRow == 10U && p.UniformComp == 3U && p.Uniform2Row == 11U && p.Uniform2Comp == 3U,
+                    "(Input*Uniform)*Uniform must classify as InputTimesTwoUniforms");
+        }
+        {
+            Shader s2;
+            const uint32_t d = s2.Desc("xyzw");
+            s2.Code = {
+                F1(MUL, R(0), C(10), V(3), d), // Uniform (src1) * Input (src2)
+                F1(MUL, O(1), C(11), R(0), d), // Uniform (src1) * (Uniform*Input) (src2)
+                F2(END, 0, 0),
+            };
+            const auto p = ClassifyPicaPrimaryColorAlphaProvenance(s2.Code, s2.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(p.Kind == Kind::InputTimesTwoUniforms && p.InputReg == 3U && p.InputComp == 3U &&
+                        p.UniformRow == 10U && p.UniformComp == 3U && p.Uniform2Row == 11U && p.Uniform2Comp == 3U,
+                    "Uniform*(Uniform*Input) must classify as InputTimesTwoUniforms");
+        }
+        {
+            Shader s3;
+            const uint32_t d = s3.Desc("xyzw");
+            s3.Code = {
+                F1(MOV, R(0), C(10), 0, d),
+                F1(MUL, R(1), C(11), R(0), d), // Uniform(11) * Uniform(10)
+                F1(MUL, O(1), V(3), R(1), d),  // Input (src1) * (Uniform*Uniform) (src2)
+                F2(END, 0, 0),
+            };
+            const auto p = ClassifyPicaPrimaryColorAlphaProvenance(s3.Code, s3.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(p.Kind == Kind::InputTimesTwoUniforms && p.InputReg == 3U && p.InputComp == 3U &&
+                        p.UniformRow == 11U && p.UniformComp == 3U && p.Uniform2Row == 10U && p.Uniform2Comp == 3U,
+                    "Input*(Uniform*Uniform) must classify as InputTimesTwoUniforms");
+        }
+        {
+            Shader s4;
+            const uint32_t d = s4.Desc("xyzw");
+            s4.Code = {
+                F1(MOV, R(0), C(10), 0, d),
+                F1(MUL, R(1), C(11), R(0), d), // Uniform(11) * Uniform(10)
+                F1(MUL, O(1), R(1), V(3), d),  // (Uniform*Uniform) (src1) * Input (src2)
+                F2(END, 0, 0),
+            };
+            const auto p = ClassifyPicaPrimaryColorAlphaProvenance(s4.Code, s4.Descriptors, 0U, 0U, false, true, 1U, 3U);
+            Require(p.Kind == Kind::InputTimesTwoUniforms && p.InputReg == 3U && p.InputComp == 3U &&
+                        p.UniformRow == 11U && p.UniformComp == 3U && p.Uniform2Row == 10U && p.Uniform2Comp == 3U,
+                    "(Uniform*Uniform)*Input must classify as InputTimesTwoUniforms");
+        }
 
         // 6e. Dynamic conditional branch (CMP + IFC -> not StraightLine).
         Shader sDynBranch;

@@ -898,6 +898,14 @@ template <typename StateT, typename MemoryT>
                     return depCount;
                 };
                 if (!wConst && requireConstantW) {
+                    empty.ConstantW = false;
+                    if (!slice->HasMova) {
+                        if (uniformReads != nullptr) {
+                            (*uniformReads)[0] |= slice->StaticUniformReads[0];
+                            (*uniformReads)[1] |= slice->StaticUniformReads[1];
+                        }
+                        empty.NonConstantW = true;
+                    }
                     return empty;
                 }
                 if (wConst) {
@@ -1620,6 +1628,8 @@ template <typename StateT, typename MemoryT>
                 minW = std::min(minW, w);
                 maxW = std::max(maxW, w);
                 if (requireConstantW && (maxW - minW) > 1.0e-3F * std::max(1.0F, maxW)) {
+                    empty.ConstantW = false;
+                    empty.NonConstantW = true;
                     return empty;
                 }
             }
@@ -1673,6 +1683,8 @@ template <typename StateT, typename MemoryT>
             minW = std::min(minW, w);
             maxW = std::max(maxW, w);
             if (requireConstantW && (maxW - minW) > 1.0e-3F * std::max(1.0F, maxW)) {
+                empty.ConstantW = false;
+                empty.NonConstantW = true;
                 return empty;
             }
         }
@@ -2104,7 +2116,8 @@ class NdcBoundsMemoCache {
                 if (mVersionKeys[slot] != versionKey) continue;
                 ++versionCandidates;
                 MemoEntry& memo = mEntries[slot];
-                if ((memo.FirstReadRow != 0xFFU &&
+                if ((!requireConstantW && memo.Bounds.NonConstantW) ||
+                    (memo.FirstReadRow != 0xFFU &&
                      !SameBytes16(&memo.FirstReadUniform,
                                   &(*shaderView.FloatUniforms)[memo.FirstReadRow])) ||
                     !memo.VersionValid ||
@@ -2490,8 +2503,7 @@ class NdcBoundsMemoCache {
                 canCertifyVersion ? &uniformReads : nullptr,
                 nullptr, &fetcher, &mScratchActiveInputs, evalCountOut, &learnedLiveMask,
                 requireConstantW);
-            if (canCertifyVersion && bounds.Valid &&
-                (!requireConstantW || bounds.ConstantW)) {
+            if (canCertifyVersion && (bounds.Valid || bounds.NonConstantW)) {
                 const auto learnedMask = rememberProgReadMask(uniformReads, learnedLiveMask);
                 if (hasProgramId) {
                     versionKey = mixReadUniforms(baseVersionKey, learnedMask);
@@ -2555,7 +2567,8 @@ class NdcBoundsMemoCache {
              slot != IndexT::kEmpty; slot = mContentIndex.Next[slot]) {
             if (mContentKeys[slot] != contentKey) continue;
             MemoEntry& memo = mEntries[slot];
-            if ((memo.FirstReadRow != 0xFFU &&
+            if ((!requireConstantW && memo.Bounds.NonConstantW) ||
+                (memo.FirstReadRow != 0xFFU &&
                  !SameBytes16(&memo.FirstReadUniform,
                               &(*shaderView.FloatUniforms)[memo.FirstReadRow])) ||
                 !memo.HasContent ||
@@ -2678,7 +2691,7 @@ class NdcBoundsMemoCache {
             state, memory, shaderView, defaultAttrs, posInfo,
             &uniformReads, &compactView, &fetcher, nullptr, evalCountOut, &learnedLiveMask,
             requireConstantW);
-        if (requireConstantW && (!bounds.Valid || !bounds.ConstantW)) {
+        if (requireConstantW && !bounds.Valid && !bounds.NonConstantW) {
             return bounds;
         }
 
