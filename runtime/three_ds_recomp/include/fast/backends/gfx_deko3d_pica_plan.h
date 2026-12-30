@@ -3562,6 +3562,8 @@ constexpr uint64_t kEarlySubmitAdaptiveBarrierSlackNs = 250'000U;
 constexpr uint64_t kEarlySubmitAdaptiveUnalignedBarrierCapNs = 600'000U;
 constexpr uint64_t kEarlySubmitAdaptiveBusySlackNs = 500'000U;
 constexpr uint64_t kEarlySubmitAdaptiveMinIdleGainNs = 200'000U;
+constexpr uint64_t kEarlySubmitAdaptiveMinTotalGainNs = 250'000U;
+constexpr uint64_t kEarlySubmitAdaptiveWarmupBaselineIdleNs = 5'000'000U;
 constexpr uint32_t kEarlySubmitAdaptiveHoldoffBaseFrames = 300U;
 constexpr uint32_t kEarlySubmitAdaptiveHoldoffMaxShift = 5U;
 constexpr uint32_t kEarlySubmitAdaptiveStableWindows = 8U;
@@ -3672,12 +3674,24 @@ class EarlySubmitAdaptiveController {
             return EarlySubmitAdaptiveEvent::Raised;
         }
         // If single-render-target scenes never expose a drained mid-pass
-        // boundary (>= 50% aligned misses) and GPU idle remains >= 1.0 ms,
-        // probe unaligned part 2 against this steady-state baseline under the
-        // exact same barrier/idle/busy rollback guards.
+        // boundary (>= 50% aligned misses) and GPU idle remains >= 0.50 ms,
+        // probe unaligned part 2 against the true 1-part baseline under the
+        // exact same barrier/idle/busy rollback guards. When some frames in
+        // the aligned probe DID split (alignedMisses < window), preserve the
+        // steady-state 1-part baseline so partial 2-part savings do not shrink
+        // mBaseline.IdleNs; warmup-polluted baselines (> 5 ms) still refresh.
         if (!mUnalignedFallback && alignedMisses * 2U >= kEarlySubmitAdaptiveWindowFrames &&
             means.IdleNs >= kEarlySubmitAdaptiveRaiseIdleNs) {
-            mBaseline = means;
+            const bool preserveTrueOnePartBaseline =
+                alignedMisses < kEarlySubmitAdaptiveWindowFrames &&
+                mBaseline.IdleNs <= kEarlySubmitAdaptiveWarmupBaselineIdleNs;
+            if (preserveTrueOnePartBaseline) {
+                mBaseline.IdleNs = std::max(mBaseline.IdleNs, means.IdleNs);
+                mBaseline.BusyNs = std::max(mBaseline.BusyNs, means.BusyNs);
+                mBaseline.BarrierNs = std::min(mBaseline.BarrierNs, means.BarrierNs);
+            } else {
+                mBaseline = means;
+            }
             mReference = means;
             mUnalignedFallback = true;
             mProbe = true;
@@ -3686,8 +3700,17 @@ class EarlySubmitAdaptiveController {
             return EarlySubmitAdaptiveEvent::FallbackUnaligned;
         }
         const uint64_t needGain = std::max(kEarlySubmitAdaptiveMinIdleGainNs, mBaseline.IdleNs / 4U);
-        const bool idleDroppedEnough = (means.IdleNs + needGain <= mBaseline.IdleNs);
-        const uint64_t gain = idleDroppedEnough ? (mBaseline.IdleNs - means.IdleNs) : 0U;
+        const bool idleDroppedQuarter = (means.IdleNs + needGain <= mBaseline.IdleNs);
+        const uint64_t idleGain = (mBaseline.IdleNs > means.IdleNs) ? (mBaseline.IdleNs - means.IdleNs) : 0U;
+        const uint64_t baselineTotalNs = mBaseline.IdleNs + mBaseline.BusyNs;
+        const uint64_t windowTotalNs = means.IdleNs + means.BusyNs;
+        const uint64_t needTotalGain = std::max(needGain, kEarlySubmitAdaptiveMinTotalGainNs);
+        const bool netGpuTotalWin =
+            idleGain >= kEarlySubmitAdaptiveMinIdleGainNs &&
+            means.BusyNs < mBaseline.BusyNs &&
+            (windowTotalNs + needTotalGain <= baselineTotalNs);
+        const bool idleDroppedEnough = idleDroppedQuarter || netGpuTotalWin;
+        const uint64_t gain = idleDroppedEnough ? idleGain : 0U;
         uint64_t barrierSlack = kEarlySubmitAdaptiveBarrierSlackNs;
         if (mUnalignedFallback && mProbe && idleDroppedEnough) {
             const uint64_t proportionalCap =
@@ -3702,7 +3725,11 @@ class EarlySubmitAdaptiveController {
         if (!idleDroppedEnough) {
             return RollBack(EarlySubmitAdaptiveEvent::RollbackIdle);
         }
-        if (means.BusyNs > mReference.BusyNs + std::max(kEarlySubmitAdaptiveBusySlackNs, gain / 2U)) {
+        // Guard busy regression against max(mReference.BusyNs, mBaseline.BusyNs)
+        // so transient light windows never ratchet the reference below the true
+        // 1-part baseline and trigger false rollbacks while still faster than 1 part.
+        const uint64_t busyRef = std::max(mReference.BusyNs, mBaseline.BusyNs);
+        if (means.BusyNs > busyRef + std::max(kEarlySubmitAdaptiveBusySlackNs, gain / 2U)) {
             return RollBack(EarlySubmitAdaptiveEvent::RollbackBusy);
         }
         mReference.BusyNs = means.BusyNs;
@@ -6101,6 +6128,99 @@ inline constexpr uint32_t kPicaScaleForceMaxBands = 64U;
 // active animated atlases never starve progressive completion on handheld.
 inline constexpr uint64_t kPicaScaleForceProgressiveDirtyPiggybackMaxPixels = 64ULL * 1024ULL;
 
+// GPU-busy adaptive pacing for live visible frames (opaque blackout curtains
+// always retain full blackout throughput):
+// - < 10.5 ms: full default budget (menus, boot, light scenes unchanged).
+// - [10.5 .. 13.0 ms): cap to 1 pass and tighter pixel budget (64 Kpx handheld,
+//   128 Kpx static / 192 Kpx general docked) so xBRZ stays under ~1.2 ms GPU.
+// - >= 13.0 ms: cap to 1 small pass (32 Kpx handheld, 64 Kpx static / 96 Kpx
+//   general docked) so heavy scenes stay under the 16.67 ms refresh budget.
+// - >= 14.5 ms after an active ScaleForce frame: insert 1 zero-pass cooldown
+//   frame so the GPU queue drains completely while guaranteeing forward
+//   progress every <= 2 frames.
+inline constexpr uint64_t kPicaScaleForceModerateBusyNs = 10'500'000ULL;
+inline constexpr uint64_t kPicaScaleForceHeavyBusyNs = 13'000'000ULL;
+inline constexpr uint64_t kPicaScaleForceCooldownBusyNs = 14'500'000ULL;
+inline constexpr uint64_t kPicaScaleForceModerateMaxPixelsHandheld = 64ULL * 1024ULL;
+inline constexpr uint64_t kPicaScaleForceModerateMaxPixelsDocked = 192ULL * 1024ULL;
+inline constexpr uint64_t kPicaScaleForceModerateStaticPixelsHandheld = 64ULL * 1024ULL;
+inline constexpr uint64_t kPicaScaleForceModerateStaticPixelsDocked = 128ULL * 1024ULL;
+inline constexpr uint64_t kPicaScaleForceHeavyMaxPixelsHandheld = 32ULL * 1024ULL;
+inline constexpr uint64_t kPicaScaleForceHeavyMaxPixelsDocked = 96ULL * 1024ULL;
+inline constexpr uint64_t kPicaScaleForceHeavyStaticPixelsHandheld = 32ULL * 1024ULL;
+inline constexpr uint64_t kPicaScaleForceHeavyStaticPixelsDocked = 64ULL * 1024ULL;
+
+// Fast-rise, gentle-decay EWMA of recent per-frame GPU busy time (ns).
+// Ignores zero samples and > 2-refresh cold/load outliers.
+[[nodiscard]] constexpr uint64_t UpdateRecentGpuBusyNs(uint64_t currentNs,
+                                                       uint64_t sampleBusyNs) noexcept {
+    if (sampleBusyNs == 0U || sampleBusyNs > kEarlySubmitAdaptiveMaxSampleBusyNs) {
+        return currentNs;
+    }
+    if (currentNs == 0U) {
+        return sampleBusyNs;
+    }
+    if (sampleBusyNs > currentNs) {
+        return (currentNs + sampleBusyNs) / 2U;
+    }
+    return (currentNs * 3U + sampleBusyNs) / 4U;
+}
+
+struct ScaleForceFrameBudgetPlan {
+    uint32_t MaxPasses = kPicaScaleForceMaxPassesHandheld;
+    uint64_t MaxPixels = kPicaScaleForceMaxPixelsHandheld;
+    uint32_t MaxStaticWorldPasses = kPicaScaleForceVisibleStaticMaxPassesHandheld;
+    uint64_t MaxStaticWorldPixels = kPicaScaleForceVisibleStaticMaxPixelsHandheld;
+    bool PausedForCooldown = false;
+    [[nodiscard]] constexpr bool operator==(const ScaleForceFrameBudgetPlan&) const noexcept = default;
+};
+
+[[nodiscard]] constexpr ScaleForceFrameBudgetPlan PlanScaleForceFrameBudget(
+    bool docked, bool opaqueBlackout, uint64_t recentGpuBusyNs = 0U,
+    bool prevFrameUsedScaleForce = false) noexcept {
+    ScaleForceFrameBudgetPlan plan{};
+    if (opaqueBlackout) {
+        plan.MaxPasses = kPicaScaleForceMaxPassesBlackout;
+        plan.MaxPixels = docked ? kPicaScaleForceMaxPixelsBlackoutDocked
+                                : kPicaScaleForceMaxPixelsBlackoutHandheld;
+        plan.MaxStaticWorldPasses = plan.MaxPasses;
+        plan.MaxStaticWorldPixels = plan.MaxPixels;
+        return plan;
+    }
+    if (recentGpuBusyNs >= kPicaScaleForceHeavyBusyNs) {
+        const bool pause = prevFrameUsedScaleForce && recentGpuBusyNs >= kPicaScaleForceCooldownBusyNs;
+        plan.MaxPasses = pause ? 0U : 1U;
+        plan.MaxPixels = docked ? kPicaScaleForceHeavyMaxPixelsDocked
+                                : kPicaScaleForceHeavyMaxPixelsHandheld;
+        plan.MaxStaticWorldPasses = pause ? 0U : 1U;
+        plan.MaxStaticWorldPixels = std::min(
+            plan.MaxPixels,
+            docked ? kPicaScaleForceHeavyStaticPixelsDocked
+                   : kPicaScaleForceHeavyStaticPixelsHandheld);
+        plan.PausedForCooldown = pause;
+        return plan;
+    }
+    if (recentGpuBusyNs >= kPicaScaleForceModerateBusyNs) {
+        plan.MaxPasses = 1U;
+        plan.MaxPixels = docked ? kPicaScaleForceModerateMaxPixelsDocked
+                                : kPicaScaleForceModerateMaxPixelsHandheld;
+        plan.MaxStaticWorldPasses = 1U;
+        plan.MaxStaticWorldPixels = std::min(
+            plan.MaxPixels,
+            docked ? kPicaScaleForceModerateStaticPixelsDocked
+                   : kPicaScaleForceModerateStaticPixelsHandheld);
+        return plan;
+    }
+    plan.MaxPasses = docked ? kPicaScaleForceMaxPassesDocked : kPicaScaleForceMaxPassesHandheld;
+    plan.MaxPixels = docked ? kPicaScaleForceMaxPixelsDocked : kPicaScaleForceMaxPixelsHandheld;
+    plan.MaxStaticWorldPasses =
+        docked ? kPicaScaleForceVisibleStaticMaxPasses : kPicaScaleForceVisibleStaticMaxPassesHandheld;
+    plan.MaxStaticWorldPixels = std::min(
+        plan.MaxPixels,
+        docked ? kPicaScaleForceVisibleStaticMaxPixels : kPicaScaleForceVisibleStaticMaxPixelsHandheld);
+    return plan;
+}
+
 struct PicaScaleForceBandRect {
     uint32_t X = 0U;
     uint32_t Y = 0U;
@@ -6161,7 +6281,8 @@ struct PicaScaleForceBandRect {
 
 class PicaScaleForceFrameBudget {
   public:
-    constexpr void BeginFrame(bool docked, bool opaqueBlackout) noexcept {
+    constexpr void BeginFrame(bool docked, bool opaqueBlackout, uint64_t recentGpuBusyNs = 0U) noexcept {
+        const bool prevFrameUsedScaleForce = (mUsedPasses > 0U);
         mHiddenTransition = opaqueBlackout;
         mUsedPasses = 0U;
         mUsedPixels = 0U;
@@ -6169,21 +6290,13 @@ class PicaScaleForceFrameBudget {
         mUsedStaticWorldPixels = 0U;
         mUsedProgressiveDynamicPasses = 0U;
         mUsedProgressiveDynamicPixels = 0U;
-        if (opaqueBlackout) {
-            mMaxPasses = kPicaScaleForceMaxPassesBlackout;
-            mMaxPixels = docked ? kPicaScaleForceMaxPixelsBlackoutDocked
-                                : kPicaScaleForceMaxPixelsBlackoutHandheld;
-            mMaxStaticWorldPasses = mMaxPasses;
-            mMaxStaticWorldPixels = mMaxPixels;
-        } else {
-            mMaxPasses = docked ? kPicaScaleForceMaxPassesDocked : kPicaScaleForceMaxPassesHandheld;
-            mMaxPixels = docked ? kPicaScaleForceMaxPixelsDocked : kPicaScaleForceMaxPixelsHandheld;
-            mMaxStaticWorldPasses =
-                docked ? kPicaScaleForceVisibleStaticMaxPasses : kPicaScaleForceVisibleStaticMaxPassesHandheld;
-            mMaxStaticWorldPixels =
-                std::min(mMaxPixels, docked ? kPicaScaleForceVisibleStaticMaxPixels
-                                            : kPicaScaleForceVisibleStaticMaxPixelsHandheld);
-        }
+        const ScaleForceFrameBudgetPlan plan =
+            PlanScaleForceFrameBudget(docked, opaqueBlackout, recentGpuBusyNs, prevFrameUsedScaleForce);
+        mMaxPasses = plan.MaxPasses;
+        mMaxPixels = plan.MaxPixels;
+        mMaxStaticWorldPasses = plan.MaxStaticWorldPasses;
+        mMaxStaticWorldPixels = plan.MaxStaticWorldPixels;
+        mPausedForCooldown = plan.PausedForCooldown;
     }
 
     [[nodiscard]] constexpr bool CanConsume(uint64_t pixels) const noexcept {
@@ -6286,6 +6399,7 @@ class PicaScaleForceFrameBudget {
     }
 
     [[nodiscard]] constexpr bool HiddenTransition() const noexcept { return mHiddenTransition; }
+    [[nodiscard]] constexpr bool PausedForCooldown() const noexcept { return mPausedForCooldown; }
     [[nodiscard]] constexpr uint32_t MaxPasses() const noexcept { return mMaxPasses; }
     [[nodiscard]] constexpr uint64_t MaxPixels() const noexcept { return mMaxPixels; }
     [[nodiscard]] constexpr uint32_t MaxStaticWorldPasses() const noexcept { return mMaxStaticWorldPasses; }
@@ -6306,6 +6420,7 @@ class PicaScaleForceFrameBudget {
 
   private:
     bool mHiddenTransition = false;
+    bool mPausedForCooldown = false;
     uint32_t mMaxPasses = kPicaScaleForceMaxPassesHandheld;
     uint64_t mMaxPixels = kPicaScaleForceMaxPixelsHandheld;
     uint32_t mMaxStaticWorldPasses = kPicaScaleForceVisibleStaticMaxPasses;

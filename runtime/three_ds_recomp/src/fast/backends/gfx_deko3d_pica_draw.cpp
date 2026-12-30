@@ -260,6 +260,7 @@ void GfxRenderingAPIDeko3d::InitPica() {
         mEarlySubmitPolicy = Deko3d::ParseEarlySubmitPartsPolicy(
             present, early.has_value() ? *early : std::string(), Deko3d::kEarlySubmitMaxPartsPerFrame);
         mEarlySubmitAdaptive.Reset();
+        mRecentGpuBusyNs = 0U;
         mFrameEarlySubmitParts =
             Deko3d::PlanEarlySubmitFrameParts(mEarlySubmitPolicy, mEarlySubmitAdaptive.MaxParts());
         switch (mEarlySubmitPolicy.Mode) {

@@ -2138,7 +2138,7 @@ void PicaResources::CollectRetiredGeometry(uint64_t frame) {
     mRetiredGeometry.erase(keep, mRetiredGeometry.end());
 }
 
-void PicaResources::BeginFrame(uint64_t frame) {
+void PicaResources::BeginFrame(uint64_t frame, uint64_t recentGpuBusyNs) {
     mFrame = frame;
     mToppedUpWarmSlabThisFrame = TopUpOneWarmSlab();
     PollAsyncSlabPrewarms();
@@ -2176,7 +2176,7 @@ void PicaResources::BeginFrame(uint64_t frame) {
     auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
     const bool hiddenTransitionSync = ShouldResetPackMissQuarantineForTransition(
         packRuntime.SceneTransitionUploadBoost(), packRuntime.TransitionCurtainDrainActive());
-    mScaleForceBudget.BeginFrame(mDocked, Deko3dOpaqueBlackoutActive() || hiddenTransitionSync);
+    mScaleForceBudget.BeginFrame(mDocked, Deko3dOpaqueBlackoutActive() || hiddenTransitionSync, recentGpuBusyNs);
     SetGpuScaleForceDynamicDirtyActive(mFrameGpuScaleForceActive);
     mFrameWorldUpscaleActive =
         mFrameUiUpscaleActive && UpscaleUnmipmappedWorldTextures() && !mFrameGpuScaleForceActive;
@@ -2462,6 +2462,7 @@ void PicaResources::BeginFrame(uint64_t frame) {
                 src.ProgressiveRefresh.SrcWidth == src.Width &&
                 src.ProgressiveRefresh.SrcHeight == src.Height &&
                 src.ProgressiveRefresh.CanAdvanceSeedOnFrame(frame) &&
+                mScaleForceBudget.MaxPasses() > 0U &&
                 mScaleForceBudget.UsedPasses() == 0U && mScaleForceBudget.UsedPixels() == 0U) {
                 ProgressiveSeedStrip strip{};
                 if (src.ProgressiveRefresh.AdvanceSeedStrip(frame, strip)) {
@@ -3677,7 +3678,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
 
     auto finishNoOp = [&](bool countDirtyNoOp) -> DkResHandle {
         if (src.ProgressiveRefresh.SeedPending()) {
-            if (src.ProgressiveRefresh.CanAdvanceSeedOnFrame(mFrame)) {
+            if (mScaleForceBudget.MaxPasses() > 0U && src.ProgressiveRefresh.CanAdvanceSeedOnFrame(mFrame)) {
                 ProgressiveSeedStrip strip{};
                 if (src.ProgressiveRefresh.AdvanceSeedStrip(mFrame, strip)) {
                     queueSeedStripJob(strip);
@@ -4375,9 +4376,10 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
     src.LastRawValid = true;
     src.LastDirtyFrame = ~0ULL;
 
-    const bool opaqueBlackout = Deko3dOpaqueBlackoutActive();
-    const uint32_t plannedBands =
-        ComputeProgressiveAtlasBandCount(view.Width, view.Height, scale, mDocked, opaqueBlackout);
+    const bool opaqueBlackout = mScaleForceBudget.HiddenTransition();
+    const uint32_t plannedBands = ComputeProgressiveAtlasBandCount(
+        view.Width, view.Height, scale, mDocked, opaqueBlackout,
+        opaqueBlackout ? 0U : mScaleForceBudget.MaxPixels());
     // For multi-band dynamic atlases (e.g. 1024x1024 -> 4096x4096), Frame 0
     // ALWAYS defers Band 0 GPU upscale and slices the 84 MiB Mip0..2 seed blit
     // across mip-aligned ~10.5 MiB strips (8 frames for 4096x4096) while

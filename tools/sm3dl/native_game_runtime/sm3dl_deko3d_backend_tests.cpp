@@ -18531,6 +18531,200 @@ int main() {
     }
     std::puts("sm3dl_deko3d_backend_tests: Wave 43A fast MSAA NoGI+VibOnly + stencil-tagged cutout two-pass: ok");
   }
+
+  // ---- Wave 45: EarlySubmitAdaptiveController Bugs A+B + budget-aware GPU ScaleForce pacing ----
+  {
+    using namespace Fast::Deko3d;
+    const uint32_t kW = kEarlySubmitAdaptiveWindowFrames;
+    const uint32_t kS = kEarlySubmitAdaptiveSettleFrames;
+    auto feedN = [](EarlySubmitAdaptiveController& c, uint32_t n, uint32_t draws, uint64_t idleUs,
+                    uint64_t busyUs, uint64_t barUs, bool alignedMiss = false) {
+      EarlySubmitAdaptiveEvent last = EarlySubmitAdaptiveEvent::None;
+      for (uint32_t i = 0U; i < n; ++i) {
+        const auto ev = c.Observe({draws, idleUs * 1000ULL, busyUs * 1000ULL, barUs * 1000ULL, alignedMiss});
+        if (ev != EarlySubmitAdaptiveEvent::None) {
+          last = ev;
+        }
+      }
+      return last;
+    };
+
+    // 45A (Bug A): transient light busy dip must not ratchet mReference.BusyNs below 1-part baseline.
+    {
+      EarlySubmitAdaptiveController c;
+      Require(feedN(c, kW, 210U, 1480U, 14590U, 50U, false) == EarlySubmitAdaptiveEvent::Raised,
+              "Wave 45A setup: heavy outdoor scene raises to 2 parts");
+      (void)feedN(c, kS, 210U, 1480U, 14590U, 50U, true);
+      Require(feedN(c, kW, 210U, 1480U, 14590U, 50U, true) == EarlySubmitAdaptiveEvent::FallbackUnaligned,
+              "Wave 45A setup: enters unaligned 2-part probe");
+      (void)feedN(c, kS, 210U, 900U, 12720U, 180U, false);
+      Require(feedN(c, kW, 210U, 900U, 12720U, 180U, false) == EarlySubmitAdaptiveEvent::Confirmed,
+              "Wave 45A: confirms unaligned 2-part win");
+      // Transient lighter window dips busy down to 11.90 ms.
+      Require(feedN(c, kW, 210U, 600U, 11900U, 200U, false) == EarlySubmitAdaptiveEvent::Kept,
+              "Wave 45A: transient light window stays kept");
+      // Returning to steady 12.72 ms (+0.82 ms above dip, still -1.87 ms below baseline 14.59 ms) MUST stay Kept.
+      Require(feedN(c, kW, 210U, 540U, 12720U, 240U, false) == EarlySubmitAdaptiveEvent::Kept &&
+                  c.MaxParts() == 2U && c.Rollbacks() == 0U,
+              "Wave 45A: return from transient dip below 1-part baseline must not trigger false RollbackBusy");
+      // Negative: genuine busy spike well above 1-part baseline (14.59 + 1.00 ms > max(0.50, 0.47)) MUST roll back.
+      Require(feedN(c, kW, 210U, 540U, 15590U, 240U, false) == EarlySubmitAdaptiveEvent::RollbackBusy &&
+                  c.MaxParts() == 1U && c.Rollbacks() == 1U,
+              "Wave 45A negative: genuine busy spike above baseline still rolls back");
+    }
+
+    // 45B1 (Bug B1): FallbackUnaligned preserves true 1-part baseline when partial aligned splits occurred,
+    //                while still refreshing huge warmup-spike baselines (> 5 ms).
+    {
+      EarlySubmitAdaptiveController c;
+      Require(feedN(c, kW, 136U, 1630U, 11880U, 10U, false) == EarlySubmitAdaptiveEvent::Raised,
+              "Wave 45B1 setup: multi-pass interior raises at 1.63 ms idle");
+      (void)feedN(c, kS, 136U, 1630U, 11880U, 10U, false);
+      // Aligned window with 18 misses / 14 hits pulls window mean idle down to 1.28 ms.
+      EarlySubmitAdaptiveEvent ev = EarlySubmitAdaptiveEvent::None;
+      for (uint32_t i = 0U; i < kW; ++i) {
+        const bool missed = (i < 18U);
+        const uint64_t idleUs = missed ? 1630U : 830U;
+        const auto stepEv = c.Observe({136U, idleUs * 1000ULL, 11'840'000ULL, 10'000ULL, missed});
+        if (stepEv != EarlySubmitAdaptiveEvent::None) ev = stepEv;
+      }
+      Require(ev == EarlySubmitAdaptiveEvent::FallbackUnaligned && c.UnalignedFallback() &&
+                  c.Baseline().IdleNs == 1'630'000ULL && c.Baseline().BusyNs == 11'880'000ULL,
+              "Wave 45B1: FallbackUnaligned preserves steady 1-part baseline when aligned window had partial splits");
+      (void)feedN(c, kS, 136U, 1240U, 11270U, 10U, false);
+      Require(feedN(c, kW, 136U, 1240U, 11270U, 10U, false) == EarlySubmitAdaptiveEvent::Confirmed &&
+                  c.MaxParts() == 2U,
+              "Wave 45B1: unaligned 2-part confirms -0.39 ms idle / -1.00 ms total GPU win against true 1-part baseline");
+
+      // Warmup-polluted baseline (> 5 ms idle, e.g. 34.60 ms) MUST still refresh to steady-state aligned window.
+      EarlySubmitAdaptiveController warm;
+      Require(feedN(warm, kW, 210U, 34600U, 14850U, 50U, false) == EarlySubmitAdaptiveEvent::Raised,
+              "Wave 45B1 warmup setup: raised on warmup window");
+      (void)feedN(warm, kS, 210U, 1480U, 14590U, 50U, true);
+      EarlySubmitAdaptiveEvent warmEv = EarlySubmitAdaptiveEvent::None;
+      for (uint32_t i = 0U; i < kW; ++i) {
+        const bool missed = (i < 24U);
+        const auto stepEv = warm.Observe({210U, 1'480'000ULL, 14'590'000ULL, 50'000ULL, missed});
+        if (stepEv != EarlySubmitAdaptiveEvent::None) warmEv = stepEv;
+      }
+      Require(warmEv == EarlySubmitAdaptiveEvent::FallbackUnaligned &&
+                  warm.Baseline().IdleNs == 1'480'000ULL,
+              "Wave 45B1: warmup-spike baseline (> 5 ms) still refreshes on FallbackUnaligned");
+    }
+
+    // 45B2 (Bug B2): net total GPU (idle + busy) win keeps 2-part when idle drops >= 0.20 ms and busy drops too,
+    //                while negative cases (< 0.20 ms idle drop or unchanged busy below 25% drop) still roll back.
+    {
+      EarlySubmitAdaptiveController c;
+      Require(feedN(c, kW, 172U, 1530U, 14190U, 10U, false) == EarlySubmitAdaptiveEvent::Raised,
+              "Wave 45B2 setup: animated arena raises at 1.53 ms idle");
+      (void)feedN(c, kS, 172U, 530U, 11900U, 10U, false);
+      Require(feedN(c, kW, 172U, 530U, 11900U, 10U, false) == EarlySubmitAdaptiveEvent::Confirmed,
+              "Wave 45B2 setup: confirms 2 parts at 0.53 ms idle");
+      // Idle shifts to 1.29 ms (-0.24 ms vs 1.53) while busy drops to 11.36 ms (-3.07 ms total GPU win).
+      Require(feedN(c, kW, 172U, 1290U, 11360U, 10U, false) == EarlySubmitAdaptiveEvent::Kept &&
+                  c.MaxParts() == 2U,
+              "Wave 45B2: net total GPU win (-3.07 ms) with >= 0.20 ms idle drop stays kept");
+
+      // Negative 1: idle drop < 0.20 ms (1.53 -> 1.35 ms = 0.18 ms) rolls back even if busy dropped.
+      EarlySubmitAdaptiveController tinyIdle = c;
+      Require(feedN(tinyIdle, kW, 172U, 1350U, 11360U, 10U, false) == EarlySubmitAdaptiveEvent::RollbackIdle,
+              "Wave 45B2 negative: idle drop below 0.20 ms floor still triggers RollbackIdle");
+
+      // Negative 2: idle drop < 25% with busy NOT improved rolls back cleanly.
+      EarlySubmitAdaptiveController flatBusy;
+      (void)feedN(flatBusy, kW, 172U, 1530U, 14190U, 10U, false);
+      (void)feedN(flatBusy, kS, 172U, 1290U, 14190U, 10U, false);
+      Require(feedN(flatBusy, kW, 172U, 1290U, 14190U, 10U, false) == EarlySubmitAdaptiveEvent::RollbackIdle,
+              "Wave 45B2 negative: sub-quarter idle drop without busy improvement still triggers RollbackIdle");
+    }
+
+    // 45C: Budget-aware GPU ScaleForce pacing under light, moderate, heavy, and cooldown GPU load.
+    {
+      // UpdateRecentGpuBusyNs: ignores 0 and > 33.33 ms outliers, latches first, fast-rises, gently decays.
+      static_assert(UpdateRecentGpuBusyNs(0U, 0U) == 0U);
+      static_assert(UpdateRecentGpuBusyNs(0U, 50'000'000ULL) == 0U);
+      static_assert(UpdateRecentGpuBusyNs(0U, 12'000'000ULL) == 12'000'000ULL);
+      static_assert(UpdateRecentGpuBusyNs(10'000'000ULL, 14'000'000ULL) == 12'000'000ULL);
+      static_assert(UpdateRecentGpuBusyNs(12'000'000ULL, 8'000'000ULL) == 11'000'000ULL);
+      static_assert(UpdateRecentGpuBusyNs(12'000'000ULL, 60'000'000ULL) == 12'000'000ULL);
+
+      // Light scene (< 10.5 ms): preserves full default handheld/docked throughput.
+      const auto lightHh = PlanScaleForceFrameBudget(false, false, 8'500'000ULL, true);
+      Require(lightHh.MaxPasses == kPicaScaleForceMaxPassesHandheld &&
+                  lightHh.MaxPixels == kPicaScaleForceMaxPixelsHandheld &&
+                  lightHh.MaxStaticWorldPixels == kPicaScaleForceVisibleStaticMaxPixelsHandheld &&
+                  !lightHh.PausedForCooldown,
+              "Wave 45C: light scenes (< 10.5 ms busy) keep full ScaleForce throughput");
+      const auto lightDk = PlanScaleForceFrameBudget(true, false, 8'500'000ULL, true);
+      Require(lightDk.MaxPasses == kPicaScaleForceMaxPassesDocked &&
+                  lightDk.MaxPixels == kPicaScaleForceMaxPixelsDocked &&
+                  lightDk.MaxStaticWorldPixels == kPicaScaleForceVisibleStaticMaxPixels,
+              "Wave 45C: light docked scenes keep full ScaleForce throughput");
+
+      // Moderate GPU load (11.5 ms): caps to 1 pass / 64 Kpx handheld, 1 pass / 128 Kpx static docked.
+      const auto modHh = PlanScaleForceFrameBudget(false, false, 11'500'000ULL, true);
+      Require(modHh.MaxPasses == 1U && modHh.MaxStaticWorldPasses == 1U &&
+                  modHh.MaxPixels == kPicaScaleForceModerateMaxPixelsHandheld &&
+                  modHh.MaxStaticWorldPixels == kPicaScaleForceModerateStaticPixelsHandheld &&
+                  !modHh.PausedForCooldown,
+              "Wave 45C: moderate handheld GPU load caps ScaleForce to 1 pass / 64 Kpx");
+      const auto modDk = PlanScaleForceFrameBudget(true, false, 11'500'000ULL, true);
+      Require(modDk.MaxPasses == 1U && modDk.MaxPixels == kPicaScaleForceModerateMaxPixelsDocked &&
+                  modDk.MaxStaticWorldPixels == kPicaScaleForceModerateStaticPixelsDocked,
+              "Wave 45C: moderate docked GPU load caps ScaleForce to 1 pass / 128 Kpx static");
+
+      // Heavy GPU load (13.5 ms): caps to 1 small pass / 32 Kpx handheld, 64 Kpx static docked.
+      const auto heavyHh = PlanScaleForceFrameBudget(false, false, 13'500'000ULL, true);
+      Require(heavyHh.MaxPasses == 1U && heavyHh.MaxPixels == kPicaScaleForceHeavyMaxPixelsHandheld &&
+                  heavyHh.MaxStaticWorldPixels == kPicaScaleForceHeavyStaticPixelsHandheld &&
+                  !heavyHh.PausedForCooldown,
+              "Wave 45C: heavy handheld GPU load caps ScaleForce to 1 pass / 32 Kpx");
+
+      // Cooldown (>= 14.5 ms): alternates active -> 1-frame cooldown -> active so GPU queue never builds backlog,
+      // while always guaranteeing forward progress every <= 2 frames.
+      PicaScaleForceFrameBudget budget{};
+      budget.BeginFrame(false, false, 14'800'000ULL);
+      Require(!budget.PausedForCooldown() && budget.MaxPasses() == 1U &&
+                  budget.MaxPixels() == 32ULL * 1024ULL &&
+                  budget.TryConsumeStaticWorld(32ULL * 1024ULL) &&
+                  !budget.CanConsumeStaticWorld(16ULL * 1024ULL) &&
+                  !budget.CanConsume(16ULL * 1024ULL),
+              "Wave 45C: heavy active frame admits 1 small 32 Kpx slice and blocks pass stacking");
+      // Next frame enters 1-frame cooldown (0 passes admitted).
+      budget.BeginFrame(false, false, 14'800'000ULL);
+      Require(budget.PausedForCooldown() && budget.MaxPasses() == 0U &&
+                  !budget.CanConsume(16ULL * 1024ULL) &&
+                  !budget.CanConsumeStaticWorld(16ULL * 1024ULL) &&
+                  !CanAdvanceProgressiveScaleForceBand(budget, 0U, 32ULL * 1024ULL) &&
+                  !CanAdvanceProgressiveScaleForceBand(budget, 4ULL * 1024ULL, 32ULL * 1024ULL),
+              "Wave 45C: >= 14.5 ms frame after active ScaleForce inserts 1 zero-pass cooldown frame");
+      // Following frame guarantees forward progress (prevFrameUsedScaleForce == false).
+      budget.BeginFrame(false, false, 14'800'000ULL);
+      Require(!budget.PausedForCooldown() && budget.MaxPasses() == 1U &&
+                  budget.TryConsumeStaticWorld(32ULL * 1024ULL),
+              "Wave 45C: frame after cooldown resumes forward progress cleanly");
+
+      // Under moderate/heavy pacing (MaxPasses == 1), progressive dynamic pass MUST block reserved static pass.
+      budget.BeginFrame(false, false, 11'500'000ULL);
+      budget.RecordProgressiveDynamicPixels(64ULL * 1024ULL);
+      Require(!budget.CanConsumeStaticWorld(32ULL * 1024ULL),
+              "Wave 45C: MaxPasses == 1 under GPU load prevents stacking static pass onto progressive dynamic band");
+
+      // Opaque blackout ALWAYS ignores GPU busy pacing and keeps full blackout speed.
+      budget.BeginFrame(false, true, 16'000'000ULL);
+      Require(!budget.PausedForCooldown() && budget.MaxPasses() == kPicaScaleForceMaxPassesBlackout &&
+                  budget.MaxPixels() == kPicaScaleForceMaxPixelsBlackoutHandheld,
+              "Wave 45C: opaque blackout retains full ScaleForce speed regardless of recent GPU busy");
+
+      // ComputeProgressiveAtlasBandCount slices 512x512->2048x2048 into tighter bands when paced.
+      const uint32_t normalBands = ComputeProgressiveAtlasBandCount(512U, 512U, 4U, false, false, 0U);
+      const uint32_t pacedBands = ComputeProgressiveAtlasBandCount(512U, 512U, 4U, false, false, 64ULL * 1024ULL);
+      Require(normalBands == 32U && pacedBands == 64U,
+              "Wave 45C: progressive atlas band count doubles (smaller slices) under moderate/heavy GPU pacing");
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Wave 45 EarlySubmitAdaptive Bugs A+B + ScaleForce GPU pacing: ok");
+  }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;
 }

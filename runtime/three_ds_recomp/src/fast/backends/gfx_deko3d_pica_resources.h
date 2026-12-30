@@ -274,7 +274,7 @@ class PicaResources {
 
     // After Device::BeginFrame: binds the descriptor arrays for the frame's
     // commands and releases what the policy no longer keeps.
-    void BeginFrame(uint64_t frame);
+    void BeginFrame(uint64_t frame, uint64_t recentGpuBusyNs = 0U);
     // Uploads a small time/byte-bounded slice of already-predecoded boot-seed
     // HD texture pack replacements during idle early frames (e.g. logo screen)
     // so the first heavy title/stage reveal adopts them in microseconds instead

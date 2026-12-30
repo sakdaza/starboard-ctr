@@ -368,7 +368,11 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
             // The frame BeginFrame just collected feeds the adaptive cap of
             // "auto" (nothing to learn from while early submit is off).
             Deko3d::EarlySubmitGpuSample sample;
-            if (mDevice.TakeEarlySubmitSample(sample) && mFrameEffectiveEarlySubmitDraws != 0U &&
+            const bool hasGpuSample = mDevice.TakeEarlySubmitSample(sample);
+            if (hasGpuSample) {
+                mRecentGpuBusyNs = Deko3d::UpdateRecentGpuBusyNs(mRecentGpuBusyNs, sample.BusyNs);
+            }
+            if (hasGpuSample && mFrameEffectiveEarlySubmitDraws != 0U &&
                 mEarlySubmitPolicy.Mode == Deko3d::EarlySubmitPartsMode::Auto) {
                 const Deko3d::EarlySubmitAdaptiveEvent event = mEarlySubmitAdaptive.Observe(sample);
                 if (event != Deko3d::EarlySubmitAdaptiveEvent::None &&
@@ -395,7 +399,7 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
                     : (mFrameEarlySubmitParts.AlignedSecondPart ? 2U : mFrameEarlySubmitParts.PostDrawMaxParts),
                 mEarlySubmitAdaptive.Raises(), mEarlySubmitAdaptive.Rollbacks());
         }
-        mResources.BeginFrame(mResourcesFrame);
+        mResources.BeginFrame(mResourcesFrame, mRecentGpuBusyNs);
         const uint8_t activeMsaaMode = Deko3d::EffectiveDeko3dMsaaMode(
             mMsaaConfigMode, Deko3d::DefaultDeko3dMsaaMode(),
             Deko3d::LiveDeko3dMsaaModeOverride());

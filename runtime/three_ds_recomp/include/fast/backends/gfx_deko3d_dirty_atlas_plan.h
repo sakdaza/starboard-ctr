@@ -467,7 +467,8 @@ inline constexpr uint32_t kProgressiveAtlasMaxBands = 128U;
 [[nodiscard]] constexpr uint32_t ComputeProgressiveAtlasBandCount(uint32_t srcW, uint32_t srcH,
                                                                   uint32_t scaleFactor,
                                                                   bool docked,
-                                                                  bool opaqueBlackout = false) noexcept {
+                                                                  bool opaqueBlackout = false,
+                                                                  uint64_t maxBandPixelsOverride = 0U) noexcept {
     if (srcW == 0U || srcH < kDirtyAtlasTileSize * 2U || scaleFactor == 0U) {
         return 1U;
     }
@@ -476,12 +477,15 @@ inline constexpr uint32_t kProgressiveAtlasMaxBands = 128U;
     if (dstPixels < kProgressiveAtlasBandThresholdPixels) {
         return 1U;
     }
-    const uint64_t targetBandPixels =
+    uint64_t targetBandPixels =
         opaqueBlackout
             ? (docked ? kProgressiveAtlasBandTargetPixelsBlackoutDocked
                       : kProgressiveAtlasBandTargetPixelsBlackoutHandheld)
             : (docked ? kProgressiveAtlasBandTargetPixelsDocked
                       : kProgressiveAtlasBandTargetPixelsHandheld);
+    if (!opaqueBlackout && maxBandPixelsOverride > 0U) {
+        targetBandPixels = std::min(targetBandPixels, maxBandPixelsOverride);
+    }
     const uint64_t rawBands = (dstPixels + targetBandPixels - 1ULL) / targetBandPixels;
     const uint32_t clamped = static_cast<uint32_t>(
         std::clamp<uint64_t>(rawBands, kProgressiveAtlasMinBands, kProgressiveAtlasMaxBands));

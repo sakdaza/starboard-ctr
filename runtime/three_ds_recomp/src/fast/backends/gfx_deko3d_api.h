@@ -752,6 +752,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // adaptive controller holds the cap at 2.
     Deko3d::EarlySubmitPartsPolicy mEarlySubmitPolicy{};
     Deko3d::EarlySubmitAdaptiveController mEarlySubmitAdaptive{};
+    uint64_t mRecentGpuBusyNs = 0U;
     // The policy and the controller's cap as the frame uses them (EnsureFrame).
     Deko3d::EarlySubmitFrameParts mFrameEarlySubmitParts{};
     // The frame's aligned part 2 went out, or its window passed without a
