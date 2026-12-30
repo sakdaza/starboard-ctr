@@ -2359,11 +2359,15 @@ void DrawMenuImpl(State& state, float width, float height) {
                     isDownloading ? std::nullopt : SettingsMenu::SliderZeroAnchorFraction(row);
                 if (zeroFrac.has_value()) {
                     const float zeroX = std::round(tMin.x + baseThumbR * 0.5F + thumbSpan * (*zeroFrac));
-                    const float tickHalfH = trackH * 0.5F + 2.0F;
+                    const float tickHalfH =
+                        SettingsMenu::ComputeSliderZeroTickHalfHeight(trackH, baseThumbR, activeRowH);
+                    const ImU32 tickCol = selected && !disabled
+                                              ? WithAlpha(kSelectRim, 210)
+                                              : ScaleAlpha(kNoteText, 0.72F);
                     list->AddRectFilled(
                         ImVec2(zeroX - 1.0F, std::round(midY - tickHalfH)),
                         ImVec2(zeroX + 1.0F, std::round(midY + tickHalfH)),
-                        ScaleAlpha(selected && !disabled ? WithAlpha(kSelectRim, 160) : kDivider, rowAlpha),
+                        ScaleAlpha(tickCol, rowAlpha),
                         1.0F);
                 }
                 const auto [fillL, fillR] =

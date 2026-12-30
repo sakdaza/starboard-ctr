@@ -3131,6 +3131,17 @@ struct RewindFilmstripLayout {
     return {std::min(zeroX, clampedThumbX), std::max(zeroX, clampedThumbX)};
 }
 
+// Half-height of the centered zero tick mark on signed sliders (such as
+// -20%..0%..+20% Brightness). Extends cleanly above and below the circular
+// thumb so the zero origin remains visibly marked even when the knob rests on
+// 0%, while staying comfortably inside the row bounds.
+[[nodiscard]] inline float ComputeSliderZeroTickHalfHeight(
+    float trackH, float baseThumbR, float rowH) noexcept {
+    const float minAboveKnob = std::round(baseThumbR + std::max(3.5F, trackH * 0.50F));
+    const float maxInRow = std::max(trackH * 0.5F + 2.0F, std::floor(rowH * 0.36F));
+    return std::min(minAboveKnob, maxInRow);
+}
+
 // Substitutes a title-customized code-patch display label into canonical
 // English code_patch_enabled descriptions and restart prompts when no explicit
 // title translation overrides them. Non-English languages keep the canonical
@@ -3158,10 +3169,10 @@ struct RewindFilmstripLayout {
     return std::string(canonicalKey);
 }
 
-// Vertical layout metrics for a Multi-Option Stepper capsule. Keeps capsule
-// height uniform with sibling controls and always centers left/right chevrons
-// on the row midline (midY), while gently balancing value text against
-// discrete step pips tucked near the capsule's bottom edge.
+// Vertical layout metrics for a Multi-Option Stepper capsule. Always centers
+// left/right chevrons on the row midline (midY), while giving dotted carousels
+// slightly more vertical breathing room so value text stays crisply separated
+// above discrete step pips tucked near the capsule's bottom edge.
 struct StepperCapsuleLayout {
     float CapsuleHeight = 0.0F;
     float CapsuleMinY = 0.0F;
@@ -3176,7 +3187,8 @@ struct StepperCapsuleLayout {
 [[nodiscard]] inline StepperCapsuleLayout ComputeStepperCapsuleLayout(
     float midY, float controlPillH, float valueSize, bool hasPips) noexcept {
     StepperCapsuleLayout out{};
-    out.CapsuleHeight = std::max(16.0F, std::round(controlPillH));
+    const float baseH = std::max(16.0F, std::round(controlPillH));
+    out.CapsuleHeight = hasPips ? std::round(baseH * 1.13F) : baseH;
     out.CapsuleMinY = std::round(midY - out.CapsuleHeight * 0.5F);
     out.CapsuleMaxY = std::round(midY + out.CapsuleHeight * 0.5F);
     out.ChevronCenterY = midY;
@@ -3190,9 +3202,10 @@ struct StepperCapsuleLayout {
     out.PipHeight = std::max(2.0F, std::round(out.CapsuleHeight * 0.060F));
     const float pipBottomPad = std::max(2.0F, std::round(out.CapsuleHeight * 0.065F));
     out.PipTopY = std::round(out.CapsuleMaxY - out.PipHeight - pipBottomPad);
+    const float desiredValSz = std::max(10.0F, std::round(valueSize * 0.94F));
     const float availTextH = std::max(10.0F, out.PipTopY - out.CapsuleMinY);
-    out.BaseValueSize = std::max(10.0F, std::min(valueSize, std::floor(availTextH - 2.0F)));
-    out.TextCenterY = (out.CapsuleMinY + out.PipTopY) * 0.5F;
+    out.BaseValueSize = std::max(10.0F, std::min(desiredValSz, std::floor(availTextH - 4.0F)));
+    out.TextCenterY = midY - std::round(out.CapsuleHeight * 0.105F);
     return out;
 }
 

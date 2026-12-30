@@ -7742,8 +7742,9 @@ int main() {
         StarboardCtr::SetTitleHooks(savedHooks);
     }
 
-    // Wave 44A: Dotted carousel vertical alignment (centered chevrons, uniform capsule height,
-    // balanced value text and tucked pips at both 720p handheld and 1080p docked).
+    // Wave 44A + micro-polish: Dotted carousel vertical alignment (centered chevrons, generous
+    // clearance between value text and bottom pips, and visible signed slider center zero tick
+    // extending past the knob at both 720p handheld and 1080p docked).
     {
         for (const auto [w, h] : std::array<std::pair<float, float>, 2>{{{1280.0F, 720.0F}, {1920.0F, 1080.0F}}}) {
             const MenuLayoutMetrics m = ComputeMenuLayoutMetrics(w, h, true, 8U, 7U);
@@ -7755,29 +7756,39 @@ int main() {
             const StepperCapsuleLayout dotted = ComputeStepperCapsuleLayout(midY, controlPillH, valueSize, true);
 
             Require(std::fabs(plain.CapsuleHeight - controlPillH) < 1e-3F &&
-                        std::fabs(dotted.CapsuleHeight - plain.CapsuleHeight) < 1e-3F,
-                    "Wave 44A: dotted and non-dotted carousel capsules share uniform controlPillH");
+                        dotted.CapsuleHeight >= plain.CapsuleHeight + 3.0F &&
+                        dotted.CapsuleHeight <= m.RowHeight * 0.75F,
+                    "Wave 44A: dotted carousel capsule adds modest vertical breathing room inside row bounds");
             Require(std::fabs(plain.ChevronCenterY - midY) < 1e-3F &&
                         std::fabs(dotted.ChevronCenterY - midY) < 1e-3F,
                     "Wave 44A: left/right chevrons stay vertically centered at midY with and without pips");
             Require(std::fabs(plain.TextCenterY - midY) < 1e-3F,
                     "Wave 44A: non-dotted stepper value text stays exactly on midY");
-            Require(std::fabs(dotted.BaseValueSize - valueSize) < 1e-3F,
-                    "Wave 44A: dotted stepper preserves full valueSize typography at 720p and 1080p");
+            Require(dotted.BaseValueSize >= std::round(valueSize * 0.90F) &&
+                        dotted.BaseValueSize <= valueSize,
+                    "Wave 44A: dotted stepper keeps crisp near-full valueSize typography at 720p and 1080p");
 
             const float textTop = std::round(dotted.TextCenterY - dotted.BaseValueSize * 0.50F);
             const float textBottom = textTop + dotted.BaseValueSize;
-            Require(textTop >= dotted.CapsuleMinY + 3.0F,
+            Require(textTop >= dotted.CapsuleMinY + 4.0F,
                     "Wave 44A: dotted stepper value text keeps clean top clearance inside capsule");
-            Require(textBottom <= dotted.PipTopY - 3.0F,
-                    "Wave 44A: dotted stepper value text clears page dots cleanly without overlap");
+            Require(textBottom <= dotted.PipTopY - 8.0F,
+                    "Wave 44A: dotted stepper value text keeps >= 8 px breathing room above page dots");
             Require(dotted.PipHeight >= 2.0F &&
                         dotted.PipTopY + dotted.PipHeight <= dotted.CapsuleMaxY - 2.0F,
                     "Wave 44A: page dots stay cleanly tucked inside capsule bottom rim");
-            // Value text lift must stay subtle (much tighter than the old 0.16 * stepH shift).
             const float lift = midY - dotted.TextCenterY;
-            Require(lift >= 1.5F && lift <= dotted.CapsuleHeight * 0.085F,
-                    "Wave 44A: dotted stepper value text stays closely aligned with sibling rows");
+            Require(lift >= 3.0F && lift <= dotted.CapsuleHeight * 0.13F,
+                    "Wave 44A: dotted stepper value text lift stays well-balanced with sibling rows");
+
+            // Signed slider center zero tick must extend cleanly above and below the circular knob
+            // (even when selected and resting on 0%) while staying inside row bounds.
+            const float trackH = std::max(6.0F, std::round(m.RowHeight * 0.14F));
+            const float baseThumbR = std::max(6.5F, trackH * 1.15F);
+            const float selThumbR = baseThumbR * 1.10F;
+            const float tickHalfH = ComputeSliderZeroTickHalfHeight(trackH, baseThumbR, m.RowHeight);
+            Require(tickHalfH >= selThumbR + 2.5F && tickHalfH <= m.RowHeight * 0.36F + 0.5F,
+                    "Wave 44A: signed slider center zero tick remains cleanly visible past selected knob at 0%");
         }
     }
 
