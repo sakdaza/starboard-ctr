@@ -6326,6 +6326,40 @@ int main() {
                                         HandheldClockController::kRamStepUpDrsGraceFrames,
                                 "2nd GPU-bound tailLate within 150 frames escalates RAM to 1600 with 12-frame grace");
 
+                        // While at 1600 MHz RAM, sustained tailLate at 12.7 ms (76% < 78% step-down)
+                        // must NEVER step RAM back down to 1331 MHz mid-overload.
+                        for (uint32_t i = 0U; i < HandheldClockController::kRamStepDownFrames + 60U; ++i) {
+                            Require(ramTailCtrl.Update(false, 12.7, kBudget, false, false,
+                                                       HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                       false, true, false) == kApmHandheldGpu460Ram1600,
+                                    "active tailLate must block RAM 1600 -> 1331 step-down even when busy < 78%");
+                        }
+                        // Once tailLate clears and load stays < 78%, RAM cleanly returns to 1331 MHz.
+                        uint32_t lastCfg = kApmHandheldGpu460Ram1600;
+                        for (uint32_t i = 0U; i < HandheldClockController::kRamStepDownFrames + 10U; ++i) {
+                            lastCfg = ramTailCtrl.Update(false, 12.0, kBudget, false, false,
+                                                         HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                         false, false, false);
+                        }
+                        Require(lastCfg == kApmHandheldGpu460Ram1331,
+                                "RAM cleanly steps back down to 1331 MHz after tailLate clears");
+
+                        // Mid-heavy tailLate (12.5 ms = 75% >= 72%, e.g. 12.5 ms busy + 3 ms idle)
+                        // also escalates RAM to 1600 on 2nd hit within 150 frames.
+                        HandheldClockController ramMidTailCtrl;
+                        for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                            (void)ramMidTailCtrl.Update(false, 12.5, kBudget, false, false,
+                                                        HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        Require(ramMidTailCtrl.Update(false, 12.5, kBudget, false, false,
+                                                      HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                      false, true, false) == kApmHandheldGpu460Ram1331,
+                                "1st 75% tailLate holds 1331 MHz");
+                        Require(ramMidTailCtrl.Update(false, 12.5, kBudget, false, false,
+                                                      HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                      false, true, false) == kApmHandheldGpu460Ram1600,
+                                "2nd 75% tailLate within 150 frames escalates RAM to 1600 MHz");
+
                         // CPU-bound interpDropped (6.0 ms = 36% < 65%) ignores RAM 1600;
                         // GPU-bound interpDropped (11.5 ms = 69% >= 65%) escalates on 4th frame.
                         HandheldClockController ramInterpCtrl;

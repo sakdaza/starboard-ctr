@@ -2372,15 +2372,19 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
         std::memcpy(&marks[i].At, reports + (4U + i) * kTimestampBytes + 8U, sizeof(marks[i].At));
     }
     const GpuSceneSplit parts = SplitGpuScene(start, t[1], std::span<const GpuSceneMark>(marks.data(), markCount));
-    // Classify early-tail lateness from this frame's actual GPU busy work
-    // (parts.Busy() + tail, excluding queue overlap behind the previous frame
-    // and idle gaps between submitted parts) so healthy ~10-11 ms pipelined
-    // 60 FPS frames never trip TailLate and trap DRS at MinScale.
+    const uint64_t idle = GpuTicksToNs(parts.Idle());
+    // Classify early-tail lateness from this frame's GPU work plus any mid-scene
+    // EarlySubmit idle hole (parts.Busy() + idle + tail, still excluding queue
+    // overlap behind the previous frame). Healthy ~10-14 ms frames with negligible
+    // idle stay filtered out, while a 12.8 ms busy + 2.9 ms idle = 15.7-18.1 ms
+    // frame that misses TailFence before swap is reported as tailLate instead of
+    // hidden as late_scene_frames=0.
     const uint64_t actualBusyNs = GpuTicksToNs(parts.Busy()) + tail;
+    const uint64_t effectiveSpanNs = actualBusyNs + idle;
     const bool tailLate = slot.TailFenceArmed
                               ? Deko3dIsEarlyTailLate(slot.TailFinishedBeforeSwap,
                                                       gpuAcquireWaitNs, tail,
-                                                      actualBusyNs)
+                                                      effectiveSpanNs)
                               : (t[2] < t[1] || t[2] - t[1] < kLateSceneGapTicks);
     if (tailLate) {
         gPerfLateSceneFrames.fetch_add(1, std::memory_order_relaxed);
@@ -2396,7 +2400,6 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
             gPerfMarkNs[kind].fetch_add(GpuTicksToNs(parts.Ticks[kind]), std::memory_order_relaxed);
         }
     }
-    const uint64_t idle = GpuTicksToNs(parts.Idle());
     gPerfIdleNs.fetch_add(idle, std::memory_order_relaxed);
     // scene_ms counts from the frame's own top (a wait behind the previous
     // frame included, as before), without the waits between parts.

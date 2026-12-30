@@ -3089,6 +3089,27 @@ void TestDeko3dLatencyDefaults() {
                 !Deko3dIsEarlyTailLate(false, 0ULL, tailNs, actualBusyNs),
             "pipelined overlap behind previous frame must not inflate early-tail busy classification");
   }
+  // Mid-scene EarlySubmit GPU idle hole: when actual GPU busy is 12.8 ms (< 15.4 ms)
+  // but an EarlySubmit idle stall of 2.9 ms stretches the total GPU span to 15.7 ms
+  // and TailFence missed before swap, Deko3dIsEarlyTailLate must report late (never
+  // hiding real 16.5-18.1 ms missed scanouts as late_scene_frames=0).
+  {
+    const uint64_t ticksPerMs = 1'000'000ULL;
+    const uint64_t t0 = 200U * ticksPerMs;
+    const uint64_t t1 = t0 + 15'000'000ULL; // 12.1 ms busy + 2.9 ms idle
+    const uint64_t tailNs = 700'000ULL;     // 0.7 ms tail -> 12.8 ms busy, 15.7 ms span
+    const std::array<GpuSceneMark, 2> marks{{
+        {kGpuMarkDraws, t0 + 3'000'000ULL},
+        {kGpuMarkIdle, t0 + 5'900'000ULL},  // 2.9 ms mid-scene GPU idle gap
+    }};
+    const GpuSceneSplit split = SplitGpuScene(t0, t1, marks);
+    const uint64_t actualBusyNs = split.Busy() + tailNs;
+    const uint64_t effectiveSpanNs = actualBusyNs + split.Idle();
+    Require(actualBusyNs == 12'800'000ULL && split.Idle() == 2'900'000ULL &&
+                effectiveSpanNs == 15'700'000ULL &&
+                Deko3dIsEarlyTailLate(false, 0ULL, tailNs, effectiveSpanNs),
+            "mid-scene GPU idle hole pushing total span >= 15.4 ms must report early_tail_late");
+  }
 
   Require(ResolveDeko3dAlphaZeroDrop(false, ""),
           "alpha zero drop must default on");

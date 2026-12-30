@@ -285,6 +285,7 @@ class HandheldClockController {
     static constexpr double kRamStepUpFraction = 0.86;
     static constexpr double kRamFastStepUpFraction = 1.02;
     static constexpr double kRamDrsStepUpMinUtil = 0.80;
+    static constexpr double kRamTailLateStepUpMinUtil = 0.72;
     static constexpr double kRamInterpDropMinUtil = 0.65;
     static constexpr double kRamStepDownFraction = 0.78;
     static constexpr double kRamDrsStepDownFraction = 0.75;
@@ -975,8 +976,9 @@ class HandheldClockController {
                 mRamInterpDropFrames = 0U;
             }
             // Escalate RAM to 1600 MHz on sporadic GPU-bound late tails
-            // (>= 80% util, 2 hits within 150 frames) before DRS drops.
-            if (tailLate && hasGpuSample && peakSample >= kRamDrsStepUpMinUtil) {
+            // (>= 72% util = >= 12.0 ms at 60 Hz, 2 hits within 150 frames)
+            // before DRS drops or live scanout misses persist at 1331 MHz.
+            if (tailLate && hasGpuSample && peakSample >= kRamTailLateStepUpMinUtil) {
                 if (mRamTailLateWindowCount == 0U) {
                     mRamTailLateWindowFrames = 0U;
                 }
@@ -1017,16 +1019,22 @@ class HandheldClockController {
         const bool canStepDownWhileDrs =
             drsDropped && downUtil < kRamDrsStepDownFraction && peakSafeWhileDrs;
         if (canStepDownNormal || canStepDownWhileDrs) {
-            ++mRamLowFrames;
-            const uint32_t requiredFrames =
-                drsDropped ? kRamDrsStepDownFrames : kRamStepDownFrames;
-            if (mRamLowFrames >= requiredFrames) {
-                mRam1600 = false;
-                mRamStepUpGraceFrames = 0U;
-                mRamLowFrames = 0U;
-                mGpuLowFrames = 0U;
-                ResetSmoothedUtil();
-                ResetPairWindow();
+            if (!tailLate && !interpDropped) {
+                ++mRamLowFrames;
+                const uint32_t requiredFrames =
+                    drsDropped ? kRamDrsStepDownFrames : kRamStepDownFrames;
+                if (mRamLowFrames >= requiredFrames) {
+                    mRam1600 = false;
+                    mRamStepUpGraceFrames = 0U;
+                    mRamLowFrames = 0U;
+                    mGpuLowFrames = 0U;
+                    ResetSmoothedUtil();
+                    ResetPairWindow();
+                }
+            } else {
+                mRamLowFrames = (mRamLowFrames > kGpuLowFrameTransientPenalty)
+                                    ? (mRamLowFrames - kGpuLowFrameTransientPenalty)
+                                    : 0U;
             }
         } else {
             mRamLowFrames = 0U;

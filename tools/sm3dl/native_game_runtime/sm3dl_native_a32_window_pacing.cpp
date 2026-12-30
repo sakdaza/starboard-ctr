@@ -607,8 +607,12 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
       dynamicResolution.ResetOutlierStreak();
     }
     // Both sides of a frame overlap the neighbouring frames: the pair fits
-    // only if each fits.
-    observe(result.Kind, std::max(result.Milliseconds, result.CpuMilliseconds));
+    // only if each fits. Skip suppressed stage-load / transition / shader-compile
+    // / upload-burst frames so 30+ ms cold spikes never pollute interpolation
+    // pacing and drop in-between frames right at course entry.
+    if (!suppressDrsSample) {
+      observe(result.Kind, std::max(result.Milliseconds, result.CpuMilliseconds));
+    }
   };
   timer.Poll([&](const Sm3dlNativeGame::NativeGpuFrameTime &result) {
     onGpuResult(result, false, suppressDrsNow);
@@ -650,7 +654,9 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     // No GPU clock (yet): render-thread time only. The swap is left out:
     // it includes the vsync wait, which made every pair look over budget
     // in the first seconds and dropped in-between frames that fit.
-    observe(kind, costCpuMs);
+    if (!suppressDrsNow) {
+      observe(kind, costCpuMs);
+    }
   }
   std::lock_guard lock(interpolationPerfMutex);
   auto &perf = interpolationPerf;
