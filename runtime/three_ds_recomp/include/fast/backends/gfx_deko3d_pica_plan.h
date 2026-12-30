@@ -120,16 +120,18 @@ inline constexpr float kPicaDrsMaxAnisotropy = 4.0F;
 
 // Packs the 2-bit upscale mode (0..3), 2-bit DRS LOD bias magnitude (0..3),
 // smooth-2D-artwork flag (bit 4), native multi-mip bump-map flag (bit 5),
-// and alpha-test cutout flag (bit 6) into PicaTextureKey::UpscaleMode without
-// growing the 32-byte L1 key.
+// alpha-test cutout flag (bit 6), and 2D UI texture flag (bit 7) into
+// PicaTextureKey::UpscaleMode without growing the 32-byte L1 key.
 [[nodiscard]] constexpr uint8_t PackPicaTextureKeyMode(uint8_t upscaleMode, int8_t drsLodBiasQuarters,
                                                        bool smooth2dArtwork = false,
                                                        bool bumpMapMipBoost = false,
-                                                       bool alphaTestCutout = false) noexcept {
+                                                       bool alphaTestCutout = false,
+                                                       bool uiTexture = false) noexcept {
     const int clamped = std::clamp<int>(drsLodBiasQuarters, static_cast<int>(kPicaMinDrsLodBiasQuarters), 0);
     const uint8_t biasCode = static_cast<uint8_t>(-clamped) & 0x3U;
     return static_cast<uint8_t>((upscaleMode & 0x3U) | (biasCode << 2U) | (smooth2dArtwork ? 0x10U : 0U) |
-                                (bumpMapMipBoost ? 0x20U : 0U) | (alphaTestCutout ? 0x40U : 0U));
+                                (bumpMapMipBoost ? 0x20U : 0U) | (alphaTestCutout ? 0x40U : 0U) |
+                                (uiTexture ? 0x80U : 0U));
 }
 
 // Hardware anisotropic filtering (config/deko3d_aniso: "0" off, "2"/"4"/"8"/
@@ -224,11 +226,16 @@ inline constexpr int8_t kPicaNativeBumpMapMipLodBiasQuarters = -2;
 // [-1.0, 4.0] clamp) for multi-mip alpha-atlas font sheets so 720p dialogue and
 // intro text samples crisp Mip0 instead of 2x2 box-blurred Mip1/Mip2.
 inline constexpr int8_t kPicaAlphaAtlasMipLodBiasQuarters = -3;
-// Neutral LOD bias (0.00 = 0 quarters) for large (> 512px) multi-mip upscaled
-// HD pack world textures so 1024px+ foliage, grass, and oblique detail sample
-// cleanly under trilinear + anisotropic filtering without Nyquist shimmer or
-// L2 cache thrash.
-inline constexpr int8_t kPicaReplacementWorldMipLodBiasQuarters = 0;
+// Negative LOD bias (-0.75 = -3 quarters, matching alpha-atlas font sheets) for
+// multi-mip upscaled 2D color UI atlases so downscaled or relocated 4K HUD and
+// menu sheets sample crisp Mip0 instead of 2x2 box-blurred sRGB Mip1/Mip2.
+inline constexpr int8_t kPicaReplacementUiMipLodBiasQuarters = -3;
+// Moderate negative LOD bias (-0.50 = -2 quarters) for large (> 512px) multi-mip
+// opaque upscaled HD pack world textures (1024x1024, 2048x1024, 2048x2048):
+// offsets Maxwell isotropic L2 gradient LOD (+0.50 mip levels above PICA200
+// L_inf) on oblique floors, walls, and terrain while alpha-test cutouts stay
+// strictly at 0.00 to prevent foliage/grass Nyquist shimmer.
+inline constexpr int8_t kPicaReplacementWorldMipLodBiasQuarters = -2;
 // Moderate negative LOD bias (-0.50 = -2 quarters) for <= 512x512 multi-mip
 // opaque upscaled HD pack world textures: offsets Maxwell L2 gradient LOD
 // (+0.50 mip levels above PICA200 L_inf) so medium rock/brick/soil textures
@@ -239,13 +246,14 @@ inline constexpr uint32_t kPicaMediumWorldMipLodBiasMaxDim = 512U;
 // Custom texture-pack replacements upload either a single level or a full
 // pre-generated mip chain. Upscaled HD sheets promote Nearest to Linear so
 // non-integer scaling does not skip texels, and multi-level replacements
-// enable linear mip filtering with size-aware (or cutout-safe 0) world bias.
+// enable linear mip filtering with UI/world-aware (and cutout-safe 0) LOD bias.
 [[nodiscard]] constexpr PicaSamplerKey MakePicaReplacementSamplerKey(const Renderer3ds::PicaTextureView& texture,
                                                                      uint32_t replacementWidth,
                                                                      uint32_t replacementHeight,
                                                                      uint32_t replacementMipLevels = 1U,
                                                                      int8_t drsLodBiasQuarters = 0,
-                                                                     bool alphaTestCutout = false) noexcept {
+                                                                     bool alphaTestCutout = false,
+                                                                     bool uiTexture = false) noexcept {
     const uint32_t mipLevels = std::clamp<uint32_t>(replacementMipLevels, 1U, kMaxPicaMipLevels);
     PicaSamplerKey key = MakePicaSamplerKey(texture, mipLevels);
     const bool isUpscaledReplacement =
@@ -260,22 +268,27 @@ inline constexpr uint32_t kPicaMediumWorldMipLodBiasMaxDim = 512U;
         key.MaxLevel = static_cast<uint8_t>(mipLevels - 1U);
         // Clamp guest PICA LOD bias (both positive blur and negative sharpen
         // authored for tiny native 3DS textures) to 0 on multi-level HD pack
-        // replacements. Multi-mip alpha-atlas font sheets apply -0.75 LOD bias
-        // (-3 quarters), <= 512x512 opaque upscaled world replacements apply
-        // -0.50 (-2 quarters) to offset Maxwell L2 gradient LOD, while > 512px
-        // world replacements and all alpha-test cutouts stay neutral (0.00).
+        // replacements. Multi-mip alpha-atlas font sheets and upscaled 2D UI
+        // color atlases apply -0.75 LOD bias (-3 quarters), non-cutout opaque
+        // upscaled world replacements (both <= 512px and > 512px) apply -0.50
+        // (-2 quarters) to offset Maxwell L2 gradient LOD, while 3D alpha-test
+        // cutouts and non-upscaled 1:1 replacements stay neutral (0.00).
         key.LodBiasRaw = 0;
         (void)drsLodBiasQuarters;
         if (IsPicaAlphaAtlasFormat(texture.NativeFormat)) {
             key.DrsLodBiasQuarters = kPicaAlphaAtlasMipLodBiasQuarters;
         } else if (isUpscaledReplacement) {
-            const bool mediumOpaqueWorld = !alphaTestCutout &&
-                                           replacementWidth <= kPicaMediumWorldMipLodBiasMaxDim &&
-                                           replacementHeight <= kPicaMediumWorldMipLodBiasMaxDim;
-            key.DrsLodBiasQuarters = alphaTestCutout
-                                         ? int8_t{0}
-                                         : (mediumOpaqueWorld ? kPicaReplacementMediumWorldMipLodBiasQuarters
-                                                              : kPicaReplacementWorldMipLodBiasQuarters);
+            if (uiTexture) {
+                key.DrsLodBiasQuarters = kPicaReplacementUiMipLodBiasQuarters;
+            } else {
+                const bool mediumOpaqueWorld = !alphaTestCutout &&
+                                               replacementWidth <= kPicaMediumWorldMipLodBiasMaxDim &&
+                                               replacementHeight <= kPicaMediumWorldMipLodBiasMaxDim;
+                key.DrsLodBiasQuarters = alphaTestCutout
+                                             ? int8_t{0}
+                                             : (mediumOpaqueWorld ? kPicaReplacementMediumWorldMipLodBiasQuarters
+                                                                  : kPicaReplacementWorldMipLodBiasQuarters);
+            }
         } else {
             key.DrsLodBiasQuarters = 0;
         }

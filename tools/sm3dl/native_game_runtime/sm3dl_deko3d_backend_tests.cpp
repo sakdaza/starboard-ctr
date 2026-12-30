@@ -481,14 +481,17 @@ void TestSamplerAndTextureKeys() {
   const auto hdPackMips = MakePicaReplacementSamplerKey(blurred, 512, 256, 6);
   const auto hdPackLargeMips = MakePicaReplacementSamplerKey(blurred, 1024, 1024, 6);
   const auto hdPackCutoutMips = MakePicaReplacementSamplerKey(blurred, 512, 256, 6, 0, true);
+  const auto hdPackUiMips = MakePicaReplacementSamplerKey(blurred, 1024, 1024, 3, 0, false, true);
   Require(hdPackMips.MinLinear && hdPackMips.MagLinear && hdPackMips.Mip == PicaMipFilter::Linear &&
               hdPackMips.MinLevel == 0 && hdPackMips.MaxLevel == 5 && hdPackMips.LodBiasRaw == 0 &&
               hdPackMips.DrsLodBiasQuarters == Fast::Deko3d::kPicaReplacementMediumWorldMipLodBiasQuarters &&
               hdPackMips.DrsLodBiasQuarters == -2 &&
               hdPackLargeMips.DrsLodBiasQuarters == Fast::Deko3d::kPicaReplacementWorldMipLodBiasQuarters &&
-              hdPackLargeMips.DrsLodBiasQuarters == 0 &&
-              hdPackCutoutMips.DrsLodBiasQuarters == 0,
-          "HD replacement with mip chain enables linear mip filtering, applies -0.50 on <=512x512 opaque world, and keeps >512px and cutouts at 0.00");
+              hdPackLargeMips.DrsLodBiasQuarters == -2 &&
+              hdPackCutoutMips.DrsLodBiasQuarters == 0 &&
+              hdPackUiMips.DrsLodBiasQuarters == Fast::Deko3d::kPicaReplacementUiMipLodBiasQuarters &&
+              hdPackUiMips.DrsLodBiasQuarters == -3,
+          "HD replacement with mip chain enables linear mip filtering, applies -0.50 on opaque world (<=512px and >512px), -0.75 on upscaled 2D UI, and keeps cutouts at 0.00");
   // Fix #4: negative guest PICA LOD bias (authored for tiny 64x64 3DS textures)
   // is clamped to 0 on multi-level HD pack replacements to stop 4K ground/moss
   // shimmer, while native 3DS textures keep their exact guest LOD bias.
@@ -5270,17 +5273,22 @@ void TestDrsMipLodBiasAndFxaaPolicy() {
   const auto largeRepl = MakePicaReplacementSamplerKey(view, 1024U, 1024U, 6U, 0);
   const auto drsRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 6U, -3);
   const auto cutoutRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 6U, -3, true);
+  const auto largeCutoutRepl = MakePicaReplacementSamplerKey(view, 2048U, 2048U, 6U, -3, true);
+  const auto uiRepl = MakePicaReplacementSamplerKey(view, 1024U, 1024U, 3U, 0, false, true);
   const auto sameSizeMipsRepl = MakePicaReplacementSamplerKey(view, 128U, 128U, 6U, -3);
   const auto singleLevelRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 1U, -3);
   Require(nativeRepl.DrsLodBiasQuarters == kPicaReplacementMediumWorldMipLodBiasQuarters &&
               nativeRepl.DrsLodBiasQuarters == -2 &&
               drsRepl.DrsLodBiasQuarters == kPicaReplacementMediumWorldMipLodBiasQuarters &&
               largeRepl.DrsLodBiasQuarters == kPicaReplacementWorldMipLodBiasQuarters &&
-              largeRepl.DrsLodBiasQuarters == 0 &&
+              largeRepl.DrsLodBiasQuarters == -2 &&
               cutoutRepl.DrsLodBiasQuarters == 0 &&
+              largeCutoutRepl.DrsLodBiasQuarters == 0 &&
+              uiRepl.DrsLodBiasQuarters == kPicaReplacementUiMipLodBiasQuarters &&
+              uiRepl.DrsLodBiasQuarters == -3 &&
               sameSizeMipsRepl.DrsLodBiasQuarters == 0 &&
               singleLevelRepl.DrsLodBiasQuarters == 0,
-          "multi-level upscaled HD world replacements apply -0.50 on <=512x512 opaque world while keeping >512px/cutouts/1x/single-mip at 0");
+          "multi-level upscaled HD replacements apply -0.50 on opaque world (<=512px and >512px), -0.75 on 2D UI, while keeping cutouts/1x/single-mip at 0");
   PicaSamplerKey negativeBiasKey = nativeRepl;
   negativeBiasKey.DrsLodBiasQuarters = -3;
   PicaSamplerKeyHash samplerHash;
@@ -10705,12 +10713,15 @@ int main() {
           const auto worldCutoutKey = MakePicaReplacementSamplerKey(worldView, 2048U, 2048U, 5U, -3, true);
           const auto world1xKey = MakePicaReplacementSamplerKey(worldView, 256U, 256U, 5U, -3);
           const auto worldSingleKey = MakePicaReplacementSamplerKey(worldView, 2048U, 2048U, 1U, -3);
+          const auto uiColorKey = MakePicaReplacementSamplerKey(worldView, 2048U, 2048U, 3U, 0, false, true);
           Require(worldKey.DrsLodBiasQuarters == kPicaReplacementWorldMipLodBiasQuarters &&
-                      worldKey.DrsLodBiasQuarters == 0 &&
+                      worldKey.DrsLodBiasQuarters == -2 &&
                       worldCutoutKey.DrsLodBiasQuarters == 0 &&
                       world1xKey.DrsLodBiasQuarters == 0 &&
-                      worldSingleKey.DrsLodBiasQuarters == 0,
-                  "MakePicaReplacementSamplerKey uses neutral 0.00 LOD bias on multi-mip upscaled world packs, cutouts, and 1x/single-mip");
+                      worldSingleKey.DrsLodBiasQuarters == 0 &&
+                      uiColorKey.DrsLodBiasQuarters == kPicaReplacementUiMipLodBiasQuarters &&
+                      uiColorKey.DrsLodBiasQuarters == -3,
+                  "MakePicaReplacementSamplerKey applies -0.50 on >512px opaque world, -0.75 on 2D UI, and 0.00 on cutouts/1x/single-mip");
         }
         using namespace Sm3dl::Renderer;
         const auto uiLimits = ResolveSwitchTexturePackLimits(true, 256U, 256U, 0U);
@@ -12481,16 +12492,17 @@ int main() {
           Fast::Renderer3ds::PicaTextureView fontTex = worldTex;
           fontTex.NativeFormat = 11U;
           const auto hdFontKey = MakePicaReplacementSamplerKey(fontTex, 1024U, 1024U, 3U, 0);
-          Require(kPicaReplacementWorldMipLodBiasQuarters == 0 &&
+          Require(kPicaReplacementWorldMipLodBiasQuarters == -2 &&
                       Fast::Deko3d::kPicaReplacementMediumWorldMipLodBiasQuarters == -2 &&
-                      hdWorldKey.DrsLodBiasQuarters == 0 &&
+                      Fast::Deko3d::kPicaReplacementUiMipLodBiasQuarters == -3 &&
+                      hdWorldKey.DrsLodBiasQuarters == -2 &&
                       hdMediumWorldKey.DrsLodBiasQuarters == -2 &&
                       hdMediumCutoutKey.DrsLodBiasQuarters == 0 &&
                       hdCutoutKey.DrsLodBiasQuarters == 0 &&
                       same1xWorldKey.DrsLodBiasQuarters == 0 &&
                       singleMipHdKey.DrsLodBiasQuarters == 0 &&
                       hdFontKey.DrsLodBiasQuarters == kPicaAlphaAtlasMipLodBiasQuarters,
-                  "multi-mip upscaled HD world replacements apply -0.50 on <=512x512 opaque world, 0.00 on >512px and cutouts, and -0.75 on alpha-atlas fonts");
+                  "multi-mip upscaled HD world replacements apply -0.50 on opaque world (<=512px and >512px), 0.00 on cutouts/1x/single-mip, and -0.75 on alpha-atlas fonts");
 
           // BC7 texcache-backed world limit allows 2048px (4 MiB in BC7) except in
           // constrained applet mode or when TextureCacheEnabled is false.
@@ -14905,6 +14917,55 @@ int main() {
               "Wave B2: discard stages never qualify as the pass-2 color stage");
     }
     std::puts("sm3dl_deko3d_backend_tests: Wave B2 cutout two-pass: ok");
+  }
+  // Wave 29A: 4K 2D color UI atlas LOD bias (-0.75 / -3 quarters), >512px opaque
+  // world LOD bias (-0.50 / -2 quarters) with strict cutout protection, and
+  // PackPicaTextureKeyMode bit-7 L1 cache isolation for uiTexture.
+  {
+    using namespace Fast::Deko3d;
+    Fast::Renderer3ds::PicaTextureView colorAtlas{};
+    colorAtlas.Width = 256U;
+    colorAtlas.Height = 256U;
+    colorAtlas.NativeFormat = 0U; // RGBA8 color UI / world texture
+    colorAtlas.MinLinear = true;
+    colorAtlas.MagLinear = true;
+    colorAtlas.MipLinear = true;
+
+    // 2D UI upscaled color atlases (with or without alpha test) get -0.75 (-3 quarters)
+    // when multi-mip, and 0 when 1:1 or single-mip.
+    const auto ui4kMips = MakePicaReplacementSamplerKey(colorAtlas, 2048U, 2048U, 3U, 0, false, true);
+    const auto ui4kAlphaTestMips = MakePicaReplacementSamplerKey(colorAtlas, 2048U, 2048U, 3U, 0, true, true);
+    const auto ui1xMips = MakePicaReplacementSamplerKey(colorAtlas, 256U, 256U, 3U, 0, false, true);
+    const auto ui4kSingleMip = MakePicaReplacementSamplerKey(colorAtlas, 2048U, 2048U, 1U, 0, false, true);
+    Require(ui4kMips.DrsLodBiasQuarters == kPicaReplacementUiMipLodBiasQuarters &&
+                ui4kMips.DrsLodBiasQuarters == -3 &&
+                ui4kAlphaTestMips.DrsLodBiasQuarters == -3 &&
+                ui1xMips.DrsLodBiasQuarters == 0 &&
+                ui4kSingleMip.DrsLodBiasQuarters == 0,
+            "Wave 29A: upscaled multi-mip 2D color UI replacements get -0.75 (-3 quarters) LOD bias");
+
+    // >512px opaque world textures (1024x1024, 2048x1024, 2048x2048) get -0.50 (-2 quarters),
+    // while alpha-tested world cutouts stay strictly at 0.00 to avoid foliage shimmer.
+    for (const std::pair<uint32_t, uint32_t> dims :
+         std::array<std::pair<uint32_t, uint32_t>, 3>{{{1024U, 1024U}, {2048U, 1024U}, {2048U, 2048U}}}) {
+      const auto opaqueWorld =
+          MakePicaReplacementSamplerKey(colorAtlas, dims.first, dims.second, 6U, 0, false, false);
+      const auto cutoutWorld =
+          MakePicaReplacementSamplerKey(colorAtlas, dims.first, dims.second, 6U, 0, true, false);
+      Require(opaqueWorld.DrsLodBiasQuarters == -2 && cutoutWorld.DrsLodBiasQuarters == 0,
+              "Wave 29A: >512px opaque world replacements apply -0.50 while cutouts stay 0.00");
+    }
+
+    // L1 cache mode byte bit 7 isolates uiTexture=true from uiTexture=false without
+    // colliding with upscale mode, DRS bias, smooth2d, bump, or alphaTestCutout bits.
+    const uint8_t worldMode = PackPicaTextureKeyMode(3U, -2, true, true, true, false);
+    const uint8_t uiMode = PackPicaTextureKeyMode(3U, -2, true, true, true, true);
+    const auto l1World = MakePicaTextureKey(colorAtlas, 0x99887766ULL, worldMode);
+    const auto l1Ui = MakePicaTextureKey(colorAtlas, 0x99887766ULL, uiMode);
+    Require((worldMode & 0x80U) == 0U && (uiMode & 0x80U) == 0x80U &&
+                (worldMode & 0x7FU) == (uiMode & 0x7FU) && !(l1World == l1Ui),
+            "Wave 29A: PackPicaTextureKeyMode bit 7 isolates 2D UI vs 3D world L1 entries cleanly");
+    std::puts("sm3dl_deko3d_backend_tests: Wave 29A UI/world mip LOD bias: ok");
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;

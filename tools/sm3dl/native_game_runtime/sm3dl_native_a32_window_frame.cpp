@@ -4316,6 +4316,23 @@ bool NativeA32WindowSession::RunFrame() {
       pairModeEligible && !guestRefreshInterrupted,
       guestRefreshesRunThisPass, hostFrameCompletedStep,
       stepsCompletedThisPass, lastRefreshCompletedStep, passStepWorkMs);
+  // Build a fresh, self-owned paired in-between ImDrawData on the game thread
+  // right after gui->EndDraw() when a TitleNativeOverlay is active and visible
+  // (and neither Settings nor Mii picker is open), advancing overlay time by
+  // +1/60 s at visualAlpha = 0.5 while preserving step foreground chrome so
+  // native overlays animate smoothly at 60 Hz in fps60_pair mode with zero
+  // render-thread ImGui contention.
+  std::function<void()> pairedInBetweenGuiReplay;
+  if (pairPass && guiFrameActive && titleOverlayVisibleForFrame &&
+      !settingsMenuOpen && !miiPickerOpen && preparationScreen.Done() &&
+      fast3dGui != nullptr) {
+    if (auto pairedDrawData =
+            Sm3dlNativeGame::SettingsMenuRuntime::BuildPairedTitleOverlayDrawData(
+                width, height, titleOverlaySeconds + (1.0 / 60.0), 0.5F)) {
+      pairedInBetweenGuiReplay =
+          fast3dGui->MakeDeferredGuiReplay(std::move(pairedDrawData));
+    }
+  }
   // Track single-step parity independently of pairModeEligible so
   // predictedDelayBucket stays exact even when fps60_pair=0 or early_frame_slot=1.
   if (!guestInterpolationEnabled) {
@@ -4364,6 +4381,7 @@ bool NativeA32WindowSession::RunFrame() {
                        recordHeadroom = delayEligible,
                        passToken = thisPassToken,
                        pairElapsedSeconds = presentationElapsedSeconds,
+                       pairedInBetweenGuiReplay = std::move(pairedInBetweenGuiReplay),
                        forcedScreenshot = std::exchange(pendingForcedScreenshot, {})] {
     const uint64_t workerIdleNow = renderStream.GetWaitStats().WorkerIdleNanoseconds;
     const double renderIdleMs =
@@ -4555,7 +4573,7 @@ bool NativeA32WindowSession::RunFrame() {
     if (pairing) {
       PresentPairedInBetweenPicture(width, height, presentationSerial + 1U,
                                     pairElapsedSeconds + 1.0 / 60.0,
-                                    spikeGuestFrame);
+                                    spikeGuestFrame, pairedInBetweenGuiReplay);
       const auto pairSwappedAt = std::chrono::steady_clock::now();
       if (leadMode == 0) inputLatency.InBetweenPresented(pollTime, pairSwappedAt);
       if (leadMode == 1) inputLatency.FullPresented(pollTime, pairSwappedAt);

@@ -1,5 +1,8 @@
 #include "ctr_widescreen_filter.h"
+#include "ctr_flat_rows_classifier.h"
 #include "ctr_widescreen_measure.h"
+
+#include "fast/backends/pica_ab_cycle.h"
 
 namespace Sm3dlNativeGame {
 
@@ -9,7 +12,9 @@ CtrWidescreenFilter::CtrWidescreenFilter(Sm3dlNativePicaSubmissionQueue& queue,
     : mQueue(queue),
       mMemory(memory),
       mWideFactor(wideFactor > 1.0F ? wideFactor : 1.0F),
-      mMeasureMemo(std::make_unique<CtrWidescreenMeasureDetail::NdcBoundsMemoCache>()) {
+      mMeasureMemo(std::make_unique<CtrWidescreenMeasureDetail::NdcBoundsMemoCache>()),
+      mFlatRows(CtrFlatRowsDetail::FlatRowsConfigured()),
+      mFlatRowsClassifier(std::make_unique<CtrFlatRowsClassifier>()) {
     mCurrentSubtitleRawMinTop.fill(kCtrLowerScreenHeight);
 }
 
@@ -19,6 +24,23 @@ const CtrWidescreenMeasureDetail::MemoStats& CtrWidescreenFilter::MeasureMemoSta
     return mMeasureMemo->Stats();
 }
 
+bool CtrWidescreenFilter::FlatRowsActive() const noexcept {
+    return mFlatRows != Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kFlat);
+}
+
+uint64_t CtrWidescreenFilter::FlatRowsMemoHits() const noexcept {
+    const auto& s = mFlatRowsClassifier->GetStats();
+    return s.StaticHits + s.DynamicMemoHits;
+}
+
+uint64_t CtrWidescreenFilter::FlatRowsMemoMisses() const noexcept {
+    return mFlatRowsClassifier->GetStats().DynamicMemoMisses;
+}
+
+uint64_t CtrWidescreenFilter::FlatRowsVertexEvaluations() const noexcept {
+    return mFlatRowsClassifier->GetStats().VertexEvaluations;
+}
+
 void CtrWidescreenFilter::BeginCommandListBatch() {
     mMeasureMemo->BeginBatch();
     mQueue.BeginCommandListBatch();
@@ -26,6 +48,50 @@ void CtrWidescreenFilter::BeginCommandListBatch() {
 
 void CtrWidescreenFilter::ClearMeasureMemo() noexcept {
     mMeasureMemo->Clear();
+    mFlatRowsClassifier->Clear();
+}
+
+void CtrWidescreenFilter::NoteFlatRows(const std::array<uint32_t, 0x300>& registers,
+                                       const Sm3dlPicaShaderState& shader,
+                                       const std::array<std::array<float, 4>, 96>& floatUniforms,
+                                       const std::array<std::array<float, 4>, 16>& defaultAttrs,
+                                       bool indexed,
+                                       const Sm3dlPicaRegisterFile* pagedRegisters) {
+    const uint32_t rawVertexCount = registers[0x228U];
+    if (rawVertexCount == 0U) {
+        return;
+    }
+    const PositionRegInfo posInfo = FindPositionOutput(registers);
+    if (!posInfo.Found) {
+        return;
+    }
+    uint32_t positionComponents = 0U;
+    for (const uint8_t component : posInfo.Component) {
+        positionComponents |= 1U << (component & 3U);
+    }
+
+    Sm3dlPicaFlatRowFacts facts{};
+    if (mFlatRowsClassifier->TryClassifyStatic(registers, shader, posInfo.Register, positionComponents, facts)) {
+        mQueue.SetNextDrawFlatRows(facts);
+        ++mStats.FlatRowsTaggedDraws;
+        return;
+    }
+
+    if (rawVertexCount > CtrFlatRowsDetail::kMaximumFlatRowVertices) {
+        return;
+    }
+    constexpr uint8_t kFlatDynamicGroups =
+        CtrWidescreenMeasureDetail::kDirtyVertexInput |
+        CtrWidescreenMeasureDetail::kDirtyShaderInterface;
+    if (!EnsureScratchGroupsDecoded(kFlatDynamicGroups, registers, indexed, pagedRegisters)) {
+        return;
+    }
+    if (mFlatRowsClassifier->ClassifyDynamic<CtrWidescreenMeasureDetail::DrawVertexFetcher>(
+            registers, shader, floatUniforms, defaultAttrs, mDecodedTracker.State(), mMemory,
+            posInfo.Register, positionComponents, facts)) {
+        mQueue.SetNextDrawFlatRows(facts);
+        ++mStats.FlatRowsTaggedDraws;
+    }
 }
 
 bool CtrWidescreenFilter::MeasureDrawNdcBounds(const std::array<uint32_t, 0x300>& registers,

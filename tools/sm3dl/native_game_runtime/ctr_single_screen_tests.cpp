@@ -14823,6 +14823,357 @@ int main() {
                     "Wave 27A-1B: normal FinishFrame() without iris clears mPublishedUpperIris cleanly");
         }
     }
+
+    // Wave 29A: CtrWidescreenFilter SsaaHalfX fullscreen 2D recentering,
+    // UpperHudRegion::AnchorToMeasuredCenter, and 60 FPS uniform-matrix 2D UI
+    // NoteFlatRows classification + end-to-end visual transition interpolation.
+    {
+        gSection = "ctr-widescreen-wave29a";
+        NativeA32Memory mem;
+        std::string mapErr;
+        Require(mem.MapRegion({"linear", kGuestBase, kMemorySize, true, false, {}}, &mapErr), mapErr);
+        Sm3dlPicaPhysicalMemoryView view(
+            mem, std::vector<Sm3dlPicaPhysicalMemoryRegion>{{kPhysicalBase, kGuestBase, kMemorySize}});
+        constexpr float kWide = 16.0F / 15.0F;
+
+        auto encF24 = [](float v) -> uint32_t {
+            const uint32_t bits = std::bit_cast<uint32_t>(v);
+            if ((bits & 0x7FFFFFFFU) == 0U) return 0U;
+            return ((bits >> 8U) & 0x800000U) | (((bits & 0x7FFFFFFFU) - 0x20000000U) >> 7U);
+        };
+
+        // Shader with o0 = DP4(c86..c89, v0) [position], o1 = ADD(v1, c10) [texcoord0],
+        // o2 = MOV(c11) [vertex color].
+        Sm3dlPicaShaderState uiShader;
+        uiShader.Swizzles[0] = Asm::Descriptor("x");
+        uiShader.Swizzles[1] = Asm::Descriptor("y");
+        uiShader.Swizzles[2] = Asm::Descriptor("z");
+        uiShader.Swizzles[3] = Asm::Descriptor("w");
+        uiShader.Swizzles[4] = Asm::Descriptor("xyzw");
+        uiShader.SwizzleWordCount = 5U;
+        uiShader.Program[0] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(86U), Asm::V(0), 0);
+        uiShader.Program[1] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(87U), Asm::V(0), 1);
+        uiShader.Program[2] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(88U), Asm::V(0), 2);
+        uiShader.Program[3] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(89U), Asm::V(0), 3);
+        uiShader.Program[4] = Asm::F1(Asm::ADD, Asm::O(1), Asm::C(10U), Asm::V(1), 4);
+        uiShader.Program[5] = Asm::F1(Asm::MOV, Asm::O(2), Asm::C(11U), 0U, 4);
+        uiShader.Program[6] = Asm::F2(Asm::END, 0, 0);
+        uiShader.ProgramWordCount = 7U;
+
+        auto makeQuadPkt = [&](uint32_t vtxOff, float x0, float y0, float x1, float y1,
+                               uint32_t fbW, uint32_t fbH, float vpHalfW, float vpHalfH,
+                               bool perspective, bool depthTested, bool textured) {
+            const float verts[24] = {
+                x0, y0, 0.0F, 1.0F,   0.0F, 0.0F, 0.0F, 1.0F,
+                x1, y0, 0.0F, 1.0F,   1.0F, 0.0F, 0.0F, 1.0F,
+                x1, y1, 0.0F, 1.0F,   1.0F, 1.0F, 0.0F, 1.0F,
+            };
+            Require(mem.WriteBytes(
+                        kGuestBase + vtxOff,
+                        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(verts), sizeof(verts))),
+                    "write wave29a verts");
+            Sm3dlPicaDrawPacket pkt;
+            pkt.VertexShader = uiShader;
+            pkt.VertexShader.FloatUniforms[86] = {1.0F, 0.0F, 0.0F, 0.0F};
+            pkt.VertexShader.FloatUniforms[87] = {0.0F, 1.0F, 0.0F, 0.0F};
+            pkt.VertexShader.FloatUniforms[88] = {0.0F, 0.0F, 1.0F, 0.0F};
+            pkt.VertexShader.FloatUniforms[89] = perspective ? std::array<float, 4>{0.0F, 0.0F, -1.0F, 0.0F}
+                                                             : std::array<float, 4>{0.0F, 0.0F, 0.0F, 1.0F};
+            pkt.VertexShader.FloatUniforms[10] = {0.0F, 0.0F, 0.0F, 0.0F};
+            pkt.VertexShader.FloatUniforms[11] = {1.0F, 1.0F, 1.0F, 1.0F};
+            pkt.Registers[0x11CU] = (kPhysicalBase + kDepthOffset) / 8U;
+            pkt.Registers[0x11DU] = (kPhysicalBase + kColorOffset) / 8U;
+            pkt.Registers[0x11EU] = (fbW & 0x7FFU) | (((fbH - 1U) & 0x3FFU) << 12U) | (1U << 24U);
+            pkt.Registers[0x041U] = encF24(vpHalfW);
+            pkt.Registers[0x043U] = encF24(vpHalfH);
+            pkt.Registers[0x068U] = 0U;
+            pkt.Registers[0x2BDU] = 0x7U; // o0, o1, o2 enabled
+            pkt.Registers[0x050U] = 0x03020100U; // o0 = position.xyzw
+            pkt.Registers[0x051U] = 0x1F1F0D0CU; // o1 = texcoord0.uv
+            pkt.Registers[0x052U] = 0x0B0A0908U; // o2 = color.rgba
+            pkt.Registers[0x080U] = textured ? 1U : 0U;
+            pkt.Registers[0x082U] = (64U << 16U) | 64U;
+            pkt.Registers[0x085U] = (kPhysicalBase + 0x18000U) / 8U;
+            pkt.Registers[0x107U] = depthTested ? 0x1F01U : 0x0F00U;
+            pkt.Registers[0x200U] = (kPhysicalBase / 16U) << 1U;
+            pkt.Registers[0x201U] = 0x000000FFU; // attr0=float4, attr1=float4
+            pkt.Registers[0x202U] = (1U << 28U); // 2 attributes
+            pkt.Registers[0x203U] = vtxOff;
+            pkt.Registers[0x204U] = 0x00000010U; // comp0=attr0, comp1=attr1
+            pkt.Registers[0x205U] = (32U << 16U) | (2U << 28U); // stride 32, 2 components
+            pkt.Registers[0x228U] = 3U;
+            pkt.Registers[0x2B9U] = 1U; // max input attr = 1
+            pkt.Registers[0x2BAU] = 0U;
+            pkt.Registers[0x2BBU] = 0x00000010U; // attr0->v0, attr1->v1
+            return pkt;
+        };
+
+        // 1. SsaaHalfX (2x-SSAA upper 480x400 / 512x400, vpHalfW=240) fullscreen
+        //    2D quad recentering scales expected half-width, tolerance, and shiftX by xScale=2.
+        {
+            Sm3dlNativePicaSubmissionQueue q(view, true);
+            CtrWidescreenFilter wf(q, view, kWide);
+            wf.SetUpperTargetWidth(480U);
+            // Physical PICA X shifted by -0.5 px => logicalShiftX = +0.25 => shiftX = +0.5.
+            // Physical PICA Y shifted by -0.125 px => shiftY = +0.125.
+            const float dxNdc2x = -0.5F / 240.0F;
+            const float dyNdc = -0.125F / 200.0F;
+            auto ssaa480 = makeQuadPkt(kVertexOffset,
+                                       -1.0F + dxNdc2x, -1.0F + dyNdc,
+                                       1.0F + dxNdc2x, 1.0F + dyNdc,
+                                       480U, 400U, 240.0F, 200.0F, false, false, false);
+            auto ssaa512 = makeQuadPkt(kVertexOffset + 0x100U,
+                                       -1.0F + dxNdc2x, -1.0F + dyNdc,
+                                       1.0F + dxNdc2x, 1.0F + dyNdc,
+                                       512U, 400U, 240.0F, 200.0F, false, false, false);
+            auto ssaaCentered = makeQuadPkt(kVertexOffset + 0x200U,
+                                            -1.0F, -1.0F, 1.0F, 1.0F,
+                                            480U, 400U, 240.0F, 200.0F, false, false, false);
+            const float dxNdc1x = -0.25F / 120.0F;
+            auto native1x = makeQuadPkt(kVertexOffset + 0x300U,
+                                        -1.0F + dxNdc1x, -1.0F + dyNdc,
+                                        1.0F + dxNdc1x, 1.0F + dyNdc,
+                                        240U, 400U, 120.0F, 200.0F, false, false, false);
+            Require(wf.SubmitDrawPacket(ssaa480), "ssaa480 submit");
+            Require(wf.SubmitDrawPacket(ssaa512), "ssaa512 submit");
+            Require(wf.SubmitDrawPacket(ssaaCentered), "ssaaCentered submit");
+            Require(wf.SubmitDrawPacket(native1x), "native1x submit");
+            const auto batch = q.TakePendingBatch();
+            Require(batch.Draws.size() == 4U, "wave29a ssaa batch size");
+            Require(Near(batch.Draws[0].State.Viewport.SubpixelShiftX, 0.5F, 1e-3F) &&
+                        Near(batch.Draws[0].State.Viewport.SubpixelShiftY, 0.125F, 1e-3F),
+                    "Wave 29A-1: 480x400 2x-SSAA fullscreen quad must recenter with shiftX = logicalShiftX * 2");
+            Require(Near(batch.Draws[1].State.Viewport.SubpixelShiftX, 0.5F, 1e-3F) &&
+                        Near(batch.Draws[1].State.Viewport.SubpixelShiftY, 0.125F, 1e-3F),
+                    "Wave 29A-1: 512x400 2x-SSAA fullscreen quad must recenter with shiftX = logicalShiftX * 2");
+            Require(Near(batch.Draws[2].State.Viewport.SubpixelShiftX, 0.0F, 1e-4F) &&
+                        Near(batch.Draws[2].State.Viewport.SubpixelShiftY, 0.0F, 1e-4F),
+                    "Wave 29A-1: exact centered 2x-SSAA fullscreen quad needs no shift");
+            Require(Near(batch.Draws[3].State.Viewport.SubpixelShiftX, 0.25F, 1e-3F) &&
+                        Near(batch.Draws[3].State.Viewport.SubpixelShiftY, 0.125F, 1e-3F),
+                    "Wave 29A-1: 1x 240x400 fullscreen quad recentering remains unchanged");
+        }
+
+        // 2. UpperHudRegion::AnchorToMeasuredCenter: short vs long off-center banners
+        //    both relocate identically centered on TargetX (ortho AND perspective).
+        {
+            Sm3dlNativePicaSubmissionQueue q(view, true);
+            CtrWidescreenFilter wf(q, view, kWide);
+            CtrTitleProfile::UpperHudRegion banner{};
+            banner.SrcLeft = 20.0F;
+            banner.SrcTop = 10.0F;
+            banner.SrcRight = 380.0F;
+            banner.SrcBottom = 60.0F;
+            banner.MaxDrawWidth = 360.0F;
+            banner.MaxDrawHeight = 50.0F;
+            banner.AnchorX = 399.0F; // Deliberately wrong fixed anchor; must be ignored.
+            banner.AnchorY = 30.0F;
+            banner.TargetX = 200.0F;
+            banner.TargetY = 24.0F;
+            banner.Scale = 0.80F;
+            banner.WideSide = 0.0F;
+            banner.AnchorToMeasuredCenter = true;
+            wf.SetUpperHudRegions(&banner, 1U);
+
+            auto makeUpperBanner = [&](uint32_t vtxOff, float left, float top, float right, float bottom,
+                                       bool perspective) {
+                const float minX = 1.0F - bottom / 120.0F;
+                const float maxX = 1.0F - top / 120.0F;
+                const float minY = 1.0F - right / 200.0F;
+                const float maxY = 1.0F - left / 200.0F;
+                auto pkt = makeQuadPkt(vtxOff, minX, minY, maxX, maxY,
+                                       240U, 400U, 120.0F, 200.0F, perspective, false, true);
+                if (perspective) {
+                    pkt.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, -0.001F, 1.0F};
+                }
+                return pkt;
+            };
+            // Short banner [150..210] (width 60, center 180) vs long banner [80..360] (width 280, center 220).
+            Require(wf.SubmitDrawPacket(makeUpperBanner(kVertexOffset, 150.0F, 16.0F, 210.0F, 44.0F, false)),
+                    "short ortho banner");
+            Require(wf.SubmitDrawPacket(makeUpperBanner(kVertexOffset + 0x100U, 80.0F, 16.0F, 360.0F, 44.0F, false)),
+                    "long ortho banner");
+            Require(wf.SubmitDrawPacket(makeUpperBanner(kVertexOffset + 0x200U, 150.0F, 16.0F, 210.0F, 44.0F, true)),
+                    "short persp banner");
+            Require(wf.SubmitDrawPacket(makeUpperBanner(kVertexOffset + 0x300U, 80.0F, 16.0F, 360.0F, 44.0F, true)),
+                    "long persp banner");
+
+            const auto batch = q.TakePendingBatch();
+            Require(batch.Draws.size() == 4U && wf.Stats().RelocatedUpperHudDraws == 4U,
+                    "Wave 29A-4: all 4 banners relocated");
+            auto relocatedCenterX = [&](const Sm3dlPicaDrawSubmission& draw, float left, float right,
+                                        bool persp) -> float {
+                const float minY = 1.0F - right / 200.0F;
+                const float maxY = 1.0F - left / 200.0F;
+                const float ndcY0 = persp ? (minY / kWide) : minY;
+                const float ndcY1 = persp ? (maxY / kWide) : maxY;
+                const auto& vp = draw.State.Viewport;
+                const float py0 = static_cast<float>(vp.CornerY) + (ndcY0 + 1.0F) * vp.HalfHeight;
+                const float py1 = static_cast<float>(vp.CornerY) + (ndcY1 + 1.0F) * vp.HalfHeight;
+                const float dstLeft = 400.0F - py1;
+                const float dstRight = 400.0F - py0;
+                return 0.5F * (dstLeft + dstRight);
+            };
+            const float shortOrthoCenter = relocatedCenterX(batch.Draws[0], 150.0F, 210.0F, false);
+            const float longOrthoCenter = relocatedCenterX(batch.Draws[1], 80.0F, 360.0F, false);
+            const float shortPerspCenter = relocatedCenterX(batch.Draws[2], 150.0F, 210.0F, true);
+            const float longPerspCenter = relocatedCenterX(batch.Draws[3], 80.0F, 360.0F, true);
+            Require(Near(shortOrthoCenter, 200.0F, 0.75F) && Near(longOrthoCenter, 200.0F, 0.75F),
+                    "Wave 29A-4: short and long ortho banners must both center identically on TargetX=200");
+            Require(Near(shortPerspCenter, 200.0F, 0.75F) && Near(longPerspCenter, 200.0F, 0.75F),
+                    "Wave 29A-4: short and long perspective banners must both center identically on TargetX=200");
+            Require(batch.Draws[0].State.Viewport.CornerY != batch.Draws[1].State.Viewport.CornerY,
+                    "Wave 29A-4: different measured centers must produce distinct viewport offsets");
+        }
+
+        // 3. CtrWidescreenFilter NoteFlatRows: uniform-matrix 2D translations, scales,
+        //    and color fades interpolate smoothly at 60 Hz on BOTH upper and lower screens,
+        //    while discrete UV rows never smudge and 3D perspective meshes stay untagged.
+        {
+            struct ScopedNonNw4c {
+                ScopedNonNw4c() noexcept { SetSm3dlPicaVisualNw4cViewMatrixUniforms(false); }
+                ~ScopedNonNw4c() noexcept { SetSm3dlPicaVisualNw4cViewMatrixUniforms(true); }
+            } nonNw4cScope;
+
+            Sm3dlNativePicaSubmissionQueue q(view, true);
+            CtrWidescreenFilter wf(q, view, kWide);
+            wf.SetFlatRowsEnabled(true);
+
+            // Build a dynamic MOVA 2D shader (Stage 2 memo path):
+            //   mova a0.x, c20.x; mov o0, c32[a0.x]; end
+            Sm3dlPicaShaderState movaShader;
+            movaShader.Swizzles[0] = Asm::Descriptor("x");
+            movaShader.Swizzles[1] = Asm::Descriptor("xyzw");
+            movaShader.SwizzleWordCount = 2U;
+            movaShader.Program[0] = Asm::F1(Asm::MOVA, 0U, Asm::C(20U), 0U, 0);
+            movaShader.Program[1] = Asm::F1(Asm::MOV, Asm::O(0), Asm::C(32U), 0U, 1, 1U); // idx=1 -> a0.x
+            movaShader.Program[2] = Asm::F2(Asm::END, 0, 0);
+            movaShader.ProgramWordCount = 3U;
+
+            auto submitFrame = [&](float posTx, float posScale, float colorAlpha, float uvOffset) {
+                // Draw 0: Upper 3D depth-tested perspective mesh (must NOT get FlatRows).
+                auto world3d = makeQuadPkt(kVertexOffset, -0.4F, -0.4F, 0.4F, 0.4F,
+                                           240U, 400U, 120.0F, 200.0F, true, true, true);
+                Require(wf.SubmitDrawPacket(world3d), "w29a 3d submit");
+
+                // Draw 1: Upper 2D ortho UI panel translating & scaling via c86/c87 + fading via c11 (static UV).
+                auto upperUi = makeQuadPkt(kVertexOffset + 0x100U, -0.25F, -0.25F, 0.25F, 0.25F,
+                                           240U, 400U, 120.0F, 200.0F, false, false, true);
+                upperUi.VertexShader.FloatUniforms[86] = {posScale, 0.0F, 0.0F, 0.0F};
+                upperUi.VertexShader.FloatUniforms[87] = {0.0F, posScale, 0.0F, posTx};
+                upperUi.VertexShader.FloatUniforms[10] = {0.25F, 0.0F, 0.0F, 0.0F};
+                upperUi.VertexShader.FloatUniforms[11] = {1.0F, 1.0F, 1.0F, colorAlpha};
+                Require(wf.SubmitDrawPacket(upperUi), "w29a upper ui submit");
+
+                // Draw 2: Upper 2D ortho sprite with discrete UV jump on c10 (must NOT smear c10).
+                auto upperUvJump = makeQuadPkt(kVertexOffset + 0x200U, -0.6F, 0.4F, -0.3F, 0.8F,
+                                               240U, 400U, 120.0F, 200.0F, false, false, true);
+                upperUvJump.VertexShader.FloatUniforms[10] = {uvOffset, 0.0F, 0.0F, 0.0F};
+                Require(wf.SubmitDrawPacket(upperUvJump), "w29a upper uv jump submit");
+
+                // Draw 3: Lower-screen 2D ortho minimap/menu quad translating via c87.
+                auto lowerUi = makeQuadPkt(kVertexOffset + 0x300U, -0.3F, -0.3F, 0.3F, 0.3F,
+                                           240U, 320U, 120.0F, 160.0F, false, false, true);
+                lowerUi.Registers[0x11DU] = (kPhysicalBase + kColorOffset + 0x80000U) / 8U;
+                lowerUi.VertexShader.FloatUniforms[87] = {0.0F, 1.0F, 0.0F, posTx};
+                Require(wf.SubmitDrawPacket(lowerUi), "w29a lower ui submit");
+
+                // Draw 4: Lower-screen dynamic MOVA 2D sprite (exercises Stage 2 dynamic memo).
+                auto lowerMova = makeQuadPkt(kVertexOffset + 0x400U, -0.2F, -0.2F, 0.2F, 0.2F,
+                                             240U, 320U, 120.0F, 160.0F, false, false, false);
+                lowerMova.Registers[0x11DU] = (kPhysicalBase + kColorOffset + 0x80000U) / 8U;
+                lowerMova.Registers[0x2BDU] = 0x1U; // o0 only
+                lowerMova.VertexShader = movaShader;
+                lowerMova.VertexShader.FloatUniforms[20] = {2.0F, 0.0F, 0.0F, 0.0F};
+                lowerMova.VertexShader.FloatUniforms[34] = {0.0F, posTx, 0.0F, 1.0F};
+                Require(wf.SubmitDrawPacket(lowerMova), "w29a lower mova submit");
+
+                return q.TakePendingBatch();
+            };
+
+            const auto batch0 = submitFrame(0.0F, 1.0F, 0.20F, 0.00F);
+            const auto batch1 = submitFrame(0.20F, 1.20F, 0.80F, 0.50F);
+            Require(batch0.Draws.size() == 5U && batch1.Draws.size() == 5U, "wave29a flat frame draw count");
+
+            // 3D depth-tested perspective mesh stays untagged; all 2D upper + lower draws are tagged.
+            Require(!batch0.Draws[0].State.FlatRows.Known && !batch1.Draws[0].State.FlatRows.Known,
+                    "Wave 29A-3: 3D depth-tested perspective mesh must NOT receive FlatRows");
+            for (size_t i = 1U; i < 5U; ++i) {
+                Require(batch0.Draws[i].State.FlatRows.Known && batch1.Draws[i].State.FlatRows.Known,
+                        "Wave 29A-3: all upper and lower 2D draws must receive FlatRows");
+            }
+            // Verify exact row classification on uiShader:
+            // c86..c89 -> PositionOnly; c11 -> ColorOnly; c10 -> Read only (UV, neither PositionOnly nor ColorOnly).
+            const auto& fUpper = batch1.Draws[1].State.FlatRows;
+            constexpr uint64_t kProjBitsHi =
+                (uint64_t{1} << (86U - 64U)) | (uint64_t{1} << (87U - 64U)) |
+                (uint64_t{1} << (88U - 64U)) | (uint64_t{1} << (89U - 64U));
+            Require((fUpper.PositionOnly[1] & kProjBitsHi) == kProjBitsHi &&
+                        (fUpper.PositionOnly[0] & ((uint64_t{1} << 10U) | (uint64_t{1} << 11U))) == 0U &&
+                        (fUpper.ColorOnly[0] & (uint64_t{1} << 11U)) != 0U &&
+                        (fUpper.ColorOnly[0] & (uint64_t{1} << 10U)) == 0U &&
+                        (fUpper.Read[0] & (uint64_t{1} << 10U)) != 0U,
+                    "Wave 29A-3: PositionOnly/ColorOnly/UV row separation must be exact");
+            // Verify dynamic MOVA shader tagged c20 as Discrete and c34 as PositionOnly, and hit memo on frame 1!
+            const auto& fMova = batch1.Draws[4].State.FlatRows;
+            Require((fMova.Discrete[0] & (uint64_t{1} << 20U)) != 0U &&
+                        (fMova.PositionOnly[0] & (uint64_t{1} << 34U)) != 0U &&
+                        wf.FlatRowsMemoHits() >= 6U && wf.FlatRowsMemoMisses() == 1U,
+                    "Wave 29A-3: dynamic MOVA draw must classify c20 discrete, c34 PositionOnly, and hit memo on frame 1");
+
+            // End-to-end 60 FPS visual-frame interpolation check at alpha = 0.5F!
+            Sm3dlPicaVulkanShaderSourceCache sourceCache;
+            auto buildVisualFrame = [&](const Sm3dlPicaSubmissionBatch& batch, uint64_t frameIndex) {
+                Sm3dlPicaVisualFrame vf;
+                vf.Sequence = frameIndex;
+                for (size_t i = 0U; i < batch.Draws.size(); ++i) {
+                    Sm3dlPicaVulkanDrawPlan plan;
+                    std::string planErr;
+                    Require(BuildSm3dlPicaVulkanDrawPlan(batch.Draws[i], plan, &planErr, &sourceCache),
+                            planErr);
+                    vf.Draws.push_back(std::move(plan));
+                }
+                return vf;
+            };
+            const Sm3dlPicaVisualFrame vf0 = buildVisualFrame(batch0, 1U);
+            const Sm3dlPicaVisualFrame vf1 = buildVisualFrame(batch1, 2U);
+            Sm3dlPicaPreparedVisualTransition transition;
+            Sm3dlPicaVisualTransitionOptions opts{};
+            opts.ExactStep = true;
+            opts.CarryUnmatched = true;
+            transition.SetOptions(opts);
+            Require(transition.Prepare(vf0, vf1), "Wave 29A-3: transition prepare");
+            const float midAlpha = (Sm3dlPicaVisualLeadMode() == 1) ? 0.0F : 0.5F;
+            Sm3dlPicaVisualFrameViewSample mid{};
+            Require(transition.Sample(vf0, vf1, midAlpha, mid) && mid.Draws.size() == 5U &&
+                        mid.InterpolatedDraws >= 2U,
+                    "Wave 29A-3: transition sample at midpoint must interpolate 2D draws");
+
+            auto viewFloats = [](const Sm3dlPicaVisualDrawView& dv)
+                -> const std::array<std::array<float, 4>, 96>& {
+                return dv.VertexUniforms.has_value()
+                           ? dv.VertexUniforms->Floats
+                           : dv.BasePlan->VertexShader.Uniforms.Floats;
+            };
+            // Draw 1 (upper 2D UI): scale (1.0 -> 1.2 => 1.1), translation (0.0 -> 0.2 => 0.1), color alpha (0.2 -> 0.8 => 0.5).
+            const auto& midUpper = viewFloats(mid.Draws[1]);
+            Require(Near(midUpper[86][0], 1.10F, 1e-3F) &&
+                        Near(midUpper[87][1], 1.10F, 1e-3F) &&
+                        Near(midUpper[87][3], 0.10F, 1e-3F) &&
+                        Near(midUpper[11][3], 0.50F, 1e-3F),
+                    "Wave 29A-3: upper uniform-matrix 2D translation, scale, and color fade must interpolate at 60 Hz");
+
+            // Draw 2 (upper UV jump): c10 must NOT half-blend to 0.25!
+            const auto& midUv = viewFloats(mid.Draws[2]);
+            Require(std::fabs(midUv[10][0] - 0.25F) > 0.1F,
+                    "Wave 29A-3: discrete UV uniform row c10 must NOT smear/interpolate halfway");
+
+            // Draw 3 (lower 2D minimap/menu): translation (0.0 -> 0.2 => 0.1).
+            const auto& midLower = viewFloats(mid.Draws[3]);
+            Require(Near(midLower[87][3], 0.10F, 1e-3F),
+                    "Wave 29A-3: lower-screen uniform-matrix 2D translation must interpolate at 60 Hz");
+        }
+    }
     std::cout << "ctr_single_screen_tests: ok\n";
     return 0;
 }

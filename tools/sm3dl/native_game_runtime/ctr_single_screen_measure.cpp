@@ -1,4 +1,5 @@
 #include "ctr_single_screen.h"
+#include "ctr_flat_rows_classifier.h"
 
 #include "fast/backends/pica_ab_cycle.h"
 #include "sm3dl_native_pica_draw_state.h"
@@ -2848,44 +2849,16 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
     const uint64_t swizzleIdentity = shader.Swizzles.MutationIdentity();
     const uint32_t entryPoint = state.ShaderInterface.VertexMainOffset;
     const uint32_t outputMask = state.ShaderInterface.OutputMask & 0xFFFFU;
-    // Colour / alpha output components (semantics 8-11) and dead/unmapped
-    // output components (semantic 31 or disabled texture coordinates), 4 bits
-    // per output register. Do NOT ignore semantic 0 (unprogrammed 0x50+i == 0).
-    const bool procTexEnabled = (draw.Registers[0x080U] & (1U << 10U)) != 0U;
-    const bool tex0CoordLive = state.Textures[0].Enabled || procTexEnabled;
-    const bool tex1CoordLive =
-        state.Textures[1].Enabled ||
-        (state.Textures[2].Enabled && state.Texture2UsesCoordinate1) ||
-        procTexEnabled;
-    const bool tex2CoordLive =
-        (state.Textures[2].Enabled && !state.Texture2UsesCoordinate1) ||
-        procTexEnabled;
-    uint64_t colorMaskBits = 0U;
-    uint64_t ignoredOutputMaskBits = 0U;
-    {
-        unsigned mapIndex = 0U;
-        for (uint32_t m = outputMask; m != 0U && mapIndex < 7U; m &= m - 1U) {
-            const unsigned reg = static_cast<unsigned>(std::countr_zero(m));
-            const uint32_t map = draw.Registers[kOutputMapRegister + mapIndex++];
-            for (unsigned c = 0U; c < 4U; ++c) {
-                const uint32_t semantic = (map >> (c * 8U)) & 0x1FU;
-                const uint64_t bit = uint64_t{1} << (reg * 4U + c);
-                if (semantic >= 8U && semantic <= 11U) {
-                    colorMaskBits |= bit;
-                } else if (semantic == 31U ||
-                           (!tex0CoordLive && (semantic == 12U || semantic == 13U || semantic == 16U)) ||
-                           (!tex1CoordLive && (semantic == 14U || semantic == 15U)) ||
-                           (!tex2CoordLive && (semantic == 22U || semantic == 23U))) {
-                    ignoredOutputMaskBits |= bit;
-                }
-            }
-        }
-    }
+    const auto masks = CtrFlatRowsDetail::ComputeOutputComponentMasks(
+        draw.Registers, outputMask, state.Textures[0].Enabled, state.Textures[1].Enabled,
+        state.Textures[2].Enabled, state.Texture2UsesCoordinate1);
+    const uint64_t colorMaskBits = masks.ColorMaskBits;
+    const uint64_t ignoredOutputMaskBits = masks.IgnoredOutputMaskBits;
     const auto isColorComponent = [&](unsigned reg, unsigned component) noexcept {
-        return ((colorMaskBits >> (reg * 4U + component)) & 1ULL) != 0ULL;
+        return masks.IsColor(reg, component);
     };
     const auto isIgnoredComponent = [&](unsigned reg, unsigned component) noexcept {
-        return ((ignoredOutputMaskBits >> (reg * 4U + component)) & 1ULL) != 0ULL;
+        return masks.IsIgnored(reg, component);
     };
     if (shader.ProgramWordCount <= shader.Program.size() &&
         shader.SwizzleWordCount <= shader.Swizzles.size()) {
@@ -2945,47 +2918,8 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
             const PicaVertexProgramCpuTaint* staticTaint =
                 TryGetStaticPicaVertexProgramTaint(staticQuery);
             if (staticTaint != nullptr) {
-                using Rows = std::array<uint64_t, 2>;
-                Rows vertexPosition{};
-                Rows vertexColor{};
-                Rows otherRows{};
-                const auto add = [](Rows& to, const Rows& from) noexcept {
-                    to[0] |= from[0];
-                    to[1] |= from[1];
-                };
-                for (uint32_t outMask = outputMask; outMask != 0U; outMask &= outMask - 1U) {
-                    const unsigned reg = static_cast<unsigned>(std::countr_zero(outMask));
-                    for (unsigned component = 0; component < 4U; ++component) {
-                        const bool isPosition =
-                            reg == position.Register && (positionComponents & (1U << component)) != 0U;
-                        if (isPosition) {
-                            add(vertexPosition, staticTaint->Outputs[reg][component]);
-                        } else if (isIgnoredComponent(reg, component)) {
-                            continue;
-                        } else if (isColorComponent(reg, component)) {
-                            add(vertexColor, staticTaint->Outputs[reg][component]);
-                        } else {
-                            add(otherRows, staticTaint->Outputs[reg][component]);
-                        }
-                    }
-                }
-                Sm3dlPicaFlatRowFacts facts;
-                for (size_t word = 0; word < 2U; ++word) {
-                    facts.PositionOnly[word] =
-                        vertexPosition[word] & ~vertexColor[word] & ~otherRows[word] & ~staticTaint->Discrete[word];
-                    facts.ColorOnly[word] =
-                        vertexColor[word] & ~vertexPosition[word] & ~otherRows[word] & ~staticTaint->Discrete[word];
-                }
-                if (preserveWindowBorderC7 &&
-                    (vertexPosition[0] & kWindowBorderRowBit) != 0U &&
-                    (otherRows[0] & kWindowBorderRowBit) != 0U &&
-                    (vertexColor[0] & kWindowBorderRowBit) == 0U &&
-                    (staticTaint->Discrete[0] & kWindowBorderRowBit) == 0U) {
-                    facts.PositionOnly[0] |= kWindowBorderRowBit;
-                }
-                facts.Read = staticTaint->Read;
-                facts.Discrete = staticTaint->Discrete;
-                facts.Known = true;
+                const Sm3dlPicaFlatRowFacts facts = CtrFlatRowsDetail::BuildStaticFlatRowFacts(
+                    *staticTaint, outputMask, position.Register, positionComponents, masks, preserveWindowBorderC7);
                 if (cacheSlot != nullptr) {
                     *cacheSlot = {meta | kStaticFlag,
                                   programIdentity,
@@ -3321,64 +3255,10 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
             componentMasksKnown = false;
         }
     }
-    // MOVA-indexed pane transform rows (c32..c95, e.g. nw::lyt Z-row c34 used
-    // in a non-MOVA stereo-depth CMP/IFC guard) whose pure data flow feeds only
-    // clip position and never feeds MOVA, colour, or UVs stay PositionOnly.
-    // Likewise strip non-MOVA discrete taint on c7 when it feeds clip position
-    // without touching MOVA or colour (and either has pure position data flow
-    // for iris ring quads like 128x128 WinWipeRingC, or preserves border UV
-    // scaling on 8x8 solid window borders like WinWipeRingLT).
-    if (componentMasksKnown) {
-        for (size_t r = 32U; r < 96U; ++r) {
-            const uint64_t bit = uint64_t{1} << (r & 63U);
-            const size_t word = r >> 6U;
-            if ((indexedRead[word] & bit) == 0U) continue;
-            if ((discrete[word] & bit) == 0U || (movaDiscrete[word] & bit) != 0U) continue;
-            if (discreteComp[r] == 0U && posComp[r] != 0U &&
-                colorComp[r] == 0U && nonColorComp[r] == 0U) {
-                discrete[word] &= ~bit;
-                otherRows[word] &= ~bit;
-                colorRows[word] &= ~bit;
-            }
-        }
-        if ((discrete[0] & kWindowBorderRowBit) != 0U &&
-            (movaDiscrete[0] & kWindowBorderRowBit) == 0U &&
-            discreteComp[7U] == 0U && posComp[7U] != 0U && colorComp[7U] == 0U) {
-            if (nonColorComp[7U] == 0U) {
-                discrete[0] &= ~kWindowBorderRowBit;
-                otherRows[0] &= ~kWindowBorderRowBit;
-                colorRows[0] &= ~kWindowBorderRowBit;
-            } else if (preserveWindowBorderC7) {
-                discrete[0] &= ~kWindowBorderRowBit;
-                colorRows[0] &= ~kWindowBorderRowBit;
-            }
-        }
-    }
-    Sm3dlPicaFlatRowFacts facts;
-    for (size_t word = 0; word < 2U; ++word) {
-        const uint64_t posMask = positionRows[word] | (positionAny[word] & indexedRead[word]);
-        facts.PositionOnly[word] = posMask & ~colorRows[word] & ~otherRows[word] & ~discrete[word];
-        facts.ColorOnly[word] = colorRows[word] & ~positionAny[word] & ~otherRows[word] & ~discrete[word];
-    }
-    if (preserveWindowBorderC7 &&
-        (positionRows[0] & kWindowBorderRowBit) != 0U &&
-        (otherRows[0] & kWindowBorderRowBit) != 0U &&
-        (colorRows[0] & kWindowBorderRowBit) == 0U &&
-        (discrete[0] & kWindowBorderRowBit) == 0U) {
-        facts.PositionOnly[0] |= kWindowBorderRowBit;
-    }
-    facts.Read = read;
-    facts.Discrete = discrete;
-    facts.IndexedRead = indexedRead;
-    if (componentMasksKnown && (discrete[0] != 0U || discrete[1] != 0U)) {
-        for (size_t r = 0U; r < 96U; ++r) {
-            const uint8_t d4 = static_cast<uint8_t>(discreteComp[r] & 0x0FU);
-            const uint8_t c4 = static_cast<uint8_t>((colorComp[r] & ~(posComp[r] | nonColorComp[r]) & ~d4) & 0x0FU);
-            facts.DiscreteComponentMasks[r] = static_cast<uint8_t>((c4 << 4U) | d4);
-        }
-        facts.ComponentMasksKnown = true;
-    }
-    facts.Known = true;
+    const Sm3dlPicaFlatRowFacts facts = CtrFlatRowsDetail::FinalizeDynamicFlatRowFacts(
+        positionRows, positionAny, colorRows, otherRows, discrete, movaDiscrete,
+        read, indexedRead, discreteComp, posComp, colorComp, nonColorComp,
+        componentMasksKnown, preserveWindowBorderC7);
     attachFlatFactsToMeasureSlot(facts);
     mQueue.SetNextDrawFlatRows(facts);
 

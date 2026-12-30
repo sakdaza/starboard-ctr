@@ -1588,6 +1588,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                      const Sm3dlPicaRegisterFile* pagedRegisters,
                      std::string* error) {
     SyncTopScreenStereoModeOnFilterThread();
+    mNextDrawFlatCandidate = false;
     const uint32_t fbDims = registers[0x11EU];
     const uint32_t fbW = fbDims & 0x7FFU;
     const uint32_t fbH = ((fbDims >> 12U) & 0x3FFU) + 1U;
@@ -1598,6 +1599,10 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
     const int32_t vpCornerY = static_cast<int32_t>((registers[0x068U] >> 16U) & 0x3FFU);
     const uint32_t colorPhys = (registers[0x11DU] & 0x0FFFFFFFU) * 8U;
     const uint32_t depthPhys = (registers[0x11CU] & 0x0FFFFFFFU) * 8U;
+    const uint32_t earlyDepthColorMask = registers[0x107U];
+    const bool hasActiveDepthTest =
+        ((earlyDepthColorMask & 0x0001U) != 0U) && (((earlyDepthColorMask >> 4U) & 7U) != 1U);
+    const bool writesAnyColor = (earlyDepthColorMask & 0x0F00U) != 0U;
 
     // Track lower-screen draws whether into a dedicated 240x320 / 256x320
     // target or a shared 240x400 / 256x416 / 512x400 target (viewport height <= 322).
@@ -1751,6 +1756,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                      vpCornerX, vpCornerY, colorPhys, isLowerDraw ? 1 : 0);
     }
     if (isLowerDraw) {
+        mNextDrawFlatCandidate = !hasActiveDepthTest && writesAnyColor;
         if (mHeldFillActive && !mWithheldUpperTransfer.has_value()) {
             mQueue.RestoreHeldColorFill();
             mHeldFillActive = false;
@@ -2746,6 +2752,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                                          /*requireConstantW=*/true) &&
                 constantW) {
                 classifiedAsUi = true;
+                mNextDrawFlatCandidate = true;
                 if ((!mWidenDepthTestedOrthoDraws || isDepthlessColorOverlay) &&
                     left <= 6.0F && right >= 394.0F && top <= 6.0F && bottom >= 234.0F) {
                     const bool texEnabled = (registers[0x080U] & 0x07U) != 0U;
@@ -2883,6 +2890,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     }
                     if (isFullscreenWorldPostProcess) {
                         mQueue.SetNextDrawCompositionLayer(Sm3dlPicaCompositionLayer::Atmosphere);
+                        mNextDrawFlatCandidate = false;
                     } else {
                         mQueue.SetNextDrawCompositionDomain(Sm3dlPicaCompositionDomain::Ui);
                     }
@@ -2951,8 +2959,10 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     (void)EnsureScratchGroupsDecoded(
                         CtrWidescreenMeasureDetail::kDirtyViewportScissor,
                         registers, indexed, pagedRegisters);
+                    const float effectiveAnchorX =
+                        match.Region->AnchorToMeasuredCenter ? (0.5F * (left + right)) : match.Region->AnchorX;
                     ApplyUpperHudRelocation(*match.Region, static_cast<uint8_t>(rows.FirstRow + 1U),
-                                            true, match.NudgeX, match.NudgeY);
+                                            true, match.NudgeX, match.NudgeY, left, right);
                     if (mUiDrawDumper.FrameActive() && mUpperTransfersThisFrame == 0U) {
                         const int32_t rIdx = static_cast<int32_t>(match.Region - mUpperHudRegions.data());
                         const float sc = match.Region->Scale * HudScale();
@@ -2961,9 +2971,9 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                             match.Region->WideSide, HudScale());
                         EmitUiDrawDump(registers, "upper", "relocate", rIdx, left, top, right, bottom,
                                        true,
-                                       t.X + (left - match.Region->AnchorX) * sc,
+                                       t.X + (left - effectiveAnchorX) * sc,
                                        t.Y + (top - match.Region->AnchorY) * sc,
-                                       t.X + (right - match.Region->AnchorX) * sc,
+                                       t.X + (right - effectiveAnchorX) * sc,
                                        t.Y + (bottom - match.Region->AnchorY) * sc,
                                        match.Region->WideSide, false);
                     }
@@ -3097,6 +3107,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
     // 2D orthographic upper-screen draw: full-screen fades/wipes stretch
     // edge-to-edge; corner HUD elements anchor to 16:9 sides; dialogue
     // boxes and centred UI keep native 1:1 proportions centred.
+    mNextDrawFlatCandidate = !hasActiveDepthTest && writesAnyColor;
     float left = passthroughLeft, right = passthroughRight;
     float top = passthroughTop, bottom = passthroughBottom;
     if (passthroughMeasured ||
@@ -3252,20 +3263,24 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
             }
             if (isFullscreenWorldPostProcess) {
                 mQueue.SetNextDrawCompositionLayer(Sm3dlPicaCompositionLayer::Atmosphere);
+                mNextDrawFlatCandidate = false;
             }
             // Some engines pre-offset fullscreen 2D unit quads by ~0.125-0.25
             // native pixels for 1x PICA rasterization. At high internal scales
             // (>=3x), that subpixel nudge crosses 0.5 output pixels and leaves
             // uncovered 1-3 px edge strips on post-process passes and dim quads.
-            // Recenter exact fullscreen 400x240 quads back onto [0..240] x [0..400].
+            // Recenter exact fullscreen 400x240 quads back onto [0..240*xScale] x [0..400].
+            const float xScale = mCurrentUpperXScale;
             if (isDepthlessColorOverlay && vpCornerX == 0 && vpCornerY == 0 &&
-                std::abs(vpHalfW - 120.0F) <= 0.5F && std::abs(vpHalfH - 200.0F) <= 0.5F) {
+                std::abs(vpHalfW - 120.0F * xScale) <= 0.5F * xScale &&
+                std::abs(vpHalfH - 200.0F) <= 0.5F) {
                 const float spanW = right - left;
                 const float spanH = bottom - top;
                 if (std::abs(spanW - 400.0F) <= 0.5F && std::abs(spanH - 240.0F) <= 0.5F) {
-                    const float shiftX = 0.5F * (top + bottom) - 120.0F;
+                    const float logicalShiftX = 0.5F * (top + bottom) - 120.0F;
+                    const float shiftX = logicalShiftX * xScale;
                     const float shiftY = 0.5F * (left + right) - 200.0F;
-                    if (std::abs(shiftX) <= 0.5F && std::abs(shiftY) <= 0.5F &&
+                    if (std::abs(logicalShiftX) <= 0.5F && std::abs(shiftY) <= 0.5F &&
                         (std::abs(shiftX) > 1.0e-3F || std::abs(shiftY) > 1.0e-3F)) {
                         mQueue.SetNextDrawViewportSubpixelShift(shiftX, shiftY);
                     }
@@ -3308,7 +3323,9 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 (void)EnsureScratchGroupsDecoded(
                     CtrWidescreenMeasureDetail::kDirtyViewportScissor,
                     registers, indexed, pagedRegisters);
-                ApplyUpperHudRelocation(*match.Region, 0U, false, match.NudgeX, match.NudgeY);
+                const float effectiveAnchorX =
+                    match.Region->AnchorToMeasuredCenter ? (0.5F * (left + right)) : match.Region->AnchorX;
+                ApplyUpperHudRelocation(*match.Region, 0U, false, match.NudgeX, match.NudgeY, left, right);
                 if (mUiDrawDumper.FrameActive() && mUpperTransfersThisFrame == 0U) {
                     const int32_t rIdx = static_cast<int32_t>(match.Region - mUpperHudRegions.data());
                     const float sc = match.Region->Scale * HudScale();
@@ -3317,9 +3334,9 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                         match.Region->WideSide, HudScale());
                     EmitUiDrawDump(registers, "upper", "relocate", rIdx, left, top, right, bottom,
                                    true,
-                                   t.X + (left - match.Region->AnchorX) * sc,
+                                   t.X + (left - effectiveAnchorX) * sc,
                                    t.Y + (top - match.Region->AnchorY) * sc,
-                                   t.X + (right - match.Region->AnchorX) * sc,
+                                   t.X + (right - effectiveAnchorX) * sc,
                                    t.Y + (bottom - match.Region->AnchorY) * sc,
                                    match.Region->WideSide, false);
                 }
@@ -3393,6 +3410,9 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 // 16:9 rather than anchoring or clipping at 5:3 edges; full-height
                 // 2D artwork panels transitioning between opaque (depthTest=1) and
                 // alpha fade (depthTest=0) with no 3D scene present also stay 16:9.
+                if (!isDepthlessColorOverlay) {
+                    mNextDrawFlatCandidate = false;
+                }
                 if (mWideFactor > 1.0F) {
                     mQueue.SetNextDrawWidescreen(1U, 0.0F);
                 }
@@ -3871,14 +3891,18 @@ void CtrWidescreenFilter::ApplyUpperHudRelocation(const CtrTitleProfile::UpperHu
                                  uint8_t projWideRow,
                                  bool isPerspective,
                                  float nudgeX,
-                                 float nudgeY) noexcept {
+                                 float nudgeY,
+                                 float measuredLeft,
+                                 float measuredRight) noexcept {
     const float hudScale = HudScale();
+    const float effectiveAnchorX =
+        r.AnchorToMeasuredCenter ? (0.5F * (measuredLeft + measuredRight)) : r.AnchorX;
     const CtrScreenPoint target = ScaleCtrHudCornerTarget(
         r.TargetX + nudgeX, r.TargetY + nudgeY, r.WideSide, hudScale);
     CtrUpperScreenPlacement placement{};
     placement.Moves = true;
     placement.Scale = r.Scale * hudScale;
-    placement.AnchorX = r.AnchorX;
+    placement.AnchorX = effectiveAnchorX;
     placement.AnchorY = r.AnchorY;
     placement.TargetX = target.X;
     placement.TargetY = target.Y;
@@ -3905,7 +3929,7 @@ void CtrWidescreenFilter::ApplyUpperHudRelocation(const CtrTitleProfile::UpperHu
             const float cx = static_cast<float>(mUpperBaseCornerX) +
                              (kCtrUpperScreenHeight - t.Y - sc * (kCtrUpperScreenHeight - r.AnchorY)) * xScale;
             const float cy = static_cast<float>(mUpperBaseCornerY) +
-                             (halfUpper - effTx - sc * (halfUpper - r.AnchorX)) / effFactor +
+                             (halfUpper - effTx - sc * (halfUpper - effectiveAnchorX)) / effFactor +
                              halfUpper * (1.0F - sc);
             return std::array<float, 4>{kCtrTargetHalfWidth * sc * xScale, kCtrUpperTargetHalfHeight * sc, cx, cy};
         };

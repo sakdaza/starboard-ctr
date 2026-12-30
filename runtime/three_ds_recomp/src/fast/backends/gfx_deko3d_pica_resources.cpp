@@ -4585,7 +4585,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         wantGpuScaleForceBase ? 3U : (wantUpscale ? (isWorldUpscale ? 2U : 1U) : 0U);
     const bool nativeBumpMipBoost = isBumpMap && levels > 1U;
     const uint8_t textureKeyUpscaleMode = PackPicaTextureKeyMode(
-        upscaleModeCode, effectiveDrsLodBias, smooth2dArtworkBase, nativeBumpMipBoost, isAlphaTestDissolve);
+        upscaleModeCode, effectiveDrsLodBias, smooth2dArtworkBase, nativeBumpMipBoost, isAlphaTestDissolve, is2dUi);
     const PicaTextureKey key = MakePicaTextureKey(view, contentHash, textureKeyUpscaleMode);
     const size_t l1Slot = TextureL1Index(contentHash, key);
     {
@@ -4746,7 +4746,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     auto replacementEntryHandle = [&](Texture& entry) -> DkResHandle {
         const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
             view, entry.ReplacementWidth, entry.ReplacementHeight, entry.ReplacementLevels, effectiveDrsLodBias,
-            isAlphaTestDissolve);
+            isAlphaTestDissolve, is2dUi);
         uint32_t samplerSlot = 0U;
         if (entry.LastSamplerValid && entry.LastSamplerKey == replSamplerKey) {
             samplerSlot = entry.LastSamplerSlot;
@@ -5132,7 +5132,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 } else if (refreshed != mTextures.end()) {
                     const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
                         view, refreshed->second.ReplacementWidth, refreshed->second.ReplacementHeight,
-                        refreshed->second.ReplacementLevels, effectiveDrsLodBias, isAlphaTestDissolve);
+                        refreshed->second.ReplacementLevels, effectiveDrsLodBias, isAlphaTestDissolve, is2dUi);
                     uint32_t samplerSlot = 0U;
                     if (refreshed->second.LastSamplerValid && refreshed->second.LastSamplerKey == replSamplerKey) {
                         samplerSlot = refreshed->second.LastSamplerSlot;
@@ -5149,7 +5149,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             } else {
                 const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
                     view, found->second.ReplacementWidth, found->second.ReplacementHeight,
-                    found->second.ReplacementLevels, effectiveDrsLodBias, isAlphaTestDissolve);
+                    found->second.ReplacementLevels, effectiveDrsLodBias, isAlphaTestDissolve, is2dUi);
                 uint32_t samplerSlot = 0U;
                 if (found->second.LastSamplerValid && found->second.LastSamplerKey == replSamplerKey) {
                     samplerSlot = found->second.LastSamplerSlot;
@@ -5216,7 +5216,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         }
         Texture* stored = nullptr;
         if (const DkResHandle handle =
-                UploadUpscaledResult(view, upscaledKey, ready, &stored, isAlphaTestDissolve)) {
+                UploadUpscaledResult(view, upscaledKey, ready, &stored, isAlphaTestDissolve, is2dUi)) {
             if (stored != nullptr) {
                 InsertTextureL1(l1Slot, contentHash, key, handle, stored);
                 publishOpaque(stored->OpaqueAlpha);
@@ -5234,7 +5234,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             }
             const PicaSamplerKey upSamplerKey = MakePicaReplacementSamplerKey(
                 view, upscaled.ReplacementWidth, upscaled.ReplacementHeight, upscaled.ReplacementLevels,
-                effectiveDrsLodBias, isAlphaTestDissolve);
+                effectiveDrsLodBias, isAlphaTestDissolve, is2dUi);
             uint32_t samplerSlot = 0U;
             if (upscaled.LastSamplerValid && upscaled.LastSamplerKey == upSamplerKey) {
                 samplerSlot = upscaled.LastSamplerSlot;
@@ -6132,7 +6132,7 @@ DkResHandle PicaResources::UploadReplacement(
                 mPreUploadedReplacements.erase(preIt);
                 const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
                     view, replacement.Width, replacement.Height, expectedLevels, is2dUi ? 0 : mDrsLodBiasQuarters,
-                    alphaTestCutout);
+                    alphaTestCutout, is2dUi);
                 const uint32_t samplerSlot = SamplerSlot(replSamplerKey);
                 texture.SamplerSlot = samplerSlot;
                 texture.LastSamplerKey = replSamplerKey;
@@ -6465,7 +6465,8 @@ DkResHandle PicaResources::UploadReplacement(
         UploadLevel(texture, level, mips[level].Width, mips[level].Height, stagingGpu + mips[level].Offset);
     }
     const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
-        view, replacement.Width, replacement.Height, levels, is2dUi ? 0 : mDrsLodBiasQuarters, alphaTestCutout);
+        view, replacement.Width, replacement.Height, levels, is2dUi ? 0 : mDrsLodBiasQuarters, alphaTestCutout,
+        is2dUi);
     const uint32_t samplerSlot = SamplerSlot(replSamplerKey);
     texture.SamplerSlot = samplerSlot;
     texture.LastSamplerKey = replSamplerKey;
@@ -6556,7 +6557,7 @@ DkResHandle PicaResources::UploadReplacement(
 
 DkResHandle PicaResources::UploadUpscaledResult(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                                                 const Sm3dl::PicaUiUpscaleResult& upscaled, Texture** storedOut,
-                                                bool alphaTestCutout) {
+                                                bool alphaTestCutout, bool is2dUi) {
     if (upscaled.Width == 0U || upscaled.Height == 0U) {
         return 0U;
     }
@@ -6747,8 +6748,8 @@ DkResHandle PicaResources::UploadUpscaledResult(const Renderer3ds::PicaTextureVi
         UploadLevel(texture, 1U, mip1W, mip1H, stagingGpu + static_cast<uint32_t>(alignedMip1Offset));
     }
 
-    const PicaSamplerKey upSamplerKey =
-        MakePicaReplacementSamplerKey(view, upscaled.Width, upscaled.Height, levels, 0, alphaTestCutout);
+    const PicaSamplerKey upSamplerKey = MakePicaReplacementSamplerKey(
+        view, upscaled.Width, upscaled.Height, levels, 0, alphaTestCutout, is2dUi);
     const uint32_t samplerSlot = SamplerSlot(upSamplerKey);
     texture.SamplerSlot = samplerSlot;
     texture.LastSamplerKey = upSamplerKey;

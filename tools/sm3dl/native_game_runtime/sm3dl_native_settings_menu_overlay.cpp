@@ -16,6 +16,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -600,8 +602,9 @@ namespace {
 class ImGuiTitleOverlayCanvas final : public StarboardCtr::TitleOverlayCanvas {
   public:
     ImGuiTitleOverlayCanvas(const Detail::OverlayRuntimeSnapshot& snap, OverlayLocalState& ov,
-                            float width, float height)
-        : mSnap(snap), mOv(ov), mList(ImGui::GetBackgroundDrawList()), mWidth(width), mHeight(height) {}
+                            float width, float height,
+                            ImDrawList* list = ImGui::GetBackgroundDrawList())
+        : mSnap(snap), mOv(ov), mList(list), mWidth(width), mHeight(height) {}
 
     [[nodiscard]] float Width() const noexcept override { return mWidth; }
     [[nodiscard]] float Height() const noexcept override { return mHeight; }
@@ -809,6 +812,106 @@ void DrawTitleOverlay(uint32_t width, uint32_t height, double seconds, float vis
     if (!provider.Enabled() || width == 0U || height == 0U) return;
     ImGuiTitleOverlayCanvas canvas(snap, ov, static_cast<float>(width), static_cast<float>(height));
     provider.Draw(canvas, seconds);
+}
+
+std::shared_ptr<ImDrawData> BuildPairedTitleOverlayDrawData(
+    uint32_t width, uint32_t height, double seconds, float visualAlpha) {
+    const auto& provider = StarboardCtr::GetTitleHooks().NativeOverlay;
+    if (!provider.Enabled() || width == 0U || height == 0U || ImGui::GetCurrentContext() == nullptr) {
+        return nullptr;
+    }
+    ImDrawListSharedData* sharedData = ImGui::GetDrawListSharedData();
+    if (sharedData == nullptr) {
+        return nullptr;
+    }
+    const auto snap = Detail::SnapshotForOverlay();
+    auto& ov = OverlayState();
+    struct ScopedVisualAlpha {
+        float& Target;
+        float Previous;
+        ScopedVisualAlpha(float& target, float next) noexcept : Target(target), Previous(target) {
+            Target = std::clamp(next, 0.0F, 1.0F);
+        }
+        ~ScopedVisualAlpha() noexcept { Target = Previous; }
+    } alphaScope(ov.TitleOverlayVisualAlpha, visualAlpha);
+
+    const ImDrawData* stepData = ImGui::GetDrawData();
+    const bool stepValid = stepData != nullptr && stepData->Valid;
+    const ImVec2 displayPos = stepValid ? stepData->DisplayPos : ImVec2(0.0F, 0.0F);
+    const ImVec2 displaySize =
+        (stepValid && stepData->DisplaySize.x > 0.0F && stepData->DisplaySize.y > 0.0F)
+            ? stepData->DisplaySize
+            : ImVec2(static_cast<float>(width), static_cast<float>(height));
+    const ImVec2 fbScale =
+        (stepValid && stepData->FramebufferScale.x > 0.0F && stepData->FramebufferScale.y > 0.0F)
+            ? stepData->FramebufferScale
+            : ImVec2(1.0F, 1.0F);
+
+    struct OwnedImDrawList {
+        ImDrawList* Ptr = nullptr;
+        ~OwnedImDrawList() {
+            if (Ptr != nullptr) IM_DELETE(Ptr);
+        }
+        ImDrawList* Release() noexcept {
+            ImDrawList* out = Ptr;
+            Ptr = nullptr;
+            return out;
+        }
+    } overlayList{IM_NEW(ImDrawList)(sharedData)};
+
+    overlayList.Ptr->_OwnerName = "##PairedTitleOverlay";
+    overlayList.Ptr->_ResetForNewFrame();
+    overlayList.Ptr->PushTextureID(ImGui::GetIO().Fonts->TexID);
+    overlayList.Ptr->PushClipRect(
+        displayPos, ImVec2(displayPos.x + displaySize.x, displayPos.y + displaySize.y), false);
+
+    // Scratch local state keeps step-frame TitleOverlayScreenRegions intact.
+    OverlayLocalState scratchOv{};
+    ImGuiTitleOverlayCanvas canvas(snap, scratchOv, static_cast<float>(width), static_cast<float>(height),
+                                   overlayList.Ptr);
+    provider.Draw(canvas, seconds);
+
+    overlayList.Ptr->PopClipRect();
+    overlayList.Ptr->PopTextureID();
+    overlayList.Ptr->_PopUnusedDrawCmd();
+
+    std::shared_ptr<ImDrawData> paired(new ImDrawData(), [](ImDrawData* data) {
+        for (ImDrawList* list : data->CmdLists) IM_DELETE(list);
+        delete data;
+    });
+    paired->Valid = true;
+    paired->DisplayPos = displayPos;
+    paired->DisplaySize = displaySize;
+    paired->FramebufferScale = fbScale;
+    paired->OwnerViewport = stepValid ? stepData->OwnerViewport : nullptr;
+
+    const bool overlayHasCommands =
+        overlayList.Ptr->CmdBuffer.Size > 0 &&
+        !(overlayList.Ptr->CmdBuffer.Size == 1 && overlayList.Ptr->CmdBuffer[0].ElemCount == 0 &&
+          overlayList.Ptr->CmdBuffer[0].UserCallback == nullptr);
+    if (overlayHasCommands) {
+        paired->AddDrawList(overlayList.Release());
+    }
+
+    if (stepValid) {
+        for (const ImDrawList* srcList : stepData->CmdLists) {
+            if (srcList == nullptr) continue;
+            if (srcList->_OwnerName != nullptr && std::strcmp(srcList->_OwnerName, "##Background") == 0) {
+                continue;
+            }
+            if (srcList->CmdBuffer.Size == 0) continue;
+            if (srcList->CmdBuffer.Size == 1 && srcList->CmdBuffer[0].ElemCount == 0 &&
+                srcList->CmdBuffer[0].UserCallback == nullptr) {
+                continue;
+            }
+            ImDrawList* cloned = srcList->CloneOutput();
+            paired->CmdLists.push_back(cloned);
+            paired->CmdListsCount += 1;
+            paired->TotalVtxCount += cloned->VtxBuffer.Size;
+            paired->TotalIdxCount += cloned->IdxBuffer.Size;
+        }
+    }
+    return paired;
 }
 
 void ClearTitleOverlayScreenRegions() {

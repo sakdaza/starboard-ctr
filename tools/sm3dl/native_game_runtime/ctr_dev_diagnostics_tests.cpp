@@ -92,6 +92,7 @@ int main() {
 [upper_hud.0]
 target_x = 22.5
 scale = 0.72
+anchor_to_measured_center = true
 
 [lower_hud.0]
 target_y = 44.0
@@ -101,9 +102,10 @@ scale = 0.75
 enabled = false
 )";
         const size_t applied = ApplyHudTuneIniText(ini, p);
-        Require(applied == 5U, "5 fields applied");
+        Require(applied == 6U, "6 fields applied");
         Require(Near(p.UpperHudRegions[0].TargetX, 22.5F), "upper target_x");
         Require(Near(p.UpperHudRegions[0].Scale, 0.72F), "upper scale");
+        Require(p.UpperHudRegions[0].AnchorToMeasuredCenter, "upper anchor_to_measured_center");
         Require(Near(p.LowerHudRegions[0].TargetY, 44.0F), "lower target_y");
         Require(Near(p.DialogTransform.Scale, 0.75F), "dialog scale");
         Require(!p.DialogTransform.Enabled, "dialog enabled=false");

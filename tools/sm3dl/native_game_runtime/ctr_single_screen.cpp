@@ -1,4 +1,5 @@
 #include "ctr_single_screen.h"
+#include "ctr_flat_rows_classifier.h"
 
 #include "sm3dl_native_pica_draw_state.h"
 #include "fast/backends/pica_ab_cycle.h"
@@ -73,26 +74,6 @@ bool FadeCaptureConfigured() {
         return true;
 #else
         const char* value = std::getenv("SM3DL_FADE_CAPTURE");
-        return value == nullptr || value[0] != '0';
-#endif
-    }();
-    return configured;
-}
-
-// config/interp_flat (Switch) or SM3DL_INTERP_FLAT (desktop), read here
-// and by the in-between sampler (sm3dl_native_pica_visual_frame.cpp). On
-// unless it starts with '0' (default since 2026-11-29 night).
-bool FlatRowsConfigured() {
-    static const bool configured = [] {
-#if defined(__SWITCH__)
-        if (std::FILE* file = std::fopen(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("interp_flat").c_str(), "rb")) {
-            const int first = std::fgetc(file);
-            std::fclose(file);
-            return first != '0';
-        }
-        return true;
-#else
-        const char* value = std::getenv("SM3DL_INTERP_FLAT");
         return value == nullptr || value[0] != '0';
 #endif
     }();
@@ -273,7 +254,7 @@ void CtrSingleScreenComposer::CaptureStereoCamera(const std::array<std::array<fl
 CtrSingleScreenComposer::CtrSingleScreenComposer(Sm3dlNativePicaSubmissionQueue& queue,
                                                  const Sm3dlPicaPhysicalMemoryView& memory)
     : mQueue(queue), mMemory(memory) {
-    mFlatRows = FlatRowsConfigured();
+    mFlatRows = CtrFlatRowsDetail::FlatRowsConfigured();
     SetTitleParallaxConfig(TitleParallaxConfigured());
     SetUpperPanelScaleConfig(UpperPanelScaleConfigured());
     SetCtrSingleScreenFadeCapture(FadeCaptureConfigured());

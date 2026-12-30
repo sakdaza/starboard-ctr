@@ -461,7 +461,8 @@ bool NativeA32WindowSession::PresentInBetweenVisualSample(
 // The game thread reserved presentationSerial for it.
 void NativeA32WindowSession::PresentPairedInBetweenPicture(
     uint32_t width, uint32_t height, uint64_t presentationSerial,
-    double presentationElapsedSeconds, uint64_t spikeGuestFrame) {
+    double presentationElapsedSeconds, uint64_t spikeGuestFrame,
+    const std::function<void()> &pairedGuiReplay) {
   auto &api = *apiPointer;
   auto &window = *windowPointer;
   auto &realtimePacer = *realtimePacerStorage;
@@ -531,8 +532,14 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
         }
       }
     }
-    // The overlay of the step picture (a frame counter) again.
-    Fast::ReplayDeferredGui();
+    // Fresh paired in-between native overlay pass (at seconds + 1/60,
+    // visualAlpha = 0.5) merged with step foreground chrome when active,
+    // otherwise replay the step picture's deferred ImGui overlay.
+    if (pairedGuiReplay) {
+      pairedGuiReplay();
+    } else {
+      Fast::ReplayDeferredGui();
+    }
     renderFrameCpuMs += FastSecondsSince(started) * 1000.0;
     if (reducedRefused != 0U) {
       std::lock_guard lock(interpolationPerfMutex);

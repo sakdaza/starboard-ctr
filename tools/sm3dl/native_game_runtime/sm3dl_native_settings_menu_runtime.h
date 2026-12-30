@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+struct ImDrawData;
 struct ImDrawList;
 struct ImFont;
 
@@ -302,6 +303,17 @@ void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec);
 // rest of the host interface. The lower-screen regions it asked for stay
 // readable until the next call.
 void DrawTitleOverlay(uint32_t width, uint32_t height, double seconds, float visualAlpha = 1.0F);
+// Builds a thread-safe self-owned ImDrawData snapshot for a paired 60 FPS
+// in-between picture (config/fps60_pair): renders the active TitleNativeOverlay
+// into a standalone background draw list at (seconds, visualAlpha) while
+// temporarily publishing visualAlpha via TitleOverlayVisualAlphaValue() and
+// restoring it on exit without modifying step-frame TitleOverlayScreenRegions,
+// then clones all non-background foreground draw lists from ImGui's current
+// step ImDrawData so FPS/clock/hints/toasts/curtain stay steady across both
+// pictures. Returns nullptr when no native overlay is enabled or ImGui is
+// unavailable.
+[[nodiscard]] std::shared_ptr<ImDrawData> BuildPairedTitleOverlayDrawData(
+    uint32_t width, uint32_t height, double seconds, float visualAlpha);
 void ClearTitleOverlayScreenRegions();
 [[nodiscard]] std::span<const StarboardCtr::TitleOverlayScreenRegion> TitleOverlayScreenRegions();
 // Shared bottom-right cutscene skip Switch pill (starboard_cutscene_skip.h).

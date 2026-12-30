@@ -324,6 +324,11 @@ struct CtrTitleProfile {
         HudDialogReaction DialogReaction = HudDialogReaction::None;
         float DialogNudgeX = 0.0F;
         float DialogNudgeY = 0.0F;
+        // When true, use the draw's measured horizontal center (0.5 * (left + right))
+        // as the placement anchor X instead of the fixed AnchorX so variable-width
+        // upper-screen banners (e.g. area or chapter titles) land identically centered
+        // on TargetX regardless of string length.
+        bool AnchorToMeasuredCenter = false;
         [[nodiscard]] constexpr bool Valid() const noexcept {
             return SrcRight > SrcLeft && SrcBottom > SrcTop &&
                    (Action != UpperHudAction::Relocate || Scale > 0.0F);

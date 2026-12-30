@@ -84,7 +84,10 @@ struct CtrWidescreenFilterStats {
     uint64_t LiftedSubtitleDraws = 0;
     uint64_t LiftedLowerMenuDraws = 0;
     uint64_t TransformedUpperDialogDraws = 0;
+    uint64_t FlatRowsTaggedDraws = 0;
 };
+
+class CtrFlatRowsClassifier;
 
 class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
   public:
@@ -96,6 +99,11 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     [[nodiscard]] float WidescreenFactor() const noexcept { return mWideFactor; }
     [[nodiscard]] const CtrWidescreenFilterStats& Stats() const noexcept { return mStats; }
     [[nodiscard]] const CtrWidescreenMeasureDetail::MemoStats& MeasureMemoStats() const noexcept;
+    void SetFlatRowsEnabled(bool enabled) noexcept { mFlatRows = enabled; }
+    [[nodiscard]] bool FlatRowsActive() const noexcept;
+    [[nodiscard]] uint64_t FlatRowsMemoHits() const noexcept;
+    [[nodiscard]] uint64_t FlatRowsMemoMisses() const noexcept;
+    [[nodiscard]] uint64_t FlatRowsVertexEvaluations() const noexcept;
 
     void SetLowerHudRegions(const CtrTitleProfile::LowerHudRegion* regions, size_t count,
                             uint32_t minLowerDraws = 0U) noexcept {
@@ -705,6 +713,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             mDecodedTracker.CancelDraw(mQueue);
             return true;
         }
+        if (mNextDrawFlatCandidate && FlatRowsActive()) {
+            NoteFlatRows(mScratchRegisters, packet.VertexShader, mScratchFloatUniforms,
+                         packet.DefaultAttributes, packet.Indexed, &packet.Registers);
+        }
         if (mDecodedTracker.HasPartialDecode()) {
             (void)EnsureScratchDecoded(mScratchRegisters, packet.Indexed, &packet.Registers);
         }
@@ -725,6 +737,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 mStagedAlignedSubtitleDraw.reset();
                 mDecodedTracker.CancelDraw(mQueue);
                 return true;
+            }
+            if (mNextDrawFlatCandidate && FlatRowsActive()) {
+                NoteFlatRows(*source.Registers, *source.VertexShader, *source.VertexFloatUniforms,
+                             *source.DefaultAttributes, source.Indexed, source.PagedRegisters);
             }
             if (mDecodedTracker.HasPartialDecode()) {
                 (void)EnsureScratchDecoded(*source.Registers, source.Indexed, source.PagedRegisters);
@@ -747,6 +763,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 mStagedAlignedSubtitleDraw.reset();
                 mDecodedTracker.CancelDraw(mQueue);
                 return true;
+            }
+            if (mNextDrawFlatCandidate && FlatRowsActive()) {
+                NoteFlatRows(*lazy.Registers, *lazy.VertexShader, *lazy.VertexFloatUniforms,
+                             *lazy.DefaultAttributes, lazy.Indexed, lazy.PagedRegisters);
             }
             if (mDecodedTracker.HasPartialDecode()) {
                 (void)EnsureScratchDecoded(*lazy.Registers, lazy.Indexed, lazy.PagedRegisters);
@@ -1206,7 +1226,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                  uint8_t projWideRow,
                                  bool isPerspective,
                                  float nudgeX = 0.0F,
-                                 float nudgeY = 0.0F) noexcept;
+                                 float nudgeY = 0.0F,
+                                 float measuredLeft = 0.0F,
+                                 float measuredRight = 0.0F) noexcept;
 
     [[nodiscard]] bool SubtitleComposeAllowed() const noexcept {
         return mLowerSubtitleComposeExplicit.load(std::memory_order_relaxed)
@@ -1446,6 +1468,13 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                         bool hasDst = false, float dstLeft = 0.0F, float dstTop = 0.0F,
                         float dstRight = 0.0F, float dstBottom = 0.0F,
                         float wideSide = 0.0F, bool wideStretch = false) noexcept;
+
+    void NoteFlatRows(const std::array<uint32_t, 0x300>& registers,
+                      const Sm3dlPicaShaderState& shader,
+                      const std::array<std::array<float, 4>, 96>& floatUniforms,
+                      const std::array<std::array<float, 4>, 16>& defaultAttrs,
+                      bool indexed,
+                      const Sm3dlPicaRegisterFile* pagedRegisters);
 
     void ClearMeasureMemo() noexcept;
 
@@ -2281,6 +2310,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     UiDrawDumper mUiDrawDumper{};
     uint64_t mUiDumpFrame = 0U;
     uint32_t mUiDumpDrawIdx = 0U;
+    bool mFlatRows = true;
+    bool mNextDrawFlatCandidate = false;
+    std::unique_ptr<CtrFlatRowsClassifier> mFlatRowsClassifier;
 };
 
 #endif // !defined(CTR_WIDESCREEN_FILTER_DETAIL_ONLY)

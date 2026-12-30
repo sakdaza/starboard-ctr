@@ -311,7 +311,7 @@ private:
   // Render thread: the in-between picture (see the definitions).
   bool InBetweenVisualSampleReady() const;
   bool PresentInBetweenVisualSample(double presentationElapsedSeconds, float visualInterpolationAlpha, uint64_t &reducedRefusedThisFrame);
-  void PresentPairedInBetweenPicture(uint32_t width, uint32_t height, uint64_t presentationSerial, double presentationElapsedSeconds, uint64_t spikeGuestFrame);
+  void PresentPairedInBetweenPicture(uint32_t width, uint32_t height, uint64_t presentationSerial, double presentationElapsedSeconds, uint64_t spikeGuestFrame, const std::function<void()> &pairedGuiReplay = {});
   void Finish();
   // Leaving the game: no render command that has not started runs any more
   // (queued frames, interpolated or repeated samples are discarded), the

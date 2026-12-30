@@ -938,6 +938,71 @@ void Fast3dGui::ImGuiRenderDrawData(ImDrawData* data) {
 #endif
 }
 
+std::function<void()> Fast3dGui::MakeDeferredGuiReplay(std::shared_ptr<ImDrawData> data) {
+    if (!data) {
+        return {};
+    }
+    if (data->TotalVtxCount <= 0) {
+        return [] {};
+    }
+    if (Deko3dRendererSelected()) {
+        return [copy = std::move(data)] {
+            Deko3dRenderImGuiDrawData(copy.get());
+        };
+    }
+    switch (mImpl.Backend) {
+#ifdef ENABLE_OPENGL
+        case WindowBackend::FAST3D_SDL_OPENGL: {
+            ApplyDisplaySafeAreaToImGuiDrawData(data.get(), Deko3d::DisplayScreenScalePercent());
+            if (mRendererRouting.Deferred) {
+                return [copy = std::move(data)] {
+                    FlushDeferredWindowClear();
+                    ImGui_ImplOpenGL3_NewFrame();
+                    ImGui_ImplOpenGL3_RenderDrawData(copy.get());
+                };
+            }
+            return [copy = std::move(data)] {
+                FlushDeferredWindowClear();
+                ImGui_ImplOpenGL3_RenderDrawData(copy.get());
+            };
+        }
+#endif
+#ifdef __APPLE__
+        case WindowBackend::FAST3D_SDL_METAL:
+            if (auto interpreter = mInterpreter.lock()) {
+                auto* api = static_cast<GfxRenderingAPIMetal*>(interpreter->GetCurrentRenderingAPI());
+                if (api != nullptr) {
+                    return [api, copy = std::move(data)] {
+                        api->RenderDrawData(copy.get());
+                    };
+                }
+            }
+            break;
+#endif
+#ifdef ENABLE_DX11
+        case WindowBackend::FAST3D_DXGI_DX11:
+            return [copy = std::move(data)] {
+                ImGui_ImplDX11_RenderDrawData(copy.get());
+            };
+#endif
+        default:
+            break;
+    }
+#ifdef ENABLE_SM3DL_VULKAN
+    if (mImpl.Backend == WindowBackend::FAST3D_SDL_SM3DL_VULKAN) {
+        if (auto interpreter = mInterpreter.lock()) {
+            auto* api = dynamic_cast<GfxRenderingAPIVulkan*>(interpreter->GetCurrentRenderingAPI());
+            if (api != nullptr) {
+                return [api, copy = std::move(data)] {
+                    api->RenderImGuiDrawData(copy.get());
+                };
+            }
+        }
+    }
+#endif
+    return {};
+}
+
 void Fast3dGui::DrawFloatingWindows() {
     if (!(ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable)) {
         return;

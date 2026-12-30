@@ -128,7 +128,8 @@ inline size_t ApplyHudTuneIniText(std::string_view iniText, CtrTitleProfile& pro
                 applyFloat("max_w", r.MaxDrawWidth) || applyFloat("max_h", r.MaxDrawHeight) ||
                 applyFloat("min_w", r.MinDrawWidth) || applyFloat("min_h", r.MinDrawHeight) ||
                 applyFloat("offscreen_slide_margin", r.OffscreenSlideMargin) ||
-                applyFloat("suppress_below_top", r.SuppressBelowTop)) {
+                applyFloat("suppress_below_top", r.SuppressBelowTop) ||
+                applyBool("anchor_to_measured_center", r.AnchorToMeasuredCenter)) {
                 continue;
             }
         } else if (detail::ParseIndexedSection(section, "lower_hud.", idx) && idx < profile.LowerHudRegionCount) {

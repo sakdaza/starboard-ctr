@@ -24,7 +24,7 @@ class Interpreter;
  * - Dx11   for DirectX 11 (Windows).
  * - Opengl for OpenGL (Linux/macOS via SDL).
  * - Metal  for Metal (macOS via SDL).
- * - Gx2    for the GX2 API (Wii U / Café OS).
+ * - Gx2    for the GX2 API (Wii U / Cafe OS).
  */
 typedef struct {
     union {
@@ -100,6 +100,12 @@ class Fast3dGui : public Ship::Gui {
         std::function<void(std::function<void()>)> Deferred;
     };
     void SetRendererRouting(RendererRouting routing);
+
+    /**
+     * @brief Wraps a pre-built, self-owned ImDrawData snapshot into a
+     * render-thread replay closure matching the active graphics backend.
+     */
+    [[nodiscard]] std::function<void()> MakeDeferredGuiReplay(std::shared_ptr<ImDrawData> data);
 
     /**
      * @brief Loads an image from an archive path and caches it under the given name.
@@ -192,7 +198,7 @@ class Fast3dGui : public Ship::Gui {
 
     /**
      * @brief Returns the integer scaling factor applied to the game viewport.
-     * @return Scaling multiplier (1 = native, 2 = 2×, etc.).
+     * @return Scaling multiplier (1 = native, 2 = 2x, etc.).
      */
     int16_t GetIntegerScaleFactor();
 
