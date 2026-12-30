@@ -170,6 +170,16 @@ inline uint32_t FillDkVertexInputState(const PicaVertexPlan& plan, DkGpuAddr ver
     return hash == 0U ? 1U : hash;
 }
 
+struct PicaColorAttribAlphaMemo {
+    uint8_t Binding = 0xFFU;
+    uint8_t Format = 0U;
+    uint8_t ComponentCount = 0U;
+    uint8_t ComponentIndex = 0U;
+    uint16_t ByteOffset = 0U;
+    bool PerInstance = false;
+    float MinAbs = 0.0F;
+};
+
 struct PicaCachedGeometry {
     uint64_t CacheRevision = 0;
     uint64_t ContentVersion = 0;
@@ -199,6 +209,8 @@ struct PicaCachedGeometry {
     uint32_t DkBufferCount = 1;
     std::array<uint64_t, kPicaConstantVertexBinding> SharedVertexBackings{};
     uint8_t SharedVertexBackingCount = 0;
+    mutable std::array<PicaColorAttribAlphaMemo, 4> ColorAttribAlphaMemos{};
+    mutable uint8_t ColorAttribAlphaMemoCount = 0U;
 };
 
 static_assert(sizeof(Renderer3ds::PicaVertexAttributeView) == 6U &&
@@ -297,7 +309,8 @@ class PicaResources {
                  size_t vertexUsedBytes = static_cast<size_t>(-1),
                  size_t fragmentUsedBytes = static_cast<size_t>(-1), bool need2dUiClass = false,
                  bool* is2dUiOut = nullptr, bool skipFragment = false, bool useFloatLut = false,
-                 bool compactFragmentUbo = false);
+                 bool compactFragmentUbo = false,
+                 const std::array<bool, 3>* preResolvedTextureOpaque = nullptr);
 
     // Separated invalidations so steady-state frames without copy-engine image
     // uploads never stall command-list prefetch behind DkBarrier_Full.

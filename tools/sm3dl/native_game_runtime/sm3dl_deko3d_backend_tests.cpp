@@ -15501,6 +15501,187 @@ int main() {
     }
     std::puts("sm3dl_deko3d_backend_tests: Wave 31A async block service + strip upload planner: ok");
   }
+  // ---- Wave 31B: 100%-sound PrimaryColor.a & FragmentPrimaryColor.a Early-Z unlock ----
+  {
+    using Fast::Deko3d::ComputePicaFragmentPrimaryAlphaRange;
+    using Fast::Deko3d::ComputePicaVertexAttributeComponentMinAbs;
+    using Fast::Deko3d::EvaluatePicaAlphaTestOutcome;
+    using Fast::Deko3d::EvaluatePicaPrimaryColorAlphaRange;
+    using Fast::Deko3d::EvaluatePicaTevAlphaRange;
+    using Fast::Deko3d::PicaAlphaByteRange;
+    using Fast::Deko3d::PicaAlphaTestOutcome;
+    using Fast::Deko3d::PicaAlphaTestProofKind;
+    using Fast::Deko3d::PicaTevAlphaReadsSource;
+    using C = Fast::Renderer3ds::PicaCompareFunction;
+    using Fmt = Fast::Renderer3ds::PicaVertexFormat;
+    using ProvKind = Fast::Renderer3ds::PicaPrimaryColorAlphaKind;
+    using Prov = Fast::Renderer3ds::PicaPrimaryColorAlphaProvenance;
+    using TevProg = Fast::Renderer3ds::PicaTevProgram;
+
+    const auto makeStage = [](uint32_t cSrc0, uint32_t cSrc1, uint32_t cSrc2,
+                              uint32_t aSrc0, uint32_t aSrc1, uint32_t aSrc2,
+                              uint32_t aOp0, uint32_t aOp1, uint32_t aOp2,
+                              uint32_t alphaCombineOp) noexcept -> std::array<uint32_t, 4> {
+        const uint32_t src = (cSrc0 & 0xFU) | ((cSrc1 & 0xFU) << 4U) | ((cSrc2 & 0xFU) << 8U) |
+                             ((aSrc0 & 0xFU) << 16U) | ((aSrc1 & 0xFU) << 20U) | ((aSrc2 & 0xFU) << 24U);
+        const uint32_t op = ((aOp0 & 7U) << 12U) | ((aOp1 & 7U) << 16U) | ((aOp2 & 7U) << 20U);
+        const uint32_t comb = (alphaCombineOp & 0xFU) << 16U;
+        return {src, op, comb, 0U};
+    };
+    const auto makePassTev = [&]() noexcept -> TevProg {
+        TevProg p{};
+        for (size_t s = 0U; s < p.Stages.size(); ++s) {
+            p.Stages[s] = makeStage(15U, 15U, 15U, 15U, 15U, 15U, 0U, 0U, 0U, 0U);
+        }
+        return p;
+    };
+
+    // 1. World-shader pattern 0c0 = 0x0000e30... -> Modulate(PrimaryColor.a (0), Texture0.a (3)).
+    TevProg primTimesTex0 = makePassTev();
+    primTimesTex0.Stages[0] = makeStage(0U, 3U, 14U, 0U, 3U, 14U, 0U, 0U, 0U, 1U);
+    Require(PicaTevAlphaReadsSource(primTimesTex0, 0U) &&
+                PicaTevAlphaReadsSource(primTimesTex0, 3U) &&
+                !PicaTevAlphaReadsSource(primTimesTex0, 1U),
+            "Wave 31B: PicaTevAlphaReadsSource must detect src 0 and src 3");
+
+    std::array<std::array<float, 4>, 6> tevConsts{};
+    tevConsts.fill({1.0F, 1.0F, 1.0F, 1.0F});
+    const std::array<float, 4> combBuf{1.0F, 1.0F, 1.0F, 1.0F};
+    const std::array<bool, 3> tex0Opaque{true, false, false};
+    const std::array<bool, 3> noOpaque{false, false, false};
+    const PicaAlphaByteRange kOpaquePrim{254, 255};
+    const PicaAlphaByteRange kUnknown{0, 255};
+
+    // Both PrimaryColor.a and Texture0.a opaque -> AlwaysPass for Greater(0) / GEqual(128),
+    // but stays Dynamic for GEqual(255) (safe against truncation int(a * 255.0) == 254).
+    const auto bothOpaqueRes = EvaluatePicaAlphaTestOutcome(
+        true, C::Greater, 0U, &primTimesTex0, &tevConsts, &combBuf, tex0Opaque, kOpaquePrim);
+    Require(bothOpaqueRes.Outcome == PicaAlphaTestOutcome::AlwaysPass &&
+                bothOpaqueRes.Proof == PicaAlphaTestProofKind::TevOpaqueTex,
+            "Wave 31B: PrimaryColor.a * Texture0.a must prove AlwaysPass when both opaque");
+    Require(EvaluatePicaAlphaTestOutcome(
+                true, C::GreaterOrEqual, 128U, &primTimesTex0, &tevConsts, &combBuf, tex0Opaque, kOpaquePrim).Outcome ==
+                PicaAlphaTestOutcome::AlwaysPass,
+            "Wave 31B: PrimaryColor.a * Texture0.a must prove AlwaysPass for GEqual(128)");
+    Require(EvaluatePicaAlphaTestOutcome(
+                true, C::GreaterOrEqual, 255U, &primTimesTex0, &tevConsts, &combBuf, tex0Opaque, kOpaquePrim).Outcome ==
+                PicaAlphaTestOutcome::Dynamic,
+            "Wave 31B: {254,255} primary alpha must stay Dynamic for GEqual(255)");
+    // Zero false positives if EITHER Texture0 or PrimaryColor.a is non-opaque!
+    Require(EvaluatePicaAlphaTestOutcome(
+                true, C::Greater, 0U, &primTimesTex0, &tevConsts, &combBuf, noOpaque, kOpaquePrim).Outcome ==
+                PicaAlphaTestOutcome::Dynamic,
+            "Wave 31B: PrimaryColor.a * non-opaque Texture0.a must stay Dynamic");
+    Require(EvaluatePicaAlphaTestOutcome(
+                true, C::Greater, 0U, &primTimesTex0, &tevConsts, &combBuf, tex0Opaque, kUnknown).Outcome ==
+                PicaAlphaTestOutcome::Dynamic,
+            "Wave 31B: unknown PrimaryColor.a * opaque Texture0.a must stay Dynamic");
+
+    // 2. FragmentPrimaryColor.a (src == 1): lighting off -> {0,0}, lighting on + fresnel bit 0 off -> {254,255},
+    //    lighting on + fresnel bit 0 on -> {0,255}.
+    Require(ComputePicaFragmentPrimaryAlphaRange(false, 0U).MinByte == 0 &&
+                ComputePicaFragmentPrimaryAlphaRange(false, 0U).MaxByte == 0 &&
+                ComputePicaFragmentPrimaryAlphaRange(true, 0U).MinByte == 254 &&
+                ComputePicaFragmentPrimaryAlphaRange(true, 0U).MaxByte == 255 &&
+                ComputePicaFragmentPrimaryAlphaRange(true, 2U).MinByte == 254 &&
+                ComputePicaFragmentPrimaryAlphaRange(true, 1U).MinByte == 0 &&
+                ComputePicaFragmentPrimaryAlphaRange(true, 1U).MaxByte == 255 &&
+                ComputePicaFragmentPrimaryAlphaRange(true, 3U).MinByte == 0 &&
+                ComputePicaFragmentPrimaryAlphaRange(true, 3U).MaxByte == 255,
+            "Wave 31B: ComputePicaFragmentPrimaryAlphaRange lighting & Fresnel rules");
+    TevProg fragPrimTimesTex0 = makePassTev();
+    fragPrimTimesTex0.Stages[0] = makeStage(1U, 3U, 14U, 1U, 3U, 14U, 0U, 0U, 0U, 1U);
+    Require(EvaluatePicaAlphaTestOutcome(
+                true, C::Greater, 0U, &fragPrimTimesTex0, &tevConsts, &combBuf, tex0Opaque, kUnknown,
+                ComputePicaFragmentPrimaryAlphaRange(false, 0U)).Outcome == PicaAlphaTestOutcome::AlwaysFail,
+            "Wave 31B: FragmentPrimaryColor.a with lighting off -> AlwaysFail for Greater(0)");
+    Require(EvaluatePicaAlphaTestOutcome(
+                true, C::Greater, 0U, &fragPrimTimesTex0, &tevConsts, &combBuf, tex0Opaque, kUnknown,
+                ComputePicaFragmentPrimaryAlphaRange(true, 0U)).Outcome == PicaAlphaTestOutcome::AlwaysPass,
+            "Wave 31B: FragmentPrimaryColor.a with lighting on + fresnel bit 0 off -> AlwaysPass");
+    Require(EvaluatePicaAlphaTestOutcome(
+                true, C::Greater, 0U, &fragPrimTimesTex0, &tevConsts, &combBuf, tex0Opaque, kUnknown,
+                ComputePicaFragmentPrimaryAlphaRange(true, 1U)).Outcome == PicaAlphaTestOutcome::Dynamic,
+            "Wave 31B: FragmentPrimaryColor.a with fresnel bit 0 on must stay Dynamic");
+
+    // 3. Vertex uniform + vertex attribute MinAbs scanner + EvaluatePicaPrimaryColorAlphaRange.
+    std::vector<uint8_t> vtxUbo(Fast::Sm3dl::kPicaPackedVertexUniformSize, 0U);
+    const auto setVtxUniform = [&](uint8_t row, uint8_t comp, float val) {
+        const size_t off = Fast::Sm3dl::kPicaPackedVertexFloatOffset +
+                           static_cast<size_t>(row) * Fast::Sm3dl::kPicaPackedVec4Bytes +
+                           static_cast<size_t>(comp) * sizeof(float);
+        std::memcpy(vtxUbo.data() + off, &val, sizeof(float));
+    };
+
+    // Unmapped -> {254, 255}.
+    const auto rUnmapped = EvaluatePicaPrimaryColorAlphaRange(
+        Prov{ProvKind::Unmapped, 0U, 0U, 0U, 0U}, vtxUbo, false, 0.0F);
+    Require(rUnmapped.MinByte == 254 && rUnmapped.MaxByte == 255, "Unmapped -> {254, 255}");
+
+    // Uniform: |u| >= 1.0 -> {254, 255}; |u| < 1.0 or non-finite -> {0, 255}.
+    setVtxUniform(10U, 3U, -1.0F);
+    Require(EvaluatePicaPrimaryColorAlphaRange(Prov{ProvKind::Uniform, 0U, 0U, 10U, 3U}, vtxUbo, false, 0.0F).MinByte ==
+                254,
+            "Uniform -1.0 -> opaque (abs)");
+    setVtxUniform(10U, 3U, 0.99F);
+    Require(EvaluatePicaPrimaryColorAlphaRange(Prov{ProvKind::Uniform, 0U, 0U, 10U, 3U}, vtxUbo, false, 0.0F).MinByte ==
+                0,
+            "Uniform 0.99 -> unknown");
+    setVtxUniform(10U, 3U, std::numeric_limits<float>::quiet_NaN());
+    Require(EvaluatePicaPrimaryColorAlphaRange(Prov{ProvKind::Uniform, 0U, 0U, 10U, 3U}, vtxUbo, false, 0.0F).MinByte ==
+                0,
+            "Uniform NaN -> unknown");
+
+    // UnsignedByte (Uscaled 0..255) * (1/255) -> opaque only when all vertices == 255 and uniform >= 1/255.
+    const std::array<uint8_t, 8> u8All255{10U, 20U, 30U, 255U, 40U, 50U, 60U, 255U};
+    const std::array<uint8_t, 8> u8One254{10U, 20U, 30U, 255U, 40U, 50U, 60U, 254U};
+    const float minU8Opaque = ComputePicaVertexAttributeComponentMinAbs(u8All255, 4U, false, Fmt::UnsignedByte, 4U, 0U, 3U);
+    const float minU8Fade = ComputePicaVertexAttributeComponentMinAbs(u8One254, 4U, false, Fmt::UnsignedByte, 4U, 0U, 3U);
+    Require(minU8Opaque == 255.0F && minU8Fade == 254.0F, "UnsignedByte MinAbs exact");
+    // Missing component (3-comp attribute queried at comp 3) -> conservative 0.0F.
+    Require(ComputePicaVertexAttributeComponentMinAbs(u8All255, 4U, false, Fmt::UnsignedByte, 3U, 0U, 3U) == 0.0F,
+            "missing alpha component must return 0.0F conservatively");
+
+    setVtxUniform(12U, 3U, 1.0F / 255.0F);
+    const Prov provMul{ProvKind::InputTimesUniform, 2U, 3U, 12U, 3U};
+    Require(EvaluatePicaPrimaryColorAlphaRange(provMul, vtxUbo, true, minU8Opaque).MinByte == 254,
+            "255 * (1/255) -> opaque {254, 255}");
+    Require(EvaluatePicaPrimaryColorAlphaRange(provMul, vtxUbo, true, minU8Fade).MinByte == 0,
+            "254 * (1/255) < 0.999 -> unknown (zero false positives)");
+    setVtxUniform(12U, 3U, 0.5F / 255.0F);
+    Require(EvaluatePicaPrimaryColorAlphaRange(provMul, vtxUbo, true, minU8Opaque).MinByte == 0,
+            "255 * (0.5/255) faded uniform -> unknown");
+
+    // SignedByte (Sscaled) & SignedShort (Sscaled) & Float & PerInstance fixed attributes.
+    const std::array<uint8_t, 8> s8Buf{0U, 0U, 0U, 127U, 0U, 0U, 0U, static_cast<uint8_t>(-128)};
+    Require(ComputePicaVertexAttributeComponentMinAbs(s8Buf, 4U, false, Fmt::SignedByte, 4U, 0U, 3U) == 127.0F,
+            "SignedByte {127, -128} MinAbs == 127");
+    setVtxUniform(12U, 3U, -1.0F / 127.0F);
+    Require(EvaluatePicaPrimaryColorAlphaRange(provMul, vtxUbo, true, 127.0F).MinByte == 254,
+            "SignedByte 127 * (-1/127) -> opaque");
+
+    std::array<uint8_t, 16> s16Buf{};
+    const int16_t s16a = 32767;
+    const int16_t s16b = -32768;
+    std::memcpy(s16Buf.data() + 6U, &s16a, 2U);
+    std::memcpy(s16Buf.data() + 14U, &s16b, 2U);
+    Require(ComputePicaVertexAttributeComponentMinAbs(s16Buf, 8U, false, Fmt::SignedShort, 4U, 0U, 3U) == 32767.0F,
+            "SignedShort {32767, -32768} MinAbs == 32767");
+
+    std::array<uint8_t, 16> fixedOpaqueBytes{};
+    const std::array<float, 4> fixedOpaque{0.2F, 0.3F, 0.4F, 1.0F};
+    std::memcpy(fixedOpaqueBytes.data(), fixedOpaque.data(), sizeof(fixedOpaque));
+    const float minFixed = ComputePicaVertexAttributeComponentMinAbs(
+        fixedOpaqueBytes, 16U, /*perInstance=*/true, Fmt::Float, 4U, 0U, 3U);
+    Require(minFixed == 1.0F &&
+                EvaluatePicaPrimaryColorAlphaRange(Prov{ProvKind::Input, 2U, 3U, 0U, 0U}, vtxUbo, true, minFixed)
+                        .MinByte == 254,
+            "PerInstance fixed float alpha 1.0 -> opaque");
+    Require(EvaluatePicaPrimaryColorAlphaRange(Prov{ProvKind::Input, 2U, 3U, 0U, 0U}, vtxUbo, /*hasMinAbs=*/false, 1.0F)
+                    .MinByte == 0,
+            "uncached streamed geometry (hasMinAbs=false) -> unknown");
+    std::puts("sm3dl_deko3d_backend_tests: Wave 31B PrimaryColor.a & FragmentPrimaryColor.a Early-Z: ok");
+  }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;
 }

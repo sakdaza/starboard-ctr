@@ -1110,6 +1110,14 @@ struct Sm3dlPicaVulkanCachedVertexStructuralState {
     uint16_t UsedBoolMask = 0U;
     bool UsesAddressRegister = false;
     uint32_t CodeWords = 0U;
+    bool Semantic11Decoded = false;
+    bool Semantic11Present = false;
+    uint8_t Semantic11Reg = 0U;
+    uint8_t Semantic11Comp = 0U;
+    bool PrimaryAlphaCached = false;
+    bool PrimaryAlphaBoolDependent = false;
+    uint16_t PrimaryAlphaCachedBoolMask = 0U;
+    Fast::Renderer3ds::PicaPrimaryColorAlphaProvenance PrimaryAlphaProvenance{};
     std::shared_ptr<const Sm3dlPicaVertexShaderBlueprint> Blueprint;
 };
 

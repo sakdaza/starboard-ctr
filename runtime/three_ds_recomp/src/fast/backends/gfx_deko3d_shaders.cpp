@@ -659,6 +659,10 @@ void ShaderStore::Shutdown() noexcept {
     }
     CompactCompiledPackOnShutdown();
 #endif
+    if (mStats.ScratchStages > 0U) {
+        Log("shaders: local scratch summary: stages=%llu max_bytes_per_warp=%u",
+            static_cast<unsigned long long>(mStats.ScratchStages), mStats.MaxScratchBytes);
+    }
     mStageMetaCache.Clear();
     mStateMapCache.Clear();
     mWarmStateMapSnapshot.Clear();
@@ -1521,6 +1525,16 @@ const DkShader* ShaderStore::Load(uint64_t key, std::span<const uint8_t> dksh) {
                 kPerWarpScratchBytes);
         }
         return nullptr;
+    }
+    if (*scratch > 0U) {
+        ++mStats.ScratchStages;
+        if (*scratch > mStats.MaxScratchBytes) {
+            mStats.MaxScratchBytes = *scratch;
+        }
+        if (mStats.ScratchStages <= 8U) {
+            Log("shaders: warning %016llx uses %u bytes/warp local scratch memory",
+                static_cast<unsigned long long>(key), *scratch);
+        }
     }
     const uint32_t at = AlignUp(mCodeUsed, DK_SHADER_CODE_ALIGNMENT);
     if (static_cast<uint64_t>(at) + dksh.size() > kCodeBytes - DK_SHADER_CODE_UNUSABLE_SIZE) {

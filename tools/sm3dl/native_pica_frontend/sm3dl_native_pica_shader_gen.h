@@ -3,6 +3,7 @@
 #include "sm3dl_native_pica_draw_state.h"
 #include "sm3dl_native_pica_texture_interpolation.h"
 #include "fast/renderer3ds/pica_affine_uniform_layout.h"
+#include "fast/renderer3ds/pica_native_state.h"
 #include "sm3dl/renderer/pica_shader_hooks.h"
 #include "sm3dl/renderer/pica_shader_source_identity.h"
 
@@ -131,6 +132,7 @@ struct Sm3dlPicaGeneratedVertexShader {
           UsedBoolMask(0),
           UsesAddressRegister(false),
           CodeWords(0),
+          PrimaryColorAlphaProvenance(),
           SourceIdentity(),
           PositionOnlySourceIdentity(),
           Source(),
@@ -148,6 +150,7 @@ struct Sm3dlPicaGeneratedVertexShader {
           UsedBoolMask(0),
           UsesAddressRegister(false),
           CodeWords(0),
+          PrimaryColorAlphaProvenance(),
           SourceIdentity(
               Sm3dl::Renderer::PicaShaderSourceIdentity::UninitializedTag{}),
           PositionOnlySourceIdentity(
@@ -164,6 +167,7 @@ struct Sm3dlPicaGeneratedVertexShader {
     uint16_t UsedBoolMask;
     bool UsesAddressRegister;
     uint32_t CodeWords;
+    Fast::Renderer3ds::PicaPrimaryColorAlphaProvenance PrimaryColorAlphaProvenance;
     Sm3dl::Renderer::PicaShaderSourceIdentity SourceIdentity;
     Sm3dl::Renderer::PicaShaderSourceIdentity PositionOnlySourceIdentity;
     std::string Source;

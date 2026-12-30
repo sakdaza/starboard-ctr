@@ -656,6 +656,10 @@ void Sm3dlNativePicaSubmissionQueue::AppendGeometryLruTail(
 
 void Sm3dlNativePicaSubmissionQueue::TouchGeometryLru(
     GeometrySnapshotCacheMap::value_type* node) noexcept {
+  if (node->second.LastTouchEpoch == mSubmitEpoch) [[likely]] {
+    return;
+  }
+  node->second.LastTouchEpoch = mSubmitEpoch;
   node->second.LastUsedSequence = ++mGeometrySnapshotSequence;
   // While below the eviction limit (typical gameplay holds a few hundred
   // entries vs the 12,288 cap), avoid relinking doubly-linked LRU pointers
@@ -1301,6 +1305,7 @@ void Sm3dlNativePicaSubmissionQueue::InsertGeometrySnapshotFromSpanLocked(
     TouchGeometryLru(node);
     return;
   }
+  node->second.LastTouchEpoch = mSubmitEpoch;
   node->second.LastUsedSequence = ++mGeometrySnapshotSequence;
   if (!mGeometryLruDirty) {
     AppendGeometryLruTail(node);
@@ -2022,6 +2027,7 @@ void Sm3dlNativePicaSubmissionQueue::ResetSnapshotObservation() {
     for (auto& [key, entry] : mTextureSnapshotCache) {
         entry.SourceWriteGeneration = 0;
         entry.LastVerifiedGlobalCert = 0;
+        entry.LastVerifiedRawCopyEpoch = 0;
         entry.PageGens.clear();
         entry.PageHashes.reset();
         for (auto& slot : entry.RecycledPool) {
@@ -2353,6 +2359,36 @@ bool Sm3dlNativePicaSubmissionQueue::RegisterRawCopyProducer(
         return false;
     }
     NormalizeSortedOwnedSpans(producer.Owned, producer.MinAddress, producer.MaxEnd);
+    // Track whether this registration covers any physical byte not already owned
+    // by an existing active producer. When all destination bytes were already
+    // owned (steady-state persistent RTT copy), any texture previously verified
+    // disjoint from mRawCopyProducers remains provably disjoint without re-scan.
+    bool addsNewCoverage = false;
+    for (const auto& span : producer.Owned) {
+        const uint64_t spanLow = span.Address;
+        const uint64_t spanHigh = spanLow + span.ByteCount;
+        uint64_t covered = 0U;
+        for (const auto& existing : mRawCopyProducers) {
+            if (existing.MaxEnd <= spanLow || existing.MinAddress >= spanHigh) {
+                continue;
+            }
+            for (const auto& eSpan : existing.Owned) {
+                const uint64_t eLow = eSpan.Address;
+                const uint64_t eHigh = eLow + eSpan.ByteCount;
+                if (eHigh <= spanLow || eLow >= spanHigh) {
+                    continue;
+                }
+                covered += std::min(spanHigh, eHigh) - std::max(spanLow, eLow);
+            }
+        }
+        if (covered < span.ByteCount) {
+            addsNewCoverage = true;
+            break;
+        }
+    }
+    if (addsNewCoverage) {
+        ++mRawCopyNewCoverageEpoch;
+    }
     // The newest copy takes its bytes back from every older producer in a
     // single O(N + M) pass, preserving the disjoint sorted-span invariant.
     for (auto& existing : mRawCopyProducers) {
@@ -2487,63 +2523,17 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
                 cachedNode->second.ResolvedBytes != nullptr) {
                 const size_t cachedByteCount =
                     cachedNode->second.SourceBytes->size();
-                if (cachedByteCount > 0U &&
-                    !OverlapsAnyRawCopyProducer(texture.PhysicalAddress,
-                                                cachedByteCount)) {
+                if (cachedByteCount > 0U) {
                     const uint64_t certBefore = drawGlobalCert;
                     bool verified =
                         certBefore != 0U &&
                         cachedNode->second.LastVerifiedGlobalCert == certBefore;
-                    if (!verified) {
-                        std::optional<uint64_t> sourceWriteGeneration;
-                        if (!mMemory.HasPhysicalAliases()) {
-                            if (cachedNode->second.HasCachedGuestAddress) {
-                                resolvedGuestAddr =
-                                    cachedNode->second.CachedGuestAddress;
-                                hasResolvedGuestAddr = true;
-                                sourceWriteGeneration =
-                                    mMemory.RangeWriteGenerationGuest(
-                                        resolvedGuestAddr, cachedByteCount);
-                            } else if (mMemory.TranslateSingleGuest(
-                                           texture.PhysicalAddress,
-                                           cachedByteCount,
-                                           resolvedGuestAddr)) {
-                                hasResolvedGuestAddr = true;
-                                cachedNode->second.CachedGuestAddress =
-                                    resolvedGuestAddr;
-                                cachedNode->second.HasCachedGuestAddress = true;
-                                sourceWriteGeneration =
-                                    mMemory.RangeWriteGenerationGuest(
-                                        resolvedGuestAddr, cachedByteCount);
-                            } else {
-                                sourceWriteGeneration =
-                                    mMemory.RangeWriteGeneration(
-                                        texture.PhysicalAddress,
-                                        cachedByteCount);
-                            }
-                        } else {
-                            sourceWriteGeneration = SnapshotWriteGeneration(
-                                texture.PhysicalAddress, cachedByteCount);
-                        }
-                        cachedWriteGen = sourceWriteGeneration;
-                        hasCachedWriteGen = true;
-                        cachedWriteGenBytes = cachedByteCount;
-                        if (sourceWriteGeneration.has_value() &&
-                            cachedNode->second.SourceWriteGeneration ==
-                                *sourceWriteGeneration) {
-                            verified = true;
-                            const bool isFalseSharing = IsCertFalseSharingLocked(
-                                cachedNode->second.LastFalseShareEpoch,
-                                cachedNode->second.RecentFalseShares);
-                            if (certBefore != 0U && !isFalseSharing &&
-                                RegisterGpuCertPagesLocked(
-                                    texture.PhysicalAddress, cachedByteCount,
-                                    hasResolvedGuestAddr, resolvedGuestAddr)) {
-                                certStamps.Add(&cachedNode->second.LastVerifiedGlobalCert);
-                            }
-                        }
-                    }
-                    if (verified) {
+                    const bool hasRawCopyProducers =
+                        mHasRawCopyProducers.load(std::memory_order_relaxed);
+                    if (verified &&
+                        (!hasRawCopyProducers ||
+                         cachedNode->second.LastVerifiedRawCopyEpoch ==
+                             mRawCopyNewCoverageEpoch)) [[likely]] {
                         cachedNode->second.LastUsedSequence = ++mTextureSnapshotSequence;
                         if (mRuntimeProfilingEnabled) {
                             ++mRuntimeProfile.TextureSnapshotCacheHits;
@@ -2560,6 +2550,85 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
                             mTextureSnapshotTransform(texture, resource);
                         }
                         continue;
+                    }
+                    const bool overlapsRawCopy =
+                        hasRawCopyProducers &&
+                        cachedNode->second.LastVerifiedRawCopyEpoch !=
+                            mRawCopyNewCoverageEpoch &&
+                        OverlapsAnyRawCopyProducer(texture.PhysicalAddress,
+                                                   cachedByteCount);
+                    if (!overlapsRawCopy) {
+                        if (hasRawCopyProducers) {
+                            cachedNode->second.LastVerifiedRawCopyEpoch =
+                                mRawCopyNewCoverageEpoch;
+                        }
+                        if (!verified) {
+                            std::optional<uint64_t> sourceWriteGeneration;
+                            if (!mMemory.HasPhysicalAliases()) {
+                                if (cachedNode->second.HasCachedGuestAddress) {
+                                    resolvedGuestAddr =
+                                        cachedNode->second.CachedGuestAddress;
+                                    hasResolvedGuestAddr = true;
+                                    sourceWriteGeneration =
+                                        mMemory.RangeWriteGenerationGuest(
+                                            resolvedGuestAddr, cachedByteCount);
+                                } else if (mMemory.TranslateSingleGuest(
+                                               texture.PhysicalAddress,
+                                               cachedByteCount,
+                                               resolvedGuestAddr)) {
+                                    hasResolvedGuestAddr = true;
+                                    cachedNode->second.CachedGuestAddress =
+                                        resolvedGuestAddr;
+                                    cachedNode->second.HasCachedGuestAddress = true;
+                                    sourceWriteGeneration =
+                                        mMemory.RangeWriteGenerationGuest(
+                                            resolvedGuestAddr, cachedByteCount);
+                                } else {
+                                    sourceWriteGeneration =
+                                        mMemory.RangeWriteGeneration(
+                                            texture.PhysicalAddress,
+                                            cachedByteCount);
+                                }
+                            } else {
+                                sourceWriteGeneration = SnapshotWriteGeneration(
+                                    texture.PhysicalAddress, cachedByteCount);
+                            }
+                            cachedWriteGen = sourceWriteGeneration;
+                            hasCachedWriteGen = true;
+                            cachedWriteGenBytes = cachedByteCount;
+                            if (sourceWriteGeneration.has_value() &&
+                                cachedNode->second.SourceWriteGeneration ==
+                                    *sourceWriteGeneration) {
+                                verified = true;
+                                const bool isFalseSharing = IsCertFalseSharingLocked(
+                                    cachedNode->second.LastFalseShareEpoch,
+                                    cachedNode->second.RecentFalseShares);
+                                if (certBefore != 0U && !isFalseSharing &&
+                                    RegisterGpuCertPagesLocked(
+                                        texture.PhysicalAddress, cachedByteCount,
+                                        hasResolvedGuestAddr, resolvedGuestAddr)) {
+                                    certStamps.Add(&cachedNode->second.LastVerifiedGlobalCert);
+                                }
+                            }
+                        }
+                        if (verified) {
+                            cachedNode->second.LastUsedSequence = ++mTextureSnapshotSequence;
+                            if (mRuntimeProfilingEnabled) {
+                                ++mRuntimeProfile.TextureSnapshotCacheHits;
+                            }
+                            auto& resource = submission.Resources.emplace_back(
+                                Sm3dlPicaResourceKind::Texture,
+                                static_cast<uint8_t>(textureIndex),
+                                texture.PhysicalAddress,
+                                cachedNode->second.ResolvedBytes,
+                                cachedNode->second.ContentHash,
+                                cachedNode->second.BaseLevelContentHash);
+                            resource.SharedPageHashes = cachedNode->second.PageHashes;
+                            if (mTextureSnapshotTransform) {
+                                mTextureSnapshotTransform(texture, resource);
+                            }
+                            continue;
+                        }
                     }
                 }
             }
@@ -5344,6 +5413,7 @@ bool Sm3dlNativePicaSubmissionQueue::RestoreState(
         mNextCompletionId = nextCompletionId;
         mRuntimeProfile = {};
         mRawCopyProducers = std::move(rawCopyProducers);
+        ++mRawCopyNewCoverageEpoch;
         RefreshRawCopySpanCache();
         mHasRawCopyProducers.store(!mRawCopyProducers.empty(),
                                    std::memory_order_release);

@@ -15,6 +15,7 @@
 layout(binding = 0) uniform sampler2D pica_scanout;
 layout(binding = 1) uniform sampler2D pica_bloom;
 layout(binding = 4) uniform sampler2D pica_smaa_weights;
+layout(binding = 5) uniform sampler2D pica_smaa_edges;
 layout(std140, binding = 0) uniform ScanoutParams {
     vec4 pica_params; // x: flip (0/1), y: 1=in-target identity UV, zw: uv scale
     vec4 pica_offset; // xy: uv offset, zw: min uv clamp
@@ -74,11 +75,18 @@ void main() {
     ivec2 maxCoord = ivec2(pica_post10.zw);
     ivec2 p = min(ivec2(gl_FragCoord.xy), maxCoord);
 
-    vec4 wCur = texelFetch(pica_smaa_weights, p, 0);
-    float wTop = wCur.r;
-    float wLeft = wCur.b;
-    float wBot = (p.y < maxCoord.y) ? texelFetch(pica_smaa_weights, ivec2(p.x, min(p.y + 1, maxCoord.y)), 0).g : 0.0;
-    float wRight = (p.x < maxCoord.x) ? texelFetch(pica_smaa_weights, ivec2(min(p.x + 1, maxCoord.x), p.y), 0).a : 0.0;
+    float wTop = 0.0;
+    float wLeft = 0.0;
+    float wBot = 0.0;
+    float wRight = 0.0;
+    vec2 e2x2 = textureLod(pica_smaa_edges, (vec2(p) + vec2(1.0)) * pica_clamp.zw, 0.0).rg;
+    if (e2x2.r + e2x2.g > 0.0) {
+        vec4 wCur = texelFetch(pica_smaa_weights, p, 0);
+        wTop = wCur.r;
+        wLeft = wCur.b;
+        wBot = (p.y < maxCoord.y) ? texelFetch(pica_smaa_weights, ivec2(p.x, min(p.y + 1, maxCoord.y)), 0).g : 0.0;
+        wRight = (p.x < maxCoord.x) ? texelFetch(pica_smaa_weights, ivec2(min(p.x + 1, maxCoord.x), p.y), 0).a : 0.0;
+    }
 
     float maxV = max(wTop, wBot);
     float maxH = max(wLeft, wRight);

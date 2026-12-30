@@ -1613,6 +1613,7 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
             : 0U;
     Deko3d::Log("pica census (%s): alpha_zero_drop=%llu(v=%llu) alpha_zero_skipped=%llu(v=%llu) "
                 "alpha_always_pass=%llu(triv=%llu,tex=%llu,v=%llu) alpha_fail_skipped=%llu(v=%llu) "
+                "alpha_promo(tex_op_no_ez=%llu,prim_op=%llu,no_key=%llu,no_stage=%llu) "
                 "no_earlyz_alpha=%llu(v=%llu) "
                 "no_earlyz_depth=%llu(v=%llu wbuf=%llu shadow=%llu oor=%llu in_range=%llu) "
                 "depth_bias_folded=%llu(mismatch=%llu) "
@@ -1633,6 +1634,10 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(mCounters.PicaAlphaAlwaysPassVertices),
                 static_cast<unsigned long long>(mCounters.PicaAlphaTestAlwaysFailSkippedDraws),
                 static_cast<unsigned long long>(mCounters.PicaAlphaTestAlwaysFailSkippedVertices),
+                static_cast<unsigned long long>(mCounters.PicaAlphaPromoTexOpaqueNoEzDraws),
+                static_cast<unsigned long long>(mCounters.PicaAlphaPromoPrimaryOpaqueDraws),
+                static_cast<unsigned long long>(mCounters.PicaAlphaPromoNoKeyDraws),
+                static_cast<unsigned long long>(mCounters.PicaAlphaPromoNoStageDraws),
                 static_cast<unsigned long long>(mCounters.PicaNoEarlyZAlphaTestDraws),
                 static_cast<unsigned long long>(mCounters.PicaNoEarlyZAlphaTestVertices),
                 static_cast<unsigned long long>(mCounters.PicaNoEarlyZFragDepthDraws),

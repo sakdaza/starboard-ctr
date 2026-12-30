@@ -12103,6 +12103,34 @@ uint32_t SkeletonPaletteVertexSlots(
     return result;
 }
 
+// Per-sample memo for shared scene camera rows (NW4C 0x56..0x5C and non-NW4C
+// DP4 projection/view matrices, including InterpolateRigidTransform3x4).
+// Avoids repeating identical 3x4 rigid decompositions and camera blends across
+// hundreds of draws sharing the same (prevCamera, curCamera) pair in one sample.
+struct VisualCameraRowMemo {
+    bool HasNw4c = false;
+    std::array<std::array<float, 4>, 7> Nw4cPrev{};
+    std::array<std::array<float, 4>, 7> Nw4cCur{};
+    std::array<std::array<float, 4>, 7> Nw4cBlended{};
+
+    bool HasStencilViewDelta = false;
+    bool StencilViewDeltaValid = false;
+    std::array<std::array<float, 4>, 3> StencilPrevView{};
+    std::array<std::array<float, 4>, 3> StencilCurView{};
+    std::array<std::array<double, 4>, 3> StencilViewDelta{};
+
+    bool HasDp4Proj = false;
+    std::array<std::array<float, 4>, 4> Dp4ProjPrev{};
+    std::array<std::array<float, 4>, 4> Dp4ProjCur{};
+    std::array<std::array<float, 4>, 4> Dp4ProjBlended{};
+
+    bool HasDp4View = false;
+    bool Dp4ViewUsedRigid = false;
+    std::array<std::array<float, 4>, 3> Dp4ViewPrev{};
+    std::array<std::array<float, 4>, 3> Dp4ViewCur{};
+    std::array<std::array<float, 4>, 3> Dp4ViewBlended{};
+};
+
 void ApplyRigidUniformMatrixGroups(
     const Sm3dlPicaVulkanDrawPlan& previous,
     const Sm3dlPicaVulkanDrawPlan& current, float alpha,
@@ -12111,7 +12139,8 @@ void ApplyRigidUniformMatrixGroups(
     const std::array<uint64_t, 2>* changedRows = nullptr,
     const DrawUniformReads* precomputedReads = nullptr,
     int precomputedExactIndexedState = 0,
-    const RowMask* precomputedExactIndexedReads = nullptr) {
+    const RowMask* precomputedExactIndexedReads = nullptr,
+    VisualCameraRowMemo* cameraMemo = nullptr) {
     if (!RigidMatrixBlendEnabled()) return;
     if (!(alpha > 0.0F) || alpha == 1.0F) return;
     const auto& program = current.VertexShader.TemporalProgram;
@@ -12228,7 +12257,36 @@ void ApplyRigidUniformMatrixGroups(
             }
         }
         if (dp4Rows.HasView && dp4Rows.ViewFirstRow + 3U <= kRows) {
-            (void)processDirectGroup(dp4Rows.ViewFirstRow);
+            const size_t viewFirst = dp4Rows.ViewFirstRow;
+            bool viewMemoHandled = false;
+            if (cameraMemo != nullptr && leadMoves == nullptr &&
+                alpha > 0.0F && alpha < 1.0F && isFree3(viewFirst) &&
+                !Rows3Equal(&before[viewFirst], &after[viewFirst])) {
+                if (cameraMemo->HasDp4View &&
+                    Sm3dlPicaBytesEqualFixed16<48U>(cameraMemo->Dp4ViewPrev.data(), &before[viewFirst]) &&
+                    Sm3dlPicaBytesEqualFixed16<48U>(cameraMemo->Dp4ViewCur.data(), &after[viewFirst])) {
+                    if (cameraMemo->Dp4ViewUsedRigid) {
+                        std::memcpy(&vertexUniforms.Floats[viewFirst],
+                                    cameraMemo->Dp4ViewBlended.data(), 48U);
+                        markHandled3(viewFirst);
+                    }
+                    viewMemoHandled = true;
+                } else {
+                    const bool ok = processDirectGroup(viewFirst);
+                    if (ok) {
+                        std::memcpy(cameraMemo->Dp4ViewPrev.data(), &before[viewFirst], 48U);
+                        std::memcpy(cameraMemo->Dp4ViewCur.data(), &after[viewFirst], 48U);
+                        std::memcpy(cameraMemo->Dp4ViewBlended.data(),
+                                    &vertexUniforms.Floats[viewFirst], 48U);
+                        cameraMemo->Dp4ViewUsedRigid = true;
+                        cameraMemo->HasDp4View = true;
+                    }
+                    viewMemoHandled = true;
+                }
+            }
+            if (!viewMemoHandled) {
+                (void)processDirectGroup(viewFirst);
+            }
         }
         if (dp4Rows.HasModel && dp4Rows.ModelFirstRow + 3U <= kRows) {
             (void)processDirectGroup(dp4Rows.ModelFirstRow);
@@ -13594,7 +13652,8 @@ void InterpolateVisualVertexUniforms(
     uint32_t changedPages = 0x00FFFFFFU,
     const std::array<uint64_t, 2>* changedRows = nullptr,
     int cachedExactIndexedState = 0,
-    const std::array<uint64_t, 2>* cachedExactIndexedReads = nullptr) {
+    const std::array<uint64_t, 2>* cachedExactIndexedReads = nullptr,
+    VisualCameraRowMemo* cameraMemo = nullptr) {
     if (rowMask != nullptr) {
         // The changed position rows of a 2D layer draw (FlatPositionRows):
         // blended, never extrapolated; every other row keeps the newer
@@ -13701,18 +13760,51 @@ void InterpolateVisualVertexUniforms(
                 }
             };
             if (dp4Rows.HasProjection) {
-                blendRowRange(dp4Rows.ProjectionFirstRow, 4U);
+                const size_t projFirst = dp4Rows.ProjectionFirstRow;
+                if (cameraMemo != nullptr && projFirst + 4U <= vertexUniforms.Floats.size()) {
+                    if (cameraMemo->HasDp4Proj &&
+                        Sm3dlPicaBytesEqualFixed16<64U>(cameraMemo->Dp4ProjPrev.data(), &before[projFirst]) &&
+                        Sm3dlPicaBytesEqualFixed16<64U>(cameraMemo->Dp4ProjCur.data(), &after[projFirst])) {
+                        std::memcpy(&vertexUniforms.Floats[projFirst],
+                                    cameraMemo->Dp4ProjBlended.data(), 64U);
+                    } else {
+                        blendRowRange(projFirst, 4U);
+                        std::memcpy(cameraMemo->Dp4ProjPrev.data(), &before[projFirst], 64U);
+                        std::memcpy(cameraMemo->Dp4ProjCur.data(), &after[projFirst], 64U);
+                        std::memcpy(cameraMemo->Dp4ProjBlended.data(),
+                                    &vertexUniforms.Floats[projFirst], 64U);
+                        cameraMemo->HasDp4Proj = true;
+                    }
+                } else {
+                    blendRowRange(projFirst, 4U);
+                }
             }
             if (dp4Rows.HasView) {
                 const size_t viewFirst = dp4Rows.ViewFirstRow;
-                const bool useRigid =
-                    alpha > 0.0F && alpha < 1.0F && RigidMatrixBlendEnabled() &&
-                    viewFirst + 3U <= vertexUniforms.Floats.size() &&
-                    !Rows3Equal(&before[viewFirst], &after[viewFirst]) &&
-                    InterpolateRigidTransform3x4(&before[viewFirst], &after[viewFirst], alpha,
-                                                 &vertexUniforms.Floats[viewFirst]);
-                if (!useRigid) {
-                    blendRowRange(viewFirst, 3U);
+                if (cameraMemo != nullptr && viewFirst + 3U <= vertexUniforms.Floats.size() &&
+                    cameraMemo->HasDp4View &&
+                    Sm3dlPicaBytesEqualFixed16<48U>(cameraMemo->Dp4ViewPrev.data(), &before[viewFirst]) &&
+                    Sm3dlPicaBytesEqualFixed16<48U>(cameraMemo->Dp4ViewCur.data(), &after[viewFirst])) {
+                    std::memcpy(&vertexUniforms.Floats[viewFirst],
+                                cameraMemo->Dp4ViewBlended.data(), 48U);
+                } else {
+                    const bool useRigid =
+                        alpha > 0.0F && alpha < 1.0F && RigidMatrixBlendEnabled() &&
+                        viewFirst + 3U <= vertexUniforms.Floats.size() &&
+                        !Rows3Equal(&before[viewFirst], &after[viewFirst]) &&
+                        InterpolateRigidTransform3x4(&before[viewFirst], &after[viewFirst], alpha,
+                                                     &vertexUniforms.Floats[viewFirst]);
+                    if (!useRigid) {
+                        blendRowRange(viewFirst, 3U);
+                    }
+                    if (cameraMemo != nullptr && viewFirst + 3U <= vertexUniforms.Floats.size()) {
+                        std::memcpy(cameraMemo->Dp4ViewPrev.data(), &before[viewFirst], 48U);
+                        std::memcpy(cameraMemo->Dp4ViewCur.data(), &after[viewFirst], 48U);
+                        std::memcpy(cameraMemo->Dp4ViewBlended.data(),
+                                    &vertexUniforms.Floats[viewFirst], 48U);
+                        cameraMemo->Dp4ViewUsedRigid = useRigid;
+                        cameraMemo->HasDp4View = true;
+                    }
                 }
             }
         }
@@ -13809,9 +13901,30 @@ void InterpolateVisualVertexUniforms(
         if (dstNonZeroPageMask != nullptr && !initializedFromCurrent &&
             vertexUniforms.Floats.size() == 96U) {
             const uint32_t activePages = ActiveVertexFloatPageMask(previous, current);
+            const bool nw4cCamHit =
+                cameraMemo != nullptr && nw4cView && alpha > 0.0F && alpha < 1.0F &&
+                cameraMemo->HasNw4c &&
+                Sm3dlPicaBytesEqualFixed16<112U>(cameraMemo->Nw4cPrev.data(), &before[kCameraFirstRow]) &&
+                Sm3dlPicaBytesEqualFixed16<112U>(cameraMemo->Nw4cCur.data(), &after[kCameraFirstRow]);
+            const uint32_t effectiveChangedPages =
+                nw4cCamHit ? (changedPages & ~(1U << 22U)) : changedPages;
             InterpolateFloatRowsFastMasked(
                 vertexUniforms.Floats.data(), before.data(), after.data(),
-                nw4cView, alpha, activePages, *dstNonZeroPageMask, changedPages);
+                nw4cView, alpha, activePages, *dstNonZeroPageMask, effectiveChangedPages);
+            if (nw4cCamHit) {
+                if ((changedPages & (1U << 22U)) != 0U) {
+                    std::memcpy(&vertexUniforms.Floats[88U], &cameraMemo->Nw4cBlended[2U], 64U);
+                }
+            } else if (cameraMemo != nullptr && nw4cView && alpha > 0.0F && alpha < 1.0F &&
+                       (changedPages & (1U << 21U)) != 0U &&
+                       (changedPages & (1U << 22U)) != 0U &&
+                       (activePages & (1U << 23U)) != 0U) {
+                std::memcpy(cameraMemo->Nw4cPrev.data(), &before[kCameraFirstRow], 112U);
+                std::memcpy(cameraMemo->Nw4cCur.data(), &after[kCameraFirstRow], 112U);
+                std::memcpy(cameraMemo->Nw4cBlended.data(),
+                            &vertexUniforms.Floats[kCameraFirstRow], 112U);
+                cameraMemo->HasNw4c = true;
+            }
             *dstNonZeroPageMask = activePages;
             tailHandled = true;
         } else {
@@ -13844,9 +13957,24 @@ void InterpolateVisualVertexUniforms(
                             camCount * sizeof(after[0]));
             }
         } else {
-            InterpolateFloatRowsFast(&vertexUniforms.Floats[kCameraFirstRow],
-                                     &before[kCameraFirstRow], &after[kCameraFirstRow],
-                                     camCount, alpha);
+            if (cameraMemo != nullptr && camCount == 7U &&
+                cameraMemo->HasNw4c &&
+                Sm3dlPicaBytesEqualFixed16<112U>(cameraMemo->Nw4cPrev.data(), &before[kCameraFirstRow]) &&
+                Sm3dlPicaBytesEqualFixed16<112U>(cameraMemo->Nw4cCur.data(), &after[kCameraFirstRow])) {
+                std::memcpy(&vertexUniforms.Floats[kCameraFirstRow],
+                            cameraMemo->Nw4cBlended.data(), 112U);
+            } else {
+                InterpolateFloatRowsFast(&vertexUniforms.Floats[kCameraFirstRow],
+                                         &before[kCameraFirstRow], &after[kCameraFirstRow],
+                                         camCount, alpha);
+                if (cameraMemo != nullptr && camCount == 7U) {
+                    std::memcpy(cameraMemo->Nw4cPrev.data(), &before[kCameraFirstRow], 112U);
+                    std::memcpy(cameraMemo->Nw4cCur.data(), &after[kCameraFirstRow], 112U);
+                    std::memcpy(cameraMemo->Nw4cBlended.data(),
+                                &vertexUniforms.Floats[kCameraFirstRow], 112U);
+                    cameraMemo->HasNw4c = true;
+                }
+            }
         }
     } else {
         const bool endpoint = alpha == 0.0F || alpha == 1.0F;
@@ -13928,20 +14056,39 @@ void InterpolateVisualVertexUniforms(
         if (nw4cView && StencilBlendEnabled() && StencilDraw(current) && alpha > 0.0F && alpha < 1.0F &&
             before.size() >= 0x5DU && after.size() >= 0x5DU &&
             IsNw4cViewModelC3C5Draw(current)) {
-            const auto curView = ReadAffine(after, 0x5AU);
-            const auto prevView = ReadAffine(before, 0x5AU);
-            if (!NearAffine(prevView, curView)) {
-                if (const auto curViewInv = InvertAffine(curView)) {
-                    const auto viewDelta = MultiplyAffine(prevView, *curViewInv);
-                    const auto own = ReadAffine(after, 3U);
-                    const auto moved = MultiplyAffine(viewDelta, own);
-                    if (FiniteAffine(moved)) {
-                        for (size_t r = 0U; r < 3U; ++r) {
-                            for (size_t cCol = 0U; cCol < 4U; ++cCol) {
-                                vertexUniforms.Floats[3U + r][cCol] =
-                                    InterpolateFinite(static_cast<float>(moved[r][cCol]),
-                                                      after[3U + r][cCol], alpha);
-                            }
+            bool hasDelta = false;
+            VisualAffine viewDelta{};
+            if (cameraMemo != nullptr && cameraMemo->HasStencilViewDelta &&
+                Sm3dlPicaBytesEqualFixed16<48U>(cameraMemo->StencilPrevView.data(), &before[0x5AU]) &&
+                Sm3dlPicaBytesEqualFixed16<48U>(cameraMemo->StencilCurView.data(), &after[0x5AU])) {
+                hasDelta = cameraMemo->StencilViewDeltaValid;
+                viewDelta = cameraMemo->StencilViewDelta;
+            } else {
+                const auto curView = ReadAffine(after, 0x5AU);
+                const auto prevView = ReadAffine(before, 0x5AU);
+                if (!NearAffine(prevView, curView)) {
+                    if (const auto curViewInv = InvertAffine(curView)) {
+                        viewDelta = MultiplyAffine(prevView, *curViewInv);
+                        hasDelta = true;
+                    }
+                }
+                if (cameraMemo != nullptr) {
+                    std::memcpy(cameraMemo->StencilPrevView.data(), &before[0x5AU], 48U);
+                    std::memcpy(cameraMemo->StencilCurView.data(), &after[0x5AU], 48U);
+                    cameraMemo->StencilViewDelta = viewDelta;
+                    cameraMemo->StencilViewDeltaValid = hasDelta;
+                    cameraMemo->HasStencilViewDelta = true;
+                }
+            }
+            if (hasDelta) {
+                const auto own = ReadAffine(after, 3U);
+                const auto moved = MultiplyAffine(viewDelta, own);
+                if (FiniteAffine(moved)) {
+                    for (size_t r = 0U; r < 3U; ++r) {
+                        for (size_t cCol = 0U; cCol < 4U; ++cCol) {
+                            vertexUniforms.Floats[3U + r][cCol] =
+                                InterpolateFinite(static_cast<float>(moved[r][cCol]),
+                                                  after[3U + r][cCol], alpha);
                         }
                     }
                 }
@@ -15328,7 +15475,8 @@ void InterpolateVisualVertexUniforms(
                 previous, current, alpha, vertexUniforms, nullptr, changedRows,
                 hasPrecomputedReads ? &precomputedReads : nullptr,
                 precomputedExactIndexedState,
-                precomputedExactIndexedState > 0 ? &precomputedExactIndexedReads : nullptr);
+                precomputedExactIndexedState > 0 ? &precomputedExactIndexedReads : nullptr,
+                cameraMemo);
         }
         return;
     }
@@ -16196,6 +16344,7 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
     auto& lightingSampleMemo = *lightingSampleMemoStorage;
     lightingSampleMemo.Count = 0U;
     lightingSampleMemo.NextEvict = 0U;
+    VisualCameraRowMemo cameraRowMemo{};
 
     const size_t currentDrawCount = current.Draws.size();
     for (size_t currentIndex = 0; currentIndex < currentDrawCount; ++currentIndex) {
@@ -16285,7 +16434,8 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
                     palette, sharedMotion, false,
                     nullptr, false, motionCachePtr, &nonZeroMask,
                     delta.ChangedVertexFloatPageMask, &delta.ChangedVertexFloatRows,
-                    delta.ExactIndexedState, &delta.ExactIndexedReads);
+                    delta.ExactIndexedState, &delta.ExactIndexedReads,
+                    &cameraRowMemo);
                 sampled.VertexUniformNonZeroPageMask = nonZeroMask;
             } else {
                 const uint32_t curMask =
@@ -16321,7 +16471,8 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
                 InterpolateVisualVertexUniforms(
                     previousDraw, currentDraw, alpha, vu,
                     palette, sharedMotion, delta.VertexUniformsCameraOnly,
-                    positionRowsPtr, true, motionCachePtr);
+                    positionRowsPtr, true, motionCachePtr,
+                    nullptr, 0x00FFFFFFU, nullptr, 0, nullptr, &cameraRowMemo);
                 sampled.VertexUniformNonZeroPageMask =
                     ActiveVertexFloatPageMask(previousDraw, currentDraw);
             }

@@ -69,6 +69,26 @@ struct PicaVertexProgramCpuTaint {
     bool ComponentMasksKnown = false;
 };
 
+enum class PicaOutputComponentProvenanceKind : uint8_t {
+    Unknown = 0,
+    Unmapped = 1,
+    Uniform = 2,
+    Input = 3,
+    InputTimesUniform = 4,
+};
+
+struct PicaOutputComponentProvenance {
+    PicaOutputComponentProvenanceKind Kind =
+        PicaOutputComponentProvenanceKind::Unknown;
+    uint8_t InputReg = 0U;
+    uint8_t InputComp = 0U;
+    uint8_t UniformRow = 0U;
+    uint8_t UniformComp = 0U;
+
+    [[nodiscard]] constexpr bool operator==(
+        const PicaOutputComponentProvenance&) const noexcept = default;
+};
+
 struct PicaVertexProgramCpuInput {
     std::span<const uint32_t> Program;
     std::span<const uint32_t> Swizzles;
@@ -346,6 +366,7 @@ struct FlatVariant {
     bool StraightLine = false;
     bool HasMova = false;
     bool StaticTaintReady = false;
+    bool StaticOutputProvenanceReady = false;
     bool HasLoopInts = false;
     std::array<uint32_t, 4> LoopInts{};
     uint16_t TempZeroMask = 0;
@@ -356,6 +377,9 @@ struct FlatVariant {
     uint8_t SliceNext = 0;
     Rows StaticReadMask{};
     std::unique_ptr<PicaVertexProgramCpuTaint> StaticTaint;
+    using OutputProvenanceTable =
+        std::array<std::array<PicaOutputComponentProvenance, 4>, 16>;
+    std::unique_ptr<OutputProvenanceTable> StaticOutputProvenance;
 };
 
 struct DecodedProgram {
@@ -947,6 +971,7 @@ inline void BuildFlatVariant(const DecodedProgram& prog, uint32_t entryPoint, ui
     out.StraightLine = false;
     out.HasMova = false;
     out.StaticTaintReady = false;
+    out.StaticOutputProvenanceReady = false;
     out.StaticReadMask = {};
     out.TempZeroMask = 0xFFFFU;
     out.OutputZeroMask = 0xFFFFU;
@@ -3138,6 +3163,84 @@ inline void BuildStaticTaint(FlatVariant& variant) {
     variant.StaticTaintReady = true;
 }
 
+inline void BuildStaticOutputProvenance(FlatVariant& variant) {
+    if (variant.StaticOutputProvenance == nullptr) {
+        variant.StaticOutputProvenance =
+            std::make_unique<FlatVariant::OutputProvenanceTable>();
+    }
+    auto& outTable = *variant.StaticOutputProvenance;
+    outTable = {};
+    FlatVariant::OutputProvenanceTable tempTable{};
+
+    using Kind = PicaOutputComponentProvenanceKind;
+    const auto readLane = [&](const DecodedOperand& op,
+                              unsigned lane) noexcept -> PicaOutputComponentProvenance {
+        const uint8_t sc = op.Swz[lane];
+        if (op.Reg < 0x10U) {
+            return {Kind::Input, op.Reg, sc, 0U, 0U};
+        }
+        if (op.Reg < 0x20U) {
+            return tempTable[op.Reg - 0x10U][sc];
+        }
+        if (op.AddrReg != 0U) {
+            return {};
+        }
+        const uint8_t row = static_cast<uint8_t>(op.Reg - 0x20U);
+        if (row < 96U) {
+            return {Kind::Uniform, 0U, 0U, row, sc};
+        }
+        return {};
+    };
+
+    for (const DecodedInst& inst : variant.Insts) {
+        if (inst.Op == DecodedOp::End) {
+            break;
+        }
+        if (inst.Op == DecodedOp::Nop || inst.Op == DecodedOp::Cmp ||
+            inst.Op == DecodedOp::Mova) {
+            continue;
+        }
+        std::array<PicaOutputComponentProvenance, 4> computed{};
+        if (inst.Op == DecodedOp::Mov || inst.Op == DecodedOp::MovFast) {
+            for (unsigned c = 0U; c < 4U; ++c) {
+                if ((inst.WriteMask & (0x8U >> c)) == 0U) {
+                    continue;
+                }
+                computed[c] = readLane(inst.Src[0], c);
+            }
+        } else if (inst.Op == DecodedOp::Mul) {
+            for (unsigned c = 0U; c < 4U; ++c) {
+                if ((inst.WriteMask & (0x8U >> c)) == 0U) {
+                    continue;
+                }
+                const auto a = readLane(inst.Src[0], c);
+                const auto b = readLane(inst.Src[1], c);
+                if (a.Kind == Kind::Input && b.Kind == Kind::Uniform) {
+                    computed[c] = {Kind::InputTimesUniform, a.InputReg, a.InputComp,
+                                   b.UniformRow, b.UniformComp};
+                } else if (a.Kind == Kind::Uniform && b.Kind == Kind::Input) {
+                    computed[c] = {Kind::InputTimesUniform, b.InputReg, b.InputComp,
+                                   a.UniformRow, a.UniformComp};
+                }
+            }
+        }
+        if (inst.Dst < 0x10U) {
+            for (unsigned c = 0U; c < 4U; ++c) {
+                if ((inst.WriteMask & (0x8U >> c)) != 0U) {
+                    outTable[inst.Dst][c] = computed[c];
+                }
+            }
+        } else if (inst.Dst < 0x20U) {
+            for (unsigned c = 0U; c < 4U; ++c) {
+                if ((inst.WriteMask & (0x8U >> c)) != 0U) {
+                    tempTable[inst.Dst - 0x10U][c] = computed[c];
+                }
+            }
+        }
+    }
+    variant.StaticOutputProvenanceReady = true;
+}
+
 template <bool TrackComponents>
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
@@ -3367,6 +3470,85 @@ inline bool EvaluateWithTaintStraightLine(const PicaVertexProgramCpuInput& input
         PicaVertexProgramCpuDetail::BuildStaticTaint(variant);
     }
     return variant.StaticTaint.get();
+}
+
+// Decodes the vertex output register and component mapped to semantic 11
+// (pica_primary_color.a) from GPUREG_VSH_OUTMAP_MASK (0x2BD) and
+// GPUREG_SH_OUTMAP_O0..O6 (0x050..0x056), matching DecodeOutputSemantics.
+[[nodiscard]] inline bool DecodePicaPrimaryColorAlphaOutputSlot(
+    uint32_t outputMask, const uint32_t* outputMapRegs,
+    uint8_t& outReg, uint8_t& outComp) noexcept {
+    bool present = false;
+    size_t packedOutput = 0U;
+    for (size_t outputRegister = 0U; outputRegister < 16U; ++outputRegister) {
+        if ((outputMask & (1U << outputRegister)) == 0U) {
+            continue;
+        }
+        if (packedOutput < 7U && outputMapRegs != nullptr) {
+            const uint32_t map = outputMapRegs[packedOutput];
+            for (size_t component = 0U; component < 4U; ++component) {
+                const uint8_t semantic =
+                    static_cast<uint8_t>((map >> (component * 8U)) & 0x1FU);
+                if (semantic == 11U) {
+                    present = true;
+                    outReg = static_cast<uint8_t>(outputRegister);
+                    outComp = static_cast<uint8_t>(component);
+                }
+            }
+        }
+        ++packedOutput;
+    }
+    return present;
+}
+
+// Classifies output semantic 11 (pica_primary_color.a) on a cached FlatVariant.
+// Returns Unknown conservatively for active geometry shaders, loop uniforms,
+// non-straight-line control flow, indexed uniform reads, uninitialized temps,
+// unwritten outputs, or any non-Mov/Mul operation.
+[[nodiscard]] inline PicaOutputComponentProvenance
+ClassifyPicaPrimaryColorAlphaProvenance(
+    std::span<const uint32_t> program,
+    std::span<const uint32_t> swizzles,
+    uint32_t entryPoint,
+    uint16_t boolMask,
+    bool geometryShaderEnabled,
+    bool semantic11Present,
+    uint8_t semantic11Reg,
+    uint8_t semantic11Comp,
+    uint64_t programIdentity = 0U,
+    uint64_t swizzleIdentity = 0U,
+    bool* boolDependentOut = nullptr) {
+    if (boolDependentOut != nullptr) {
+        *boolDependentOut = false;
+    }
+    if (geometryShaderEnabled) {
+        return {};
+    }
+    if (!semantic11Present) {
+        return {PicaOutputComponentProvenanceKind::Unmapped, 0U, 0U, 0U, 0U};
+    }
+    if (semantic11Reg >= 16U || semantic11Comp >= 4U ||
+        program.empty() || swizzles.empty()) {
+        return {};
+    }
+    auto& prog = PicaVertexProgramCpuDetail::GetDecodedProgram(
+        program, swizzles, programIdentity, swizzleIdentity);
+    if (boolDependentOut != nullptr) {
+        *boolDependentOut = prog.HasBranches;
+    }
+    if (prog.UsedLoopIntMask != 0U) {
+        return {};
+    }
+    const uint16_t effBoolMask = prog.HasBranches ? boolMask : uint16_t{0U};
+    auto& variant = PicaVertexProgramCpuDetail::GetFlatVariant(
+        prog, entryPoint, effBoolMask, nullptr);
+    if (!variant.Valid || !variant.StraightLine) {
+        return {};
+    }
+    if (!variant.StaticOutputProvenanceReady) [[unlikely]] {
+        PicaVertexProgramCpuDetail::BuildStaticOutputProvenance(variant);
+    }
+    return (*variant.StaticOutputProvenance)[semantic11Reg][semantic11Comp];
 }
 
 // inputs: the 16 shader input registers of one vertex.

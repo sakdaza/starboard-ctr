@@ -1943,6 +1943,42 @@ void TestWarmShaderStateMapPlanLookup() {
                     "Wave 25A: missing warm PositionOnly must still build blueprint so pack lookup can run");
         }
     }
+
+    // Wave 31B: End-to-end BuildSm3dlPicaVulkanDrawPlan PrimaryColor.a provenance
+    // (Unmapped on base, InputTimesUniform when semantic 11 mapped + MUL o1, c7, v0).
+    {
+        Require(coldPlan.VertexShader.PrimaryColorAlphaProvenance.Kind ==
+                    Fast::Renderer3ds::PicaPrimaryColorAlphaKind::Unmapped,
+                "Wave 31B: base plan with unmapped semantic 11 must report Unmapped provenance");
+        Sm3dlPicaDrawSubmission mulSub = base;
+        mulSub.State.ShaderInterface.OutputMask = 0x3U;
+        mulSub.Packet.Registers[0x04FU] = 1U;
+        mulSub.Packet.Registers[0x050U] = 0x03020100U;
+        mulSub.Packet.Registers[0x051U] = 0x0B0A0908U; // o1 = primary color RGBA (semantic 8..11)
+        mulSub.Packet.Registers[0x2BDU] = 0x3U;
+        // MOV o0, v0; MUL o1, c7, v0; END with identity xyzw swizzle descriptor
+        mulSub.Packet.VertexShader.Swizzles[0] =
+            0xFU | (0x1BU << 5U) | (0x1BU << 14U) | (0x1BU << 23U);
+        mulSub.Packet.VertexShader.Program[0] = (0x13U << 26U) | (0U << 21U) | (0U << 12U) | 0U;
+        mulSub.Packet.VertexShader.Program[1] =
+            (0x08U << 26U) | (1U << 21U) | ((32U + 7U) << 12U) | (0U << 7U) | 0U;
+        mulSub.Packet.VertexShader.Program[2] = 0x22U << 26U;
+        mulSub.Packet.VertexShader.ProgramWordCount = 3U;
+        Sm3dlPicaVulkanShaderSourceCache provCache;
+        provCache.MinimalPlan = true;
+        provCache.SkipTemporalProgram = true;
+        Sm3dlPicaVulkanDrawPlan mulPlan1;
+        Sm3dlPicaVulkanDrawPlan mulPlan2;
+        Require(BuildSm3dlPicaVulkanDrawPlan(mulSub, mulPlan1, &err, &provCache), err);
+        Require(BuildSm3dlPicaVulkanDrawPlan(mulSub, mulPlan2, &err, &provCache), err);
+        const auto& prov1 = mulPlan1.VertexShader.PrimaryColorAlphaProvenance;
+        const auto& prov2 = mulPlan2.VertexShader.PrimaryColorAlphaProvenance;
+        Require(prov1.Kind == Fast::Renderer3ds::PicaPrimaryColorAlphaKind::InputTimesUniform &&
+                    prov1.InputReg == 0U && prov1.InputComp == 3U &&
+                    prov1.UniformRow == 7U && prov1.UniformComp == 3U &&
+                    prov1 == prov2,
+                "Wave 31B: plan provenance must report InputTimesUniform(0,3, 7,3) on miss and cache hit");
+    }
 }
 
 } // namespace
@@ -2016,6 +2052,158 @@ int main(int argc, char** argv) {
     TestNonNw4cCameraCutDetection();
     TestNonNw4cParticleCameraCarry();
     TestWarmShaderStateMapPlanLookup();
+    // Wave 31B: Camera-row memoization bit-exact equivalence across shared-camera
+    // and mid-frame camera-switch draws (both NW4C 0x56..0x5C and non-NW4C DP4 rigid view).
+    {
+        const auto runCameraMemoCheck = [](bool nw4cMode) {
+            SetSm3dlPicaVisualNw4cViewMatrixUniforms(nw4cMode);
+            constexpr uint32_t kTopColor = 0x18650000U;
+            const auto f1Addr = [](uint32_t op, uint32_t dst, uint32_t idx, uint32_t src1, uint32_t src2,
+                                   uint32_t desc) -> uint32_t {
+                return (op << 26U) | ((dst & 0x1FU) << 21U) | ((idx & 0x3U) << 19U) |
+                       ((src1 & 0x7FU) << 12U) | ((src2 & 0x1FU) << 7U) | (desc & 0x7FU);
+            };
+            const auto swizDesc = [](uint32_t mask) -> uint32_t {
+                return (mask & 0xFU) | (0x1BU << 5U) | (0x1BU << 14U) | (0x1BU << 23U);
+            };
+
+            auto prog = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+            prog->UsesWorldProjectionRows = nw4cMode;
+            prog->OutputSemantics[0] = {0U, 0U};
+            prog->OutputSemantics[1] = {0U, 1U};
+            prog->OutputSemantics[2] = {0U, 2U};
+            prog->OutputSemantics[3] = {0U, 3U};
+            if (nw4cMode) {
+                prog->ProgramWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+                    f1Addr(0x02U, 16U, 0U, 32U + 0x5AU, 0U, 1U),
+                    f1Addr(0x02U, 16U, 0U, 32U + 0x5BU, 0U, 2U),
+                    f1Addr(0x02U, 16U, 0U, 32U + 0x5CU, 0U, 3U),
+                    f1Addr(0x02U, 0U, 0U, 32U + 0x56U, 16U, 1U),
+                    f1Addr(0x02U, 0U, 0U, 32U + 0x57U, 16U, 2U),
+                    f1Addr(0x02U, 0U, 0U, 32U + 0x58U, 16U, 3U),
+                    f1Addr(0x02U, 0U, 0U, 32U + 0x59U, 16U, 4U),
+                    0x22U << 26U,
+                });
+            } else {
+                prog->ProgramWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+                    f1Addr(0x02U, 16U, 0U, 32U + 4U, 0U, 1U),
+                    f1Addr(0x02U, 16U, 0U, 32U + 5U, 0U, 2U),
+                    f1Addr(0x02U, 16U, 0U, 32U + 6U, 0U, 3U),
+                    f1Addr(0x02U, 0U, 0U, 32U + 0U, 16U, 1U),
+                    f1Addr(0x02U, 0U, 0U, 32U + 1U, 16U, 2U),
+                    f1Addr(0x02U, 0U, 0U, 32U + 2U, 16U, 3U),
+                    f1Addr(0x02U, 0U, 0U, 32U + 3U, 16U, 4U),
+                    0x22U << 26U,
+                });
+            }
+            prog->SwizzleWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+                swizDesc(0xFU), swizDesc(0x8U), swizDesc(0x4U), swizDesc(0x2U), swizDesc(0x1U),
+            });
+
+            const auto makeDraw = [&](uint64_t subId, uint32_t objId, float yawRad, float tx, float extraModelX) {
+                Sm3dlPicaVulkanDrawPlan plan;
+                plan.SubmissionId = subId;
+                plan.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+                plan.Composition.Layer = Sm3dlPicaCompositionLayer::OpaqueWorld;
+                plan.Composition.TemporalIdentity = {700U + objId, 0x7000U + objId, 0x7100U, 1U, 1U};
+                plan.VertexShader.StateKey = nw4cMode ? 0x31B00001ULL : 0x31B00011ULL;
+                plan.FragmentShader.StateKey = 0x31B00002ULL;
+                plan.VertexShader.TemporalProgram = prog;
+                plan.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+                plan.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+                plan.State.Framebuffer.Width = 240U;
+                plan.State.Framebuffer.Height = 400U;
+                plan.State.Viewport.HalfWidth = 120.0F;
+                plan.State.Viewport.HalfHeight = 200.0F;
+                plan.State.Viewport.DepthRange = 1.0F;
+                plan.VertexCount = 36U;
+                auto& fl = plan.VertexShader.Uniforms.Floats;
+                const float c = std::cos(yawRad);
+                const float s = std::sin(yawRad);
+                const size_t projBase = nw4cMode ? size_t{0x56U} : size_t{0U};
+                const size_t viewBase = nw4cMode ? size_t{0x5AU} : size_t{4U};
+                fl[projBase + 0U] = {0.0F, 2.4142136F, 0.0F, 0.0F};
+                fl[projBase + 1U] = {-1.4485281F, 0.0F, 0.0F, 0.0F};
+                fl[projBase + 2U] = {0.0F, 0.0F, -1.001001F, -10.01001F};
+                fl[projBase + 3U] = {0.0F, 0.0F, -1.0F, 0.0F};
+                fl[viewBase + 0U] = {c, 0.0F, s, tx};
+                fl[viewBase + 1U] = {0.0F, 1.0F, 0.0F, -2.5F};
+                fl[viewBase + 2U] = {-s, 0.0F, c, -18.0F};
+                fl[12U] = {1.0F, 0.0F, 0.0F, extraModelX};
+                return plan;
+            };
+
+            Sm3dlPicaVisualFrame prev, cur;
+            prev.Sequence = 1001U;
+            cur.Sequence = 1002U;
+            prev.TopTransfer.InputPhysicalAddress = kTopColor;
+            cur.TopTransfer.InputPhysicalAddress = kTopColor;
+            // Draws 0..3: camera-only draws sharing camera A.
+            // Draws 4..5: full-uniform draws (extraModelX changes) sharing camera A.
+            // Draws 6..7: camera-only draws using a distinct camera B mid-frame.
+            for (uint32_t i = 0U; i < 8U; ++i) {
+                const bool camB = i >= 6U;
+                const bool extraMoves = (i == 4U || i == 5U);
+                const float prevYaw = camB ? 0.35F : 0.10F;
+                const float curYaw = camB ? 0.41F : 0.16F;
+                const float prevTx = camB ? 5.0F : 1.0F;
+                const float curTx = camB ? 5.6F : 1.8F;
+                prev.Draws.push_back(makeDraw(1U + i, i, prevYaw, prevTx, 10.0F + static_cast<float>(i)));
+                cur.Draws.push_back(makeDraw(101U + i, i, curYaw, curTx,
+                                             10.0F + static_cast<float>(i) + (extraMoves ? 0.75F : 0.0F)));
+            }
+
+            Sm3dlPicaVisualTransitionStats multiStats;
+            Sm3dlPicaVisualFrameSample multiSample;
+            Require(AnalyzeAndSampleSm3dlPicaVisualFrame(prev, cur, 0.375F, multiStats, multiSample),
+                    "camera-row memo multi-draw sample failed");
+            Require(multiSample.Draws.size() == 8U, "expected 8 sampled draws");
+
+            // Compare every draw bit-for-bit against sampling that draw in isolation (cold memo).
+            for (size_t i = 0U; i < 8U; ++i) {
+                Sm3dlPicaVisualFrame singlePrev, singleCur;
+                singlePrev.Sequence = prev.Sequence;
+                singleCur.Sequence = cur.Sequence;
+                singlePrev.TopTransfer = prev.TopTransfer;
+                singleCur.TopTransfer = cur.TopTransfer;
+                singlePrev.Draws.push_back(prev.Draws[i]);
+                singleCur.Draws.push_back(cur.Draws[i]);
+
+                Sm3dlPicaVisualTransitionStats singleStats;
+                Sm3dlPicaVisualFrameSample singleSample;
+                Require(AnalyzeAndSampleSm3dlPicaVisualFrame(singlePrev, singleCur, 0.375F, singleStats, singleSample),
+                        "camera-row memo single-draw sample failed");
+                Require(singleSample.Draws.size() == 1U, "expected 1 isolated draw");
+                if (std::memcmp(multiSample.Draws[i].VertexShader.Uniforms.Floats.data(),
+                                singleSample.Draws[0].VertexShader.Uniforms.Floats.data(),
+                                sizeof(multiSample.Draws[i].VertexShader.Uniforms.Floats)) != 0) {
+                    size_t diffRow = 999U;
+                    for (size_t r = 0U; r < 96U; ++r) {
+                        if (std::memcmp(multiSample.Draws[i].VertexShader.Uniforms.Floats[r].data(),
+                                        singleSample.Draws[0].VertexShader.Uniforms.Floats[r].data(), 16U) != 0) {
+                            diffRow = r;
+                            break;
+                        }
+                    }
+                    std::fprintf(stderr, "camMemo diff nw4c=%d draw=%zu row=%zu m=(%g,%g,%g,%g) s=(%g,%g,%g,%g)\n",
+                                 nw4cMode ? 1 : 0, i, diffRow,
+                                 multiSample.Draws[i].VertexShader.Uniforms.Floats[diffRow][0],
+                                 multiSample.Draws[i].VertexShader.Uniforms.Floats[diffRow][1],
+                                 multiSample.Draws[i].VertexShader.Uniforms.Floats[diffRow][2],
+                                 multiSample.Draws[i].VertexShader.Uniforms.Floats[diffRow][3],
+                                 singleSample.Draws[0].VertexShader.Uniforms.Floats[diffRow][0],
+                                 singleSample.Draws[0].VertexShader.Uniforms.Floats[diffRow][1],
+                                 singleSample.Draws[0].VertexShader.Uniforms.Floats[diffRow][2],
+                                 singleSample.Draws[0].VertexShader.Uniforms.Floats[diffRow][3]);
+                    Fail("camera-row memoized output must be bit-identical to unmemoized single-draw output");
+                }
+            }
+        };
+        runCameraMemoCheck(true);
+        runCameraMemoCheck(false);
+        SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+        std::puts("sm3dl_native_pica_visual_frame_equivalence_tests: Wave 31B camera-row memo: ok");
+    }
     std::puts("sm3dl_native_pica_visual_frame_equivalence_tests: ok");
     return 0;
 }

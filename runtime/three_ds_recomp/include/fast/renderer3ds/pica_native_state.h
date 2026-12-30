@@ -461,4 +461,26 @@ struct PicaFragmentFeatureView {
     }
 };
 
+// Static vertex-shader provenance of pica_primary_color.a (output semantic 11).
+// Used by backends to prove PrimaryColor.a opaque on straight-line programs
+// without guessing or scanning streamed vertex buffers.
+enum class PicaPrimaryColorAlphaKind : uint8_t {
+    Unknown = 0,
+    Unmapped = 1,          // Semantic 11 absent -> vertex shader emits literal 1.0
+    Uniform = 2,           // Direct float uniform c[UniformRow][UniformComp] (AddrReg == 0)
+    Input = 3,             // Direct input attribute v[InputReg][InputComp]
+    InputTimesUniform = 4, // v[InputReg][InputComp] * c[UniformRow][UniformComp]
+};
+
+struct PicaPrimaryColorAlphaProvenance {
+    PicaPrimaryColorAlphaKind Kind = PicaPrimaryColorAlphaKind::Unknown;
+    uint8_t InputReg = 0U;
+    uint8_t InputComp = 0U;
+    uint8_t UniformRow = 0U;
+    uint8_t UniformComp = 0U;
+
+    [[nodiscard]] constexpr bool operator==(
+        const PicaPrimaryColorAlphaProvenance&) const noexcept = default;
+};
+
 } // namespace Fast::Renderer3ds

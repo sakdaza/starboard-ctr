@@ -2812,6 +2812,153 @@ int main() {
                 "false-sharing guard stops re-arming noisy page so GpuRegisteredPagesWriteGen stays unbroken");
     }
 
+    // Wave 31B: (1) Geometry LRU touches at most once per submit epoch (command-list batch);
+    //           (2) Raw-copy producer registration invalidates fast-cert texture skip soundly
+    //               without breaking unrelated textures.
+    {
+        constexpr uint32_t kPhysBase = 0x22000000U;
+        constexpr uint32_t kGuestBase = 0x16000000U;
+        constexpr uint32_t kMemSize = 0x00100000U;
+        constexpr uint32_t kRtOff = 0x00000000U;
+        constexpr uint32_t kTexAOff = 0x00040000U; // 16x16 RGBA8 = 1024 B (becomes raw-copy target)
+        constexpr uint32_t kTexBOff = 0x00050000U; // 16x16 RGBA8 = 1024 B (stays CPU-owned)
+        constexpr uint32_t kVtxOff = 0x00060000U;
+
+        Sm3dlNativeGame::NativeA32Memory mem;
+        std::string err;
+        Require(mem.MapRegion({"wave31b_ram", kGuestBase, kMemSize, true, true, {}}, &err), err);
+        std::vector<uint8_t> vtx(36U, 0x3CU);
+        std::vector<uint8_t> texA(1024U, 0x5AU);
+        std::vector<uint8_t> texB(1024U, 0xA5U);
+        Require(mem.WriteBytes(kGuestBase + kVtxOff, vtx) &&
+                    mem.WriteBytes(kGuestBase + kTexAOff, texA) &&
+                    mem.WriteBytes(kGuestBase + kTexBOff, texB),
+                "seed Wave 31B RAM");
+        Sm3dlNativeGame::Sm3dlPicaPhysicalMemoryView view(
+            mem, {{kPhysBase, kGuestBase, kMemSize}});
+        Sm3dlNativeGame::Sm3dlNativePicaSubmissionQueue q(view, true);
+        q.SetGpuRawTextureCopies(true);
+        mem.SetWriteObserver([&](uint32_t addr, size_t sz) { q.NotifyGuestWrite(addr, sz); });
+        q.BindGuestWriteObservation([&](uint32_t addr, size_t sz) { return mem.ObserveWrites(addr, sz); });
+
+        const auto makeDraw = [&](bool sampleTextures) {
+            Sm3dlNativeGame::Sm3dlPicaDrawPacket p{};
+            p.Registers[0x11DU] = (kPhysBase + kRtOff) >> 3U;
+            p.Registers[0x11CU] = (kPhysBase + 0x00020000U) >> 3U;
+            p.Registers[0x11EU] = (15U << 12U) | 16U;
+            p.Registers[0x117U] = 0U; // RGBA8
+            p.Registers[0x200U] = kPhysBase >> 3U;
+            p.Registers[0x201U] = 0x0000000BU;
+            p.Registers[0x202U] = 0U;
+            p.Registers[0x203U] = kVtxOff;
+            p.Registers[0x204U] = 0U;
+            p.Registers[0x205U] = (12U << 16U) | (1U << 28U);
+            p.Registers[0x228U] = 3U;
+            p.Registers[0x22AU] = 0U;
+            if (sampleTextures) {
+                p.Registers[0x080U] = 3U; // enable TEX0 (A) + TEX1 (B)
+                p.Registers[0x082U] = (16U << 16U) | 16U;
+                p.Registers[0x085U] = (kPhysBase + kTexAOff) >> 3U;
+                p.Registers[0x08EU] = 0U;
+                p.Registers[0x092U] = (16U << 16U) | 16U;
+                p.Registers[0x095U] = (kPhysBase + kTexBOff) >> 3U;
+                p.Registers[0x096U] = 0U;
+            }
+            return p;
+        };
+
+        // 1. Seed geometry + both textures and verify touch-once-per-epoch inside a batch.
+        q.BeginCommandListBatch();
+        Require(q.SubmitDrawPacket(makeDraw(true), &err), err);
+        q.EndCommandListBatch();
+        (void)q.TakePendingDraws();
+        const uint64_t seqAfterSeed = q.CaptureState(true).at("geometry_snapshot_sequence").get<uint64_t>();
+
+        // Submit 5 draws in ONE batch (same mSubmitEpoch) reusing the exact same vertex buffer:
+        // geometry_snapshot_sequence must advance by exactly 1 (not 5).
+        q.BeginCommandListBatch();
+        for (int i = 0; i < 5; ++i) {
+            Require(q.SubmitDrawPacket(makeDraw(true), &err), err);
+        }
+        q.EndCommandListBatch();
+        (void)q.TakePendingDraws();
+        const uint64_t seqAfterBatch1 = q.CaptureState(true).at("geometry_snapshot_sequence").get<uint64_t>();
+        Require(seqAfterBatch1 == seqAfterSeed + 1U,
+                "Wave 31B: geometry LRU must touch at most once per submit epoch");
+
+        // Next batch (new mSubmitEpoch) touches once more.
+        q.BeginCommandListBatch();
+        Require(q.SubmitDrawPacket(makeDraw(true), &err), err);
+        Require(q.SubmitDrawPacket(makeDraw(true), &err), err);
+        q.EndCommandListBatch();
+        (void)q.TakePendingDraws();
+        const uint64_t seqAfterBatch2 = q.CaptureState(true).at("geometry_snapshot_sequence").get<uint64_t>();
+        Require(seqAfterBatch2 == seqAfterBatch1 + 1U,
+                "Wave 31B: geometry LRU must touch once again on the next submit epoch");
+
+        // 2. Now both texA and texB have LastVerifiedGlobalCert == drawGlobalCert.
+        //    Register a GPU raw TextureCopy covering texA WITHOUT any guest CPU write
+        //    (so global CPU cert stays unchanged!). Next draw MUST attach CopyReferences
+        //    to texA (not serve stale CPU snapshot) while keeping texB cached.
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransfer rawCopy{};
+        rawCopy.InputAddress = kGuestBase + kRtOff;
+        rawCopy.OutputAddress = kGuestBase + kTexAOff;
+        rawCopy.InputSize = 0U;
+        rawCopy.OutputSize = 0U;
+        rawCopy.Flags = 8U;
+        rawCopy.TextureCopyBytes = 1024U;
+        bool deferred = false;
+        const bool copy1Ok = q.SubmitDisplayTransfer(rawCopy, &deferred, &err);
+        Require(copy1Ok && deferred,
+                "Wave 31B: raw copy onto texA must defer to GPU (ok=" + std::to_string(copy1Ok ? 1 : 0) +
+                    " deferred=" + std::to_string(deferred ? 1 : 0) + " err=" + err + ")");
+        (void)q.TakePendingDisplayTransfers();
+
+        q.BeginCommandListBatch();
+        Require(q.SubmitDrawPacket(makeDraw(true), &err), err);
+        q.EndCommandListBatch();
+        auto drawsAfterCopy1 = q.TakePendingDraws();
+        Require(drawsAfterCopy1.size() == 1U, "expected 1 draw after first raw copy");
+        bool sawTexACopy1 = false;
+        bool sawTexBCached1 = false;
+        uint64_t copy1Completion = 0U;
+        for (const auto& r : drawsAfterCopy1[0].Resources) {
+            if (r.Kind == Sm3dlNativeGame::Sm3dlPicaResourceKind::Texture && r.Slot == 0U) {
+                sawTexACopy1 = !r.CopyReferences.empty();
+                if (sawTexACopy1) copy1Completion = r.CopyReferences[0].CompletionId;
+            }
+            if (r.Kind == Sm3dlNativeGame::Sm3dlPicaResourceKind::Texture && r.Slot == 1U) {
+                sawTexBCached1 = r.CopyReferences.empty() && r.ContentHash == Sm3dlNativeGame::HashSm3dlPicaSnapshot(texB);
+            }
+        }
+        Require(sawTexACopy1 && sawTexBCached1,
+                "Wave 31B: new raw-copy producer must bypass fast cert hit for texA while keeping texB cached");
+
+        // 3. Re-register a newer raw copy to the EXACT SAME texA range (steady-state RTT copy):
+        //    texA must observe the newer CompletionId and texB stays on the fast cert hit path.
+        Require(q.SubmitDisplayTransfer(rawCopy, &deferred, &err) && deferred,
+                "Wave 31B: second raw copy onto same texA range must defer to GPU");
+        (void)q.TakePendingDisplayTransfers();
+        q.BeginCommandListBatch();
+        Require(q.SubmitDrawPacket(makeDraw(true), &err), err);
+        q.EndCommandListBatch();
+        auto drawsAfterCopy2 = q.TakePendingDraws();
+        Require(drawsAfterCopy2.size() == 1U, "expected 1 draw after second raw copy");
+        bool sawTexACopy2Newer = false;
+        bool sawTexBCached2 = false;
+        for (const auto& r : drawsAfterCopy2[0].Resources) {
+            if (r.Kind == Sm3dlNativeGame::Sm3dlPicaResourceKind::Texture && r.Slot == 0U) {
+                sawTexACopy2Newer = !r.CopyReferences.empty() &&
+                                    r.CopyReferences[0].CompletionId > copy1Completion;
+            }
+            if (r.Kind == Sm3dlNativeGame::Sm3dlPicaResourceKind::Texture && r.Slot == 1U) {
+                sawTexBCached2 = r.CopyReferences.empty() && r.ContentHash == Sm3dlNativeGame::HashSm3dlPicaSnapshot(texB);
+            }
+        }
+        Require(sawTexACopy2Newer && sawTexBCached2,
+                "Wave 31B: steady-state raw copy must bind newer producer for texA and keep texB fast-cached");
+    }
+
     std::cout << "sm3dl_native_pica_submission_tests: ok\n";
     return 0;
 }

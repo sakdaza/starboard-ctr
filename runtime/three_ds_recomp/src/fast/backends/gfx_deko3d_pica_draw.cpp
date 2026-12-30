@@ -2052,12 +2052,20 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     const bool canEvalAlphaTest =
         !draw.DepthOnly && draw.AlphaTestEnabled && draw.FragmentOperationMode == 0U &&
         draw.GlyphOutline <= 0.0F;
+    const Deko3d::PicaAlphaByteRange fragPrimaryAlphaRange =
+        Deko3d::ComputePicaFragmentPrimaryAlphaRange(
+            draw.FragmentLightingEnabled || draw.FragmentFeatures.FragmentLightingEnabled,
+            draw.FragmentLightingEnabled
+                ? draw.FragmentLightingFresnelSelector
+                : (draw.FragmentFeatures.FragmentLighting.Available()
+                       ? draw.FragmentFeatures.FragmentLighting.FresnelSelector
+                       : uint8_t{3U}));
     if (canEvalAlphaTest) {
         static constexpr std::array<bool, 3> kNoOpaqueTextures{false, false, false};
         alphaEval = Deko3d::EvaluatePicaAlphaTestOutcome(
             draw.AlphaTestEnabled, draw.AlphaCompare, draw.AlphaReference,
             draw.TevProgram, draw.FragmentUniformBytes, draw.FragmentUniformBytesCompact,
-            kNoOpaqueTextures);
+            kNoOpaqueTextures, Deko3d::PicaAlphaByteRange{0, 255}, fragPrimaryAlphaRange);
         if (alphaEval.Outcome == Deko3d::PicaAlphaTestOutcome::AlwaysFail) {
             ++mCounters.PicaAlphaTestAlwaysFailSkippedDraws;
             mCounters.PicaAlphaTestAlwaysFailSkippedVertices += draw.VertexCount;
@@ -2156,6 +2164,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         return true;
     }
     std::array<DkResHandle, 3> copiedTextures{};
+    std::array<bool, 3> copiedTextureOpaque{false, false, false};
     bool hasCopiedTextures = false;
     bool anyCopyReference = false;
     // Any sampled copy holds a 3D scene the post pass has not run on yet
@@ -2168,10 +2177,13 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
                 anyCopyReference = true;
                 if (texture.Slot < copiedTextures.size() && ClassifyPicaTexture(texture) == PicaTextureUse::Color) {
                     bool unprocessed = false;
+                    bool copyOpaque = false;
                     const DkResHandle resolved = mTargets.ResolveCopyTexture(texture, draw.RenderTargetNamespace,
-                                                                             &targetRebound, &unprocessed);
+                                                                             &targetRebound, &unprocessed,
+                                                                             &copyOpaque);
                     if (resolved != 0U) {
                         copiedTextures[texture.Slot] = resolved;
+                        copiedTextureOpaque[texture.Slot] = copyOpaque;
                         hasCopiedTextures = true;
                         copySourceUnprocessed3d = copySourceUnprocessed3d || unprocessed;
                     }
@@ -2184,6 +2196,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
                                                         &targetRebound);
                 if (resolved != 0U) {
                     copiedTextures[texture.Slot] = resolved;
+                    copiedTextureOpaque[texture.Slot] = false;
                     hasCopiedTextures = true;
                     anyCopyReference = true;
                     copySourceUnprocessed3d = copySourceUnprocessed3d || unprocessed;
@@ -2253,7 +2266,8 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         (program.FragmentStageFlags & Deko3d::kShaderStageFlagCompactFragmentUbo) != 0U;
     if (!mResources.Prepare(draw, mDrawResources, &mDrawPrepareError, hasCopiedTextures ? &copiedTextures : nullptr,
                             mGeometryCacheEnabled, program.VertexUsedBytes, fragmentUsedBytes, needFxaaClass,
-                            &is2dUi, noColorShader, useFloatLut, compactFragmentUbo)) {
+                            &is2dUi, noColorShader, useFloatLut, compactFragmentUbo,
+                            hasCopiedTextures ? &copiedTextureOpaque : nullptr)) {
         if (mResources.HasPendingScaleForceJobs()) [[unlikely]] {
             mResources.DiscardPendingScaleForceJobs();
         }
@@ -2263,46 +2277,138 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         return true;
     }
     // Phase 2 alpha-test folding: now that sampled textures' OpaqueAlpha flags
-    // are known, re-evaluate dynamic alpha tests through the exact TEV alpha
-    // prover and switch to the precompiled ready-only no-discard Early-Z
-    // fragment shader when provably AlwaysPass (or skip whole if AlwaysFail).
+    // and cached static vertex geometry are known, re-evaluate dynamic alpha
+    // tests through the exact TEV alpha prover (including PrimaryColor.a and
+    // FragmentPrimaryColor.a) and switch to the precompiled ready-only
+    // no-discard Early-Z fragment shader when provably AlwaysPass (or skip whole
+    // if AlwaysFail).
+    const bool anyOpaqueTexPhase2 =
+        mDrawResources.TextureOpaqueAlpha[0] || mDrawResources.TextureOpaqueAlpha[1] ||
+        mDrawResources.TextureOpaqueAlpha[2];
     if (canEvalAlphaTest && !noColorShader &&
         alphaEval.Outcome == Deko3d::PicaAlphaTestOutcome::Dynamic &&
-        draw.TevProgram != nullptr &&
-        (mDrawResources.TextureOpaqueAlpha[0] || mDrawResources.TextureOpaqueAlpha[1] ||
-         mDrawResources.TextureOpaqueAlpha[2])) {
-        alphaEval = Deko3d::EvaluatePicaAlphaTestOutcome(
-            draw.AlphaTestEnabled, draw.AlphaCompare, draw.AlphaReference,
-            draw.TevProgram, draw.FragmentUniformBytes, draw.FragmentUniformBytesCompact,
-            mDrawResources.TextureOpaqueAlpha);
-        if (alphaEval.Outcome == Deko3d::PicaAlphaTestOutcome::AlwaysFail) {
-            if (mResources.HasPendingScaleForceJobs()) [[unlikely]] {
-                mResources.DiscardPendingScaleForceJobs();
-            }
-            ++mCounters.PicaAlphaTestAlwaysFailSkippedDraws;
-            mCounters.PicaAlphaTestAlwaysFailSkippedVertices += draw.VertexCount;
-            ++mCounters.PicaNoEffectSkipped;
-            return true;
-        }
-        if (alphaEval.Outcome == Deko3d::PicaAlphaTestOutcome::AlwaysPass &&
-            (program.FragmentStageFlags & Deko3d::kShaderStageFlagNoDiscard) == 0U &&
-            draw.NoDiscardFragmentShaderKey != 0U) {
-            PicaProgram altProgram = program;
-            if (TryResolveNoDiscardFragment(draw, altProgram)) {
-                const bool altUseFloatLut =
-                    (altProgram.FragmentStageFlags & Deko3d::kShaderStageFlagFloatLut) != 0U;
-                const bool altCompactUbo =
-                    (altProgram.FragmentStageFlags & Deko3d::kShaderStageFlagCompactFragmentUbo) != 0U;
-                const bool altUboSizeOk =
-                    altProgram.FragmentUsedBytes == static_cast<size_t>(-1) ||
-                    mDrawResources.FragmentUniformBytes == 0U ||
-                    altProgram.FragmentUsedBytes <= mDrawResources.FragmentUniformBytes;
-                if (altUseFloatLut == useFloatLut && altCompactUbo == compactFragmentUbo && altUboSizeOk) {
-                    program.Fragment = altProgram.Fragment;
-                    program.FragmentUsedBytes = altProgram.FragmentUsedBytes;
-                    program.FragmentStageFlags = altProgram.FragmentStageFlags;
+        draw.TevProgram != nullptr) {
+        Deko3d::PicaAlphaByteRange primaryAlphaRange{0, 255};
+        const auto& primProv = draw.PrimaryColorAlphaProvenance;
+        if (primProv.Kind != Renderer3ds::PicaPrimaryColorAlphaKind::Unknown &&
+            Deko3d::PicaTevAlphaReadsSource(*draw.TevProgram, 0U)) {
+            float minAbs = 0.0F;
+            bool hasMinAbs = false;
+            if (primProv.Kind == Renderer3ds::PicaPrimaryColorAlphaKind::Input ||
+                primProv.Kind == Renderer3ds::PicaPrimaryColorAlphaKind::InputTimesUniform) {
+                const Renderer3ds::PicaVertexAttributeView* matchedAttr = nullptr;
+                for (const auto& attr : draw.VertexAttributes) {
+                    if (attr.Location == primProv.InputReg) {
+                        matchedAttr = &attr;
+                        break;
+                    }
+                }
+                if (matchedAttr != nullptr && primProv.InputComp < matchedAttr->ComponentCount) {
+                    const Renderer3ds::PicaVertexBindingView* matchedBinding = nullptr;
+                    for (const auto& b : draw.VertexBindings) {
+                        if (b.Binding == matchedAttr->Binding) {
+                            matchedBinding = &b;
+                            break;
+                        }
+                    }
+                    if (matchedBinding != nullptr) {
+                        if (matchedBinding->PerInstance) {
+                            minAbs = Deko3d::ComputePicaVertexAttributeComponentMinAbs(
+                                matchedBinding->Bytes, matchedBinding->ByteStride, true,
+                                matchedAttr->Format, matchedAttr->ComponentCount,
+                                matchedAttr->ByteOffset, primProv.InputComp);
+                            hasMinAbs = true;
+                        } else if (mDrawResources.CachedGeometry != nullptr) {
+                            const auto* cachedGeo = mDrawResources.CachedGeometry;
+                            const uint8_t fmtKey = static_cast<uint8_t>(matchedAttr->Format);
+                            bool memoHit = false;
+                            for (uint8_t i = 0U; i < cachedGeo->ColorAttribAlphaMemoCount; ++i) {
+                                const auto& m = cachedGeo->ColorAttribAlphaMemos[i];
+                                if (m.Binding == matchedAttr->Binding && m.Format == fmtKey &&
+                                    m.ComponentCount == matchedAttr->ComponentCount &&
+                                    m.ComponentIndex == primProv.InputComp &&
+                                    m.ByteOffset == matchedAttr->ByteOffset && !m.PerInstance) {
+                                    minAbs = m.MinAbs;
+                                    memoHit = true;
+                                    break;
+                                }
+                            }
+                            if (!memoHit) {
+                                minAbs = Deko3d::ComputePicaVertexAttributeComponentMinAbs(
+                                    matchedBinding->Bytes, matchedBinding->ByteStride, false,
+                                    matchedAttr->Format, matchedAttr->ComponentCount,
+                                    matchedAttr->ByteOffset, primProv.InputComp);
+                                if (cachedGeo->ColorAttribAlphaMemoCount <
+                                    cachedGeo->ColorAttribAlphaMemos.size()) {
+                                    cachedGeo->ColorAttribAlphaMemos[cachedGeo->ColorAttribAlphaMemoCount++] = {
+                                        matchedAttr->Binding,
+                                        fmtKey,
+                                        matchedAttr->ComponentCount,
+                                        primProv.InputComp,
+                                        matchedAttr->ByteOffset,
+                                        false,
+                                        minAbs,
+                                    };
+                                }
+                            }
+                            hasMinAbs = true;
+                        }
+                    }
                 }
             }
+            primaryAlphaRange = Deko3d::EvaluatePicaPrimaryColorAlphaRange(
+                primProv, draw.VertexUniformBytes, hasMinAbs, minAbs);
+        }
+        const bool primaryOpaque = (primaryAlphaRange.MinByte >= 254);
+        if (primaryOpaque) {
+            ++mCounters.PicaAlphaPromoPrimaryOpaqueDraws;
+        }
+        if (anyOpaqueTexPhase2 || primaryOpaque) {
+            alphaEval = Deko3d::EvaluatePicaAlphaTestOutcome(
+                draw.AlphaTestEnabled, draw.AlphaCompare, draw.AlphaReference,
+                draw.TevProgram, draw.FragmentUniformBytes, draw.FragmentUniformBytesCompact,
+                mDrawResources.TextureOpaqueAlpha, primaryAlphaRange, fragPrimaryAlphaRange);
+            if (alphaEval.Outcome == Deko3d::PicaAlphaTestOutcome::AlwaysFail) {
+                if (mResources.HasPendingScaleForceJobs()) [[unlikely]] {
+                    mResources.DiscardPendingScaleForceJobs();
+                }
+                ++mCounters.PicaAlphaTestAlwaysFailSkippedDraws;
+                mCounters.PicaAlphaTestAlwaysFailSkippedVertices += draw.VertexCount;
+                ++mCounters.PicaNoEffectSkipped;
+                return true;
+            }
+            if (alphaEval.Outcome == Deko3d::PicaAlphaTestOutcome::AlwaysPass &&
+                (program.FragmentStageFlags & Deko3d::kShaderStageFlagNoDiscard) == 0U &&
+                draw.NoDiscardFragmentShaderKey != 0U) {
+                PicaProgram altProgram = program;
+                if (TryResolveNoDiscardFragment(draw, altProgram)) {
+                    const bool altUseFloatLut =
+                        (altProgram.FragmentStageFlags & Deko3d::kShaderStageFlagFloatLut) != 0U;
+                    const bool altCompactUbo =
+                        (altProgram.FragmentStageFlags & Deko3d::kShaderStageFlagCompactFragmentUbo) != 0U;
+                    const bool altUboSizeOk =
+                        altProgram.FragmentUsedBytes == static_cast<size_t>(-1) ||
+                        mDrawResources.FragmentUniformBytes == 0U ||
+                        altProgram.FragmentUsedBytes <= mDrawResources.FragmentUniformBytes;
+                    if (altUseFloatLut == useFloatLut && altCompactUbo == compactFragmentUbo && altUboSizeOk) {
+                        program.Fragment = altProgram.Fragment;
+                        program.FragmentUsedBytes = altProgram.FragmentUsedBytes;
+                        program.FragmentStageFlags = altProgram.FragmentStageFlags;
+                    }
+                }
+            }
+        }
+    }
+    if (canEvalAlphaTest && !noColorShader &&
+        (program.FragmentStageFlags & Deko3d::kShaderStageFlagNoDiscard) == 0U) {
+        if (alphaEval.Outcome == Deko3d::PicaAlphaTestOutcome::AlwaysPass) {
+            if (draw.NoDiscardFragmentShaderKey == 0U) {
+                ++mCounters.PicaAlphaPromoNoKeyDraws;
+            } else {
+                ++mCounters.PicaAlphaPromoNoStageDraws;
+            }
+        } else if (alphaEval.Outcome == Deko3d::PicaAlphaTestOutcome::Dynamic && anyOpaqueTexPhase2) {
+            ++mCounters.PicaAlphaPromoTexOpaqueNoEzDraws;
         }
     }
     if (mResources.HasPendingScaleForceJobs()) [[unlikely]] {
@@ -6208,6 +6314,8 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         if (useFusedSmaaPost) {
             dkCmdBufBindTexture(cmd, DkStage_Fragment, 4,
                                 dkMakeTextureHandle(mTargets.Smaa().WeightsSlot, mNearestClampSampler));
+            dkCmdBufBindTexture(cmd, DkStage_Fragment, 5,
+                                dkMakeTextureHandle(mTargets.Smaa().EdgesSlot, mLinearClampSampler));
         }
     }
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);

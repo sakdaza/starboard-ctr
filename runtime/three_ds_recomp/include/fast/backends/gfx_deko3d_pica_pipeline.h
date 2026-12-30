@@ -557,13 +557,251 @@ struct PicaAlphaByteRange {
 
 // Conservative interval evaluation of the 6 PICA TEV alpha stages in integer
 // byte space [0, 255]. Exact [0, 0] and [255, 255] propagate without slack;
+// Returns true iff any active TEV alpha combiner input reads `targetSrc`'s alpha
+// channel (channel == 3), matching EvaluatePicaTevAlphaRange's stage 0 Prev remap.
+[[nodiscard]] inline bool PicaTevAlphaReadsSource(
+    const Renderer3ds::PicaTevProgram& program, uint32_t targetSrc) noexcept {
+    for (size_t stage = 0U; stage < program.Stages.size(); ++stage) {
+        const auto& words = program.Stages[stage];
+        const uint32_t colorOp = words[2] & 0xFU;
+        if (colorOp == 7U) {
+            continue;
+        }
+        const uint32_t alphaOp = (words[2] >> 16U) & 0xFU;
+        uint32_t activeInputs = 0U;
+        switch (alphaOp) {
+            case 0U: activeInputs = 1U; break;
+            case 1U: case 2U: case 3U: case 5U: activeInputs = 2U; break;
+            case 4U: case 8U: case 9U: activeInputs = 3U; break;
+            default: activeInputs = 0U; break;
+        }
+        for (uint32_t input = 0U; input < activeInputs; ++input) {
+            uint32_t src = (words[0] >> (16U + input * 4U)) & 0xFU;
+            if (stage == 0U && input < 2U && src == 15U) {
+                src = (words[0] >> 24U) & 0xFU;
+            }
+            const uint32_t operand = (words[1] >> (12U + input * 4U)) & 7U;
+            if (src == targetSrc && operand < 2U) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Conservative alpha byte range of FragmentPrimaryColor.a (TEV src 1):
+//  - lighting disabled -> primary_fragment_color == vec4(0.0) -> {0, 0}
+//  - lighting enabled && (fresnelSel & 1) == 0 -> primary_fragment_color.a == 1.0 -> {254, 255}
+//  - otherwise -> unknown {0, 255}
+[[nodiscard]] constexpr PicaAlphaByteRange ComputePicaFragmentPrimaryAlphaRange(
+    bool fragmentLightingEnabled, uint8_t fresnelSelector) noexcept {
+    if (!fragmentLightingEnabled) {
+        return PicaAlphaByteRange{0, 0};
+    }
+    if ((fresnelSelector & 1U) == 0U) {
+        return PicaAlphaByteRange{254, 255};
+    }
+    return PicaAlphaByteRange{0, 255};
+}
+
+// Reads a single float uniform c[row][comp] directly from the draw's packed
+// std140 PicaVertexUniforms buffer. Returns false if out of bounds or non-finite.
+[[nodiscard]] inline bool ReadPicaVertexUniformFloat(
+    std::span<const uint8_t> vertexUniformBytes, uint8_t row, uint8_t comp,
+    float& valueOut) noexcept {
+    if (row >= 96U || comp >= 4U) {
+        return false;
+    }
+    const size_t offset =
+        Sm3dl::kPicaPackedVertexFloatOffset +
+        static_cast<size_t>(row) * Sm3dl::kPicaPackedVec4Bytes +
+        static_cast<size_t>(comp) * sizeof(float);
+    if (offset + sizeof(float) > vertexUniformBytes.size()) {
+        return false;
+    }
+    float v = 0.0F;
+    std::memcpy(&v, vertexUniformBytes.data() + offset, sizeof(float));
+    if (!std::isfinite(v)) {
+        return false;
+    }
+    valueOut = v;
+    return true;
+}
+
+// Computes the exact minimum |decoded_float| across all elements of a vertex
+// attribute component, strictly mirroring FillDkVertexInputState's unnormalized
+// conversion (Uscaled / Sscaled / Float). Returns 0.0F conservatively on any
+// missing component, zero/invalid stride, out-of-bounds offset, or non-finite float.
+[[nodiscard]] inline float ComputePicaVertexAttributeComponentMinAbs(
+    std::span<const uint8_t> bytes, uint16_t byteStride, bool perInstance,
+    Renderer3ds::PicaVertexFormat format, uint8_t componentCount,
+    uint16_t byteOffset, uint8_t componentIndex) noexcept {
+    if (componentCount == 0U || componentCount > 4U ||
+        componentIndex >= componentCount || bytes.empty()) {
+        return 0.0F;
+    }
+    size_t elemBytes = 0U;
+    switch (format) {
+        case Renderer3ds::PicaVertexFormat::SignedByte:
+        case Renderer3ds::PicaVertexFormat::UnsignedByte:
+            elemBytes = 1U;
+            break;
+        case Renderer3ds::PicaVertexFormat::SignedShort:
+            elemBytes = 2U;
+            break;
+        case Renderer3ds::PicaVertexFormat::Float:
+            elemBytes = 4U;
+            break;
+        default:
+            return 0.0F;
+    }
+    const size_t compOffset =
+        static_cast<size_t>(byteOffset) + static_cast<size_t>(componentIndex) * elemBytes;
+    if (compOffset + elemBytes > bytes.size()) {
+        return 0.0F;
+    }
+    size_t count = 1U;
+    size_t stride = 0U;
+    if (!perInstance) {
+        if (byteStride == 0U || compOffset + elemBytes > byteStride ||
+            (bytes.size() % byteStride) != 0U) {
+            return 0.0F;
+        }
+        count = bytes.size() / byteStride;
+        if (count == 0U) {
+            return 0.0F;
+        }
+        stride = byteStride;
+    }
+    const uint8_t* ptr = bytes.data() + compOffset;
+    switch (format) {
+        case Renderer3ds::PicaVertexFormat::UnsignedByte: {
+            uint8_t minVal = 255U;
+            for (size_t i = 0U; i < count; ++i, ptr += stride) {
+                const uint8_t v = *ptr;
+                if (v < minVal) {
+                    minVal = v;
+                    if (minVal == 0U) {
+                        return 0.0F;
+                    }
+                }
+            }
+            return static_cast<float>(minVal);
+        }
+        case Renderer3ds::PicaVertexFormat::SignedByte: {
+            uint8_t minAbs = 128U;
+            for (size_t i = 0U; i < count; ++i, ptr += stride) {
+                const int8_t s = static_cast<int8_t>(*ptr);
+                const uint8_t a = s < 0 ? static_cast<uint8_t>(-static_cast<int>(s))
+                                        : static_cast<uint8_t>(s);
+                if (a < minAbs) {
+                    minAbs = a;
+                    if (minAbs == 0U) {
+                        return 0.0F;
+                    }
+                }
+            }
+            return static_cast<float>(minAbs);
+        }
+        case Renderer3ds::PicaVertexFormat::SignedShort: {
+            uint16_t minAbs = 32768U;
+            for (size_t i = 0U; i < count; ++i, ptr += stride) {
+                int16_t s = 0;
+                std::memcpy(&s, ptr, sizeof(int16_t));
+                const uint16_t a = s < 0 ? static_cast<uint16_t>(-static_cast<int>(s))
+                                         : static_cast<uint16_t>(s);
+                if (a < minAbs) {
+                    minAbs = a;
+                    if (minAbs == 0U) {
+                        return 0.0F;
+                    }
+                }
+            }
+            return static_cast<float>(minAbs);
+        }
+        case Renderer3ds::PicaVertexFormat::Float: {
+            bool haveMin = false;
+            float minAbs = 0.0F;
+            for (size_t i = 0U; i < count; ++i, ptr += stride) {
+                float v = 0.0F;
+                std::memcpy(&v, ptr, sizeof(float));
+                if (!std::isfinite(v)) {
+                    return 0.0F;
+                }
+                const float a = std::abs(v);
+                if (!haveMin || a < minAbs) {
+                    minAbs = a;
+                    haveMin = true;
+                    if (minAbs == 0.0F) {
+                        return 0.0F;
+                    }
+                }
+            }
+            return haveMin ? minAbs : 0.0F;
+        }
+        default:
+            return 0.0F;
+    }
+}
+
+// Evaluates PrimaryColor.a byte range from static vertex-shader provenance,
+// exact draw VertexUniformBytes, and optional vertex-attribute minimum |value|.
+// Returns {254, 255} (safe against truncation int(a * 255.0)) when provably
+// opaque, or {0, 255} conservatively otherwise.
+[[nodiscard]] inline PicaAlphaByteRange EvaluatePicaPrimaryColorAlphaRange(
+    const Renderer3ds::PicaPrimaryColorAlphaProvenance& provenance,
+    std::span<const uint8_t> vertexUniformBytes,
+    bool hasVertexInputMinAbs, float vertexInputMinAbs) noexcept {
+    static constexpr PicaAlphaByteRange kUnknown{0, 255};
+    static constexpr PicaAlphaByteRange kOpaquePrimary{254, 255};
+    switch (provenance.Kind) {
+        case Renderer3ds::PicaPrimaryColorAlphaKind::Unmapped:
+            return kOpaquePrimary;
+        case Renderer3ds::PicaPrimaryColorAlphaKind::Uniform: {
+            float u = 0.0F;
+            if (ReadPicaVertexUniformFloat(vertexUniformBytes, provenance.UniformRow,
+                                           provenance.UniformComp, u) &&
+                std::abs(u) >= 1.0F) {
+                return kOpaquePrimary;
+            }
+            return kUnknown;
+        }
+        case Renderer3ds::PicaPrimaryColorAlphaKind::Input:
+            if (hasVertexInputMinAbs && std::isfinite(vertexInputMinAbs) &&
+                vertexInputMinAbs >= 1.0F) {
+                return kOpaquePrimary;
+            }
+            return kUnknown;
+        case Renderer3ds::PicaPrimaryColorAlphaKind::InputTimesUniform: {
+            float u = 0.0F;
+            if (hasVertexInputMinAbs && std::isfinite(vertexInputMinAbs) &&
+                vertexInputMinAbs > 0.0F &&
+                ReadPicaVertexUniformFloat(vertexUniformBytes, provenance.UniformRow,
+                                           provenance.UniformComp, u)) {
+                const double prod =
+                    static_cast<double>(vertexInputMinAbs) *
+                    std::abs(static_cast<double>(u));
+                if (prod >= 0.999) {
+                    return kOpaquePrimary;
+                }
+            }
+            return kUnknown;
+        }
+        case Renderer3ds::PicaPrimaryColorAlphaKind::Unknown:
+        default:
+            return kUnknown;
+    }
+}
+
 // intermediate constants and products widen conservatively by +/- 1 LSB so
 // fast-math or truncation rounding can never produce a false proof.
 [[nodiscard]] inline PicaAlphaByteRange EvaluatePicaTevAlphaRange(
     const Renderer3ds::PicaTevProgram& program,
     const std::array<std::array<float, 4>, 6>& tevConstants,
     const std::array<float, 4>& combinerBufferColor,
-    const std::array<bool, 3>& texOpaqueAlpha) noexcept {
+    const std::array<bool, 3>& texOpaqueAlpha,
+    PicaAlphaByteRange primaryAlphaRange = PicaAlphaByteRange{0, 255},
+    PicaAlphaByteRange fragmentPrimaryAlphaRange = PicaAlphaByteRange{0, 255}) noexcept {
     static constexpr PicaAlphaByteRange kUnknown{0, 255};
     static constexpr PicaAlphaByteRange kZero{0, 0};
     static constexpr PicaAlphaByteRange kOpaque{255, 255};
@@ -682,6 +920,10 @@ struct PicaAlphaByteRange {
                         if (texOpaqueAlpha[src - 3U]) {
                             base = kOpaque;
                         }
+                    } else if (src == 0U && channel == 3U) {
+                        base = primaryAlphaRange;
+                    } else if (src == 1U && channel == 3U) {
+                        base = fragmentPrimaryAlphaRange;
                     }
                     a[input] = ((operand & 1U) != 0U) ? invertRange(base) : base;
                 }
@@ -728,7 +970,9 @@ struct PicaAlphaByteRange {
     const Renderer3ds::PicaTevProgram* program,
     const std::array<std::array<float, 4>, 6>* tevConstants,
     const std::array<float, 4>* combinerBufferColor,
-    const std::array<bool, 3>& texOpaqueAlpha = {false, false, false}) noexcept {
+    const std::array<bool, 3>& texOpaqueAlpha = {false, false, false},
+    PicaAlphaByteRange primaryAlphaRange = PicaAlphaByteRange{0, 255},
+    PicaAlphaByteRange fragmentPrimaryAlphaRange = PicaAlphaByteRange{0, 255}) noexcept {
     if (!alphaTestEnabled) {
         return {PicaAlphaTestOutcome::AlwaysPass, PicaAlphaTestProofKind::Trivial, false};
     }
@@ -740,8 +984,9 @@ struct PicaAlphaByteRange {
     if (program == nullptr || tevConstants == nullptr || combinerBufferColor == nullptr) {
         return {};
     }
-    const PicaAlphaByteRange range =
-        EvaluatePicaTevAlphaRange(*program, *tevConstants, *combinerBufferColor, texOpaqueAlpha);
+    const PicaAlphaByteRange range = EvaluatePicaTevAlphaRange(
+        *program, *tevConstants, *combinerBufferColor, texOpaqueAlpha,
+        primaryAlphaRange, fragmentPrimaryAlphaRange);
     const PicaAlphaTestOutcome outcome = ClassifyPicaAlphaRangeCompare(alphaCompare, alphaReference, range);
     if (outcome == PicaAlphaTestOutcome::Dynamic) {
         return {};
@@ -749,8 +994,9 @@ struct PicaAlphaByteRange {
     const bool anyOpaqueTex = texOpaqueAlpha[0] || texOpaqueAlpha[1] || texOpaqueAlpha[2];
     bool usedTex = false;
     if (anyOpaqueTex) {
-        const PicaAlphaByteRange noTexRange =
-            EvaluatePicaTevAlphaRange(*program, *tevConstants, *combinerBufferColor, {false, false, false});
+        const PicaAlphaByteRange noTexRange = EvaluatePicaTevAlphaRange(
+            *program, *tevConstants, *combinerBufferColor, {false, false, false},
+            primaryAlphaRange, fragmentPrimaryAlphaRange);
         usedTex = (ClassifyPicaAlphaRangeCompare(alphaCompare, alphaReference, noTexRange) != outcome);
     }
     return {outcome,
@@ -762,7 +1008,9 @@ struct PicaAlphaByteRange {
     bool alphaTestEnabled, Renderer3ds::PicaCompareFunction alphaCompare, uint8_t alphaReference,
     const Renderer3ds::PicaTevProgram* program, std::span<const uint8_t> fragmentUniformBytes,
     bool fragmentUniformBytesCompact = false,
-    const std::array<bool, 3>& texOpaqueAlpha = {false, false, false}) noexcept {
+    const std::array<bool, 3>& texOpaqueAlpha = {false, false, false},
+    PicaAlphaByteRange primaryAlphaRange = PicaAlphaByteRange{0, 255},
+    PicaAlphaByteRange fragmentPrimaryAlphaRange = PicaAlphaByteRange{0, 255}) noexcept {
     if (!alphaTestEnabled) {
         return {PicaAlphaTestOutcome::AlwaysPass, PicaAlphaTestProofKind::Trivial, false};
     }
@@ -800,7 +1048,7 @@ struct PicaAlphaByteRange {
                 sizeof(combinerBufferColor));
     return EvaluatePicaAlphaTestOutcome(
         alphaTestEnabled, alphaCompare, alphaReference, effectiveProgram, &tevConstants, &combinerBufferColor,
-        texOpaqueAlpha);
+        texOpaqueAlpha, primaryAlphaRange, fragmentPrimaryAlphaRange);
 }
 
 // ---- provably constant-blend no-op skip & constant-identity ROP fold -------

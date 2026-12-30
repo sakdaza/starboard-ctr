@@ -1534,6 +1534,13 @@ bool WithSm3dlPicaVulkanDrawView(
             : 0U;
     draw.FragmentLightingEnabled =
         !replaceFragmentShader && plan.FragmentFeatures.FragmentLightingEnabled;
+    draw.FragmentLightingFresnelSelector =
+        (draw.FragmentLightingEnabled &&
+         plan.FragmentFeatures.FragmentLighting.Available())
+            ? plan.FragmentFeatures.FragmentLighting.FresnelSelector
+            : uint8_t{3U};
+    draw.PrimaryColorAlphaProvenance =
+        plan.VertexShader.PrimaryColorAlphaProvenance;
     draw.FogEnabled =
         !replaceFragmentShader && !fogDisabled && plan.FragmentFeatures.FogEnabled;
     const bool hasVertexOverride =

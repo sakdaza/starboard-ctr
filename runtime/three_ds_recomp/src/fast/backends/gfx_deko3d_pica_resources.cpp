@@ -8001,7 +8001,8 @@ bool PicaResources::PrepareCachedGeometry(const GfxNativePicaDrawView& draw, Pic
 bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources& out, std::string* error,
                             const std::array<DkResHandle, 3>* preResolvedTextures, bool geometryCacheEnabled,
                             size_t vertexUsedBytes, size_t fragmentUsedBytes, bool need2dUiClass, bool* is2dUiOut,
-                            bool skipFragment, bool useFloatLut, bool compactFragmentUbo) {
+                            bool skipFragment, bool useFloatLut, bool compactFragmentUbo,
+                            const std::array<bool, 3>* preResolvedTextureOpaque) {
     mHadPicaDrawThisFrame = true;
     const auto fail = [&](const char* why) {
         if (error != nullptr) {
@@ -8058,6 +8059,10 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
             }
             if (preResolvedTextures != nullptr && (*preResolvedTextures)[texture.Slot] != 0U) {
                 out.Textures[texture.Slot] = (*preResolvedTextures)[texture.Slot];
+                const bool copyOpaque =
+                    preResolvedTextureOpaque != nullptr && (*preResolvedTextureOpaque)[texture.Slot];
+                out.TextureOpaqueAlpha[texture.Slot] = IsPicaSampledTextureAlphaOpaque(
+                    copyOpaque, texture.NativeWrapS, texture.NativeWrapT, texture.BorderColor);
                 continue;
             }
             switch (ClassifyPicaTexture(texture)) {

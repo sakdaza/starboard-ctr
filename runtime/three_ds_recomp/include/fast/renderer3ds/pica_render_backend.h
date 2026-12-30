@@ -62,6 +62,13 @@ struct PicaDrawView {
     // for minimalView backends so lightweight passes (such as the Deko3D
     // normquat-alignment geometry shader) know whether pica_normquat is used.
     bool FragmentLightingEnabled = false;
+    // PICA lighting Fresnel selector (GPUREG_LIGHTING_CONFIG0 bits 2..3) when
+    // FragmentLightingEnabled is true. Populated even for minimalView backends
+    // so FragmentPrimaryColor.a (TEV src 1) is provably opaque when bit 0 is 0.
+    uint8_t FragmentLightingFresnelSelector = 3U;
+    // Static provenance of pica_primary_color.a (output semantic 11) from the
+    // active vertex shader variant. Populated even for minimalView backends.
+    PicaPrimaryColorAlphaProvenance PrimaryColorAlphaProvenance{};
     // True when PICA distance fog (mode 5) is active on this draw (and not
     // suppressed by fog strength 0%). Populated even for minimalView backends.
     bool FogEnabled = false;

@@ -548,8 +548,11 @@ class PicaTargets {
                           uint32_t physicalAddress, std::span<uint8_t> bytes, std::string* error);
     // unprocessed3d (optional): set to whether the copy holds a 3D scene the
     // post pass has not run on (PicaRawCopy::CopySurfaceMeta::Unprocessed3d).
+    // opaqueAlphaOut (optional): set to whether the bound copy image descriptor
+    // forces alpha = 1.0 (format carries no alpha channel).
     DkResHandle ResolveCopyTexture(const GfxNativePicaTextureView& texture, uint64_t renderTargetNamespace,
-                                   bool* targetRebound, bool* unprocessed3d = nullptr);
+                                   bool* targetRebound, bool* unprocessed3d = nullptr,
+                                   bool* opaqueAlphaOut = nullptr);
     [[nodiscard]] bool MayHaveColorAddress(uint32_t colorAddress) const noexcept {
         if (colorAddress == 0U || mColorAddressFilter == 0U) {
             return false;

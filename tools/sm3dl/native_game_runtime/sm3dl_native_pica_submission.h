@@ -1186,6 +1186,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
       uint64_t LastVerifiedGlobalCert = 0;
       uint64_t LastFalseShareEpoch = 0;
       uint64_t LastUsedSequence = 0;
+      uint64_t LastTouchEpoch = ~0ULL;
       uint32_t CachedGuestAddress = 0;
       uint8_t RecentFalseShares = 0;
       bool HasCachedGuestAddress = false;
@@ -1287,6 +1288,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         uint64_t BaseLevelContentHash = 0;
         uint64_t SourceWriteGeneration = 0;
         uint64_t LastVerifiedGlobalCert = 0;
+        uint64_t LastVerifiedRawCopyEpoch = 0;
         uint64_t LastFalseShareEpoch = 0;
         uint64_t LastUsedSequence = 0;
         uint32_t CachedGuestAddress = 0;
@@ -1511,6 +1513,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     bool mNextRawCopyPreObserved = false;
     uint32_t mRawCopyMinPhys = std::numeric_limits<uint32_t>::max();
     uint64_t mRawCopyMaxPhysEnd = 0U;
+    uint64_t mRawCopyNewCoverageEpoch = 1U;
     GuestWriteRegistrar mGuestWriteRegistrar;
     bool mDeferGpuBackedDisplayTransfers = false;
     bool mSubRectDisplayTransfers = false;

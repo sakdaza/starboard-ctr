@@ -52,6 +52,8 @@ struct ShaderStoreStats {
     uint64_t BlockingWaitMaxNanoseconds = 0;
     uint64_t BlockingTimeouts = 0; // a limited wait ended before the compile (config/shader_compile_vertex wait)
     uint64_t CachedLoads = 0;    // read from shadercache/compiled
+    uint64_t ScratchStages = 0;  // loaded stages reporting non-zero per-warp local scratch
+    uint32_t MaxScratchBytes = 0;
 };
 
 class ShaderStore {

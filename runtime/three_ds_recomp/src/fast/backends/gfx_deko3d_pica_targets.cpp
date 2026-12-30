@@ -2972,7 +2972,10 @@ bool PicaTargets::ReadRawCopyBytes(uint64_t renderTargetNamespace, uint64_t comp
 }
 
 DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& texture, uint64_t renderTargetNamespace,
-                                            bool* targetRebound, bool* unprocessed3d) {
+                                            bool* targetRebound, bool* unprocessed3d, bool* opaqueAlphaOut) {
+    if (opaqueAlphaOut != nullptr) {
+        *opaqueAlphaOut = false;
+    }
     const auto copySamplerSlot = [&](uint32_t backingW, uint32_t backingH, bool unprocessed) noexcept {
         PicaSamplerKey key = MakePicaSamplerKey(texture, 1U);
         if (backingW > texture.Width || backingH > texture.Height || unprocessed) {
@@ -2993,6 +2996,9 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
             }
             if (unprocessed3d != nullptr) {
                 *unprocessed3d = cached->second.Unprocessed3d;
+            }
+            if (opaqueAlphaOut != nullptr) {
+                *opaqueAlphaOut = cached->second.OpaqueAlpha;
             }
             const uint32_t samplerSlot =
                 copySamplerSlot(cached->second.ImageWidth, cached->second.ImageHeight, cached->second.Unprocessed3d);
@@ -3062,6 +3068,9 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
         }
         if (canDirectBind) {
             surface.Meta.LastUsedFrame = mFrame;
+            if (opaqueAlphaOut != nullptr) {
+                *opaqueAlphaOut = surface.OpaqueAlpha;
+            }
             return dkMakeTextureHandle(surface.ImageSlot, samplerSlot);
         }
     }
@@ -3073,6 +3082,9 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
     }
     if (const auto cached = mDerivedCopies.find(resolution.ReferenceIdentity); cached != mDerivedCopies.end()) {
         cached->second.LastUsedFrame = mFrame;
+        if (opaqueAlphaOut != nullptr) {
+            *opaqueAlphaOut = cached->second.OpaqueAlpha;
+        }
         return dkMakeTextureHandle(cached->second.ImageSlot, samplerSlot);
     }
 
@@ -3341,6 +3353,9 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
     mDevice->ClearCompressedTargetDirty();
     mDevice->Checkpoint("derivedcopy", resolution.ImageWidth, resolution.ImageHeight);
     ++mStats.RawCopiesDerived;
+    if (opaqueAlphaOut != nullptr) {
+        *opaqueAlphaOut = stored.OpaqueAlpha;
+    }
     return dkMakeTextureHandle(stored.ImageSlot, samplerSlot);
 }
 

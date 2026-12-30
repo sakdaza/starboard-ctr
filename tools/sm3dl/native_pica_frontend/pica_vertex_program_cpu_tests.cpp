@@ -2522,6 +2522,211 @@ void TestGeometryEmitAndSetEmit() {
             "emit state did not persist after invocation");
 }
 
+void TestPrimaryColorAlphaProvenance() {
+    gSection = "primary_color_alpha_provenance";
+    using Kind = Sm3dlNativeGame::PicaOutputComponentProvenanceKind;
+    using Sm3dlNativeGame::ClassifyPicaPrimaryColorAlphaProvenance;
+    using Sm3dlNativeGame::DecodePicaPrimaryColorAlphaOutputSlot;
+
+    // 1. DecodePicaPrimaryColorAlphaOutputSlot respects sparse outputMask.
+    {
+        uint8_t reg = 0xFFU;
+        uint8_t comp = 0xFFU;
+        const std::array<uint32_t, 7> absentMaps{0x03020100U, 0x07060504U, 0U, 0U, 0U, 0U, 0U};
+        Require(!DecodePicaPrimaryColorAlphaOutputSlot(0x0003U, absentMaps.data(), reg, comp),
+                "semantic 11 absent must return false");
+        // outputMask = 0x0005 (bits 0 and 2): packedOutput 0 -> o0, packedOutput 1 -> o2.
+        const std::array<uint32_t, 7> sparseMaps{0x03020100U, 0x0B0A0908U, 0U, 0U, 0U, 0U, 0U};
+        Require(DecodePicaPrimaryColorAlphaOutputSlot(0x0005U, sparseMaps.data(), reg, comp) &&
+                    reg == 2U && comp == 3U,
+                "sparse outputMask must map packedOutput 1 semantic 11 to o2.w");
+    }
+
+    // 2. Unmapped semantic 11 -> Unmapped (literal 1.0), unless geometry shader is active.
+    {
+        Shader s;
+        const uint32_t d = s.Desc("xyzw");
+        s.Code = {F1(MOV, O(0), V(0), 0, d), F2(END, 0, 0)};
+        const auto unmapped = ClassifyPicaPrimaryColorAlphaProvenance(
+            s.Code, s.Descriptors, 0U, 0U, /*gs=*/false, /*sem11Present=*/false, 0U, 0U);
+        Require(unmapped.Kind == Kind::Unmapped, "unmapped semantic 11 must classify as Unmapped");
+        const auto withGs = ClassifyPicaPrimaryColorAlphaProvenance(
+            s.Code, s.Descriptors, 0U, 0U, /*gs=*/true, /*sem11Present=*/false, 0U, 0U);
+        Require(withGs.Kind == Kind::Unknown, "active geometry shader must classify as Unknown");
+    }
+
+    // 3. Direct uniform & temp-forwarded uniform (with swizzle + negation).
+    {
+        Shader s;
+        const uint32_t dCopy = s.Desc("xyzw");
+        const uint32_t dNegId = s.Desc("w", "-xxxx");
+        s.Code = {
+            F1(MOV, R(0), C(12), 0, dCopy),
+            F1(MOV, O(1), R(0), 0, dNegId),
+            F2(END, 0, 0),
+        };
+        const auto prov = ClassifyPicaPrimaryColorAlphaProvenance(
+            s.Code, s.Descriptors, 0U, 0U, false, true, 1U, 3U);
+        Require(prov.Kind == Kind::Uniform && prov.UniformRow == 12U && prov.UniformComp == 0U,
+                "temp-forwarded negated uniform must classify as Uniform(12, 0)");
+    }
+
+    // 4. Direct input attribute through temp.
+    {
+        Shader s;
+        const uint32_t d = s.Desc("xyzw");
+        s.Code = {
+            F1(MOV, R(2), V(3), 0, d),
+            F1(MOV, O(1), R(2), 0, d),
+            F2(END, 0, 0),
+        };
+        const auto prov = ClassifyPicaPrimaryColorAlphaProvenance(
+            s.Code, s.Descriptors, 0U, 0U, false, true, 1U, 3U);
+        Require(prov.Kind == Kind::Input && prov.InputReg == 3U && prov.InputComp == 3U,
+                "temp-forwarded input must classify as Input(3, 3)");
+    }
+
+    // 5. InputTimesUniform in both operand orders (Input*Uniform and Uniform*Input).
+    {
+        Shader sA;
+        const uint32_t d = sA.Desc("xyzw");
+        // src1 = Input (V(2)), src2 = temp holding Uniform (C(7)).
+        sA.Code = {
+            F1(MOV, R(0), C(7), 0, d),
+            F1(MUL, O(1), V(2), R(0), d),
+            F2(END, 0, 0),
+        };
+        const auto provA = ClassifyPicaPrimaryColorAlphaProvenance(
+            sA.Code, sA.Descriptors, 0U, 0U, false, true, 1U, 3U);
+        Require(provA.Kind == Kind::InputTimesUniform &&
+                    provA.InputReg == 2U && provA.InputComp == 3U &&
+                    provA.UniformRow == 7U && provA.UniformComp == 3U,
+                "MUL(v2, c7) must classify as InputTimesUniform(2,3, 7,3)");
+
+        Shader sB;
+        const uint32_t dB = sB.Desc("xyzw", "yyyy", "wwww");
+        const uint32_t dCopy = sB.Desc("xyzw");
+        // src1 = Uniform (C(9).y), src2 = Input (V(4).w).
+        sB.Code = {
+            F1(MUL, R(1), C(9), V(4), dB),
+            F1(MOV, O(1), R(1), 0, dCopy),
+            F2(END, 0, 0),
+        };
+        const auto provB = ClassifyPicaPrimaryColorAlphaProvenance(
+            sB.Code, sB.Descriptors, 0U, 0U, false, true, 1U, 3U);
+        Require(provB.Kind == Kind::InputTimesUniform &&
+                    provB.InputReg == 4U && provB.InputComp == 3U &&
+                    provB.UniformRow == 9U && provB.UniformComp == 1U,
+                "MUL(c9.y, v4.w) must classify as InputTimesUniform(4,3, 9,1)");
+    }
+
+    // 6. Conservative Unknown on every unsafe pattern.
+    {
+        // 6a. Indexed uniform (AddrReg != 0).
+        Shader sIdx;
+        const uint32_t d = sIdx.Desc("xyzw");
+        sIdx.Code = {
+            F1(MOV, O(1), C(10), 0, d, A0X),
+            F2(END, 0, 0),
+        };
+        Require(ClassifyPicaPrimaryColorAlphaProvenance(sIdx.Code, sIdx.Descriptors, 0U, 0U, false, true, 1U, 3U).Kind ==
+                    Kind::Unknown,
+                "indexed uniform must classify as Unknown");
+
+        // 6b. Uninitialized temp read.
+        Shader sUninit;
+        const uint32_t dU = sUninit.Desc("xyzw");
+        sUninit.Code = {
+            F1(MOV, O(1), R(5), 0, dU),
+            F2(END, 0, 0),
+        };
+        Require(ClassifyPicaPrimaryColorAlphaProvenance(sUninit.Code, sUninit.Descriptors, 0U, 0U, false, true, 1U, 3U)
+                        .Kind == Kind::Unknown,
+                "uninitialized temp read must classify as Unknown");
+
+        // 6c. Unwritten output register (GLSL initializes oN = vec4(0.0), not 1.0).
+        Shader sUnwritten;
+        const uint32_t dW = sUnwritten.Desc("xyzw");
+        sUnwritten.Code = {
+            F1(MOV, O(0), V(0), 0, dW),
+            F2(END, 0, 0),
+        };
+        Require(ClassifyPicaPrimaryColorAlphaProvenance(sUnwritten.Code, sUnwritten.Descriptors, 0U, 0U, false, true,
+                                                        1U, 3U)
+                        .Kind == Kind::Unknown,
+                "unwritten output register must classify as Unknown (not Unmapped)");
+
+        // 6d. Non-Mov/Mul arithmetic (ADD, Uniform*Uniform, Input*Input).
+        Shader sAdd;
+        const uint32_t dA = sAdd.Desc("xyzw");
+        sAdd.Code = {F1(ADD, O(1), C(0), V(0), dA), F2(END, 0, 0)};
+        Require(ClassifyPicaPrimaryColorAlphaProvenance(sAdd.Code, sAdd.Descriptors, 0U, 0U, false, true, 1U, 3U)
+                        .Kind == Kind::Unknown,
+                "ADD must classify as Unknown");
+
+        Shader sMulUU;
+        const uint32_t dUU = sMulUU.Desc("xyzw");
+        sMulUU.Code = {
+            F1(MOV, R(0), C(0), 0, dUU),
+            F1(MUL, O(1), C(1), R(0), dUU),
+            F2(END, 0, 0),
+        };
+        Require(ClassifyPicaPrimaryColorAlphaProvenance(sMulUU.Code, sMulUU.Descriptors, 0U, 0U, false, true, 1U, 3U)
+                        .Kind == Kind::Unknown,
+                "Uniform*Uniform must classify as Unknown");
+
+        // 6e. Dynamic conditional branch (CMP + IFC -> not StraightLine).
+        Shader sDynBranch;
+        const uint32_t dB = sDynBranch.Desc("xyzw");
+        sDynBranch.Code = {
+            Cmp(C(0), V(0), EQ, EQ, dB),
+            F2(IFC, /*dest=*/4U, /*num=*/1U, CondX, /*refX=*/true, /*refY=*/false),
+            F1(MOV, O(1), C(2), 0, dB),
+            F2(END, 0, 0),
+            F1(MOV, O(1), C(3), 0, dB),
+            F2(END, 0, 0),
+        };
+        Require(ClassifyPicaPrimaryColorAlphaProvenance(sDynBranch.Code, sDynBranch.Descriptors, 0U, 0U, false, true,
+                                                        1U, 3U)
+                        .Kind == Kind::Unknown,
+                "dynamic IFC branch must classify as Unknown");
+
+        // 6f. Loop uniform usage (UsedLoopIntMask != 0).
+        Shader sLoop;
+        const uint32_t dL = sLoop.Desc("xyzw");
+        sLoop.Code = {
+            F3(LOOP, 1U, 0U, 0U),
+            F1(MOV, O(1), C(4), 0, dL),
+            F2(END, 0, 0),
+        };
+        Require(ClassifyPicaPrimaryColorAlphaProvenance(sLoop.Code, sLoop.Descriptors, 0U, 0U, false, true, 1U, 3U)
+                        .Kind == Kind::Unknown,
+                "LOOP program (UsedLoopIntMask != 0) must classify as Unknown");
+    }
+
+    // 7. Static IFU boolean branch distinguishes b0=1 (Uniform) vs b0=0 (Unknown).
+    {
+        Shader sIfu;
+        const uint32_t d = sIfu.Desc("xyzw");
+        sIfu.Code = {
+            F3(IFU, /*dest=*/2U, /*num=*/1U, /*uniformId=*/0U),
+            F1(MOV, O(1), C(6), 0, d), // taken when b0 == true
+            F1(ADD, O(1), C(6), V(0), d), // else when b0 == false
+            F2(END, 0, 0),
+        };
+        bool boolDepTrue = false;
+        const auto provTrue = ClassifyPicaPrimaryColorAlphaProvenance(
+            sIfu.Code, sIfu.Descriptors, 0U, /*boolMask=*/1U, false, true, 1U, 3U, 0U, 0U, &boolDepTrue);
+        bool boolDepFalse = false;
+        const auto provFalse = ClassifyPicaPrimaryColorAlphaProvenance(
+            sIfu.Code, sIfu.Descriptors, 0U, /*boolMask=*/0U, false, true, 1U, 3U, 0U, 0U, &boolDepFalse);
+        Require(boolDepTrue && boolDepFalse &&
+                    provTrue.Kind == Kind::Uniform && provTrue.UniformRow == 6U && provTrue.UniformComp == 3U &&
+                    provFalse.Kind == Kind::Unknown,
+                "static IFU branch must distinguish b0=1 (Uniform) vs b0=0 (Unknown)");
+    }
+}
+
 int main() {
     TestEncoders();
     TestBinaryArithmetic();
@@ -2546,6 +2751,7 @@ int main() {
     TestLoopUnrollingDeadBranchSlicingAndAffine();
     TestBoundedCallEarlyExitAndInlineConditionalSlices();
     TestGeometryEmitAndSetEmit();
+    TestPrimaryColorAlphaProvenance();
     std::cout << "sm3dl_pica_vertex_program_cpu_tests: ok\n";
     return 0;
 }

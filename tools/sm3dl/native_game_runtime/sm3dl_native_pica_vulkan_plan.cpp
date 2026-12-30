@@ -1537,6 +1537,67 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
     }
     } // !geometryShaderEnabled
 
+    if (geometryShaderEnabled) {
+        plan.VertexShader.PrimaryColorAlphaProvenance = {};
+    } else {
+        const uint16_t effBoolMask = static_cast<uint16_t>(
+            plan.VertexShader.Uniforms.BooleanMask & 0xFFFFU);
+        if (vertexEntry != nullptr && vertexEntry->PrimaryAlphaCached &&
+            (!vertexEntry->PrimaryAlphaBoolDependent ||
+             vertexEntry->PrimaryAlphaCachedBoolMask == effBoolMask)) {
+            plan.VertexShader.PrimaryColorAlphaProvenance =
+                vertexEntry->PrimaryAlphaProvenance;
+        } else {
+            uint8_t sem11Reg = 0U;
+            uint8_t sem11Comp = 0U;
+            bool sem11Present = false;
+            if (vertexEntry != nullptr && vertexEntry->Semantic11Decoded) {
+                sem11Present = vertexEntry->Semantic11Present;
+                sem11Reg = vertexEntry->Semantic11Reg;
+                sem11Comp = vertexEntry->Semantic11Comp;
+            } else {
+                uint32_t outMapRegs[7];
+                for (size_t i = 0U; i < 7U; ++i) {
+                    outMapRegs[i] = packet.Registers[0x50U + i];
+                }
+                sem11Present = DecodePicaPrimaryColorAlphaOutputSlot(
+                    submission.State.ShaderInterface.OutputMask, outMapRegs,
+                    sem11Reg, sem11Comp);
+                if (vertexEntry != nullptr) {
+                    vertexEntry->Semantic11Decoded = true;
+                    vertexEntry->Semantic11Present = sem11Present;
+                    vertexEntry->Semantic11Reg = sem11Reg;
+                    vertexEntry->Semantic11Comp = sem11Comp;
+                }
+            }
+            bool boolDependent = false;
+            const auto rawProv = ClassifyPicaPrimaryColorAlphaProvenance(
+                std::span<const uint32_t>(packet.VertexShader.Program.data(),
+                                          packet.VertexShader.ProgramWordCount),
+                std::span<const uint32_t>(packet.VertexShader.Swizzles.data(),
+                                          packet.VertexShader.SwizzleWordCount),
+                submission.State.ShaderInterface.VertexMainOffset, effBoolMask,
+                false, sem11Present, sem11Reg, sem11Comp,
+                packet.VertexShader.Program.MutationIdentity(),
+                packet.VertexShader.Swizzles.MutationIdentity(), &boolDependent);
+            const Fast::Renderer3ds::PicaPrimaryColorAlphaProvenance provenance{
+                static_cast<Fast::Renderer3ds::PicaPrimaryColorAlphaKind>(
+                    static_cast<uint8_t>(rawProv.Kind)),
+                rawProv.InputReg,
+                rawProv.InputComp,
+                rawProv.UniformRow,
+                rawProv.UniformComp,
+            };
+            plan.VertexShader.PrimaryColorAlphaProvenance = provenance;
+            if (vertexEntry != nullptr) {
+                vertexEntry->PrimaryAlphaCached = true;
+                vertexEntry->PrimaryAlphaBoolDependent = boolDependent;
+                vertexEntry->PrimaryAlphaCachedBoolMask = effBoolMask;
+                vertexEntry->PrimaryAlphaProvenance = provenance;
+            }
+        }
+    }
+
     auto buildFragmentStructuralKey =
         [&](Sm3dlPicaVulkanFragmentStructuralStateKey& key,
             uint32_t flags) -> bool {

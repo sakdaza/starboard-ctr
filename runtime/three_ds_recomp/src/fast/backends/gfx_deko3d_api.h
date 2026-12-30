@@ -86,6 +86,10 @@ struct Deko3dBackendCounters {
     uint64_t PicaAlphaAlwaysPassTrivialDraws = 0;
     uint64_t PicaAlphaAlwaysPassTexDraws = 0;
     uint64_t PicaAlphaAlwaysPassVertices = 0;
+    uint64_t PicaAlphaPromoTexOpaqueNoEzDraws = 0; // opaque-tex dynamic alpha-test draws still on discard shader
+    uint64_t PicaAlphaPromoPrimaryOpaqueDraws = 0; // draws whose PrimaryColor.a proved opaque in Phase 2
+    uint64_t PicaAlphaPromoNoKeyDraws = 0;         // AlwaysPass draws lacking a NoDiscardFragmentShaderKey
+    uint64_t PicaAlphaPromoNoStageDraws = 0;       // AlwaysPass draws whose ready NoDiscard stage was unavailable
     uint64_t PicaAlphaTestAlwaysFailSkippedDraws = 0; // provably always-fail alpha-test draws skipped whole
     uint64_t PicaAlphaTestAlwaysFailSkippedVertices = 0;
     uint64_t PicaClearQuadsPromoted = 0;       // fullscreen clear quads promoted to HW fast-clear
