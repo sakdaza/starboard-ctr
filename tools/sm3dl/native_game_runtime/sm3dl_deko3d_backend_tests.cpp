@@ -479,20 +479,23 @@ void TestSamplerAndTextureKeys() {
           "HD replacement promotes Nearest to Linear");
   auto blurred = nearestUi;
   blurred.LodBiasRaw = 256;
+  const Fast::Deko3d::PicaSamplerPolicy defPol{};
   const auto hdPackMips = MakePicaReplacementSamplerKey(blurred, 512, 256, 6);
   const auto hdPackLargeMips = MakePicaReplacementSamplerKey(blurred, 1024, 1024, 6);
-  const auto hdPackCutoutMips = MakePicaReplacementSamplerKey(blurred, 512, 256, 6, 0, true);
-  const auto hdPackUiMips = MakePicaReplacementSamplerKey(blurred, 1024, 1024, 3, 0, false, true);
+  const auto hdPackCutoutMips =
+      MakePicaReplacementSamplerKey(blurred, 512, 256, 6, defPol, Fast::Deko3d::PicaAnisoClass::Secondary, true);
+  const auto hdPackUiMips =
+      MakePicaReplacementSamplerKey(blurred, 1024, 1024, 3, defPol, Fast::Deko3d::PicaAnisoClass::Off, false, true);
   Require(hdPackMips.MinLinear && hdPackMips.MagLinear && hdPackMips.Mip == PicaMipFilter::Linear &&
               hdPackMips.MinLevel == 0 && hdPackMips.MaxLevel == 5 && hdPackMips.LodBiasRaw == 0 &&
               hdPackMips.DrsLodBiasQuarters == Fast::Deko3d::kPicaReplacementMediumWorldMipLodBiasQuarters &&
-              hdPackMips.DrsLodBiasQuarters == -2 &&
+              hdPackMips.DrsLodBiasQuarters == 0 &&
               hdPackLargeMips.DrsLodBiasQuarters == Fast::Deko3d::kPicaReplacementWorldMipLodBiasQuarters &&
-              hdPackLargeMips.DrsLodBiasQuarters == -2 &&
+              hdPackLargeMips.DrsLodBiasQuarters == 0 &&
               hdPackCutoutMips.DrsLodBiasQuarters == 0 &&
               hdPackUiMips.DrsLodBiasQuarters == Fast::Deko3d::kPicaReplacementUiMipLodBiasQuarters &&
               hdPackUiMips.DrsLodBiasQuarters == -3,
-          "HD replacement with mip chain enables linear mip filtering, applies -0.50 on opaque world (<=512px and >512px), -0.75 on upscaled 2D UI, and keeps cutouts at 0.00");
+          "HD replacement with mip chain enables linear mip filtering, defaults to 0.00 on opaque world (<=512px and >512px), -0.75 on upscaled 2D UI, and keeps cutouts at 0.00");
   // Fix #4: negative guest PICA LOD bias (authored for tiny 64x64 3DS textures)
   // is clamped to 0 on multi-level HD pack replacements to stop 4K ground/moss
   // shimmer, while native 3DS textures keep their exact guest LOD bias.
@@ -559,9 +562,11 @@ void TestSamplerAndTextureKeys() {
   auto pinned = hdPackMips;
   pinned.MinLevel = 2;
   pinned.MaxLevel = 2;
+  Fast::Deko3d::PicaSamplerPolicy policy16{};
+  policy16.Docked[0] = 16U;
   Require(Fast::Deko3d::PicaSamplerMaxAnisotropy(pinned, 8.0F) == 1.0F &&
               Fast::Deko3d::PicaSamplerMaxAnisotropy(hdPackMips, 1.0F) == 1.0F &&
-              Fast::Deko3d::PicaSamplerMaxAnisotropy(hdPackMips, 32.0F) == 16.0F,
+              Fast::Deko3d::PicaSamplerMaxAnisotropy(hdPackMips, 32.0F, true, policy16) == 16.0F,
           "aniso: a sampler pinned to one level stays 1x, off is 1x, the level caps at 16x");
   Require(Fast::Deko3d::ParsePicaAnisotropyLevel("0") == 1.0F && Fast::Deko3d::ParsePicaAnisotropyLevel("2") == 2.0F &&
               Fast::Deko3d::ParsePicaAnisotropyLevel("4\n") == 4.0F &&
@@ -5276,42 +5281,59 @@ void TestDrsMipLodBiasAndFxaaPolicy() {
   view.MinLinear = true;
   view.MagLinear = true;
   view.MipLinear = true;
-  const auto nativeRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 6U, 0);
-  const auto largeRepl = MakePicaReplacementSamplerKey(view, 1024U, 1024U, 6U, 0);
-  const auto drsRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 6U, -3);
-  const auto cutoutRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 6U, -3, true);
-  const auto largeCutoutRepl = MakePicaReplacementSamplerKey(view, 2048U, 2048U, 6U, -3, true);
-  const auto uiRepl = MakePicaReplacementSamplerKey(view, 1024U, 1024U, 3U, 0, false, true);
-  const auto sameSizeMipsRepl = MakePicaReplacementSamplerKey(view, 128U, 128U, 6U, -3);
-  const auto singleLevelRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 1U, -3);
+  const PicaSamplerPolicy defaultPolicy{};
+  PicaSamplerPolicy sharpWorldPolicy{};
+  sharpWorldPolicy.WorldLodBiasQuarters = -2;
+  sharpWorldPolicy.MediumWorldLodBiasQuarters = -2;
+  const auto nativeRepl =
+      MakePicaReplacementSamplerKey(view, 512U, 512U, 6U, defaultPolicy, PicaAnisoClass::Primary);
+  const auto largeRepl =
+      MakePicaReplacementSamplerKey(view, 1024U, 1024U, 6U, defaultPolicy, PicaAnisoClass::Primary);
+  const auto sharpRepl =
+      MakePicaReplacementSamplerKey(view, 512U, 512U, 6U, sharpWorldPolicy, PicaAnisoClass::Primary);
+  const auto cutoutRepl =
+      MakePicaReplacementSamplerKey(view, 512U, 512U, 6U, sharpWorldPolicy, PicaAnisoClass::Secondary, true);
+  const auto largeCutoutRepl =
+      MakePicaReplacementSamplerKey(view, 2048U, 2048U, 6U, sharpWorldPolicy, PicaAnisoClass::Secondary, true);
+  const auto uiRepl =
+      MakePicaReplacementSamplerKey(view, 1024U, 1024U, 3U, defaultPolicy, PicaAnisoClass::Off, false, true);
+  const auto sameSizeMipsRepl =
+      MakePicaReplacementSamplerKey(view, 128U, 128U, 6U, sharpWorldPolicy, PicaAnisoClass::Primary);
+  const auto singleLevelRepl =
+      MakePicaReplacementSamplerKey(view, 512U, 512U, 1U, sharpWorldPolicy, PicaAnisoClass::Primary);
   Require(nativeRepl.DrsLodBiasQuarters == kPicaReplacementMediumWorldMipLodBiasQuarters &&
-              nativeRepl.DrsLodBiasQuarters == -2 &&
-              drsRepl.DrsLodBiasQuarters == kPicaReplacementMediumWorldMipLodBiasQuarters &&
+              nativeRepl.DrsLodBiasQuarters == 0 &&
               largeRepl.DrsLodBiasQuarters == kPicaReplacementWorldMipLodBiasQuarters &&
-              largeRepl.DrsLodBiasQuarters == -2 &&
+              largeRepl.DrsLodBiasQuarters == 0 &&
+              sharpRepl.DrsLodBiasQuarters == -2 &&
               cutoutRepl.DrsLodBiasQuarters == 0 &&
               largeCutoutRepl.DrsLodBiasQuarters == 0 &&
               uiRepl.DrsLodBiasQuarters == kPicaReplacementUiMipLodBiasQuarters &&
               uiRepl.DrsLodBiasQuarters == -3 &&
               sameSizeMipsRepl.DrsLodBiasQuarters == 0 &&
               singleLevelRepl.DrsLodBiasQuarters == 0,
-          "multi-level upscaled HD replacements apply -0.50 on opaque world (<=512px and >512px), -0.75 on 2D UI, while keeping cutouts/1x/single-mip at 0");
+          "multi-level upscaled HD replacements default to 0.00 on opaque world (overridable via policy), -0.75 on 2D UI, while keeping cutouts/1x/single-mip at 0");
   PicaSamplerKey negativeBiasKey = nativeRepl;
   negativeBiasKey.DrsLodBiasQuarters = -3;
   PicaSamplerKeyHash samplerHash;
   Require(!(nativeRepl == negativeBiasKey) && samplerHash(nativeRepl) != samplerHash(negativeBiasKey),
           "DRS LOD bias differentiates sampler keys and hashes");
-  Require(PicaSamplerMaxAnisotropy(nativeRepl, 8.0F) == 8.0F &&
-              PicaSamplerMaxAnisotropy(drsRepl, 8.0F) == 8.0F &&
-              PicaSamplerMaxAnisotropy(negativeBiasKey, 8.0F) == 8.0F &&
-              PicaSamplerMaxAnisotropy(negativeBiasKey, 16.0F) == 16.0F &&
-              PicaSamplerMaxAnisotropy(negativeBiasKey, 2.0F) == 2.0F &&
-              PicaSamplerMaxAnisotropy(negativeBiasKey, 1.0F) == 1.0F,
-          "PicaSamplerMaxAnisotropy preserves full configured 8x/16x anisotropy across DRS scales");
-  Require(PackPicaTextureKeyMode(0U, 0) == 0x0U && PackPicaTextureKeyMode(1U, 0) == 0x1U &&
-              PackPicaTextureKeyMode(2U, 0) == 0x2U && PackPicaTextureKeyMode(0U, -3) == 0xCU &&
-              PackPicaTextureKeyMode(2U, -2) == 0xAU,
-          "PackPicaTextureKeyMode packs upscale mode and DRS bias cleanly into one byte");
+  PicaSamplerPolicy policy16{};
+  policy16.Docked[0] = 16U;
+  Require(PicaSamplerMaxAnisotropy(nativeRepl, 8.0F, true) == 8.0F &&
+              PicaSamplerMaxAnisotropy(nativeRepl, 8.0F, false) == 4.0F &&
+              PicaSamplerMaxAnisotropy(sharpRepl, 8.0F, true) == 8.0F &&
+              PicaSamplerMaxAnisotropy(negativeBiasKey, 8.0F, true) == 8.0F &&
+              PicaSamplerMaxAnisotropy(negativeBiasKey, 16.0F, true, policy16) == 16.0F &&
+              PicaSamplerMaxAnisotropy(negativeBiasKey, 2.0F, true) == 2.0F &&
+              PicaSamplerMaxAnisotropy(negativeBiasKey, 1.0F, true) == 1.0F,
+          "PicaSamplerMaxAnisotropy honors configured ceiling and per-class handheld/docked policy");
+  Require(PackPicaTextureKeyMode(0U, PicaAnisoClass::Primary) == 0x0U &&
+              PackPicaTextureKeyMode(1U, PicaAnisoClass::Primary) == 0x1U &&
+              PackPicaTextureKeyMode(2U, PicaAnisoClass::Primary) == 0x2U &&
+              PackPicaTextureKeyMode(0U, PicaAnisoClass::Off) == 0xCU &&
+              PackPicaTextureKeyMode(2U, PicaAnisoClass::Soft) == 0xAU,
+          "PackPicaTextureKeyMode packs upscale mode and PicaAnisoClass cleanly into one byte");
 
   Require(!PicaPostFxaaActiveAtScale(false, true, 0.63F, 4.5F, 4.5F) &&
               PicaPostFxaaActiveAtScale(true, true, 0.63F, 4.5F, 4.5F) &&
@@ -6327,10 +6349,10 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
               "embedded xBRZ Freescale DKSH has exact 1 Maxwell EXIT and 0 RET instructions");
     }
 
-    const auto tkNative = MakePicaTextureKey(tex, 0x1234ULL, PackPicaTextureKeyMode(0U, 0));
-    const auto tkUi = MakePicaTextureKey(tex, 0x1234ULL, PackPicaTextureKeyMode(1U, 0));
-    const auto tkCpuWorld = MakePicaTextureKey(tex, 0x1234ULL, PackPicaTextureKeyMode(2U, 0));
-    const auto tkGpuSf = MakePicaTextureKey(tex, 0x1234ULL, PackPicaTextureKeyMode(3U, 0));
+    const auto tkNative = MakePicaTextureKey(tex, 0x1234ULL, PackPicaTextureKeyMode(0U, PicaAnisoClass::Primary));
+    const auto tkUi = MakePicaTextureKey(tex, 0x1234ULL, PackPicaTextureKeyMode(1U, PicaAnisoClass::Primary));
+    const auto tkCpuWorld = MakePicaTextureKey(tex, 0x1234ULL, PackPicaTextureKeyMode(2U, PicaAnisoClass::Primary));
+    const auto tkGpuSf = MakePicaTextureKey(tex, 0x1234ULL, PackPicaTextureKeyMode(3U, PicaAnisoClass::Primary));
     Require(!(tkGpuSf == tkNative) && !(tkGpuSf == tkUi) && !(tkGpuSf == tkCpuWorld),
             "PicaTextureKey distinguishes GPU ScaleForce mode 3 from native, UI, and CPU world modes");
   }
@@ -10703,8 +10725,10 @@ int main() {
           fontView.MinLinear = true;
           fontView.MagLinear = true;
           fontView.MipLinear = true;
-          const auto multiMipFont = MakePicaReplacementSamplerKey(fontView, 4096U, 4096U, 3U, 0);
-          const auto singleMipFont = MakePicaReplacementSamplerKey(fontView, 4096U, 4096U, 1U, 0);
+          const auto multiMipFont =
+              MakePicaReplacementSamplerKey(fontView, 4096U, 4096U, 3U, PicaSamplerPolicy{}, PicaAnisoClass::Off);
+          const auto singleMipFont =
+              MakePicaReplacementSamplerKey(fontView, 4096U, 4096U, 1U, PicaSamplerPolicy{}, PicaAnisoClass::Off);
           Require(multiMipFont.DrsLodBiasQuarters == kPicaAlphaAtlasMipLodBiasQuarters &&
                       multiMipFont.DrsLodBiasQuarters == -3 &&
                       multiMipFont.LodBiasRaw == 0 &&
@@ -10716,19 +10740,25 @@ int main() {
           worldView.Width = 256U;
           worldView.Height = 256U;
           worldView.NativeFormat = worldFmt;
-          const auto worldKey = MakePicaReplacementSamplerKey(worldView, 2048U, 2048U, 5U, -3);
-          const auto worldCutoutKey = MakePicaReplacementSamplerKey(worldView, 2048U, 2048U, 5U, -3, true);
-          const auto world1xKey = MakePicaReplacementSamplerKey(worldView, 256U, 256U, 5U, -3);
-          const auto worldSingleKey = MakePicaReplacementSamplerKey(worldView, 2048U, 2048U, 1U, -3);
-          const auto uiColorKey = MakePicaReplacementSamplerKey(worldView, 2048U, 2048U, 3U, 0, false, true);
+          const PicaSamplerPolicy defaultPolicy{};
+          const auto worldKey =
+              MakePicaReplacementSamplerKey(worldView, 2048U, 2048U, 5U, defaultPolicy, PicaAnisoClass::Primary);
+          const auto worldCutoutKey = MakePicaReplacementSamplerKey(
+              worldView, 2048U, 2048U, 5U, defaultPolicy, PicaAnisoClass::Secondary, true);
+          const auto world1xKey =
+              MakePicaReplacementSamplerKey(worldView, 256U, 256U, 5U, defaultPolicy, PicaAnisoClass::Primary);
+          const auto worldSingleKey =
+              MakePicaReplacementSamplerKey(worldView, 2048U, 2048U, 1U, defaultPolicy, PicaAnisoClass::Primary);
+          const auto uiColorKey = MakePicaReplacementSamplerKey(
+              worldView, 2048U, 2048U, 3U, defaultPolicy, PicaAnisoClass::Off, false, true);
           Require(worldKey.DrsLodBiasQuarters == kPicaReplacementWorldMipLodBiasQuarters &&
-                      worldKey.DrsLodBiasQuarters == -2 &&
+                      worldKey.DrsLodBiasQuarters == 0 &&
                       worldCutoutKey.DrsLodBiasQuarters == 0 &&
                       world1xKey.DrsLodBiasQuarters == 0 &&
                       worldSingleKey.DrsLodBiasQuarters == 0 &&
                       uiColorKey.DrsLodBiasQuarters == kPicaReplacementUiMipLodBiasQuarters &&
                       uiColorKey.DrsLodBiasQuarters == -3,
-                  "MakePicaReplacementSamplerKey applies -0.50 on >512px opaque world, -0.75 on 2D UI, and 0.00 on cutouts/1x/single-mip");
+                  "MakePicaReplacementSamplerKey applies 0.00 default on >512px opaque world, -0.75 on 2D UI, and 0.00 on cutouts/1x/single-mip");
         }
         using namespace Sm3dl::Renderer;
         const auto uiLimits = ResolveSwitchTexturePackLimits(true, 256U, 256U, 0U);
@@ -11469,7 +11499,8 @@ int main() {
         const PicaScaleForceStaticKeyHash sfHash{};
         Require(!(sfWorldKey == sfArtKey) && sfHash(sfWorldKey) != sfHash(sfArtKey),
                 "PicaScaleForceStaticKey encodes Smooth2dArtwork mode bit in equality and hash");
-        Require(PackPicaTextureKeyMode(3U, 0, false) != PackPicaTextureKeyMode(3U, 0, true),
+        Require(PackPicaTextureKeyMode(3U, PicaAnisoClass::Primary, false) !=
+                    PackPicaTextureKeyMode(3U, PicaAnisoClass::Primary, true),
                 "PackPicaTextureKeyMode separates Smooth2dArtwork from xBRZ in texture L1 key");
 
         // 2. HiddenTransitionActive gating for SceneTransitionSync bursts.
@@ -12091,8 +12122,10 @@ int main() {
           vfxTex.NativeFormat = 13U;
           vfxTex.MinLinear = true;
           vfxTex.MagLinear = true;
-          const auto vfxNativeKey = MakePicaTextureKey(vfxTex, 0xABCD1234ULL, PackPicaTextureKeyMode(0U, 0));
-          const auto vfxScaleForceKey = MakePicaTextureKey(vfxTex, 0xABCD1234ULL, PackPicaTextureKeyMode(3U, 0));
+          const auto vfxNativeKey =
+              MakePicaTextureKey(vfxTex, 0xABCD1234ULL, PackPicaTextureKeyMode(0U, PicaAnisoClass::Primary));
+          const auto vfxScaleForceKey =
+              MakePicaTextureKey(vfxTex, 0xABCD1234ULL, PackPicaTextureKeyMode(3U, PicaAnisoClass::Primary));
           Require(!(vfxNativeKey == vfxScaleForceKey),
                   "excluded VFX native PicaTextureKey (mode 0) must not alias GPU ScaleForce L1 entry (mode 3)");
 
@@ -12195,12 +12228,12 @@ int main() {
                       singleMipKey.DrsLodBiasQuarters == 0,
                   "MakeScaleForceOutputSamplerKey keeps -0.75 on dynamic-atlas cutouts, -0.50 on <=512x512 opaque static world, -0.25 on >512px static world, and 0 on static cutouts");
           const auto opaqueL1Key = MakePicaTextureKey(
-              floorTex, 0xCAFE1234ULL, PackPicaTextureKeyMode(3U, 0, false, false, false));
+              floorTex, 0xCAFE1234ULL, PackPicaTextureKeyMode(3U, PicaAnisoClass::Primary, false, false, false));
           const auto cutoutL1Key = MakePicaTextureKey(
-              floorTex, 0xCAFE1234ULL, PackPicaTextureKeyMode(3U, 0, false, false, true));
+              floorTex, 0xCAFE1234ULL, PackPicaTextureKeyMode(3U, PicaAnisoClass::Primary, false, false, true));
           Require(!(opaqueL1Key == cutoutL1Key) &&
-                      (PackPicaTextureKeyMode(3U, 0, false, false, true) & 0x40U) != 0U &&
-                      (PackPicaTextureKeyMode(3U, 0, false, false, false) & 0x40U) == 0U,
+                      (PackPicaTextureKeyMode(3U, PicaAnisoClass::Primary, false, false, true) & 0x40U) != 0U &&
+                      (PackPicaTextureKeyMode(3U, PicaAnisoClass::Primary, false, false, false) & 0x40U) == 0U,
                   "PackPicaTextureKeyMode bit 6 isolates opaque vs alpha-test cutout ScaleForce L1 cache entries");
         }
         // Wave 24: whole-draw provably-alpha-zero TEV analysis, fused SMAA+post
@@ -12512,26 +12545,34 @@ int main() {
           worldTex.Width = 128U;
           worldTex.Height = 128U;
           worldTex.NativeFormat = 12U;
-          const auto hdWorldKey = MakePicaReplacementSamplerKey(worldTex, 1024U, 1024U, 6U, 0);
-          const auto hdMediumWorldKey = MakePicaReplacementSamplerKey(worldTex, 512U, 512U, 6U, 0);
-          const auto hdMediumCutoutKey = MakePicaReplacementSamplerKey(worldTex, 512U, 512U, 6U, 0, true);
-          const auto hdCutoutKey = MakePicaReplacementSamplerKey(worldTex, 1024U, 1024U, 6U, 0, true);
-          const auto same1xWorldKey = MakePicaReplacementSamplerKey(worldTex, 128U, 128U, 6U, 0);
-          const auto singleMipHdKey = MakePicaReplacementSamplerKey(worldTex, 1024U, 1024U, 1U, 0);
+          const Fast::Deko3d::PicaSamplerPolicy defPol{};
+          const auto hdWorldKey =
+              MakePicaReplacementSamplerKey(worldTex, 1024U, 1024U, 6U, defPol, Fast::Deko3d::PicaAnisoClass::Primary);
+          const auto hdMediumWorldKey =
+              MakePicaReplacementSamplerKey(worldTex, 512U, 512U, 6U, defPol, Fast::Deko3d::PicaAnisoClass::Primary);
+          const auto hdMediumCutoutKey = MakePicaReplacementSamplerKey(
+              worldTex, 512U, 512U, 6U, defPol, Fast::Deko3d::PicaAnisoClass::Secondary, true);
+          const auto hdCutoutKey = MakePicaReplacementSamplerKey(
+              worldTex, 1024U, 1024U, 6U, defPol, Fast::Deko3d::PicaAnisoClass::Secondary, true);
+          const auto same1xWorldKey =
+              MakePicaReplacementSamplerKey(worldTex, 128U, 128U, 6U, defPol, Fast::Deko3d::PicaAnisoClass::Primary);
+          const auto singleMipHdKey =
+              MakePicaReplacementSamplerKey(worldTex, 1024U, 1024U, 1U, defPol, Fast::Deko3d::PicaAnisoClass::Primary);
           Fast::Renderer3ds::PicaTextureView fontTex = worldTex;
           fontTex.NativeFormat = 11U;
-          const auto hdFontKey = MakePicaReplacementSamplerKey(fontTex, 1024U, 1024U, 3U, 0);
-          Require(kPicaReplacementWorldMipLodBiasQuarters == -2 &&
-                      Fast::Deko3d::kPicaReplacementMediumWorldMipLodBiasQuarters == -2 &&
+          const auto hdFontKey =
+              MakePicaReplacementSamplerKey(fontTex, 1024U, 1024U, 3U, defPol, Fast::Deko3d::PicaAnisoClass::Off);
+          Require(kPicaReplacementWorldMipLodBiasQuarters == 0 &&
+                      Fast::Deko3d::kPicaReplacementMediumWorldMipLodBiasQuarters == 0 &&
                       Fast::Deko3d::kPicaReplacementUiMipLodBiasQuarters == -3 &&
-                      hdWorldKey.DrsLodBiasQuarters == -2 &&
-                      hdMediumWorldKey.DrsLodBiasQuarters == -2 &&
+                      hdWorldKey.DrsLodBiasQuarters == 0 &&
+                      hdMediumWorldKey.DrsLodBiasQuarters == 0 &&
                       hdMediumCutoutKey.DrsLodBiasQuarters == 0 &&
                       hdCutoutKey.DrsLodBiasQuarters == 0 &&
                       same1xWorldKey.DrsLodBiasQuarters == 0 &&
                       singleMipHdKey.DrsLodBiasQuarters == 0 &&
                       hdFontKey.DrsLodBiasQuarters == kPicaAlphaAtlasMipLodBiasQuarters,
-                  "multi-mip upscaled HD world replacements apply -0.50 on opaque world (<=512px and >512px), 0.00 on cutouts/1x/single-mip, and -0.75 on alpha-atlas fonts");
+                  "multi-mip upscaled HD world replacements default to 0.00 on opaque world (<=512px and >512px), 0.00 on cutouts/1x/single-mip, and -0.75 on alpha-atlas fonts");
 
           // BC7 texcache-backed world limit allows 2048px (4 MiB in BC7) except in
           // constrained applet mode or when TextureCacheEnabled is false.
@@ -12858,11 +12899,13 @@ int main() {
             Require(pointBumpKey.Mip == PicaMipFilter::Nearest &&
                         pointBumpKey.DrsLodBiasQuarters == kPicaNativeBumpMapMipLodBiasQuarters,
                     "Wave 25B: point-filtered multi-mip bump map keeps Nearest mip while applying -0.50 bias");
-            const auto l1NonBump = MakePicaTextureKey(bumpTex, 0x55AAULL, PackPicaTextureKeyMode(0U, 0, false, false));
-            const auto l1Bump = MakePicaTextureKey(bumpTex, 0x55AAULL, PackPicaTextureKeyMode(0U, 0, false, true));
+            const auto l1NonBump = MakePicaTextureKey(
+                bumpTex, 0x55AAULL, PackPicaTextureKeyMode(0U, Fast::Deko3d::PicaAnisoClass::Primary, false, false));
+            const auto l1Bump = MakePicaTextureKey(
+                bumpTex, 0x55AAULL, PackPicaTextureKeyMode(0U, Fast::Deko3d::PicaAnisoClass::Primary, false, true));
             Require(!(l1NonBump == l1Bump) &&
-                        (PackPicaTextureKeyMode(0U, 0, false, true) & 0x20U) != 0U &&
-                        (PackPicaTextureKeyMode(0U, 0, false, false) & 0x20U) == 0U,
+                        (PackPicaTextureKeyMode(0U, Fast::Deko3d::PicaAnisoClass::Primary, false, true) & 0x20U) != 0U &&
+                        (PackPicaTextureKeyMode(0U, Fast::Deko3d::PicaAnisoClass::Primary, false, false) & 0x20U) == 0U,
                     "Wave 25B: PackPicaTextureKeyMode prevents bump vs non-bump L1 aliasing");
 
             // 3) PackCompactPicaFragmentUniforms applies clampedLodBias even on partial tail copies (>144 B).
@@ -14993,10 +15036,15 @@ int main() {
 
     // 2D UI upscaled color atlases (with or without alpha test) get -0.75 (-3 quarters)
     // when multi-mip, and 0 when 1:1 or single-mip.
-    const auto ui4kMips = MakePicaReplacementSamplerKey(colorAtlas, 2048U, 2048U, 3U, 0, false, true);
-    const auto ui4kAlphaTestMips = MakePicaReplacementSamplerKey(colorAtlas, 2048U, 2048U, 3U, 0, true, true);
-    const auto ui1xMips = MakePicaReplacementSamplerKey(colorAtlas, 256U, 256U, 3U, 0, false, true);
-    const auto ui4kSingleMip = MakePicaReplacementSamplerKey(colorAtlas, 2048U, 2048U, 1U, 0, false, true);
+    const PicaSamplerPolicy defPol{};
+    const auto ui4kMips =
+        MakePicaReplacementSamplerKey(colorAtlas, 2048U, 2048U, 3U, defPol, PicaAnisoClass::Off, false, true);
+    const auto ui4kAlphaTestMips =
+        MakePicaReplacementSamplerKey(colorAtlas, 2048U, 2048U, 3U, defPol, PicaAnisoClass::Off, true, true);
+    const auto ui1xMips =
+        MakePicaReplacementSamplerKey(colorAtlas, 256U, 256U, 3U, defPol, PicaAnisoClass::Off, false, true);
+    const auto ui4kSingleMip =
+        MakePicaReplacementSamplerKey(colorAtlas, 2048U, 2048U, 1U, defPol, PicaAnisoClass::Off, false, true);
     Require(ui4kMips.DrsLodBiasQuarters == kPicaReplacementUiMipLodBiasQuarters &&
                 ui4kMips.DrsLodBiasQuarters == -3 &&
                 ui4kAlphaTestMips.DrsLodBiasQuarters == -3 &&
@@ -15004,22 +15052,28 @@ int main() {
                 ui4kSingleMip.DrsLodBiasQuarters == 0,
             "Wave 29A: upscaled multi-mip 2D color UI replacements get -0.75 (-3 quarters) LOD bias");
 
-    // >512px opaque world textures (1024x1024, 2048x1024, 2048x2048) get -0.50 (-2 quarters),
+    // >512px opaque world textures default to 0.00 (Wave 31C) and honor policy override (-2),
     // while alpha-tested world cutouts stay strictly at 0.00 to avoid foliage shimmer.
+    PicaSamplerPolicy overrideBiasPol{};
+    overrideBiasPol.WorldLodBiasQuarters = -2;
+    overrideBiasPol.MediumWorldLodBiasQuarters = -2;
     for (const std::pair<uint32_t, uint32_t> dims :
          std::array<std::pair<uint32_t, uint32_t>, 3>{{{1024U, 1024U}, {2048U, 1024U}, {2048U, 2048U}}}) {
-      const auto opaqueWorld =
-          MakePicaReplacementSamplerKey(colorAtlas, dims.first, dims.second, 6U, 0, false, false);
-      const auto cutoutWorld =
-          MakePicaReplacementSamplerKey(colorAtlas, dims.first, dims.second, 6U, 0, true, false);
-      Require(opaqueWorld.DrsLodBiasQuarters == -2 && cutoutWorld.DrsLodBiasQuarters == 0,
-              "Wave 29A: >512px opaque world replacements apply -0.50 while cutouts stay 0.00");
+      const auto opaqueWorld = MakePicaReplacementSamplerKey(
+          colorAtlas, dims.first, dims.second, 6U, defPol, PicaAnisoClass::Primary, false, false);
+      const auto opaqueOverride = MakePicaReplacementSamplerKey(
+          colorAtlas, dims.first, dims.second, 6U, overrideBiasPol, PicaAnisoClass::Primary, false, false);
+      const auto cutoutWorld = MakePicaReplacementSamplerKey(
+          colorAtlas, dims.first, dims.second, 6U, overrideBiasPol, PicaAnisoClass::Secondary, true, false);
+      Require(opaqueWorld.DrsLodBiasQuarters == 0 && opaqueOverride.DrsLodBiasQuarters == -2 &&
+                  cutoutWorld.DrsLodBiasQuarters == 0,
+              "Wave 29A/31C: >512px opaque world defaults to 0.00, honors policy override, cutouts stay 0.00");
     }
 
     // L1 cache mode byte bit 7 isolates uiTexture=true from uiTexture=false without
-    // colliding with upscale mode, DRS bias, smooth2d, bump, or alphaTestCutout bits.
-    const uint8_t worldMode = PackPicaTextureKeyMode(3U, -2, true, true, true, false);
-    const uint8_t uiMode = PackPicaTextureKeyMode(3U, -2, true, true, true, true);
+    // colliding with upscale mode, aniso class, smooth2d, bump, or alphaTestCutout bits.
+    const uint8_t worldMode = PackPicaTextureKeyMode(3U, PicaAnisoClass::Soft, true, true, true, false);
+    const uint8_t uiMode = PackPicaTextureKeyMode(3U, PicaAnisoClass::Soft, true, true, true, true);
     const auto l1World = MakePicaTextureKey(colorAtlas, 0x99887766ULL, worldMode);
     const auto l1Ui = MakePicaTextureKey(colorAtlas, 0x99887766ULL, uiMode);
     Require((worldMode & 0x80U) == 0U && (uiMode & 0x80U) == 0x80U &&
@@ -15681,6 +15735,217 @@ int main() {
                     .MinByte == 0,
             "uncached streamed geometry (hasMinAbs=false) -> unknown");
     std::puts("sm3dl_deko3d_backend_tests: Wave 31B PrimaryColor.a & FragmentPrimaryColor.a Early-Z: ok");
+  }
+  // Wave 31C: Per-class anisotropy + 0.0 world LOD bias + config parsers +
+  // ZCULL Fix A / census split / opt-in RO flip skip + SmoothWorld ScaleForce
+  // key isolation + PackPending upload-failure clearing.
+  {
+    using namespace Fast::Deko3d;
+
+    // 1) ClassifyPicaAniso across all 4 classes.
+    Require(ClassifyPicaAniso(0U, false, false, false, false, 128U) == PicaAnisoClass::Primary &&
+                ClassifyPicaAniso(0U, false, true, false, false, 128U) == PicaAnisoClass::Secondary &&
+                ClassifyPicaAniso(1U, false, false, false, false, 128U) == PicaAnisoClass::Secondary &&
+                ClassifyPicaAniso(2U, false, false, false, false, 128U) == PicaAnisoClass::Secondary &&
+                ClassifyPicaAniso(0U, false, false, true, false, 64U) == PicaAnisoClass::Soft &&
+                ClassifyPicaAniso(0U, false, false, true, false, 32U) == PicaAnisoClass::Off &&
+                ClassifyPicaAniso(0U, true, false, false, false, 256U) == PicaAnisoClass::Off &&
+                ClassifyPicaAniso(0U, false, false, false, true, 256U) == PicaAnisoClass::Off,
+            "Wave 31C: ClassifyPicaAniso maps every draw category cleanly");
+
+    // 2) PicaSamplerPolicy defaults, per-class caps (handheld & docked), ceiling,
+    //    hash/equality sensitivity, PackPicaTextureKeyMode bits 2..3, config parsers.
+    const PicaSamplerPolicy defPol{};
+    Require(defPol.Handheld == std::array<uint8_t, 4>{4U, 2U, 2U, 1U} &&
+                defPol.Docked == std::array<uint8_t, 4>{8U, 4U, 2U, 1U} &&
+                defPol.WorldLodBiasQuarters == 0 && defPol.MediumWorldLodBiasQuarters == 0,
+            "Wave 31C: PicaSamplerPolicy shipping defaults");
+
+    Fast::Renderer3ds::PicaTextureView tex{};
+    tex.Width = 128U;
+    tex.Height = 128U;
+    tex.NativeFormat = 0U;
+    tex.MinLinear = true;
+    tex.MagLinear = true;
+    tex.MipLinear = true;
+    const auto kPri = MakePicaReplacementSamplerKey(tex, 1024U, 1024U, 6U, defPol, PicaAnisoClass::Primary);
+    const auto kSec = MakePicaReplacementSamplerKey(tex, 1024U, 1024U, 6U, defPol, PicaAnisoClass::Secondary);
+    const auto kSoft = MakePicaReplacementSamplerKey(tex, 1024U, 1024U, 6U, defPol, PicaAnisoClass::Soft);
+    const auto kOff = MakePicaReplacementSamplerKey(tex, 1024U, 1024U, 6U, defPol, PicaAnisoClass::Off);
+    PicaSamplerKeyHash sHash{};
+    Require(!(kPri == kSec) && !(kSec == kSoft) && !(kSoft == kOff) &&
+                sHash(kPri) != sHash(kSec) && sHash(kSec) != sHash(kSoft) && sHash(kSoft) != sHash(kOff),
+            "Wave 31C: PicaSamplerKey equality and hash include AnisoClass");
+
+    Require(PicaSamplerMaxAnisotropy(kPri, 8.0F, false, defPol) == 4.0F &&
+                PicaSamplerMaxAnisotropy(kSec, 8.0F, false, defPol) == 2.0F &&
+                PicaSamplerMaxAnisotropy(kSoft, 8.0F, false, defPol) == 2.0F &&
+                PicaSamplerMaxAnisotropy(kOff, 8.0F, false, defPol) == 1.0F &&
+                PicaSamplerMaxAnisotropy(kPri, 8.0F, true, defPol) == 8.0F &&
+                PicaSamplerMaxAnisotropy(kSec, 8.0F, true, defPol) == 4.0F &&
+                PicaSamplerMaxAnisotropy(kSoft, 8.0F, true, defPol) == 2.0F &&
+                PicaSamplerMaxAnisotropy(kOff, 8.0F, true, defPol) == 1.0F &&
+                PicaSamplerMaxAnisotropy(kPri, 2.0F, true, defPol) == 2.0F &&
+                PicaSamplerMaxAnisotropy(kPri, 1.0F, true, defPol) == 1.0F,
+            "Wave 31C: PicaSamplerMaxAnisotropy caps by min(ceiling, class[docked/handheld])");
+
+    // PackPicaTextureKeyMode bits 2..3 carry AnisoClass with zero aliasing across bits 0..1 and 4..7.
+    const uint8_t m0 = PackPicaTextureKeyMode(3U, PicaAnisoClass::Primary, true, true, true, true);
+    const uint8_t m1 = PackPicaTextureKeyMode(3U, PicaAnisoClass::Secondary, true, true, true, true);
+    const uint8_t m2 = PackPicaTextureKeyMode(3U, PicaAnisoClass::Soft, true, true, true, true);
+    const uint8_t m3 = PackPicaTextureKeyMode(3U, PicaAnisoClass::Off, true, true, true, true);
+    Require(((m0 >> 2U) & 3U) == 0U && ((m1 >> 2U) & 3U) == 1U &&
+                ((m2 >> 2U) & 3U) == 2U && ((m3 >> 2U) & 3U) == 3U &&
+                (m0 & 0xF3U) == 0xF3U && (m1 & 0xF3U) == 0xF3U &&
+                (m2 & 0xF3U) == 0xF3U && (m3 & 0xF3U) == 0xF3U,
+            "Wave 31C: PackPicaTextureKeyMode encodes PicaAnisoClass into bits 2..3 without aliasing");
+
+    // ScaleForce wrapper preserves AnisoClass.
+    const auto sfSec = MakeScaleForceOutputSamplerKey(
+        tex, 512U, 512U, 5U, false, true, defPol, PicaAnisoClass::Secondary);
+    Require(sfSec.Aniso == PicaAnisoClass::Secondary &&
+                PicaSamplerMaxAnisotropy(sfSec, 8.0F, false, defPol) == 2.0F &&
+                PicaSamplerMaxAnisotropy(sfSec, 8.0F, true, defPol) == 4.0F,
+            "Wave 31C: MakeScaleForceOutputSamplerKey propagates PicaAnisoClass");
+
+    // Config parsers for deko3d_aniso_classes / deko3d_world_lod_bias_quarters.
+    const std::array<uint8_t, 4> fbAniso{4U, 2U, 2U, 1U};
+    Require(ParsePicaAnisoClassesConfig("8,4,2,1", fbAniso) == std::array<uint8_t, 4>{8U, 4U, 2U, 1U} &&
+                ParsePicaAnisoClassesConfig(" 16 , 0 , 32 , 1 \n", fbAniso) ==
+                    std::array<uint8_t, 4>{16U, 1U, 16U, 1U} &&
+                ParsePicaAnisoClassesConfig("bad", fbAniso) == fbAniso &&
+                ParsePicaAnisoClassesConfig("4,2,1", fbAniso) == fbAniso &&
+                ParsePicaAnisoClassesConfig("", fbAniso) == fbAniso,
+            "Wave 31C: ParsePicaAnisoClassesConfig parses valid/clamped inputs and falls back on malformed");
+    const std::pair<int8_t, int8_t> fbBias{0, 0};
+    Require(ParsePicaWorldLodBiasQuartersConfig("-2,-1", fbBias) == std::pair<int8_t, int8_t>{-2, -1} &&
+                ParsePicaWorldLodBiasQuartersConfig(" 0 , +2 \n", fbBias) == std::pair<int8_t, int8_t>{0, 2} &&
+                ParsePicaWorldLodBiasQuartersConfig("-9,9", fbBias) == std::pair<int8_t, int8_t>{-4, 4} &&
+                ParsePicaWorldLodBiasQuartersConfig("nope", fbBias) == fbBias &&
+                ParsePicaWorldLodBiasQuartersConfig("-2", fbBias) == fbBias,
+            "Wave 31C: ParsePicaWorldLodBiasQuartersConfig parses signed pairs and falls back on malformed");
+
+    // 3) ZCULL Fix A + census split (TargetUnbound, TargetMsaa, PendingExternal, FlipRo) + opt-in FlipRo skip.
+    {
+      PicaPostFxBarrierPlan fullPlan = PlanPicaPostColorChainBarrier(/*leanBarriers=*/false, false);
+      Require(FoldPicaZcullIntoPostBarrier(fullPlan, /*zcullEnabled=*/true) &&
+                  (fullPlan.Flags & kDekoInvalidateZcull) != 0U &&
+                  !FoldPicaZcullIntoPostBarrier(fullPlan, /*zcullEnabled=*/false),
+              "Wave 31C: FoldPicaZcullIntoPostBarrier folds Zcull on draining Full barrier only when ZCULL on");
+      PicaPostFxBarrierPlan leanPlan = PlanPicaPostColorChainBarrier(/*leanBarriers=*/true, false);
+      Require(!FoldPicaZcullIntoPostBarrier(leanPlan, /*zcullEnabled=*/true) &&
+                  (leanPlan.Flags & kDekoInvalidateZcull) == 0U,
+              "Wave 31C: FoldPicaZcullIntoPostBarrier does not falsely claim drain on DkBarrier_Fragments");
+
+      PicaZcullTracker tr{};
+      PicaZcullBarrierCensus cen{};
+      // TargetUnbound: first draw without full clear (prev == 0).
+      PicaZcullDrawInfo d{};
+      d.ZcullEnabled = true;
+      d.HasBoundDepth = true;
+      d.DepthImageId = 10U;
+      d.DepthIsMsaa = false;
+      d.DepthTestEnabled = true;
+      d.DepthWriteEnabled = true;
+      d.DkDepthCompareOp = 2U; // Less
+      const auto aTargetUnb = tr.PrepareDraw(d);
+      cen.NoteDraw(aTargetUnb);
+      Require(aTargetUnb.InvalidateBefore && aTargetUnb.Reason == PicaZcullBarrierReason::Target &&
+                  aTargetUnb.TargetFromUnbound && !aTargetUnb.TargetMsaaSwitch &&
+                  cen.Target == 1U && cen.TargetUnbound == 1U && cen.TargetMsaa == 0U && cen.Emitted() == 1U,
+              "Wave 31C: ZCULL census classifies unbound->bound Target separately without double-counting Emitted");
+
+      // TargetMsaa: switching 1x -> MSAA on same/different target.
+      PicaZcullDrawInfo dMsaa = d;
+      dMsaa.DepthImageId = 11U;
+      dMsaa.DepthIsMsaa = true;
+      const auto aTargetMsaa = tr.PrepareDraw(dMsaa);
+      cen.NoteDraw(aTargetMsaa);
+      Require(aTargetMsaa.InvalidateBefore && aTargetMsaa.Reason == PicaZcullBarrierReason::Target &&
+                  !aTargetMsaa.TargetFromUnbound && aTargetMsaa.TargetMsaaSwitch &&
+                  cen.Target == 2U && cen.TargetUnbound == 1U && cen.TargetMsaa == 1U && cen.Emitted() == 2U,
+              "Wave 31C: ZCULL census classifies 1x<->MSAA Target switch");
+
+      // FlipRo: read-only Greater after Less+write (default AllowReadOnlyFlipSkip == false).
+      PicaZcullDrawInfo dFlipRo = dMsaa;
+      dFlipRo.DepthWriteEnabled = false;
+      dFlipRo.DkDepthCompareOp = 5U; // Greater
+      const auto aFlipRo = tr.PrepareDraw(dFlipRo);
+      cen.NoteDraw(aFlipRo);
+      Require(aFlipRo.InvalidateBefore && aFlipRo.Reason == PicaZcullBarrierReason::Flip &&
+                  aFlipRo.FlipReadOnly && cen.Flip == 1U && cen.FlipRo == 1U && cen.Emitted() == 3U,
+              "Wave 31C: ZCULL census classifies read-only compare flip as FlipRo");
+
+      // PendingExternal: external write without Zcull fold + partial clear + clean draw -> Pending + PendingExternal.
+      tr.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/false);
+      Require(tr.PendingInvalidate && tr.PendingFromExternal,
+              "Wave 31C: OnDepthResolveOrExternalWrite(false) marks PendingFromExternal");
+      const bool clearInv = tr.OnDepthClear(true, 10U, false, /*isFullAlloc=*/false, 1.0F);
+      Require(clearInv && tr.PendingInvalidate && tr.PendingFromExternal,
+              "Wave 31C: partial clear preserves PendingFromExternal");
+      const auto aPendExt = tr.PrepareDraw(d);
+      cen.NoteDraw(aPendExt);
+      Require(aPendExt.InvalidateBefore && aPendExt.Reason == PicaZcullBarrierReason::Pending &&
+                  aPendExt.PendingFromExternal && cen.Pending == 1U && cen.PendingExternal == 1U,
+              "Wave 31C: ZCULL census classifies PendingExternal");
+
+      // Fix A: OnDepthResolveOrExternalWrite(true) after folded SMAA barrier leaves NO PendingInvalidate.
+      tr.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/true);
+      Require(!tr.PendingInvalidate && !tr.PendingFromExternal,
+              "Wave 31C: Fix A folded post-weights Zcull barrier prevents PendingInvalidate");
+      (void)tr.OnDepthClear(true, 10U, false, /*isFullAlloc=*/false, 1.0F);
+      const auto aAfterFixA = tr.PrepareDraw(d);
+      Require(!aAfterFixA.InvalidateBefore,
+              "Wave 31C: partial clear after Fix A does not trigger spurious Pending barrier");
+
+      // Opt-in AllowReadOnlyFlipSkip=true: skips RO Greater flip, preserves LastCompareDir=-1 so
+      // a subsequent Greater+write draw STILL fires a Flip barrier!
+      tr.ResetFrame();
+      (void)tr.OnDepthClear(true, 20U, false, /*isFullAlloc=*/true, 1.0F);
+      PicaZcullDrawInfo dLess = d;
+      dLess.DepthImageId = 20U;
+      dLess.AllowReadOnlyFlipSkip = true;
+      Require(!tr.PrepareDraw(dLess).InvalidateBefore, "clean Less+write after full clear");
+      PicaZcullDrawInfo dRoGreater = dLess;
+      dRoGreater.DepthWriteEnabled = false;
+      dRoGreater.DkDepthCompareOp = 5U; // Greater
+      const auto aRoSkip = tr.PrepareDraw(dRoGreater);
+      Require(!aRoSkip.InvalidateBefore && !aRoSkip.Elided && tr.LastCompareDir == -1,
+              "Wave 31C: opt-in AllowReadOnlyFlipSkip skips RO flip and keeps LastCompareDir=-1");
+      PicaZcullDrawInfo dWriteGreater = dRoGreater;
+      dWriteGreater.DepthWriteEnabled = true;
+      const auto aWriteFlip = tr.PrepareDraw(dWriteGreater);
+      Require(aWriteFlip.InvalidateBefore && aWriteFlip.Reason == PicaZcullBarrierReason::Flip &&
+                  !aWriteFlip.FlipReadOnly,
+              "Wave 31C: writing flip after skipped RO flip still invalidates ZCULL");
+    }
+
+    // 4) SmoothWorld ScaleForce isolation + PackPending clearing on hard upload failure.
+    {
+      Require(ShouldUseSmoothWorldScaleForce(/*useDynamicPool=*/false, /*smooth2dArtwork=*/false,
+                                             /*isReplacement=*/false, /*is2dUi=*/false) &&
+                  !ShouldUseSmoothWorldScaleForce(true, false, false, false) &&
+                  !ShouldUseSmoothWorldScaleForce(false, true, false, false) &&
+                  !ShouldUseSmoothWorldScaleForce(false, false, true, false) &&
+                  !ShouldUseSmoothWorldScaleForce(false, false, false, true),
+              "Wave 31C: ShouldUseSmoothWorldScaleForce targets unreplaced static 3D world only");
+
+      const uint8_t wrap = PicaScaleForceWrapFlags(PicaWrap::Repeat, PicaWrap::Repeat);
+      const PicaScaleForceStaticKey kXbrz{0x1234ULL, 0U, 128U, 128U, 12U, wrap, 4U, false, false};
+      const PicaScaleForceStaticKey kArt{0x1234ULL, 0U, 128U, 128U, 12U, wrap, 4U, true, false};
+      const PicaScaleForceStaticKey kSmoothW{0x1234ULL, 0U, 128U, 128U, 12U, wrap, 4U, false, true};
+      const PicaScaleForceStaticKeyHash sfHash{};
+      Require(!(kXbrz == kArt) && !(kXbrz == kSmoothW) && !(kArt == kSmoothW) &&
+                  sfHash(kXbrz) != sfHash(kArt) && sfHash(kXbrz) != sfHash(kSmoothW) &&
+                  sfHash(kArt) != sfHash(kSmoothW),
+              "Wave 31C: PicaScaleForceStaticKey isolates SmoothWorld from xBRZ and Smooth2dArtwork");
+
+      Require(!ResolvePicaPackPendingAfterReadyUpload(/*uploadSucceeded=*/true, /*uploadDeferred=*/false) &&
+                  !ResolvePicaPackPendingAfterReadyUpload(/*uploadSucceeded=*/false, /*uploadDeferred=*/false) &&
+                  ResolvePicaPackPendingAfterReadyUpload(/*uploadSucceeded=*/false, /*uploadDeferred=*/true),
+              "Wave 31C: hard upload failure clears PackPending while temporary deferral preserves it");
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Wave 31C smart aniso + ZCULL Fix A + SmoothWorld: ok");
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;

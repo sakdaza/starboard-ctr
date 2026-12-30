@@ -225,6 +225,29 @@ void TestDepthPrepassDefaultTunerThresholds() {
     CHECK(tuner.Trials() == trialsBefore);
   }
 
+  // Wave 31C heavy steady-load thrash guard: a steady 15.8 ms load with equal
+  // A/B times must run exactly 1 trial across a 1,800-picture hold (never
+  // looping every 25 pictures due to an absolute >= 15.0 ms trigger), while a
+  // real >= 15% scene jump (18.5 ms) or hold expiry past 1,800 still re-trials.
+  {
+    GpuVariantTuner tuner;
+    CHECK(tuner.ActiveConfig().HoldPictures == 1800U);
+    runWithLag(tuner, 15.8, 15.8, 1800);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && !tuner.ChosenB());
+    CHECK(tuner.Trials() == 1U);
+    // Genuine >= 15% GPU jump (18.5 >= 15.8 * 1.15) breaks out early to re-trial.
+    runWithLag(tuner, 18.5, 13.0, 48);
+    CHECK(tuner.Trials() == 2U && tuner.ChosenB());
+  }
+  {
+    GpuVariantTuner tuner;
+    runWithLag(tuner, 15.8, 15.8, 1800);
+    CHECK(tuner.Trials() == 1U && !tuner.ChosenB());
+    // Hold expiry past 1,800 held pictures starts trial 2 cleanly.
+    runWithLag(tuner, 15.8, 15.8, 200);
+    CHECK(tuner.Trials() == 2U && !tuner.ChosenB());
+  }
+
   // Lightening drift guard: holding B at 11.5 ms and panning to a lighter 8.0 ms
   // view (still above ExitMs) must NOT start a mid-scene oscillation trial.
   {

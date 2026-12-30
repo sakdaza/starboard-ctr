@@ -297,6 +297,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // Package 5 (gfx_deko3d_pica_draw.cpp).
     void InitPica();
     void RunDepthBiasCalibrationProbe();
+    void RunZcullFlipCalibrationProbe();
     void RunStripCopyHardwareProbe();
     bool SubmitPicaRawTextureCopy(const GfxNativePicaDisplayTransferView& transfer, std::string* error);
     bool SubmitPicaCopyDisplayTransfer(const GfxNativePicaDisplayTransferView& transfer, std::string* error);
@@ -688,6 +689,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     }
     Deko3dDrawStateCache mDrawState;
     Deko3d::PicaZcullTracker mZcullTracker;
+    bool mZcullFlipRoSkip = false; // config/deko3d_zcull_flip_ro_skip (default off until zcull_flip_calib passes)
     struct ExplicitDepthSampleKey {
         uint32_t DepthRangeBits = 0U;
         uint32_t NearPlaneBits = 0U;

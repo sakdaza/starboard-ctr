@@ -384,6 +384,7 @@ class PicaResources {
         bool SkipUpscale = false;
         bool SeedBlitFromDynamicSource = false;
         bool Smooth2dArtwork = false;
+        bool SmoothWorld = false;
         bool HasSrcImageKey = false;
         bool SrcImageCompressed = false;
         size_t DynamicSlotIndex = 0U;
@@ -807,10 +808,13 @@ class PicaResources {
     DkResHandle UploadReplacement(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                                   std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement>& replacement,
                                   bool is2dUi, bool alreadyTimed = false, bool upgradePending = false,
-                                  Texture** storedOut = nullptr, bool alphaTestCutout = false);
+                                  Texture** storedOut = nullptr, bool alphaTestCutout = false,
+                                  PicaAnisoClass anisoClass = PicaAnisoClass::Primary,
+                                  bool* deferredOut = nullptr);
     DkResHandle UploadUpscaledResult(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                                      const Sm3dl::PicaUiUpscaleResult& upscaled, Texture** storedOut = nullptr,
-                                     bool alphaTestCutout = false, bool is2dUi = false);
+                                     bool alphaTestCutout = false, bool is2dUi = false,
+                                     PicaAnisoClass anisoClass = PicaAnisoClass::Primary);
     bool CreateScaleForceTarget(ScaleForceTarget& target, uint32_t dstWidth, uint32_t dstHeight,
                                 uint32_t mipLevels = 1U);
     void DestroyScaleForceTarget(ScaleForceTarget& target) noexcept;
@@ -833,7 +837,8 @@ class PicaResources {
                                                 size_t l1Slot, const PicaTextureKey& l1Key,
                                                 bool allowColdPackProbe = false,
                                                 bool* multiLevelOut = nullptr,
-                                                int8_t* samplerLodBiasQuartersOut = nullptr);
+                                                int8_t* samplerLodBiasQuartersOut = nullptr,
+                                                PicaAnisoClass anisoClass = PicaAnisoClass::Primary);
     DkResHandle TryResolveGpuScaleForce(const Renderer3ds::PicaTextureView& view, uint64_t contentHash,
                                         uint32_t srcImageSlot, uint64_t packSourceId, bool colorTransformMatched,
                                         bool isReplacement, bool addrDynamic, uint64_t** outLastUsedFrame,
@@ -841,7 +846,8 @@ class PicaResources {
                                         bool* multiLevelOut = nullptr, bool smooth2dArtwork = false,
                                         int8_t* samplerLodBiasQuartersOut = nullptr,
                                         const PicaImageKey* srcImageKey = nullptr, uint8_t srcMipLevels = 1U,
-                                        bool srcImageCompressed = false, bool alphaTestCutout = false);
+                                        bool srcImageCompressed = false, bool alphaTestCutout = false,
+                                        PicaAnisoClass anisoClass = PicaAnisoClass::Primary);
     void TrackAndSupersedeDynamicAddress(const PicaTextureAddressKey& addrKey, const PicaImageKey& imageKey,
                                          uint64_t entryBytes);
     void Evict();
@@ -976,6 +982,7 @@ class PicaResources {
     std::filesystem::path mTexturePackDir;
     bool mUniformTrim = true;                  // config/gl_uniform_trim ("0" disables)
     float mMaxAnisotropy = kPicaDefaultMaxAnisotropy; // config/deko3d_aniso ("0" off, "2"/"4"/"8"/"16")
+    PicaSamplerPolicy mSamplerPolicy{};        // per-class aniso caps + world LOD bias quarters
     int8_t mDrsLodBiasQuarters = 0;            // per-draw DRS mip LOD bias in 1/4-mip steps ([-3..0])
     void TraceTexturePackResolve(const Renderer3ds::PicaTextureView& view, bool ui,
                                  const ::Sm3dl::Renderer::AzaharTextureResolveResult& resolved);

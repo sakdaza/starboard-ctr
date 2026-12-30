@@ -505,6 +505,16 @@ void GfxRenderingAPIDeko3d::InitPica() {
                     static_cast<unsigned>(mDepthBiasFoldMode), static_cast<double>(mDepthBiasScale));
     }
     {
+        const bool flipRoSkipPresent = ConfigFilePresent("deko3d_zcull_flip_ro_skip") &&
+                                       std::ifstream(SwitchPath("config/deko3d_zcull_flip_ro_skip")).good();
+        const auto flipRoSkipLine =
+            flipRoSkipPresent ? ReadConfigFirstLine("deko3d_zcull_flip_ro_skip") : std::nullopt;
+        mZcullFlipRoSkip = Deko3d::ResolveDeko3dCutoutPrepass(
+            flipRoSkipPresent,
+            flipRoSkipLine.has_value() ? std::string_view(*flipRoSkipLine) : std::string_view{});
+        Deko3d::Log("pica: zcull_flip_ro_skip=%s", mZcullFlipRoSkip ? "on" : "off");
+    }
+    {
         const bool calibPresent = ConfigFilePresent("deko3d_depth_bias_calib") &&
                                   std::ifstream(SwitchPath("config/deko3d_depth_bias_calib")).good();
         const auto calibLine = calibPresent ? ReadConfigFirstLine("deko3d_depth_bias_calib") : std::nullopt;
@@ -513,6 +523,19 @@ void GfxRenderingAPIDeko3d::InitPica() {
             RunDepthBiasCalibrationProbe();
         }
     }
+#ifdef __SWITCH__
+    {
+        const bool zcullCalibPresent = ConfigFilePresent("deko3d_zcull_flip_calib") &&
+                                       std::ifstream(SwitchPath("config/deko3d_zcull_flip_calib")).good();
+        const auto zcullCalibLine =
+            zcullCalibPresent ? ReadConfigFirstLine("deko3d_zcull_flip_calib") : std::nullopt;
+        if (Deko3d::ResolveDeko3dCutoutPrepass(
+                zcullCalibPresent,
+                zcullCalibLine.has_value() ? std::string_view(*zcullCalibLine) : std::string_view{})) {
+            RunZcullFlipCalibrationProbe();
+        }
+    }
+#endif
     {
         const bool stripProbePresent = ConfigFilePresent("deko3d_strip_copy_probe") &&
                                        std::ifstream(SwitchPath("config/deko3d_strip_copy_probe")).good();
@@ -3388,6 +3411,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     zcullInfo.StencilFailOrDepthFailModifies =
         draw.Stencil.Fail != Renderer3ds::PicaStencilAction::Keep ||
         draw.Stencil.DepthFail != Renderer3ds::PicaStencilAction::Keep;
+    zcullInfo.AllowReadOnlyFlipSkip = mZcullFlipRoSkip;
     const Deko3d::PicaZcullDrawActions zcullActions = mZcullTracker.PrepareDraw(zcullInfo);
     if (zcullActions.InvalidateBefore) {
         dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Zcull);
@@ -5064,8 +5088,9 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
             const DkImageView* dstColors[] = {&p.Mip0View};
             dkCmdBufBindRenderTargets(cmd, dstColors, 1, nullptr);
             ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(job.DstWidth), static_cast<float>(job.DstHeight));
+            const bool useSmoothFilter = job.Smooth2dArtwork || job.SmoothWorld;
             const DkShader* targetFrag =
-                (job.Smooth2dArtwork && artUpscaleFrag != nullptr) ? artUpscaleFrag : mScanoutXbrzFreescaleFragment;
+                (useSmoothFilter && artUpscaleFrag != nullptr) ? artUpscaleFrag : mScanoutXbrzFreescaleFragment;
             if (boundFragShader != targetFrag) {
                 UnbindPicaGeometryShaderIfActive(cmd);
                 const DkShader* sfShaders[] = {mScanoutVertex, targetFrag};
@@ -5244,7 +5269,8 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
 
     for (const auto& p : prepared) {
         const auto& job = jobs[p.JobIndex];
-        mDevice.Checkpoint(job.Smooth2dArtwork ? "art_upscale" : "xbrz", job.DstWidth, job.DstHeight);
+        mDevice.Checkpoint(job.Smooth2dArtwork ? "art_upscale" : (job.SmoothWorld ? "smooth_world" : "xbrz"),
+                           job.DstWidth, job.DstHeight);
     }
 
     // Minimal GM20B ROP/2D -> TEX barrier before the upcoming PICA draw samples
@@ -5514,14 +5540,18 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaa(PicaTarget& target, const PicaScanout
         mDevice.NoteCompressedTargetWrite();
     }
     dkCmdBufBindDepthStencilState(cmd, &depthStencil);
-    mZcullTracker.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/false);
 
     if (!fuseWithPost) {
         // Pass 2 only tested stencil (Keep ops) and wrote smaa.Weights; Pass 3
-        // samples it and renders target.FxaaAlt.
-        EmitPicaPostBarrier(
-            mDevice, cmd,
-            Deko3d::PlanPicaPostColorChainBarrier(mLeanBarriers, smaa.HwCompressed || target.HwCompressed));
+        // samples it and renders target.FxaaAlt. Fold ZCULL invalidate into the
+        // draining post-weights barrier so SMAA does not leave PendingInvalidate
+        // armed on every frame (Fix A, zero extra barriers).
+        Deko3d::PicaPostFxBarrierPlan postWeights =
+            Deko3d::PlanPicaPostColorChainBarrier(mLeanBarriers, smaa.HwCompressed || target.HwCompressed);
+        const bool zcullInvalidated =
+            Deko3d::FoldPicaZcullIntoPostBarrier(postWeights, mDevice.ZcullEnabled());
+        EmitPicaPostBarrier(mDevice, cmd, postWeights);
+        mZcullTracker.OnDepthResolveOrExternalWrite(zcullInvalidated);
 
         // Pass 3 (standalone fallback when post pass is off): directional
         // neighborhood blending (target.Color + smaa.Weights -> target.FxaaAlt).
@@ -5553,7 +5583,9 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaa(PicaTarget& target, const PicaScanout
         mDevice.Checkpoint("smaa", contentW, contentH);
     } else {
         // Fused path: Pass 3 is performed inside scanout_post_smaa_fsh.glsl, and
-        // the following Bloom / AO / Post pass opens with its own DkBarrier_Full.
+        // the following Bloom / AO / Post pass opens with its own DkBarrier_Full
+        // (which folds kDekoInvalidateZcull in Fix A).
+        mZcullTracker.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/false);
         mDevice.Checkpoint("smaa.weights", contentW, contentH);
     }
     ++mCounters.PicaSmaaPasses;
@@ -5745,7 +5777,6 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaaAndBloomInterleaved(PicaTarget& target
         mDevice.NoteCompressedTargetWrite();
     }
     dkCmdBufBindDepthStencilState(cmd, &depthStencil);
-    mZcullTracker.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/false);
 
     dkCmdBufSetScissors(cmd, 0, &bloomScissor, 1);
     ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(plan.Width), static_cast<float>(plan.Height));
@@ -5759,8 +5790,14 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaaAndBloomInterleaved(PicaTarget& target
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
     mDevice.NoteRenderTargetWrite();
 
-    // Barrier 3 wave: Bloom Pass 2 (bloom[1] -> bloom[2]).
-    EmitPicaPostBarrier(mDevice, cmd, afterWeightsWave);
+    // Barrier 3 wave: Bloom Pass 2 (bloom[1] -> bloom[2]). Fold ZCULL
+    // invalidate into the draining post-weights barrier (Fix A, zero extra
+    // barriers) so SMAA does not arm a redundant PendingInvalidate.
+    Deko3d::PicaPostFxBarrierPlan afterWeightsBarrier = afterWeightsWave;
+    const bool zcullInvalidated =
+        Deko3d::FoldPicaZcullIntoPostBarrier(afterWeightsBarrier, mDevice.ZcullEnabled());
+    EmitPicaPostBarrier(mDevice, cmd, afterWeightsBarrier);
+    mZcullTracker.OnDepthResolveOrExternalWrite(zcullInvalidated);
 
     const DkImageView* bloom2Rt[] = {&images.View[outputs[2]]};
     dkCmdBufBindRenderTargets(cmd, bloom2Rt, 1, nullptr);
@@ -6176,12 +6213,18 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     BindMultisampleMode(1U);
     const bool descriptorWritten = mResources.TakeDescriptorWritten();
     const bool codeWritten = mShaders.TakeCodeWritten();
-    const Deko3d::PicaPostFxBarrierPlan prePost =
+    Deko3d::PicaPostFxBarrierPlan prePost =
         Deko3d::PlanPicaPostFxBarrier(descriptorWritten, codeWritten);
+    const bool foldSmaaZcull =
+        smaaRendered && useFusedSmaaPost && mZcullTracker.PendingInvalidate &&
+        Deko3d::FoldPicaZcullIntoPostBarrier(prePost, mDevice.ZcullEnabled());
     if (prePost.EmitPreWfi) {
         dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
     }
     dkCmdBufBarrier(cmd, static_cast<DkBarrier>(prePost.Mode), prePost.Flags);
+    if (foldSmaaZcull) {
+        mZcullTracker.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/true);
+    }
     mDevice.ClearRenderTargetDirty();
     mDevice.ClearCompressedTargetDirty();
 
@@ -7237,6 +7280,275 @@ void GfxRenderingAPIDeko3d::RunDepthBiasCalibrationProbe() {
                 static_cast<unsigned long long>(readSamples(clampSlot + 1U)),
                 static_cast<unsigned long long>(readSamples(clampSlot + 2U)),
                 static_cast<unsigned long long>(readSamples(clampSlot + 3U)));
+
+    dkCmdBufDestroy(cmd);
+    Deko3d::Device::DestroyBlock(cmdMem);
+    Deko3d::Device::DestroyBlock(reportMem);
+    Deko3d::Device::DestroyBlock(depthMem);
+    Deko3d::Device::DestroyBlock(colorMem);
+    mDrawState.Reset();
+    mBoundTarget = nullptr;
+    mBoundDepth = nullptr;
+    mZcullTracker.ResetFrame();
+}
+
+void GfxRenderingAPIDeko3d::RunZcullFlipCalibrationProbe() {
+    if (mDevice.Handle() == nullptr || mDevice.Queue() == nullptr ||
+        mScanoutVertex == nullptr || mDepthOnlyFragment == nullptr) {
+        Deko3d::Log("zcull_flip_calib: INCONCLUSIVE (device or embedded shaders not ready)");
+        return;
+    }
+    if (!mDevice.ZcullEnabled()) {
+        Deko3d::Log("zcull_flip_calib: INCONCLUSIVE (deko3d_zcull is disabled on queue)");
+        return;
+    }
+    constexpr uint32_t kDim = 256U;
+    constexpr uint32_t kTotalPixels = kDim * kDim;
+    constexpr uint32_t kStrips = 64U;
+    constexpr uint32_t kStripW = kDim / kStrips;
+    constexpr uint32_t kReportStride = 16U;
+    constexpr uint32_t kCmdBytes = 512U << 10;
+
+    DkImageLayoutMaker colorMaker;
+    dkImageLayoutMakerDefaults(&colorMaker, mDevice.Handle());
+    colorMaker.flags = DkImageFlags_UsageRender;
+    colorMaker.format = DkImageFormat_RGBA8_Unorm;
+    colorMaker.dimensions[0] = kDim;
+    colorMaker.dimensions[1] = kDim;
+    DkImageLayout colorLayout;
+    dkImageLayoutInitialize(&colorLayout, &colorMaker);
+
+    DkImageLayoutMaker depthMaker;
+    dkImageLayoutMakerDefaults(&depthMaker, mDevice.Handle());
+    depthMaker.flags = DkImageFlags_UsageRender;
+    depthMaker.format = DkImageFormat_Z24S8;
+    depthMaker.dimensions[0] = kDim;
+    depthMaker.dimensions[1] = kDim;
+    DkImageLayout depthLayout;
+    dkImageLayoutInitialize(&depthLayout, &depthMaker);
+
+    const uint32_t colorBytes = AlignUp(static_cast<uint32_t>(dkImageLayoutGetSize(&colorLayout)),
+                                        DK_MEMBLOCK_ALIGNMENT);
+    const uint32_t depthBytes = AlignUp(static_cast<uint32_t>(dkImageLayoutGetSize(&depthLayout)),
+                                        DK_MEMBLOCK_ALIGNMENT);
+    DkMemBlock colorMem = mDevice.MakeBlock(colorBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
+                                            "zcull_flip_calib color");
+    DkMemBlock depthMem = mDevice.MakeBlock(depthBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
+                                            "zcull_flip_calib depth");
+    DkMemBlock reportMem = mDevice.MakeBlock(DK_MEMBLOCK_ALIGNMENT,
+                                             DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
+                                             "zcull_flip_calib reports");
+    DkMemBlock cmdMem = mDevice.MakeBlock(kCmdBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
+                                          "zcull_flip_calib cmd");
+    DkCmdBufMaker cmdMaker;
+    dkCmdBufMakerDefaults(&cmdMaker, mDevice.Handle());
+    DkCmdBuf cmd = dkCmdBufCreate(&cmdMaker);
+    if (colorMem == nullptr || depthMem == nullptr || reportMem == nullptr ||
+        cmdMem == nullptr || cmd == nullptr) {
+        Deko3d::Log("zcull_flip_calib: INCONCLUSIVE (allocation failed)");
+        if (cmd != nullptr) dkCmdBufDestroy(cmd);
+        Deko3d::Device::DestroyBlock(cmdMem);
+        Deko3d::Device::DestroyBlock(reportMem);
+        Deko3d::Device::DestroyBlock(depthMem);
+        Deko3d::Device::DestroyBlock(colorMem);
+        return;
+    }
+
+    DkImage colorImg{};
+    dkImageInitialize(&colorImg, &colorLayout, colorMem, 0U);
+    DkImageView colorView{};
+    dkImageViewDefaults(&colorView, &colorImg);
+
+    DkImage depthImg{};
+    dkImageInitialize(&depthImg, &depthLayout, depthMem, 0U);
+    DkImageView depthView{};
+    dkImageViewDefaults(&depthView, &depthImg);
+
+    auto* reportCpu = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(reportMem));
+    std::memset(reportCpu, 0, DK_MEMBLOCK_ALIGNMENT);
+    const DkGpuAddr reportGpu = dkMemBlockGetGpuAddr(reportMem);
+
+    dkCmdBufAddMemory(cmd, cmdMem, 0U, kCmdBytes);
+    const DkImageView* colorTargets[1] = {&colorView};
+    dkCmdBufBindRenderTargets(cmd, colorTargets, 1U, &depthView);
+    const DkScissor fullScissor = {0U, 0U, kDim, kDim};
+    dkCmdBufSetScissors(cmd, 0U, &fullScissor, 1U);
+    const DkViewportSwizzle swizzle = {DkSwizzle_PositiveX, DkSwizzle_PositiveY,
+                                       DkSwizzle_PositiveZ, DkSwizzle_PositiveW};
+    dkCmdBufSetViewportSwizzles(cmd, 0U, &swizzle, 1U);
+    DkMultisampleState ms{};
+    dkMultisampleStateDefaults(&ms);
+    dkCmdBufBindMultisampleState(cmd, &ms);
+    DkColorState cs{};
+    dkColorStateDefaults(&cs);
+    dkCmdBufBindColorState(cmd, &cs);
+    DkColorWriteState cws{};
+    dkColorWriteStateDefaults(&cws);
+    dkColorWriteStateSetMask(&cws, 0U, 0U);
+    dkCmdBufBindColorWriteState(cmd, &cws);
+    DkRasterizerState rast{};
+    dkRasterizerStateDefaults(&rast);
+    rast.depthClampEnable = 0;
+    rast.cullMode = DkFace_None;
+    rast.frontFace = DkFrontFace_CCW;
+    rast.depthBiasEnableMask = 0U;
+    dkCmdBufBindRasterizerState(cmd, &rast);
+    const DkShader* shaders[2] = {mScanoutVertex, mDepthOnlyFragment};
+    dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2U);
+    dkCmdBufBindVtxAttribState(cmd, nullptr, 0U);
+    dkCmdBufBindVtxBufferState(cmd, nullptr, 0U);
+
+    // Populates 256x256 Z24S8 with sloped depth 0.2..0.8 using 64 vertical 4px
+    // Less+write strips after a full-alloc clear to 1.0F so ZCULL has real
+    // intra-tile and inter-tile depth structure.
+    const auto populateSlopedDepth = [&]() {
+        dkCmdBufSetScissors(cmd, 0U, &fullScissor, 1U);
+        dkCmdBufClearDepthStencil(cmd, true, 1.0F, 0xFFU, 0U);
+        DkDepthStencilState ds{};
+        dkDepthStencilStateDefaults(&ds);
+        ds.depthTestEnable = true;
+        ds.depthWriteEnable = true;
+        ds.depthCompareOp = DkCompareOp_Less;
+        dkCmdBufBindDepthStencilState(cmd, &ds);
+        for (uint32_t i = 0U; i < kStrips; ++i) {
+            const float z = 0.2F + 0.6F * (static_cast<float>(i) + 0.5F) / static_cast<float>(kStrips);
+            const DkScissor stripSc = {i * kStripW, 0U, kStripW, kDim};
+            const DkViewport vp = {0.0F, 0.0F, static_cast<float>(kDim), static_cast<float>(kDim), z, z};
+            dkCmdBufSetScissors(cmd, 0U, &stripSc, 1U);
+            dkCmdBufSetViewports(cmd, 0U, &vp, 1U);
+            dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3U, 1U, 0U, 0U);
+        }
+        dkCmdBufSetScissors(cmd, 0U, &fullScissor, 1U);
+    };
+
+    const auto recordReadOnlyProbe = [&](float probeZ, DkCompareOp cmpOp, uint32_t reportIdx) {
+        dkCmdBufResetCounter(cmd, DkCounter_SamplesPassed);
+        const DkViewport vp = {0.0F, 0.0F, static_cast<float>(kDim), static_cast<float>(kDim), probeZ, probeZ};
+        dkCmdBufSetViewports(cmd, 0U, &vp, 1U);
+        DkDepthStencilState ds{};
+        dkDepthStencilStateDefaults(&ds);
+        ds.depthTestEnable = true;
+        ds.depthWriteEnable = false;
+        ds.depthCompareOp = cmpOp;
+        dkCmdBufBindDepthStencilState(cmd, &ds);
+        dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3U, 1U, 0U, 0U);
+        dkCmdBufBarrier(cmd, DkBarrier_Fragments, 0U);
+        dkCmdBufReportCounter(cmd, DkCounter_SamplesPassed, reportGpu + reportIdx * kReportStride);
+    };
+
+    struct ProbeCase {
+        DkCompareOp Op;
+        const char* Name;
+        float Z;
+        uint64_t ExpectedFlip;
+        uint64_t ExpectedBack;
+    };
+    constexpr std::array<ProbeCase, 6> kCases = {{
+        {DkCompareOp_Greater, "Greater", 0.35F, 16384U, 49152U},
+        {DkCompareOp_Greater, "Greater", 0.50F, 32768U, 32768U},
+        {DkCompareOp_Greater, "Greater", 0.65F, 49152U, 16384U},
+        {DkCompareOp_Gequal, "Gequal", 0.35F, 16384U, 49152U},
+        {DkCompareOp_Gequal, "Gequal", 0.50F, 32768U, 32768U},
+        {DkCompareOp_Gequal, "Gequal", 0.65F, 49152U, 16384U},
+    }};
+
+    uint32_t slot = 0U;
+    std::array<uint32_t, 6> testFlipSlot{};
+    std::array<uint32_t, 6> testBackSlot{};
+    std::array<uint32_t, 6> ctrlFlipSlot{};
+    std::array<uint32_t, 6> ctrlBackSlot{};
+    for (size_t i = 0U; i < kCases.size(); ++i) {
+        // Test sequence: NO ZCULL barrier between Less+write -> RO Greater/Gequal -> RO Less.
+        populateSlopedDepth();
+        dkCmdBufBarrier(cmd, DkBarrier_Fragments, 0U);
+        testFlipSlot[i] = slot++;
+        recordReadOnlyProbe(kCases[i].Z, kCases[i].Op, testFlipSlot[i]);
+        testBackSlot[i] = slot++;
+        recordReadOnlyProbe(kCases[i].Z, DkCompareOp_Less, testBackSlot[i]);
+
+        // Control sequence: explicit Fragments|Zcull barrier before each flip.
+        populateSlopedDepth();
+        dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Zcull);
+        ctrlFlipSlot[i] = slot++;
+        recordReadOnlyProbe(kCases[i].Z, kCases[i].Op, ctrlFlipSlot[i]);
+        dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Zcull);
+        ctrlBackSlot[i] = slot++;
+        recordReadOnlyProbe(kCases[i].Z, DkCompareOp_Less, ctrlBackSlot[i]);
+    }
+
+    // Liveness control: Less+write at 0.3F populates ZCULL, Always+write at 0.8F
+    // breaks ZCULL coherence, then RO Less at 0.5F runs without vs with ZCULL
+    // invalidation to prove hardware ZCULL is genuinely active.
+    const auto recordLivenessRun = [&](bool invalidateZcull, uint32_t reportIdx) {
+        dkCmdBufSetScissors(cmd, 0U, &fullScissor, 1U);
+        dkCmdBufClearDepthStencil(cmd, true, 1.0F, 0xFFU, 0U);
+        DkDepthStencilState ds{};
+        dkDepthStencilStateDefaults(&ds);
+        ds.depthTestEnable = true;
+        ds.depthWriteEnable = true;
+        ds.depthCompareOp = DkCompareOp_Less;
+        dkCmdBufBindDepthStencilState(cmd, &ds);
+        const DkViewport vp03 = {0.0F, 0.0F, static_cast<float>(kDim), static_cast<float>(kDim), 0.3F, 0.3F};
+        dkCmdBufSetViewports(cmd, 0U, &vp03, 1U);
+        dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3U, 1U, 0U, 0U);
+
+        ds.depthCompareOp = DkCompareOp_Always;
+        dkCmdBufBindDepthStencilState(cmd, &ds);
+        const DkViewport vp08 = {0.0F, 0.0F, static_cast<float>(kDim), static_cast<float>(kDim), 0.8F, 0.8F};
+        dkCmdBufSetViewports(cmd, 0U, &vp08, 1U);
+        dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3U, 1U, 0U, 0U);
+
+        dkCmdBufBarrier(cmd, DkBarrier_Fragments,
+                        invalidateZcull ? static_cast<uint32_t>(DkInvalidateFlags_Zcull) : 0U);
+        recordReadOnlyProbe(0.5F, DkCompareOp_Less, reportIdx);
+    };
+    const uint32_t liveNoInvSlot = slot++;
+    recordLivenessRun(/*invalidateZcull=*/false, liveNoInvSlot);
+    const uint32_t liveWithInvSlot = slot++;
+    recordLivenessRun(/*invalidateZcull=*/true, liveWithInvSlot);
+
+    const DkCmdList list = dkCmdBufFinishList(cmd);
+    dkQueueSubmitCommands(mDevice.Queue(), list);
+    dkQueueFlush(mDevice.Queue());
+    dkQueueWaitIdle(mDevice.Queue());
+
+    const auto readSamples = [&](uint32_t idx) noexcept -> uint64_t {
+        uint64_t v = 0U;
+        std::memcpy(&v, reportCpu + idx * kReportStride, sizeof(v));
+        return v;
+    };
+    const bool qerr = dkQueueIsInErrorState(mDevice.Queue());
+    const uint64_t liveNoInv = readSamples(liveNoInvSlot);
+    const uint64_t liveWithInv = readSamples(liveWithInvSlot);
+    const bool zcullProvenLive = !qerr && liveWithInv == kTotalPixels && liveNoInv < liveWithInv;
+
+    bool allExact = true;
+    for (size_t i = 0U; i < kCases.size(); ++i) {
+        const uint64_t tf = readSamples(testFlipSlot[i]);
+        const uint64_t cf = readSamples(ctrlFlipSlot[i]);
+        const uint64_t tb = readSamples(testBackSlot[i]);
+        const uint64_t cb = readSamples(ctrlBackSlot[i]);
+        const bool ok = (tf == cf) && (tb == cb) &&
+                        (cf == kCases[i].ExpectedFlip) && (cb == kCases[i].ExpectedBack);
+        if (!ok) {
+            allExact = false;
+        }
+        Deko3d::Log("zcull_flip_calib: %s z=%.2f flip(test=%llu ctrl=%llu exp=%llu) "
+                    "back_less(test=%llu ctrl=%llu exp=%llu) %s",
+                    kCases[i].Name, static_cast<double>(kCases[i].Z),
+                    static_cast<unsigned long long>(tf), static_cast<unsigned long long>(cf),
+                    static_cast<unsigned long long>(kCases[i].ExpectedFlip),
+                    static_cast<unsigned long long>(tb), static_cast<unsigned long long>(cb),
+                    static_cast<unsigned long long>(kCases[i].ExpectedBack),
+                    ok ? "ok" : "MISMATCH");
+    }
+    const char* verdict = !zcullProvenLive ? "INCONCLUSIVE" : (allExact ? "PASS" : "FAIL");
+    Deko3d::Log("zcull_flip_calib: %s (liveness no_inv=%llu with_inv=%llu expect=%u qerr=%d)",
+                verdict,
+                static_cast<unsigned long long>(liveNoInv),
+                static_cast<unsigned long long>(liveWithInv),
+                static_cast<unsigned>(kTotalPixels),
+                qerr ? 1 : 0);
 
     dkCmdBufDestroy(cmd);
     Deko3d::Device::DestroyBlock(cmdMem);

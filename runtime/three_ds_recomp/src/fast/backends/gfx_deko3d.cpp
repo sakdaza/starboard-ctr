@@ -1617,8 +1617,8 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 "no_earlyz_alpha=%llu(v=%llu) "
                 "no_earlyz_depth=%llu(v=%llu wbuf=%llu shadow=%llu oor=%llu in_range=%llu) "
                 "depth_bias_folded=%llu(mismatch=%llu) "
-                "zcull_barriers=%llu(clear=%llu target=%llu pending=%llu frag_depth=%llu stencil=%llu "
-                "flip=%llu elided=%llu) clear_quads_promoted=%llu "
+                "zcull_barriers=%llu(clear=%llu target=%llu(unb=%llu msaa=%llu) pending=%llu(ext=%llu) frag_depth=%llu stencil=%llu "
+                "flip=%llu(ro=%llu) elided=%llu) clear_quads_promoted=%llu "
                 "smaa_post(fast_gi1=%llu fast_gi2=%llu fast_nogi=%llu no_ao=%llu other=%llu) "
                 "normquat_gs=%llu(bump=%llu uncanon=%llu forced=%llu skipped_canon=%llu) "
                 "cutout_twopass=%llu(v=%llu off=%llu elig=%llu(ev=%llu) unlit=%llu program=%llu state=%llu depth_func=%llu "
@@ -1651,10 +1651,14 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(mCounters.PicaZcull.Emitted()),
                 static_cast<unsigned long long>(mCounters.PicaZcull.Clear),
                 static_cast<unsigned long long>(mCounters.PicaZcull.Target),
+                static_cast<unsigned long long>(mCounters.PicaZcull.TargetUnbound),
+                static_cast<unsigned long long>(mCounters.PicaZcull.TargetMsaa),
                 static_cast<unsigned long long>(mCounters.PicaZcull.Pending),
+                static_cast<unsigned long long>(mCounters.PicaZcull.PendingExternal),
                 static_cast<unsigned long long>(mCounters.PicaZcull.FragDepth),
                 static_cast<unsigned long long>(mCounters.PicaZcull.Stencil),
                 static_cast<unsigned long long>(mCounters.PicaZcull.Flip),
+                static_cast<unsigned long long>(mCounters.PicaZcull.FlipRo),
                 static_cast<unsigned long long>(mCounters.PicaZcull.Elided),
                 static_cast<unsigned long long>(mCounters.PicaClearQuadsPromoted),
                 static_cast<unsigned long long>(mCounters.PicaFusedSmaaPostFastGi1Passes),

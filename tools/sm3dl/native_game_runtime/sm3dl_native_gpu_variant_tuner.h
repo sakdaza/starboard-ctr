@@ -244,7 +244,7 @@ class GpuVariantTuner {
                 mChosenB && (holdBProtected ||
                              (mConfig.ProbeOffMaxMeanMs > 0.0 && mMeanMs > mConfig.ProbeOffMaxMeanMs));
             if (!mChosenB && mHeld >= 24U && gpuMs >= mConfig.EnterMs &&
-                (mLastMeanA <= 0.0 || gpuMs >= mLastMeanA * 1.15 || gpuMs >= 15.0)) {
+                (mLastMeanA <= 0.0 || gpuMs >= mLastMeanA * 1.15)) {
                 if (++mOverBudgetStreak >= 2U) {
                     StartTrial();
                     break;

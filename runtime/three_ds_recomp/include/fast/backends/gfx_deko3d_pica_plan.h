@@ -80,6 +80,43 @@ enum class PicaWrap : uint8_t {
 
 enum class PicaMipFilter : uint8_t { None, Nearest, Linear };
 
+// Per-draw texture anisotropy classes for GM20B bandwidth savings with zero
+// visible sharpness loss on primary surfaces:
+// - Primary:   main opaque 3D world textures on unit 0 (4x handheld / 8x docked)
+// - Secondary: alpha-test cutouts or multi-texturing units 1/2 (2x / 4x)
+// - Soft:      soft translucent VFX > 32px (2x / 2x)
+// - Off:       2D UI, alpha/font atlases, tiny <= 32px translucent VFX (1x / 1x)
+enum class PicaAnisoClass : uint8_t {
+    Primary = 0,
+    Secondary = 1,
+    Soft = 2,
+    Off = 3,
+};
+
+struct PicaSamplerPolicy {
+    std::array<uint8_t, 4> Handheld{4U, 2U, 2U, 1U};
+    std::array<uint8_t, 4> Docked{8U, 4U, 2U, 1U};
+    int8_t WorldLodBiasQuarters = 0;       // large (>512px) multi-mip opaque world replacements
+    int8_t MediumWorldLodBiasQuarters = 0; // <=512px multi-mip opaque world replacements
+
+    constexpr bool operator==(const PicaSamplerPolicy&) const noexcept = default;
+};
+
+[[nodiscard]] constexpr PicaAnisoClass ClassifyPicaAniso(
+    uint8_t slot, bool is2dUi, bool isAlphaTestCutout, bool isSoftTranslucent,
+    bool isAlphaAtlas, uint32_t minNativeDim) noexcept {
+    if (is2dUi || isAlphaAtlas || (isSoftTranslucent && minNativeDim <= 32U)) {
+        return PicaAnisoClass::Off;
+    }
+    if (isSoftTranslucent) {
+        return PicaAnisoClass::Soft;
+    }
+    if (isAlphaTestCutout || slot != 0U) {
+        return PicaAnisoClass::Secondary;
+    }
+    return PicaAnisoClass::Primary;
+}
+
 struct PicaSamplerKey {
     bool MinLinear = false;
     bool MagLinear = false;
@@ -90,6 +127,7 @@ struct PicaSamplerKey {
     uint8_t MinLevel = 0;   // GL_TEXTURE_BASE_LEVEL
     uint8_t MaxLevel = 0;   // GL_TEXTURE_MAX_LEVEL (clamped to the uploaded chain)
     int8_t DrsLodBiasQuarters = 0; // [-4..0]: -0.25 mip steps applied to multi-mip replacements / ScaleForce / bump maps
+    PicaAnisoClass Aniso = PicaAnisoClass::Primary;
     uint32_t BorderColor = 0; // packed RGBA8 when WrapS/WrapT == ClampToBorder, else 0
 
     bool operator==(const PicaSamplerKey&) const = default;
@@ -102,7 +140,8 @@ struct PicaSamplerKeyHash {
                          (static_cast<uint64_t>(key.WrapT) << 7U) |
                          (static_cast<uint64_t>(static_cast<uint16_t>(key.LodBiasRaw)) << 10U) |
                          (static_cast<uint64_t>(key.MinLevel) << 26U) | (static_cast<uint64_t>(key.MaxLevel) << 34U) |
-                         (static_cast<uint64_t>(static_cast<uint8_t>(key.DrsLodBiasQuarters)) << 42U);
+                         (static_cast<uint64_t>(static_cast<uint8_t>(key.DrsLodBiasQuarters)) << 42U) |
+                         (static_cast<uint64_t>(static_cast<uint8_t>(key.Aniso) & 0x3U) << 50U);
         value ^= static_cast<uint64_t>(key.BorderColor) + 0x9E3779B97F4A7C15ULL + (value << 6U) + (value >> 2U);
         value *= 0x9E3779B97F4A7C15ULL;
         return static_cast<size_t>(value ^ (value >> 32U));
@@ -123,29 +162,26 @@ inline constexpr float kPicaDrsMaxAnisotropy = 4.0F;
     return 0;
 }
 
-// Packs the 2-bit upscale mode (0..3), 2-bit DRS LOD bias magnitude (0..3),
+// Packs the 2-bit upscale mode (0..3), 2-bit PicaAnisoClass (bits 2..3),
 // smooth-2D-artwork flag (bit 4), native multi-mip bump-map flag (bit 5),
 // alpha-test cutout flag (bit 6), and 2D UI texture flag (bit 7) into
 // PicaTextureKey::UpscaleMode without growing the 32-byte L1 key.
-[[nodiscard]] constexpr uint8_t PackPicaTextureKeyMode(uint8_t upscaleMode, int8_t drsLodBiasQuarters,
+[[nodiscard]] constexpr uint8_t PackPicaTextureKeyMode(uint8_t upscaleMode,
+                                                       PicaAnisoClass anisoClass = PicaAnisoClass::Primary,
                                                        bool smooth2dArtwork = false,
                                                        bool bumpMapMipBoost = false,
                                                        bool alphaTestCutout = false,
                                                        bool uiTexture = false) noexcept {
-    const int clamped = std::clamp<int>(drsLodBiasQuarters, static_cast<int>(kPicaMinDrsLodBiasQuarters), 0);
-    const uint8_t biasCode = static_cast<uint8_t>(-clamped) & 0x3U;
-    return static_cast<uint8_t>((upscaleMode & 0x3U) | (biasCode << 2U) | (smooth2dArtwork ? 0x10U : 0U) |
+    const uint8_t anisoCode = static_cast<uint8_t>(anisoClass) & 0x3U;
+    return static_cast<uint8_t>((upscaleMode & 0x3U) | (anisoCode << 2U) | (smooth2dArtwork ? 0x10U : 0U) |
                                 (bumpMapMipBoost ? 0x20U : 0U) | (alphaTestCutout ? 0x40U : 0U) |
                                 (uiTexture ? 0x80U : 0U));
 }
 
 // Hardware anisotropic filtering (config/deko3d_aniso: "0" off, "2"/"4"/"8"/
-// "16" a level, anything else the default). Only filtered samplers with a
-// mip chain get it: surfaces seen at an angle (ground, walls, the texture
-// pack's 4K mip chains) stay sharp instead of blurring to a lower level.
-// Point-sampled and single-level samplers (pixel art, render-target copies,
-// UI without a chain) keep 1x, and a screen-aligned 2D quad samples the
-// same texels with or without it (its footprint is isotropic).
+// "16" a global ceiling, anything else the default). Only filtered samplers
+// with a mip chain get it, capped per PicaAnisoClass via PicaSamplerPolicy
+// (config/deko3d_aniso_classes and config/deko3d_aniso_classes_docked).
 inline constexpr float kPicaDefaultMaxAnisotropy = 8.0F;
 
 [[nodiscard]] constexpr float ParsePicaAnisotropyLevel(std::string_view text) noexcept {
@@ -170,16 +206,108 @@ inline constexpr float kPicaDefaultMaxAnisotropy = 8.0F;
     }
 }
 
+// Parses 4 comma-separated non-negative integers for {Primary, Secondary, Soft, Off}
+// anisotropy caps (e.g. "4,2,2,1" or "8,4,2,1"); 0 maps to 1x, values clamp to [1, 16].
+// Returns fallback unchanged on empty or malformed input.
+[[nodiscard]] constexpr std::array<uint8_t, 4> ParsePicaAnisoClassesConfig(
+    std::string_view text, std::array<uint8_t, 4> fallback) noexcept {
+    std::array<uint8_t, 4> out{};
+    size_t pos = 0U;
+    for (size_t i = 0U; i < 4U; ++i) {
+        while (pos < text.size() &&
+               (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n')) {
+            ++pos;
+        }
+        if (pos >= text.size() || text[pos] < '0' || text[pos] > '9') {
+            return fallback;
+        }
+        uint32_t value = 0U;
+        while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+            value = value * 10U + static_cast<uint32_t>(text[pos] - '0');
+            if (value > 16U) {
+                value = 16U;
+            }
+            ++pos;
+        }
+        out[i] = static_cast<uint8_t>(value <= 1U ? 1U : value);
+        while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t')) {
+            ++pos;
+        }
+        if (i < 3U) {
+            if (pos >= text.size() || text[pos] != ',') {
+                return fallback;
+            }
+            ++pos;
+        }
+    }
+    return out;
+}
+
+// Parses 2 comma-separated signed integers "large,medium" for world replacement
+// LOD bias in quarter-mip steps (clamped to [-4, 4], e.g. "0,0" or "-2,-2").
+// Returns fallback unchanged on empty or malformed input.
+[[nodiscard]] constexpr std::pair<int8_t, int8_t> ParsePicaWorldLodBiasQuartersConfig(
+    std::string_view text, std::pair<int8_t, int8_t> fallback) noexcept {
+    std::array<int8_t, 2> out{};
+    size_t pos = 0U;
+    for (size_t i = 0U; i < 2U; ++i) {
+        while (pos < text.size() &&
+               (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n')) {
+            ++pos;
+        }
+        if (pos >= text.size()) {
+            return fallback;
+        }
+        bool neg = false;
+        if (text[pos] == '-') {
+            neg = true;
+            ++pos;
+        } else if (text[pos] == '+') {
+            ++pos;
+        }
+        if (pos >= text.size() || text[pos] < '0' || text[pos] > '9') {
+            return fallback;
+        }
+        int value = 0;
+        while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+            if (value < 100) {
+                value = value * 10 + static_cast<int>(text[pos] - '0');
+            }
+            ++pos;
+        }
+        const int signedVal = neg ? -value : value;
+        out[i] = static_cast<int8_t>(std::clamp<int>(signedVal, -4, 4));
+        while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t')) {
+            ++pos;
+        }
+        if (i == 0U) {
+            if (pos >= text.size() || text[pos] != ',') {
+                return fallback;
+            }
+            ++pos;
+        }
+    }
+    return {out[0], out[1]};
+}
+
 [[nodiscard]] constexpr uint8_t EffectiveDeko3dAnisotropy(uint8_t configuredAniso, bool docked) noexcept {
     return docked ? configuredAniso : std::min<uint8_t>(configuredAniso, 8U);
 }
 
-[[nodiscard]] constexpr float PicaSamplerMaxAnisotropy(const PicaSamplerKey& key, float level) noexcept {
-    if (level <= 1.0F || !key.MinLinear || !key.MagLinear || key.Mip == PicaMipFilter::None ||
+[[nodiscard]] constexpr float PicaSamplerMaxAnisotropy(
+    const PicaSamplerKey& key, float configuredCeiling, bool docked = true,
+    const PicaSamplerPolicy& policy = {}) noexcept {
+    if (configuredCeiling <= 1.0F || !key.MinLinear || !key.MagLinear || key.Mip == PicaMipFilter::None ||
         key.MaxLevel <= key.MinLevel) {
         return 1.0F;
     }
-    return level < 16.0F ? level : 16.0F;
+    const size_t cls = std::min<size_t>(static_cast<size_t>(key.Aniso), 3U);
+    const uint8_t classCap = docked ? policy.Docked[cls] : policy.Handheld[cls];
+    const float cap = std::min<float>(configuredCeiling, static_cast<float>(classCap));
+    if (cap <= 1.0F) {
+        return 1.0F;
+    }
+    return cap < 16.0F ? cap : 16.0F;
 }
 
 // mipLevels: levels actually uploaded (PicaTextureMipCount).
@@ -207,10 +335,11 @@ inline constexpr float kPicaDefaultMaxAnisotropy = 8.0F;
 // snapping early into flattened lower mips.
 inline constexpr int8_t kPicaNativeBumpMapMipLodBiasQuarters = -2;
 
-[[nodiscard]] constexpr PicaSamplerKey MakePicaNativeSamplerKey(const Renderer3ds::PicaTextureView& texture,
-                                                                uint32_t mipLevels,
-                                                                bool isBumpMap = false) noexcept {
+[[nodiscard]] constexpr PicaSamplerKey MakePicaNativeSamplerKey(
+    const Renderer3ds::PicaTextureView& texture, uint32_t mipLevels, bool isBumpMap = false,
+    PicaAnisoClass anisoClass = PicaAnisoClass::Primary) noexcept {
     PicaSamplerKey key = MakePicaSamplerKey(texture, mipLevels);
+    key.Aniso = anisoClass;
     if (isBumpMap && mipLevels > 1U) {
         if (key.MinLinear && key.MagLinear) {
             key.Mip = PicaMipFilter::Linear;
@@ -235,32 +364,26 @@ inline constexpr int8_t kPicaAlphaAtlasMipLodBiasQuarters = -3;
 // multi-mip upscaled 2D color UI atlases so downscaled or relocated 4K HUD and
 // menu sheets sample crisp Mip0 instead of 2x2 box-blurred sRGB Mip1/Mip2.
 inline constexpr int8_t kPicaReplacementUiMipLodBiasQuarters = -3;
-// Moderate negative LOD bias (-0.50 = -2 quarters) for large (> 512px) multi-mip
-// opaque upscaled HD pack world textures (1024x1024, 2048x1024, 2048x2048):
-// offsets Maxwell isotropic L2 gradient LOD (+0.50 mip levels above PICA200
-// L_inf) on oblique floors, walls, and terrain while alpha-test cutouts stay
-// strictly at 0.00 to prevent foliage/grass Nyquist shimmer.
-inline constexpr int8_t kPicaReplacementWorldMipLodBiasQuarters = -2;
-// Moderate negative LOD bias (-0.50 = -2 quarters) for <= 512x512 multi-mip
-// opaque upscaled HD pack world textures: offsets Maxwell L2 gradient LOD
-// (+0.50 mip levels above PICA200 L_inf) so medium rock/brick/soil textures
-// stay on crisp Mip0/Mip1 instead of dropping into box-filtered Mip2/Mip3.
-inline constexpr int8_t kPicaReplacementMediumWorldMipLodBiasQuarters = -2;
+// Neutral LOD bias (0.00 = 0 quarters) for multi-mip opaque upscaled HD pack
+// world textures (both > 512px and <= 512px): with >= 4x hardware anisotropy,
+// 0.00 avoids -0.50 shimmer and L1 cache thrashing while staying overridable
+// via config/deko3d_world_lod_bias_quarters.
+inline constexpr int8_t kPicaReplacementWorldMipLodBiasQuarters = 0;
+inline constexpr int8_t kPicaReplacementMediumWorldMipLodBiasQuarters = 0;
 inline constexpr uint32_t kPicaMediumWorldMipLodBiasMaxDim = 512U;
 
 // Custom texture-pack replacements upload either a single level or a full
 // pre-generated mip chain. Upscaled HD sheets promote Nearest to Linear so
 // non-integer scaling does not skip texels, and multi-level replacements
 // enable linear mip filtering with UI/world-aware (and cutout-safe 0) LOD bias.
-[[nodiscard]] constexpr PicaSamplerKey MakePicaReplacementSamplerKey(const Renderer3ds::PicaTextureView& texture,
-                                                                     uint32_t replacementWidth,
-                                                                     uint32_t replacementHeight,
-                                                                     uint32_t replacementMipLevels = 1U,
-                                                                     int8_t drsLodBiasQuarters = 0,
-                                                                     bool alphaTestCutout = false,
-                                                                     bool uiTexture = false) noexcept {
+[[nodiscard]] constexpr PicaSamplerKey MakePicaReplacementSamplerKey(
+    const Renderer3ds::PicaTextureView& texture, uint32_t replacementWidth, uint32_t replacementHeight,
+    uint32_t replacementMipLevels = 1U, const PicaSamplerPolicy& policy = {},
+    PicaAnisoClass anisoClass = PicaAnisoClass::Primary, bool alphaTestCutout = false,
+    bool uiTexture = false) noexcept {
     const uint32_t mipLevels = std::clamp<uint32_t>(replacementMipLevels, 1U, kMaxPicaMipLevels);
     PicaSamplerKey key = MakePicaSamplerKey(texture, mipLevels);
+    key.Aniso = anisoClass;
     const bool isUpscaledReplacement =
         replacementWidth > texture.Width || replacementHeight > texture.Height;
     if (isUpscaledReplacement) {
@@ -275,11 +398,9 @@ inline constexpr uint32_t kPicaMediumWorldMipLodBiasMaxDim = 512U;
         // authored for tiny native 3DS textures) to 0 on multi-level HD pack
         // replacements. Multi-mip alpha-atlas font sheets and upscaled 2D UI
         // color atlases apply -0.75 LOD bias (-3 quarters), non-cutout opaque
-        // upscaled world replacements (both <= 512px and > 512px) apply -0.50
-        // (-2 quarters) to offset Maxwell L2 gradient LOD, while 3D alpha-test
-        // cutouts and non-upscaled 1:1 replacements stay neutral (0.00).
+        // upscaled world replacements use policy's world bias (default 0.00),
+        // while 3D alpha-test cutouts and non-upscaled 1:1 replacements stay 0.
         key.LodBiasRaw = 0;
-        (void)drsLodBiasQuarters;
         if (IsPicaAlphaAtlasFormat(texture.NativeFormat)) {
             key.DrsLodBiasQuarters = kPicaAlphaAtlasMipLodBiasQuarters;
         } else if (isUpscaledReplacement) {
@@ -291,8 +412,8 @@ inline constexpr uint32_t kPicaMediumWorldMipLodBiasMaxDim = 512U;
                                                replacementHeight <= kPicaMediumWorldMipLodBiasMaxDim;
                 key.DrsLodBiasQuarters = alphaTestCutout
                                              ? int8_t{0}
-                                             : (mediumOpaqueWorld ? kPicaReplacementMediumWorldMipLodBiasQuarters
-                                                                  : kPicaReplacementWorldMipLodBiasQuarters);
+                                             : (mediumOpaqueWorld ? policy.MediumWorldLodBiasQuarters
+                                                                  : policy.WorldLodBiasQuarters);
             }
         } else {
             key.DrsLodBiasQuarters = 0;
@@ -2098,6 +2219,19 @@ struct PicaPostBetweenPassesInputs {
     return {false, kDekoBarrierFull, kDekoInvalidateImage | (zcullEnabled ? kDekoInvalidateZcull : 0U)};
 }
 
+// ZCULL Fix A: folds kDekoInvalidateZcull into an already-scheduled draining
+// post-FX barrier (e.g., right after SMAA stencil-tested weights) so the
+// tracker clears PendingInvalidate with zero extra barriers. Returns true iff
+// ZCULL is enabled and the barrier actually drains ROP.
+[[nodiscard]] constexpr bool FoldPicaZcullIntoPostBarrier(PicaPostFxBarrierPlan& plan,
+                                                          bool zcullEnabled) noexcept {
+    if (!zcullEnabled || !PicaPostBarrierDrainsRop(plan)) {
+        return false;
+    }
+    plan.Flags |= kDekoInvalidateZcull;
+    return true;
+}
+
 // Whenever an L2Cache invalidation (Subch-6 MemOpB) is issued while 3D ROP
 // writes are still dirty, emit a standalone DkBarrier_Full(0U) WFI first so
 // dirty GPU-only L2 cache lines drain before sysmem invalidation runs.
@@ -2251,6 +2385,10 @@ struct PicaZcullDrawInfo {
     bool StencilEnabled = false;
     uint8_t StencilWriteMask = 0U;
     bool StencilFailOrDepthFailModifies = false;
+    // Opt-in (config/deko3d_zcull_flip_ro_skip=1, default off until silicon
+    // zcull_flip_calib passes): skip ZCULL invalidation on read-only compare
+    // direction flips (!DepthWriteEnabled) while keeping LastCompareDir intact.
+    bool AllowReadOnlyFlipSkip = false;
 };
 
 // Why a standalone ZCULL invalidation barrier was emitted (or, for an elided
@@ -2275,6 +2413,11 @@ struct PicaZcullDrawActions {
     // Primary hazard behind InvalidateBefore or Elided (None when neither).
     // Priority: Target > FragDepth > Stencil > Flip > Pending.
     PicaZcullBarrierReason Reason = PicaZcullBarrierReason::None;
+    // Census split context flags (sub-classification of Target / Pending / Flip).
+    bool TargetFromUnbound = false;
+    bool TargetMsaaSwitch = false;
+    bool PendingFromExternal = false;
+    bool FlipReadOnly = false;
 
     bool operator==(const PicaZcullDrawActions&) const = default;
 };
@@ -2283,11 +2426,15 @@ struct PicaZcullDrawActions {
 struct PicaZcullBarrierCensus {
     uint64_t Clear = 0U;
     uint64_t Target = 0U;
+    uint64_t TargetUnbound = 0U;   // subset of Target: prev depth image was unbound (0)
+    uint64_t TargetMsaa = 0U;      // subset of Target: prev != 0 and 1x<->MSAA switch
     uint64_t Pending = 0U;
+    uint64_t PendingExternal = 0U; // subset of Pending: armed by external write/resolve/SMAA
     uint64_t FragDepth = 0U;
     uint64_t Stencil = 0U;
     uint64_t Flip = 0U;
-    uint64_t Elided = 0U; // barriers skipped because ZCULL was still invalidated
+    uint64_t FlipRo = 0U;          // subset of Flip: read-only (!DepthWriteEnabled) compare flip
+    uint64_t Elided = 0U;          // barriers skipped because ZCULL was still invalidated
 
     // Barriers actually recorded into the command buffer.
     [[nodiscard]] constexpr uint64_t Emitted() const noexcept {
@@ -2308,11 +2455,21 @@ struct PicaZcullBarrierCensus {
         }
         switch (actions.Reason) {
         case PicaZcullBarrierReason::Clear: ++Clear; break;
-        case PicaZcullBarrierReason::Target: ++Target; break;
+        case PicaZcullBarrierReason::Target:
+            ++Target;
+            if (actions.TargetFromUnbound) ++TargetUnbound;
+            if (actions.TargetMsaaSwitch) ++TargetMsaa;
+            break;
         case PicaZcullBarrierReason::FragDepth: ++FragDepth; break;
         case PicaZcullBarrierReason::Stencil: ++Stencil; break;
-        case PicaZcullBarrierReason::Flip: ++Flip; break;
-        case PicaZcullBarrierReason::Pending: ++Pending; break;
+        case PicaZcullBarrierReason::Flip:
+            ++Flip;
+            if (actions.FlipReadOnly) ++FlipRo;
+            break;
+        case PicaZcullBarrierReason::Pending:
+            ++Pending;
+            if (actions.PendingFromExternal) ++PendingExternal;
+            break;
         case PicaZcullBarrierReason::None: break;
         }
     }
@@ -2392,6 +2549,7 @@ struct PicaZcullTracker {
     bool LastDepthIsMsaa = false;
     int8_t LastCompareDir = 0;
     bool PendingInvalidate = false;
+    bool PendingFromExternal = false;
     bool CleanSinceInvalidate = false;
     bool InvalidatedForCurrentDraw = false;
 
@@ -2400,6 +2558,7 @@ struct PicaZcullTracker {
         LastDepthIsMsaa = false;
         LastCompareDir = 0;
         PendingInvalidate = false;
+        PendingFromExternal = false;
         CleanSinceInvalidate = false;
         InvalidatedForCurrentDraw = false;
     }
@@ -2419,16 +2578,18 @@ struct PicaZcullTracker {
         CleanSinceInvalidate = false;
         if (!zcullEnabled) {
             PendingInvalidate = false;
+            PendingFromExternal = false;
             return false;
         }
         const bool extremal = (clearDepthValue == 0.0F || clearDepthValue == 1.0F);
         if (isFullAlloc && extremal) {
             PendingInvalidate = false;
+            PendingFromExternal = false;
             return false;
         }
-        // Keep PendingInvalidate intact if a prior draw deferred a
-        // DkBarrier_Fragments | Zcull drain, because the caller's immediate
-        // partial/mid-range clear barrier uses DkBarrier_None.
+        // Keep PendingInvalidate/PendingFromExternal intact if a prior draw or
+        // external write deferred a DkBarrier_Fragments | Zcull drain, because
+        // the caller's immediate partial/mid-range clear barrier uses DkBarrier_None.
         return true;
     }
 
@@ -2440,6 +2601,7 @@ struct PicaZcullTracker {
         LastDepthIsMsaa = false;
         LastCompareDir = 0;
         PendingInvalidate = !alreadyInvalidatedByBarrier;
+        PendingFromExternal = !alreadyInvalidatedByBarrier;
         // The next depth draw re-binds an image (Target barrier, never elided).
         CleanSinceInvalidate = false;
         InvalidatedForCurrentDraw = false;
@@ -2460,10 +2622,13 @@ struct PicaZcullTracker {
             return {};
         }
         const bool pending = PendingInvalidate;
+        const bool pendingExternal = PendingFromExternal;
         bool needsPostInvalidate = false;
 
+        const uint64_t prevDepthImageId = LastDepthImageId;
+        const bool prevDepthIsMsaa = LastDepthIsMsaa;
         const bool depthImageChanged =
-            (LastDepthImageId != info.DepthImageId) || (LastDepthIsMsaa != info.DepthIsMsaa);
+            (prevDepthImageId != info.DepthImageId) || (prevDepthIsMsaa != info.DepthIsMsaa);
         if (depthImageChanged) {
             LastCompareDir = 0;
         }
@@ -2471,6 +2636,9 @@ struct PicaZcullTracker {
         const uint8_t effCompareOp = info.DepthTestEnabled ? info.DkDepthCompareOp : 8U;
         const int8_t dir = PicaZcullCompareDirection(effCompareOp);
         const bool compareFlipped = (dir != 0 && LastCompareDir != 0 && dir != LastCompareDir);
+        const bool readOnlyFlipSkipped =
+            compareFlipped && !info.DepthWriteEnabled && info.AllowReadOnlyFlipSkip;
+        const bool flipRequiresBarrier = compareFlipped && !readOnlyFlipSkipped;
 
         const bool stencilUnsafe =
             info.StencilEnabled && info.StencilWriteMask != 0U && info.StencilFailOrDepthFailModifies;
@@ -2495,7 +2663,7 @@ struct PicaZcullTracker {
             reason = PicaZcullBarrierReason::FragDepth;
         } else if (stencilUnsafe) {
             reason = PicaZcullBarrierReason::Stencil;
-        } else if (compareFlipped) {
+        } else if (flipRequiresBarrier) {
             reason = PicaZcullBarrierReason::Flip;
         } else if (pending) {
             reason = PicaZcullBarrierReason::Pending;
@@ -2511,10 +2679,12 @@ struct PicaZcullTracker {
         InvalidatedForCurrentDraw = invBefore;
         if (needsPostInvalidate) {
             PendingInvalidate = true;
+            PendingFromExternal = false;
             LastCompareDir = 0;
         } else {
             PendingInvalidate = false;
-            if (dir != 0) {
+            PendingFromExternal = false;
+            if (dir != 0 && !readOnlyFlipSkipped) {
                 LastCompareDir = dir;
             }
         }
@@ -2524,7 +2694,16 @@ struct PicaZcullTracker {
         if (PicaZcullDrawRepopulates(info)) {
             CleanSinceInvalidate = false;
         }
-        return {invBefore, elided, reason};
+        PicaZcullDrawActions actions{};
+        actions.InvalidateBefore = invBefore;
+        actions.Elided = elided;
+        actions.Reason = reason;
+        actions.TargetFromUnbound = (reason == PicaZcullBarrierReason::Target && prevDepthImageId == 0U);
+        actions.TargetMsaaSwitch =
+            (reason == PicaZcullBarrierReason::Target && prevDepthImageId != 0U && prevDepthIsMsaa != info.DepthIsMsaa);
+        actions.PendingFromExternal = (reason == PicaZcullBarrierReason::Pending && pendingExternal);
+        actions.FlipReadOnly = (reason == PicaZcullBarrierReason::Flip && !info.DepthWriteEnabled);
+        return actions;
     }
 };
 
@@ -5335,17 +5514,16 @@ struct ScaleForceStaticMipStep {
     return step;
 }
 
-// Output sampler for a 2x/4x xBRZ Freescale RGBA8 target: preserves the source
+// Output sampler for a 2x/4x ScaleForce RGBA8 target: preserves the source
 // texture's wrap modes and border color while enabling smooth bilinear
 // filtering (and linear mipmap filtering across Mip0..N-1 when mipLevels > 1)
 // for non-integer 720p/1080p presentation.
-[[nodiscard]] constexpr PicaSamplerKey MakeScaleForceOutputSamplerKey(const Renderer3ds::PicaTextureView& texture,
-                                                                      uint32_t dstWidth,
-                                                                      uint32_t dstHeight,
-                                                                      uint32_t mipLevels = 1U,
-                                                                      bool dynamicAtlasLodBias = true,
-                                                                      bool alphaTestCutout = false) noexcept {
-    PicaSamplerKey key = MakePicaReplacementSamplerKey(texture, dstWidth, dstHeight, mipLevels, 0);
+[[nodiscard]] constexpr PicaSamplerKey MakeScaleForceOutputSamplerKey(
+    const Renderer3ds::PicaTextureView& texture, uint32_t dstWidth, uint32_t dstHeight,
+    uint32_t mipLevels = 1U, bool dynamicAtlasLodBias = true, bool alphaTestCutout = false,
+    const PicaSamplerPolicy& policy = {}, PicaAnisoClass anisoClass = PicaAnisoClass::Primary) noexcept {
+    PicaSamplerKey key = MakePicaReplacementSamplerKey(
+        texture, dstWidth, dstHeight, mipLevels, policy, anisoClass, alphaTestCutout, /*uiTexture=*/false);
     if (mipLevels > 1U) {
         const bool mediumStaticOpaque =
             dstWidth <= kPicaMediumWorldMipLodBiasMaxDim && dstHeight <= kPicaMediumWorldMipLodBiasMaxDim;
@@ -5358,6 +5536,25 @@ struct ScaleForceStaticMipStep {
                                              : kScaleForceStaticWorldLodBiasQuarters));
     }
     return key;
+}
+
+// Routes unreplaced static 3D world textures (<= 512px, non-dynamic,
+// non-2D-artwork) through the smooth edge-directed ScaleForce shader variant
+// so close-up world surfaces stay smooth without hard-edged xBRZ square mosaics
+// while keeping static-world budget and cache keys distinct from Smooth2dArtwork.
+[[nodiscard]] constexpr bool ShouldUseSmoothWorldScaleForce(
+    bool useDynamicPool, bool smooth2dArtwork, bool isReplacement, bool is2dUi) noexcept {
+    return !useDynamicPool && !smooth2dArtwork && !isReplacement && !is2dUi;
+}
+
+// Resolves the next PackPending state when a texture-pack replacement is Ready
+// and UploadReplacement returned either a live handle or 0U. Temporary budget /
+// strip-upload deferral keeps PackPending armed for a subsequent frame; a hard
+// upload failure clears PackPending so ScaleForce is unblocked and the failing
+// upload is not retried every frame.
+[[nodiscard]] constexpr bool ResolvePicaPackPendingAfterReadyUpload(
+    bool uploadSucceeded, bool uploadDeferred) noexcept {
+    return !uploadSucceeded && uploadDeferred;
 }
 
 // Uniform block matching tools/sm3dl/deko3d_scanout/scanout_xbrz_freescale_fsh.glsl.
@@ -5386,8 +5583,8 @@ static_assert(sizeof(PicaScaleForcePassParams) == 32U);
 
 // Cache key for static (<= 512x512) GPU 2x/4x ScaleForce targets. Distinguishes
 // unreplaced native textures (PackSourceId == 0) from 1.0x pack replacements
-// (PackSourceId != 0), Repeat/Mirror wrap variants, scale factor, and 2D artwork
-// cubic mode vs 3D xBRZ Freescale mode.
+// (PackSourceId != 0), Repeat/Mirror wrap variants, scale factor, 2D artwork
+// smooth mode, and unreplaced static world smooth mode vs 3D xBRZ Freescale.
 struct PicaScaleForceStaticKey {
     uint64_t ContentHash = 0U;
     uint64_t PackSourceId = 0U;
@@ -5397,6 +5594,7 @@ struct PicaScaleForceStaticKey {
     uint8_t WrapFlags = 0U;
     uint8_t ScaleFactor = 4U;
     bool Smooth2dArtwork = false;
+    bool SmoothWorld = false;
 
     constexpr bool operator==(const PicaScaleForceStaticKey&) const noexcept = default;
 };
@@ -5410,7 +5608,8 @@ struct PicaScaleForceStaticKeyHash {
         mix(key.PackSourceId);
         mix((static_cast<uint64_t>(key.Width) << 40U) | (static_cast<uint64_t>(key.Height) << 24U) |
             (static_cast<uint64_t>(key.Format) << 16U) | (static_cast<uint64_t>(key.WrapFlags) << 8U) |
-            static_cast<uint64_t>(key.ScaleFactor & 0x7FU) | (key.Smooth2dArtwork ? 0x80ULL : 0ULL));
+            static_cast<uint64_t>(key.ScaleFactor & 0x3FU) | (key.Smooth2dArtwork ? 0x80ULL : 0ULL) |
+            (key.SmoothWorld ? 0x40ULL : 0ULL));
         return static_cast<size_t>(value ^ (value >> 32U));
     }
 };

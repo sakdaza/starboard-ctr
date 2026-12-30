@@ -694,10 +694,40 @@ bool PicaResources::Init(Device& device) {
     }
     if (ConfigFilePresent("deko3d_aniso")) {
         if (std::FILE* aniso = std::fopen(SwitchPath("config/deko3d_aniso").c_str(), "rb")) {
-            char anisoText[4] = {};
+            char anisoText[16] = {};
             const size_t got = std::fread(anisoText, 1, sizeof(anisoText), aniso);
             std::fclose(aniso);
             mMaxAnisotropy = ParsePicaAnisotropyLevel(std::string_view(anisoText, got));
+        }
+    }
+    if (ConfigFilePresent("deko3d_aniso_classes")) {
+        if (std::FILE* f = std::fopen(SwitchPath("config/deko3d_aniso_classes").c_str(), "rb")) {
+            char buf[64] = {};
+            const size_t got = std::fread(buf, 1, sizeof(buf), f);
+            std::fclose(f);
+            mSamplerPolicy.Handheld =
+                ParsePicaAnisoClassesConfig(std::string_view(buf, got), mSamplerPolicy.Handheld);
+        }
+    }
+    if (ConfigFilePresent("deko3d_aniso_classes_docked")) {
+        if (std::FILE* f = std::fopen(SwitchPath("config/deko3d_aniso_classes_docked").c_str(), "rb")) {
+            char buf[64] = {};
+            const size_t got = std::fread(buf, 1, sizeof(buf), f);
+            std::fclose(f);
+            mSamplerPolicy.Docked =
+                ParsePicaAnisoClassesConfig(std::string_view(buf, got), mSamplerPolicy.Docked);
+        }
+    }
+    if (ConfigFilePresent("deko3d_world_lod_bias_quarters")) {
+        if (std::FILE* f = std::fopen(SwitchPath("config/deko3d_world_lod_bias_quarters").c_str(), "rb")) {
+            char buf[64] = {};
+            const size_t got = std::fread(buf, 1, sizeof(buf), f);
+            std::fclose(f);
+            const auto parsedBias = ParsePicaWorldLodBiasQuartersConfig(
+                std::string_view(buf, got),
+                {mSamplerPolicy.WorldLodBiasQuarters, mSamplerPolicy.MediumWorldLodBiasQuarters});
+            mSamplerPolicy.WorldLodBiasQuarters = parsedBias.first;
+            mSamplerPolicy.MediumWorldLodBiasQuarters = parsedBias.second;
         }
     }
     if (ConfigFilePresent("texture_pack_trace")) {
@@ -727,11 +757,21 @@ bool PicaResources::Init(Device& device) {
     }
     device.SetPreSubmitCallback(&PicaResources::PreSubmitFlushCallback, this);
     const uint8_t configuredAniso = static_cast<uint8_t>(std::clamp(mMaxAnisotropy, 0.0F, 16.0F));
-    Log("resources: %u image / %u sampler descriptors, texture budget %llu MiB (%s), uniform trim %d, aniso %ux (handheld %ux), gpu_scaleforce %d%s",
+    Log("resources: %u image / %u sampler descriptors, texture budget %llu MiB (%s), uniform trim %d, "
+        "aniso ceil %ux hh[%u,%u,%u,%u] dk[%u,%u,%u,%u] world_lod_q[%d,%d], gpu_scaleforce %d%s",
         kMaxImages, kMaxSamplers, static_cast<unsigned long long>(mBudgetBytes >> 20),
         MemoryPolicy::TextureBudgetTierName(budgetPlan.Tier), mUniformTrim ? 1 : 0,
         static_cast<unsigned>(configuredAniso),
-        static_cast<unsigned>(EffectiveDeko3dAnisotropy(configuredAniso, false)),
+        static_cast<unsigned>(mSamplerPolicy.Handheld[0]),
+        static_cast<unsigned>(mSamplerPolicy.Handheld[1]),
+        static_cast<unsigned>(mSamplerPolicy.Handheld[2]),
+        static_cast<unsigned>(mSamplerPolicy.Handheld[3]),
+        static_cast<unsigned>(mSamplerPolicy.Docked[0]),
+        static_cast<unsigned>(mSamplerPolicy.Docked[1]),
+        static_cast<unsigned>(mSamplerPolicy.Docked[2]),
+        static_cast<unsigned>(mSamplerPolicy.Docked[3]),
+        static_cast<int>(mSamplerPolicy.WorldLodBiasQuarters),
+        static_cast<int>(mSamplerPolicy.MediumWorldLodBiasQuarters),
         gpuScaleForceEffective ? 1 : 0,
         mGpuScaleForceConfigPresent ? " (config)" : "");
     return true;
@@ -1599,9 +1639,8 @@ void PicaResources::WriteSamplerDescriptor(uint32_t slot, const PicaSamplerKey& 
             sampler.borderColor[i].value_f = border[i];
         }
     }
-    const uint8_t configuredAniso = static_cast<uint8_t>(std::clamp(mMaxAnisotropy, 0.0F, 16.0F));
-    const float effectiveAniso = static_cast<float>(EffectiveDeko3dAnisotropy(configuredAniso, mDocked));
-    sampler.maxAnisotropy = PicaSamplerMaxAnisotropy(key, effectiveAniso);
+    const float configuredCeiling = std::clamp(mMaxAnisotropy, 1.0F, 16.0F);
+    sampler.maxAnisotropy = PicaSamplerMaxAnisotropy(key, configuredCeiling, mDocked, mSamplerPolicy);
     // The image view starts at MinLevel (GL_TEXTURE_BASE_LEVEL), so the LOD
     // range is relative to it, as in GL.
     sampler.lodClampMin = 0.0F;
@@ -3355,7 +3394,8 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                                                            const PicaTextureKey& l1Key,
                                                            bool allowColdPackProbe,
                                                            bool* multiLevelOut,
-                                                           int8_t* samplerLodBiasQuartersOut) {
+                                                           int8_t* samplerLodBiasQuartersOut,
+                                                           PicaAnisoClass anisoClass) {
     if (mDevice == nullptr || view.Width < kPicaScaleForceMinDim || view.Height < kPicaScaleForceMinDim ||
         view.Width > kPicaScaleForceMaxDim || view.Height > kPicaScaleForceMaxDim ||
         (view.Width % kDirtyAtlasTileSize) != 0U || (view.Height % kDirtyAtlasTileSize) != 0U ||
@@ -3377,7 +3417,9 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
     const uint32_t mipLevels = ResolveScaleForceDynamicAtlasMipLevels(/*dirtyTileDynamicAtlas=*/true, dstW, dstH);
     const PicaSamplerKey srcSamplerKey = MakeScaleForceSourceSamplerKey(view);
     const uint8_t wrapFlags = PicaScaleForceWrapFlags(srcSamplerKey.WrapS, srcSamplerKey.WrapT);
-    const PicaSamplerKey outSamplerKey = MakeScaleForceOutputSamplerKey(view, dstW, dstH, mipLevels);
+    const PicaSamplerKey outSamplerKey = MakeScaleForceOutputSamplerKey(
+        view, dstW, dstH, mipLevels, /*dynamicAtlasLodBias=*/true, /*alphaTestCutout=*/false,
+        mSamplerPolicy, anisoClass);
 
     DkImageLayoutMaker sizeMaker;
     dkImageLayoutMakerDefaults(&sizeMaker, mDevice->Handle());
@@ -3507,7 +3549,8 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
     const auto returnSlotOrDynamicSource = [&]() -> DkResHandle {
         if (src.ProgressiveRefresh.SeedPending()) {
             const PicaSamplerKey fallbackSamplerKey = MakeScaleForceOutputSamplerKey(
-                view, view.Width, view.Height, /*mipLevels=*/1U, /*dynamicAtlasLodBias=*/false);
+                view, view.Width, view.Height, /*mipLevels=*/1U, /*dynamicAtlasLodBias=*/false,
+                /*alphaTestCutout=*/false, mSamplerPolicy, anisoClass);
             return dkMakeTextureHandle(src.ImageSlot, SamplerSlot(fallbackSamplerKey));
         }
         if (multiLevelOut != nullptr && isMultiLevel) {
@@ -4321,7 +4364,8 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
                                                    bool* multiLevelOut, bool smooth2dArtwork,
                                                    int8_t* samplerLodBiasQuartersOut,
                                                    const PicaImageKey* srcImageKey, uint8_t srcMipLevels,
-                                                   bool srcImageCompressed, bool alphaTestCutout) {
+                                                   bool srcImageCompressed, bool alphaTestCutout,
+                                                   PicaAnisoClass anisoClass) {
     if (outLastUsedFrame != nullptr) {
         *outLastUsedFrame = nullptr;
     }
@@ -4343,10 +4387,13 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
         view.Width > kPicaScaleForceDynamicDimThreshold || view.Height > kPicaScaleForceDynamicDimThreshold ||
         (addrDynamic && !isReplacement &&
          static_cast<uint32_t>(view.Width) * static_cast<uint32_t>(view.Height) >= 256U * 256U);
+    const bool smoothWorld =
+        ShouldUseSmoothWorldScaleForce(useDynamicPool, smooth2dArtwork, isReplacement, is2dUi);
     const uint32_t targetMipLevels =
         useDynamicPool ? 1U : ResolveScaleForceStaticMipLevels(dstW, dstH, is2dUi);
     const PicaSamplerKey outSamplerKey = MakeScaleForceOutputSamplerKey(
-        view, dstW, dstH, targetMipLevels, /*dynamicAtlasLodBias=*/false, alphaTestCutout);
+        view, dstW, dstH, targetMipLevels, /*dynamicAtlasLodBias=*/false, alphaTestCutout,
+        mSamplerPolicy, anisoClass);
     if (multiLevelOut != nullptr && targetMipLevels > 1U) {
         *multiLevelOut = true;
     }
@@ -4412,6 +4459,7 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
         job.SrcMipLevels = srcMipLevels > 0U ? srcMipLevels : 1U;
         job.IsDynamicSlot = isDynamicSlot;
         job.Smooth2dArtwork = !isDynamicSlot && smooth2dArtwork;
+        job.SmoothWorld = !isDynamicSlot && smoothWorld;
         job.HasSrcImageKey = (!isDynamicSlot && srcImageKey != nullptr);
         job.SrcImageCompressed = (!isDynamicSlot && srcImageCompressed);
         job.DynamicSlotIndex = dynamicSlotIdx;
@@ -4604,7 +4652,7 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
 
     const PicaScaleForceStaticKey staticKey{
         contentHash, packSourceId, view.Width, view.Height, view.NativeFormat, wrapFlags,
-        static_cast<uint8_t>(scale), smooth2dArtwork,
+        static_cast<uint8_t>(scale), smooth2dArtwork, smoothWorld,
     };
     if (const auto found = mScaleForceStatic.find(staticKey); found != mScaleForceStatic.end()) {
         ScaleForceTarget& entry = found->second;
@@ -4729,12 +4777,15 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     }
     const bool wantUpscale = upscaleFactor > 1U;
     const bool wantUiUpscale = wantUpscale && !isWorldUpscale;
-    const int8_t effectiveDrsLodBias = is2dUi ? 0 : mDrsLodBiasQuarters;
+    const bool isAlphaAtlas = IsPicaAlphaAtlasFormat(view.NativeFormat);
+    const PicaAnisoClass anisoClass = ClassifyPicaAniso(
+        view.Slot, is2dUi, isAlphaTestDissolve, isSoftTranslucentVfx, isAlphaAtlas,
+        std::min<uint32_t>(view.Width, view.Height));
     const uint8_t upscaleModeCode =
         wantGpuScaleForceBase ? 3U : (wantUpscale ? (isWorldUpscale ? 2U : 1U) : 0U);
     const bool nativeBumpMipBoost = isBumpMap && levels > 1U;
     const uint8_t textureKeyUpscaleMode = PackPicaTextureKeyMode(
-        upscaleModeCode, effectiveDrsLodBias, smooth2dArtworkBase, nativeBumpMipBoost, isAlphaTestDissolve, is2dUi);
+        upscaleModeCode, anisoClass, smooth2dArtworkBase, nativeBumpMipBoost, isAlphaTestDissolve, is2dUi);
     const PicaTextureKey key = MakePicaTextureKey(view, contentHash, textureKeyUpscaleMode);
     const size_t l1Slot = TextureL1Index(contentHash, key);
     {
@@ -4773,7 +4824,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         }
     }
     const bool packActive = mFrameTexturePackActive;
-    const PicaSamplerKey samplerKey = MakePicaNativeSamplerKey(view, levels, isBumpMap);
+    const PicaSamplerKey samplerKey = MakePicaNativeSamplerKey(view, levels, isBumpMap, anisoClass);
     const PicaImageKey imageKey = MakePicaImageKey(view, contentHash, levels, samplerKey.MinLevel, samplerKey.MaxLevel);
     const PicaTextureAddressKey addrKey =
         MakePicaTextureAddressKey(view, levels, samplerKey.MinLevel, samplerKey.MaxLevel);
@@ -4820,7 +4871,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     view, contentHash, replTex.ImageSlot, replTex.PackSourceId, replTex.ColorTransformMatched,
                     /*isReplacement=*/true, /*addrDynamic=*/false, &sfLastUsed, &sfDeferred, is2dUi,
                     &sfMultiLevel, /*smooth2dArtwork=*/false, &sfLodBiasQuarters,
-                    &replSrcKey, replSrcMips, replSrcCompressed, isAlphaTestDissolve)) {
+                    &replSrcKey, replSrcMips, replSrcCompressed, isAlphaTestDissolve, anisoClass)) {
                 if (sfMultiLevel) {
                     if (multiLevelReplacementOut != nullptr) {
                         *multiLevelReplacementOut = true;
@@ -4860,7 +4911,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     view, contentHash, nativeTex.ImageSlot, /*packSourceId=*/0U, nativeTex.ColorTransformMatched,
                     /*isReplacement=*/false, worldAddrDynamic, &sfLastUsed, &sfDeferred, is2dUi,
                     &sfMultiLevel, smooth2dArtworkBase, &sfLodBiasQuarters,
-                    &imageKey, nativeSrcMips, nativeSrcCompressed, isAlphaTestDissolve)) {
+                    &imageKey, nativeSrcMips, nativeSrcCompressed, isAlphaTestDissolve, anisoClass)) {
                 if (sfMultiLevel) {
                     if (multiLevelReplacementOut != nullptr) {
                         *multiLevelReplacementOut = true;
@@ -4894,8 +4945,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     // The handle of an entry that already holds a pack replacement.
     auto replacementEntryHandle = [&](Texture& entry) -> DkResHandle {
         const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
-            view, entry.ReplacementWidth, entry.ReplacementHeight, entry.ReplacementLevels, effectiveDrsLodBias,
-            isAlphaTestDissolve, is2dUi);
+            view, entry.ReplacementWidth, entry.ReplacementHeight, entry.ReplacementLevels, mSamplerPolicy,
+            anisoClass, isAlphaTestDissolve, is2dUi);
         uint32_t samplerSlot = 0U;
         if (entry.LastSamplerValid && entry.LastSamplerKey == replSamplerKey) {
             samplerSlot = entry.LastSamplerSlot;
@@ -5025,7 +5076,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 if (enterDirty) {
                     if (const DkResHandle dirtyHandle = TryResolveDirtyTileDynamicAtlas(
                             view, contentHash, l1Slot, key, coldProbe, multiLevelReplacementOut,
-                            samplerLodBiasQuartersOut)) {
+                            samplerLodBiasQuartersOut, anisoClass)) {
                         return dirtyHandle;
                     }
                 }
@@ -5174,15 +5225,18 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 resolved.Replacement != nullptr) {
                 const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
                 Texture* storedRepl = nullptr;
+                bool uploadDeferred = false;
                 if (const DkResHandle handle =
                         UploadReplacement(view, replacementKey, resolved.Replacement, is2dUi,
                                           /*alreadyTimed=*/true, resolved.UpgradePending, &storedRepl,
-                                          isAlphaTestDissolve)) {
+                                          isAlphaTestDissolve, anisoClass, &uploadDeferred)) {
                     entry.PackPending = false;
                     return storedRepl != nullptr
                                ? maybeScaleForceReplacement(*storedRepl, handle, /*canInsertL1=*/true)
                                : handle;
                 }
+                entry.PackPending =
+                    ResolvePicaPackPendingAfterReadyUpload(/*uploadSucceeded=*/false, uploadDeferred);
             } else if (resolved.State != ::Sm3dl::Renderer::AzaharTextureResolveState::Pending) {
                 entry.PackPending = false;
             }
@@ -5255,10 +5309,11 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             }
             const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
             Texture* storedRepl = nullptr;
+            bool uploadDeferred = false;
             if (const DkResHandle handle =
                     UploadReplacement(view, replacementKey, polled.Replacement, is2dUi,
                                       /*alreadyTimed=*/true, polled.UpgradePending, &storedRepl,
-                                      isAlphaTestDissolve)) {
+                                      isAlphaTestDissolve, anisoClass, &uploadDeferred)) {
                 if (!alreadyHasReplacement) {
                     entry.PackPending = false; // emplace may rehash: the reference stays valid, `found` not
                     entry.PackPendingWaitFrames = 0U;
@@ -5267,6 +5322,14 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 return storedRepl != nullptr
                            ? maybeScaleForceReplacement(*storedRepl, handle, /*canInsertL1=*/true)
                            : handle;
+            }
+            if (!ResolvePicaPackPendingAfterReadyUpload(/*uploadSucceeded=*/false, uploadDeferred)) {
+                entry.PackPending = false;
+                entry.PackPendingWaitFrames = 0U;
+                entry.PackPendingWaitLastFrame = ~0ULL;
+                if (alreadyHasReplacement) {
+                    return replacementEntryHandle(entry);
+                }
             }
         } else if (polled.State != ::Sm3dl::Renderer::AzaharTextureResolveState::Pending) {
             entry.PackPending = false;
@@ -5308,7 +5371,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 } else if (refreshed != mTextures.end()) {
                     const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
                         view, refreshed->second.ReplacementWidth, refreshed->second.ReplacementHeight,
-                        refreshed->second.ReplacementLevels, effectiveDrsLodBias, isAlphaTestDissolve, is2dUi);
+                        refreshed->second.ReplacementLevels, mSamplerPolicy, anisoClass, isAlphaTestDissolve, is2dUi);
                     uint32_t samplerSlot = 0U;
                     if (refreshed->second.LastSamplerValid && refreshed->second.LastSamplerKey == replSamplerKey) {
                         samplerSlot = refreshed->second.LastSamplerSlot;
@@ -5325,7 +5388,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             } else {
                 const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
                     view, found->second.ReplacementWidth, found->second.ReplacementHeight,
-                    found->second.ReplacementLevels, effectiveDrsLodBias, isAlphaTestDissolve, is2dUi);
+                    found->second.ReplacementLevels, mSamplerPolicy, anisoClass, isAlphaTestDissolve, is2dUi);
                 uint32_t samplerSlot = 0U;
                 if (found->second.LastSamplerValid && found->second.LastSamplerKey == replSamplerKey) {
                     samplerSlot = found->second.LastSamplerSlot;
@@ -5391,8 +5454,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             return 0U;
         }
         Texture* stored = nullptr;
-        if (const DkResHandle handle =
-                UploadUpscaledResult(view, upscaledKey, ready, &stored, isAlphaTestDissolve, is2dUi)) {
+        if (const DkResHandle handle = UploadUpscaledResult(view, upscaledKey, ready, &stored, isAlphaTestDissolve,
+                                                            is2dUi, anisoClass)) {
             if (stored != nullptr) {
                 InsertTextureL1(l1Slot, contentHash, key, handle, stored);
                 publishOpaque(stored->OpaqueAlpha);
@@ -5410,7 +5473,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             }
             const PicaSamplerKey upSamplerKey = MakePicaReplacementSamplerKey(
                 view, upscaled.ReplacementWidth, upscaled.ReplacementHeight, upscaled.ReplacementLevels,
-                effectiveDrsLodBias, isAlphaTestDissolve, is2dUi);
+                mSamplerPolicy, anisoClass, isAlphaTestDissolve, is2dUi);
             uint32_t samplerSlot = 0U;
             if (upscaled.LastSamplerValid && upscaled.LastSamplerKey == upSamplerKey) {
                 samplerSlot = upscaled.LastSamplerSlot;
@@ -5500,6 +5563,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     bool packChecked = false;
     bool packNeedsResolve = false;
     bool packLegacyDeferred = false;
+    bool packUploadDeferred = false;
     ::Sm3dl::Renderer::AzaharTextureRequest deferredPackRequest{};
     if (packActive && ClassifyPicaTexture(view) == PicaTextureUse::Color) {
         auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
@@ -5593,10 +5657,11 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 if (pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && pack.Replacement != nullptr) {
                     const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
                     Texture* storedRepl = nullptr;
+                    packUploadDeferred = false;
                     if (const DkResHandle handle =
                             UploadReplacement(view, replacementKey, pack.Replacement, is2dUi,
                                               /*alreadyTimed=*/true, pack.UpgradePending, &storedRepl,
-                                              isAlphaTestDissolve)) {
+                                              isAlphaTestDissolve, anisoClass, &packUploadDeferred)) {
                         createTimer.CountAsNative = false;
                         return storedRepl != nullptr
                                    ? maybeScaleForceReplacement(*storedRepl, handle, /*canInsertL1=*/true)
@@ -5608,7 +5673,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     }
     const bool preDecodePackPending =
         packNeedsResolve || pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Pending ||
-        pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready;
+        (pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready &&
+         ResolvePicaPackPendingAfterReadyUpload(/*uploadSucceeded=*/false, packUploadDeferred));
     const auto& ct = ::Sm3dl::Renderer::GetTextureColorTransformHooks();
     ColorTransformMatch ctMatch{};
     bool ctNeedsPostDecodeMatch = false;
@@ -5681,10 +5747,11 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             if (pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && pack.Replacement != nullptr) {
                 const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
                 Texture* storedRepl = nullptr;
+                packUploadDeferred = false;
                 if (const DkResHandle handle =
                         UploadReplacement(view, replacementKey, pack.Replacement, is2dUi,
                                           /*alreadyTimed=*/true, pack.UpgradePending, &storedRepl,
-                                          isAlphaTestDissolve)) {
+                                          isAlphaTestDissolve, anisoClass, &packUploadDeferred)) {
                     createTimer.CountAsNative = false;
                     return storedRepl != nullptr
                                ? maybeScaleForceReplacement(*storedRepl, handle, /*canInsertL1=*/true)
@@ -5768,10 +5835,11 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             if (pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && pack.Replacement != nullptr) {
                 const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
                 Texture* storedRepl = nullptr;
+                packUploadDeferred = false;
                 if (const DkResHandle handle =
                         UploadReplacement(view, replacementKey, pack.Replacement, is2dUi,
                                           /*alreadyTimed=*/true, pack.UpgradePending, &storedRepl,
-                                          isAlphaTestDissolve)) {
+                                          isAlphaTestDissolve, anisoClass, &packUploadDeferred)) {
                     createTimer.CountAsNative = false;
                     return storedRepl != nullptr
                                ? maybeScaleForceReplacement(*storedRepl, handle, /*canInsertL1=*/true)
@@ -5782,7 +5850,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     }
     const bool finalPackPending =
         packNeedsResolve || pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Pending ||
-        pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready;
+        (pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready &&
+         ResolvePicaPackPendingAfterReadyUpload(/*uploadSucceeded=*/false, packUploadDeferred));
     if (finalPackPending) {
         NotePackPendingThisFrame();
     }
@@ -6644,9 +6713,13 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
 DkResHandle PicaResources::UploadReplacement(
     const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
     std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement>& replacementPtr, bool is2dUi,
-    bool alreadyTimed, bool upgradePending, Texture** storedOut, bool alphaTestCutout) {
+    bool alreadyTimed, bool upgradePending, Texture** storedOut, bool alphaTestCutout,
+    PicaAnisoClass anisoClass, bool* deferredOut) {
     if (storedOut != nullptr) {
         *storedOut = nullptr;
+    }
+    if (deferredOut != nullptr) {
+        *deferredOut = false;
     }
     if (replacementPtr == nullptr) {
         return 0U;
@@ -6725,7 +6798,7 @@ DkResHandle PicaResources::UploadReplacement(
                 Texture texture = preIt->second.Tex;
                 mPreUploadedReplacements.erase(preIt);
                 const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
-                    view, replacement.Width, replacement.Height, expectedLevels, is2dUi ? 0 : mDrsLodBiasQuarters,
+                    view, replacement.Width, replacement.Height, expectedLevels, mSamplerPolicy, anisoClass,
                     alphaTestCutout, is2dUi);
                 const uint32_t samplerSlot = SamplerSlot(replSamplerKey);
                 texture.SamplerSlot = samplerSlot;
@@ -6817,6 +6890,9 @@ DkResHandle PicaResources::UploadReplacement(
                                          mGeometryUploadBytesThisFrame, mConsecutiveOptionalDeferFrames)) {
         mOptionalUploadDeferredThisFrame = true;
         NoteReplacementUploadDeferredThisFrame();
+        if (deferredOut != nullptr) {
+            *deferredOut = true;
+        }
         return 0U;
     }
     if (!potentialStripUpload && !bypassUploadCapBase &&
@@ -6826,6 +6902,9 @@ DkResHandle PicaResources::UploadReplacement(
             mOptionalUploadDeferredThisFrame = true;
         }
         NoteReplacementUploadDeferredThisFrame();
+        if (deferredOut != nullptr) {
+            *deferredOut = true;
+        }
         return 0U;
     }
 
@@ -6855,6 +6934,9 @@ DkResHandle PicaResources::UploadReplacement(
         // Color transform setting changed while this pre-transformed decode was
         // in flight: retire the stale entry so the worker re-decodes cleanly.
         packRuntime.RetireReplacement(replacement.NativeHash, std::move(replacementPtr));
+        if (deferredOut != nullptr) {
+            *deferredOut = true;
+        }
         return 0U;
     }
     const bool runRenderThreadColorTransform = applyColorTransform && !preTransformedByWorker;
@@ -6958,6 +7040,9 @@ DkResHandle PicaResources::UploadReplacement(
                                         isBlockCompressed ? srcBlockBytes : uploadBpp,
                                         /*isBootPreUpload=*/false);
         NoteReplacementUploadDeferredThisFrame();
+        if (deferredOut != nullptr) {
+            *deferredOut = true;
+        }
         return 0U;
     }
     const bool bypassUploadCap =
@@ -6972,6 +7057,9 @@ DkResHandle PicaResources::UploadReplacement(
                                          mGeometryUploadBytesThisFrame, mConsecutiveOptionalDeferFrames)) {
         mOptionalUploadDeferredThisFrame = true;
         NoteReplacementUploadDeferredThisFrame();
+        if (deferredOut != nullptr) {
+            *deferredOut = true;
+        }
         return 0U;
     }
     if (!bypassUploadCap &&
@@ -6981,6 +7069,9 @@ DkResHandle PicaResources::UploadReplacement(
             mOptionalUploadDeferredThisFrame = true;
         }
         NoteReplacementUploadDeferredThisFrame();
+        if (deferredOut != nullptr) {
+            *deferredOut = true;
+        }
         return 0U; // the native texture is drawn this frame; the next frames upload it
     }
     // Track both per-frame upload time budget and TextureCreateNanoseconds
@@ -7083,7 +7174,7 @@ DkResHandle PicaResources::UploadReplacement(
         UploadLevel(texture, level, mips[level].Width, mips[level].Height, stagingGpu + mips[level].Offset);
     }
     const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
-        view, replacement.Width, replacement.Height, levels, is2dUi ? 0 : mDrsLodBiasQuarters, alphaTestCutout,
+        view, replacement.Width, replacement.Height, levels, mSamplerPolicy, anisoClass, alphaTestCutout,
         is2dUi);
     const uint32_t samplerSlot = SamplerSlot(replSamplerKey);
     texture.SamplerSlot = samplerSlot;
@@ -7136,7 +7227,7 @@ DkResHandle PicaResources::UploadReplacement(
 
 DkResHandle PicaResources::UploadUpscaledResult(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                                                 const Sm3dl::PicaUiUpscaleResult& upscaled, Texture** storedOut,
-                                                bool alphaTestCutout, bool is2dUi) {
+                                                bool alphaTestCutout, bool is2dUi, PicaAnisoClass anisoClass) {
     if (upscaled.Width == 0U || upscaled.Height == 0U) {
         return 0U;
     }
@@ -7328,7 +7419,7 @@ DkResHandle PicaResources::UploadUpscaledResult(const Renderer3ds::PicaTextureVi
     }
 
     const PicaSamplerKey upSamplerKey = MakePicaReplacementSamplerKey(
-        view, upscaled.Width, upscaled.Height, levels, 0, alphaTestCutout, is2dUi);
+        view, upscaled.Width, upscaled.Height, levels, mSamplerPolicy, anisoClass, alphaTestCutout, is2dUi);
     const uint32_t samplerSlot = SamplerSlot(upSamplerKey);
     texture.SamplerSlot = samplerSlot;
     texture.LastSamplerKey = upSamplerKey;
