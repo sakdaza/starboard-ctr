@@ -2,6 +2,7 @@
 #include "sm3dl/renderer/sbt_texture_cache.h"
 #include "sm3dl/renderer/texture_color_transform.h"
 #include "fast/backends/gfx_deko3d.h"
+#include "fast/backends/gfx_deko3d_ui_plan.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -14,6 +15,7 @@
 #include <iomanip>
 #include <sstream>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -7600,6 +7602,78 @@ TEST(Sm3dlAzaharTexturePack, DownscaleHalfAlphaWeightedFastPathMatchesReference)
                 const std::vector<uint8_t> expected = refDownscale(src, w, h, ch);
                 EXPECT_EQ(got, expected);
             }
+        }
+    }
+}
+
+TEST(Sm3dlAzaharTexturePack, RowBandedCustomUiMipGenMatchesFullImageBitExact) {
+    using Fast::Deko3d::UiCustomMipStripPlan;
+    using Sm3dl::Renderer::DownscaleRgba8HalfAlphaWeighted;
+
+    uint32_t rng = 0x5A17C0DEU;
+    const auto nextU8 = [&]() noexcept -> uint8_t {
+        rng = rng * 1664525U + 1013904223U;
+        return static_cast<uint8_t>(rng >> 24U);
+    };
+
+    const std::array<std::pair<uint32_t, uint32_t>, 4> sizes = {{
+        {256U, 192U},
+        {512U, 256U},
+        {64U, 64U},
+        {64U, 32U},
+    }};
+    for (const auto& [w, h] : sizes) {
+        std::vector<uint8_t> mip0(static_cast<size_t>(w) * h * 4U);
+        for (uint32_t y = 0U; y < h; ++y) {
+            for (uint32_t x = 0U; x < w; ++x) {
+                const size_t o = (static_cast<size_t>(y) * w + x) * 4U;
+                mip0[o + 0U] = nextU8();
+                mip0[o + 1U] = nextU8();
+                mip0[o + 2U] = nextU8();
+                const uint32_t tile = ((x / 4U) + (y / 4U)) % 4U;
+                mip0[o + 3U] = (tile == 0U) ? 255U : ((tile == 1U) ? 0U : ((tile == 2U) ? 128U : nextU8()));
+            }
+        }
+
+        const uint8_t mips = Fast::Deko3d::UiCustomTextureMipLevels(w, h);
+        ASSERT_GT(mips, 1U);
+        UiCustomMipStripPlan plan{};
+        ASSERT_TRUE(plan.Init(w, h, mips));
+
+        // Full-image reference mip chain.
+        std::array<std::vector<uint8_t>, 2> refMips;
+        for (uint8_t lvl = 1U; lvl < plan.Layout.MipLevels; ++lvl) {
+            refMips[lvl - 1U].resize(plan.Layout.Bytes[lvl]);
+            const uint8_t* prev = (lvl == 1U) ? mip0.data() : refMips[lvl - 2U].data();
+            DownscaleRgba8HalfAlphaWeighted(prev, plan.Layout.Width[lvl - 1U], plan.Layout.Height[lvl - 1U],
+                                            refMips[lvl - 1U].data());
+        }
+
+        // Row-banded incremental mip chain with small band budget (forces multiple bands per mip).
+        std::array<std::vector<uint8_t>, 2> bandedMips;
+        uint32_t bands = 0U;
+        while (!plan.IsMipGenDone()) {
+            uint8_t dstLvl = 1U;
+            uint32_t dstY = 0U;
+            uint32_t dstRows = 0U;
+            uint32_t srcY = 0U;
+            uint32_t srcRows = 0U;
+            ASSERT_TRUE(plan.PeekNextMipGenBand(/*maxOutputPixels=*/256U, dstLvl, dstY, dstRows, srcY, srcRows));
+            auto& dstVec = bandedMips[dstLvl - 1U];
+            if (dstVec.size() < plan.Layout.Bytes[dstLvl]) {
+                dstVec.resize(plan.Layout.Bytes[dstLvl], 0xAAU);
+            }
+            const uint8_t* srcBase = (dstLvl == 1U) ? mip0.data() : bandedMips[dstLvl - 2U].data();
+            const uint32_t srcW = plan.Layout.Width[dstLvl - 1U];
+            const uint32_t dstW = plan.Layout.Width[dstLvl];
+            DownscaleRgba8HalfAlphaWeighted(srcBase + static_cast<size_t>(srcY) * srcW * 4U, srcW, srcRows,
+                                            dstVec.data() + static_cast<size_t>(dstY) * dstW * 4U);
+            plan.AdvanceMipGenBand(dstRows);
+            ++bands;
+        }
+        EXPECT_GT(bands, 1U);
+        for (uint8_t lvl = 1U; lvl < plan.Layout.MipLevels; ++lvl) {
+            EXPECT_EQ(bandedMips[lvl - 1U], refMips[lvl - 1U]);
         }
     }
 }

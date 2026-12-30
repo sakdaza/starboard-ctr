@@ -423,12 +423,16 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     void InitUi();
     void ShutdownUi();
     void SyncCustomImGuiTextures();
+    void IngestCustomImGuiTextures(bool allowImmediate);
+    void StepCustomImGuiTextureUploads();
     // Frees what the GPU can no longer read (BeginFrame of a device frame).
     void CollectUiRetired();
     void RetireUi(const Deko3d::PicaResources::ImageSlabBlock& allocation, uint32_t imageSlot);
     UiTexture* SelectedUiTexture();
     bool UploadUiTexture(UiTexture& texture, const uint8_t* rgba8, uint32_t width, uint32_t height,
                          uint8_t mipLevels = 1U);
+    bool TryUploadCustomUiTextureImmediate(UiTexture& texture, const uint8_t* rgba8, uint32_t width, uint32_t height,
+                                           uint8_t mipLevels, uint32_t totalStagingBytes);
     // Records one triangle list on the window (vertices in the UI layout).
     bool RecordUiDraw(const float* vertices, size_t floats, size_t vertexCount, Deko3d::UiVertexLayout layout,
                       const UiTexture* texture, const Deko3d::UiRect& viewport, const Deko3d::UiRect& scissor,
@@ -868,6 +872,29 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     uint64_t mCustomImGuiSyncedGen = 0U;
     std::unordered_map<uint32_t, uint32_t> mCustomImGuiTexIds;
     std::unordered_map<uint32_t, DkResHandle> mCustomImGuiHandles;
+    struct PendingCustomUiUpload {
+        uint32_t Key = 0U;
+        uint32_t Width = 0U;
+        uint32_t Height = 0U;
+        uint8_t MipLevels = 1U;
+        Deko3d::UiCustomMipStripPlan Plan{};
+        std::vector<uint8_t> Mip0;
+        std::array<std::vector<uint8_t>, 2> GeneratedMips{};
+        DkImageLayout Layout{};
+        uint32_t ImageBytes = 0U;
+        uint32_t ImageAlignment = 256U;
+        bool WaitingForBlock = false;
+        bool WaitingForSlab = false;
+        uint64_t BlockToken = 0U;
+        Deko3d::PicaResources::ImageSlabBlock Allocation{};
+        DkImage Image{};
+        uint32_t ImageSlot = Deko3d::PicaResources::kMaxImages;
+    };
+    void AbandonPendingCustomUiUpload(PendingCustomUiUpload& entry, bool retireForGpu) noexcept;
+    std::vector<PendingCustomUiUpload> mPendingCustomUiUploads;
+    uint64_t mCustomUiImmediateBudgetFrame = ~uint64_t{0};
+    uint32_t mCustomUiImmediateBytesThisFrame = 0U;
+    uint64_t mCustomUiStripStepFrame = ~uint64_t{0};
     std::vector<float> mImGuiVertices;
     int mCurrentFramebuffer = 0;
     bool mWindowBound = false;

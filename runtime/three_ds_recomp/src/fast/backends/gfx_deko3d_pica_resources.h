@@ -449,6 +449,22 @@ class PicaResources {
 
     ImageSlabBlock AllocateImageBlock(uint32_t bytes, uint32_t alignment, const char* what);
     ImageSlabBlock TryAllocateImageBlockNonBlocking(uint32_t bytes, uint32_t alignment) noexcept;
+    void RequestSlabPrewarmIfNeeded() noexcept { NotifySlabPrewarmer(); }
+    void PollSlabPrewarms() noexcept { PollAsyncSlabPrewarms(); }
+    [[nodiscard]] bool SlabPrewarmFailed() const noexcept { return mSlabPrewarmFailed; }
+    [[nodiscard]] bool CanWaitOnImageSlabPrewarm(uint32_t bytes) const noexcept {
+        if (mSlabPrewarmFailed || bytes == 0U || bytes > kImageSlabMaxAlloc) {
+            return false;
+        }
+        const uint8_t tier = bytes > kHugeImageThreshold ? 2U : (bytes >= kLargeImageThreshold ? 1U : 0U);
+        return tier < 2U ? (mTargetReadySmallSlabs > 0U) : (mTargetReadyHugeSlabs > 0U);
+    }
+    // Carves a 256-byte-aligned CPU-cached slice from the shared prewarmed
+    // strip staging ring (2 MiB/slot) for the current frame. Returns false if
+    // the ring is still warming up or this frame's slot cannot fit `bytes`.
+    bool TryAcquireStripStagingSlice(uint32_t bytes, uint8_t*& cpuOut, DkGpuAddr& gpuOut, DkMemBlock& blockOut,
+                                     uint32_t& blockOffsetOut) noexcept;
+    [[nodiscard]] bool StripStagingFailed() const noexcept { return mStripStagingFailed; }
     bool AcquireLargeStaging(uint32_t bytes, const char* what, void*& outCpu, DkGpuAddr& outGpu,
                              DkMemBlock& outBlock, uint32_t* outFlushOffset = nullptr);
     // Destroys the pooled staging blocks no frame in flight can still read;

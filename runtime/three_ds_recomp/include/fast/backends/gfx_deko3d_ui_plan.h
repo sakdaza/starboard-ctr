@@ -208,4 +208,185 @@ ImGuiVertexToUi(float px, float py, float u, float v, uint32_t rgba, float displ
     return key;
 }
 
+// ---- budgeted non-blocking custom ImGui RGBA8 upload planner ----------------
+//
+// Large custom ImGui / title-overlay atlases (e.g. 1024x1024 or 2048x2048
+// 3-mip RGBA8 = 5..21 MiB) previously stalled Core 2 for ~100-155 ms between
+// AcquireWindow and SubmitTail via synchronous MakeBlock + CPU mipgen +
+// AcquireLargeStaging + cache flush. Routing them through async block
+// allocation + incremental row-banded mipgen + shared strip-ring copies in
+// EnsureFrame keeps every frame well within budget and avoids permanent
+// multi-MiB staging allocations.
+inline constexpr uint32_t kUiCustomImmediateMaxBytes = 256U << 10;
+inline constexpr uint32_t kUiCustomImmediateFrameBudgetBytes = 512U << 10;
+inline constexpr uint32_t kUiCustomStripTargetBytes = 512U << 10;
+inline constexpr uint32_t kUiCustomStripFallbackMaxBytes = 256U << 10;
+inline constexpr uint32_t kUiCustomStripFrameBudgetBytes = 1U << 20;
+inline constexpr uint64_t kUiCustomStripFrameBudgetNs = 1'200'000ULL;
+inline constexpr uint32_t kUiCustomMipGenRowBandPixels = 131072U;
+
+struct UiCustomMipLevelLayout {
+    uint8_t MipLevels = 1U;
+    std::array<uint32_t, 3> Width{};
+    std::array<uint32_t, 3> Height{};
+    std::array<uint32_t, 3> Bytes{};
+    std::array<uint32_t, 3> AlignedOffsets{};
+    uint32_t TotalStagingBytes = 0U;
+    uint32_t TotalPixelBytes = 0U;
+};
+
+[[nodiscard]] constexpr UiCustomMipLevelLayout PlanUiCustomMipLevels(uint32_t width, uint32_t height,
+                                                                     uint8_t requestedMipLevels) noexcept {
+    UiCustomMipLevelLayout out{};
+    if (width == 0U || height == 0U) {
+        out.MipLevels = 0U;
+        return out;
+    }
+    const uint8_t levels = requestedMipLevels < 1U ? uint8_t{1U}
+                                                   : (requestedMipLevels > 3U ? uint8_t{3U} : requestedMipLevels);
+    out.MipLevels = levels;
+    uint32_t alignedTotal = 0U;
+    uint32_t pixelTotal = 0U;
+    for (uint8_t lvl = 0U; lvl < levels; ++lvl) {
+        const uint32_t w = (lvl == 0U) ? width : (out.Width[lvl - 1U] > 1U ? (out.Width[lvl - 1U] >> 1U) : 1U);
+        const uint32_t h = (lvl == 0U) ? height : (out.Height[lvl - 1U] > 1U ? (out.Height[lvl - 1U] >> 1U) : 1U);
+        const uint32_t bytes = w * h * 4U;
+        const uint32_t off = (lvl == 0U) ? 0U : ((alignedTotal + 255U) & ~uint32_t{255U});
+        out.Width[lvl] = w;
+        out.Height[lvl] = h;
+        out.Bytes[lvl] = bytes;
+        out.AlignedOffsets[lvl] = off;
+        alignedTotal = off + bytes;
+        pixelTotal += bytes;
+    }
+    out.TotalStagingBytes = alignedTotal;
+    out.TotalPixelBytes = pixelTotal;
+    return out;
+}
+
+[[nodiscard]] constexpr bool ShouldUploadCustomUiTextureImmediately(
+    uint32_t totalStagingBytes, uint32_t immediateUsedBytesThisFrame, bool hasNonBlockingImageBlock) noexcept {
+    if (!hasNonBlockingImageBlock || totalStagingBytes == 0U) {
+        return false;
+    }
+    if (totalStagingBytes > kUiCustomImmediateMaxBytes) {
+        return false;
+    }
+    return immediateUsedBytesThisFrame <= kUiCustomImmediateFrameBudgetBytes &&
+           totalStagingBytes <= (kUiCustomImmediateFrameBudgetBytes - immediateUsedBytesThisFrame);
+}
+
+// Incremental state machine for generating RGBA8 mips (levels 1..MipLevels-1)
+// in bounded horizontal bands and copying Mip0..Mip(N-1) in bounded strips.
+struct UiCustomMipStripPlan {
+    UiCustomMipLevelLayout Layout{};
+    uint8_t MipGenLevel = 1U;
+    uint32_t MipGenY = 0U;
+    uint8_t CopyLevel = 0U;
+    uint32_t CopyY = 0U;
+    uint32_t StripsSubmitted = 0U;
+
+    [[nodiscard]] constexpr bool Init(uint32_t width, uint32_t height, uint8_t requestedMipLevels) noexcept {
+        if (width == 0U || height == 0U || width > 2048U || height > 2048U) {
+            return false;
+        }
+        Layout = PlanUiCustomMipLevels(width, height, requestedMipLevels);
+        MipGenLevel = 1U;
+        MipGenY = 0U;
+        CopyLevel = 0U;
+        CopyY = 0U;
+        StripsSubmitted = 0U;
+        return Layout.MipLevels >= 1U;
+    }
+
+    [[nodiscard]] constexpr bool IsMipGenDone() const noexcept {
+        return MipGenLevel >= Layout.MipLevels;
+    }
+
+    [[nodiscard]] constexpr bool IsCopyDone() const noexcept {
+        return CopyLevel >= Layout.MipLevels;
+    }
+
+    // Returns the next horizontal output band for mip generation (dstLevel in
+    // 1..MipLevels-1). Each output row y depends strictly on source rows 2*y
+    // and 2*y+1 (clamped when srcH == 1), matching full-image downscale bit-for-bit.
+    [[nodiscard]] constexpr bool PeekNextMipGenBand(uint32_t maxOutputPixels, uint8_t& outDstLevel,
+                                                    uint32_t& outDstY, uint32_t& outDstRows,
+                                                    uint32_t& outSrcY, uint32_t& outSrcRows) const noexcept {
+        if (IsMipGenDone()) {
+            return false;
+        }
+        const uint32_t dstW = Layout.Width[MipGenLevel];
+        const uint32_t dstH = Layout.Height[MipGenLevel];
+        const uint32_t srcH = Layout.Height[MipGenLevel - 1U];
+        if (dstW == 0U || dstH == 0U || MipGenY >= dstH) {
+            return false;
+        }
+        const uint32_t budgetPx = maxOutputPixels > 0U ? maxOutputPixels : dstW;
+        const uint32_t maxRows = budgetPx >= dstW ? (budgetPx / dstW) : 1U;
+        const uint32_t remRows = dstH - MipGenY;
+        const uint32_t dstRows = remRows < maxRows ? remRows : maxRows;
+        const uint32_t srcY = srcH == 1U ? 0U : (MipGenY * 2U);
+        const uint32_t srcRows = srcH == 1U ? 1U : std::min<uint32_t>(dstRows * 2U, srcH - srcY);
+        outDstLevel = MipGenLevel;
+        outDstY = MipGenY;
+        outDstRows = dstRows;
+        outSrcY = srcY;
+        outSrcRows = srcRows;
+        return true;
+    }
+
+    constexpr void AdvanceMipGenBand(uint32_t dstRows) noexcept {
+        if (IsMipGenDone() || dstRows == 0U) {
+            return;
+        }
+        const uint32_t dstH = Layout.Height[MipGenLevel];
+        if (dstRows >= dstH - MipGenY) {
+            ++MipGenLevel;
+            MipGenY = 0U;
+        } else {
+            MipGenY += dstRows;
+        }
+    }
+
+    // Returns the next horizontal strip to copy into the GPU image.
+    [[nodiscard]] constexpr bool PeekNextCopyStrip(uint32_t maxStripBytes, uint8_t& outLevel, uint32_t& outY,
+                                                   uint32_t& outRows, uint32_t& outByteSize) const noexcept {
+        if (IsCopyDone()) {
+            return false;
+        }
+        const uint32_t w = Layout.Width[CopyLevel];
+        const uint32_t h = Layout.Height[CopyLevel];
+        if (w == 0U || h == 0U || CopyY >= h) {
+            return false;
+        }
+        const uint32_t rowBytes = w * 4U;
+        if (rowBytes == 0U) {
+            return false;
+        }
+        const uint32_t maxRows = maxStripBytes >= rowBytes ? (maxStripBytes / rowBytes) : 1U;
+        const uint32_t remRows = h - CopyY;
+        const uint32_t rows = remRows < maxRows ? remRows : maxRows;
+        outLevel = CopyLevel;
+        outY = CopyY;
+        outRows = rows;
+        outByteSize = rows * rowBytes;
+        return true;
+    }
+
+    constexpr void AdvanceCopyStrip(uint32_t rows) noexcept {
+        if (IsCopyDone() || rows == 0U) {
+            return;
+        }
+        ++StripsSubmitted;
+        const uint32_t h = Layout.Height[CopyLevel];
+        if (rows >= h - CopyY) {
+            ++CopyLevel;
+            CopyY = 0U;
+        } else {
+            CopyY += rows;
+        }
+    }
+};
+
 } // namespace Fast::Deko3d

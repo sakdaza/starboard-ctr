@@ -133,7 +133,125 @@ void Deko3dRenderImGuiDrawData(const ImDrawData* data) {
     }
 }
 
-void GfxRenderingAPIDeko3d::SyncCustomImGuiTextures() {
+void GfxRenderingAPIDeko3d::AbandonPendingCustomUiUpload(PendingCustomUiUpload& entry,
+                                                          bool retireForGpu) noexcept {
+    if (entry.BlockToken != 0U) {
+        mDevice.AbandonBlockAsync(entry.BlockToken);
+        entry.BlockToken = 0U;
+    }
+    if (entry.Allocation.Valid()) {
+        if (retireForGpu && entry.Plan.StripsSubmitted != 0U) {
+            RetireUi(entry.Allocation, entry.ImageSlot);
+        } else {
+            mResources.FreeImageBlock(entry.Allocation);
+            mResources.FreeImageSlot(entry.ImageSlot);
+        }
+        entry.Allocation = {};
+        entry.ImageSlot = PicaResources::kMaxImages;
+    } else if (entry.ImageSlot < PicaResources::kMaxImages) {
+        mResources.FreeImageSlot(entry.ImageSlot);
+        entry.ImageSlot = PicaResources::kMaxImages;
+    }
+    entry.WaitingForBlock = false;
+    entry.WaitingForSlab = false;
+    entry.Mip0.clear();
+    entry.Mip0.shrink_to_fit();
+    for (auto& mip : entry.GeneratedMips) {
+        mip.clear();
+        mip.shrink_to_fit();
+    }
+}
+
+bool GfxRenderingAPIDeko3d::TryUploadCustomUiTextureImmediate(UiTexture& texture, const uint8_t* rgba8, uint32_t width,
+                                                              uint32_t height, uint8_t mipLevels,
+                                                              uint32_t totalStagingBytes) {
+    if (!mDeviceReady || rgba8 == nullptr || width == 0U || height == 0U || totalStagingBytes == 0U ||
+        totalStagingBytes > kUiCustomImmediateMaxBytes) {
+        return false;
+    }
+    const UiCustomMipLevelLayout mipLayout = PlanUiCustomMipLevels(width, height, mipLevels);
+    if (mipLayout.MipLevels == 0U || mipLayout.TotalStagingBytes != totalStagingBytes) {
+        return false;
+    }
+    const bool reuseTarget = texture.Allocation.Valid() && texture.Width == width && texture.Height == height &&
+                             texture.MipLevels == mipLayout.MipLevels && texture.ImageSlot < PicaResources::kMaxImages;
+    PicaResources::ImageSlabBlock newAlloc{};
+    DkImage newImage{};
+    uint32_t newSlot = PicaResources::kMaxImages;
+    if (!reuseTarget) {
+        DkImageLayoutMaker maker;
+        dkImageLayoutMakerDefaults(&maker, mDevice.Handle());
+        maker.format = DkImageFormat_RGBA8_Unorm;
+        maker.dimensions[0] = width;
+        maker.dimensions[1] = height;
+        maker.mipLevels = mipLayout.MipLevels;
+        if (PicaDekoTileHeightShift(height) != PicaDekoDefaultTileHeightShift(height)) {
+            maker.flags |= DkImageFlags_CustomTileSize;
+            maker.tileSize = static_cast<DkTileSize>(PicaDekoTileHeightShift(height));
+        }
+        DkImageLayout layout;
+        dkImageLayoutInitialize(&layout, &maker);
+        const uint64_t imageSize64 = dkImageLayoutGetSize(&layout);
+        const uint32_t imageAlign = static_cast<uint32_t>(dkImageLayoutGetAlignment(&layout));
+        if (imageSize64 == 0U || imageSize64 > PicaResources::kImageSlabMaxAlloc) {
+            return false;
+        }
+        newAlloc = mResources.TryAllocateImageBlockNonBlocking(static_cast<uint32_t>(imageSize64), imageAlign);
+        if (!newAlloc.Valid()) {
+            return false;
+        }
+        newSlot = mResources.AllocateImageSlot();
+        if (newSlot >= PicaResources::kMaxImages) {
+            mResources.FreeImageBlock(newAlloc);
+            return false;
+        }
+        dkImageInitialize(&newImage, &layout, newAlloc.Memory, newAlloc.Offset());
+    }
+    const StreamSpan stream = mDevice.Stream(totalStagingBytes, 256U);
+    if (stream.Cpu == nullptr) {
+        if (!reuseTarget) {
+            mResources.FreeImageBlock(newAlloc);
+            mResources.FreeImageSlot(newSlot);
+        }
+        return false;
+    }
+    std::array<std::vector<uint8_t>, 2> generatedMips;
+    for (uint8_t lvl = 1U; lvl < mipLayout.MipLevels; ++lvl) {
+        generatedMips[lvl - 1U].resize(mipLayout.Bytes[lvl]);
+        const uint8_t* prevPixels = (lvl == 1U) ? rgba8 : generatedMips[lvl - 2U].data();
+        ::Sm3dl::Renderer::DownscaleRgba8HalfAlphaWeighted(
+            prevPixels, mipLayout.Width[lvl - 1U], mipLayout.Height[lvl - 1U], generatedMips[lvl - 1U].data());
+    }
+    auto* dstBase = static_cast<uint8_t*>(stream.Cpu);
+    std::memcpy(dstBase, rgba8, mipLayout.Bytes[0]);
+    for (uint8_t lvl = 1U; lvl < mipLayout.MipLevels; ++lvl) {
+        std::memcpy(dstBase + mipLayout.AlignedOffsets[lvl], generatedMips[lvl - 1U].data(), mipLayout.Bytes[lvl]);
+    }
+    if (!reuseTarget) {
+        RetireUi(texture.Allocation, texture.ImageSlot);
+        texture.Allocation = newAlloc;
+        texture.Image = newImage;
+        texture.ImageSlot = newSlot;
+        texture.Width = width;
+        texture.Height = height;
+        texture.MipLevels = mipLayout.MipLevels;
+        ++mCounters.UiTexturesCreated;
+    }
+    for (uint8_t lvl = 0U; lvl < mipLayout.MipLevels; ++lvl) {
+        DkImageView view;
+        dkImageViewDefaults(&view, &texture.Image);
+        view.mipLevelOffset = lvl;
+        view.mipLevelCount = 1U;
+        const DkCopyBuf copy = {stream.Gpu + mipLayout.AlignedOffsets[lvl], 0U, 0U};
+        const DkImageRect rect = {0U, 0U, 0U, mipLayout.Width[lvl], mipLayout.Height[lvl], 1U};
+        dkCmdBufCopyBufferToImage(mDevice.Cmd(), &copy, &view, &rect, 0U);
+    }
+    mResources.NoteImageUploaded();
+    mResources.WriteImageDescriptor(texture.ImageSlot, texture.Image);
+    return true;
+}
+
+void GfxRenderingAPIDeko3d::IngestCustomImGuiTextures(bool allowImmediate) {
     auto& store = CustomImGuiTextures();
     const uint64_t currentGen = store.DirtyGeneration.load(std::memory_order_acquire);
     if (currentGen == mCustomImGuiSyncedGen) {
@@ -166,48 +284,354 @@ void GfxRenderingAPIDeko3d::SyncCustomImGuiTextures() {
             ++it;
         }
     }
+    mCustomImGuiSyncedGen = snapshotGen;
+
+    const auto erasePendingForKey = [&](uint32_t key) {
+        for (size_t i = 0U; i < mPendingCustomUiUploads.size();) {
+            if (mPendingCustomUiUploads[i].Key == key) {
+                AbandonPendingCustomUiUpload(mPendingCustomUiUploads[i], /*retireForGpu=*/true);
+                mPendingCustomUiUploads.erase(mPendingCustomUiUploads.begin() + static_cast<std::ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+        }
+    };
+
     // Perform all GPU allocation, staging copy, and descriptor updates outside
     // store.Mutex so Core 0 never blocks inside RegisterTitleOverlayTextureMove
-    // while large UI atlases upload on the render thread.
+    // while large UI atlases upload asynchronously on Core 2.
     for (const uint32_t key : deletedKeys) {
+        erasePendingForKey(key);
         mCustomImGuiHandles.erase(key);
         if (const auto idIt = mCustomImGuiTexIds.find(key); idIt != mCustomImGuiTexIds.end()) {
             DeleteTexture(idIt->second);
             mCustomImGuiTexIds.erase(idIt);
         }
     }
-    bool allUploaded = true;
-    std::vector<PendingUpload> failedUploads;
-    for (auto& pending : uploads) {
-        uint32_t& uiTexId = mCustomImGuiTexIds[pending.Key];
-        if (uiTexId == 0U) {
-            uiTexId = NewTexture();
-        }
-        UiTexture& tex = mUiTextures[uiTexId];
-        const uint8_t mipLevels = UiCustomTextureMipLevels(pending.Width, pending.Height);
-        tex.Sampler = UiCustomTextureSamplerKey(mipLevels);
-        if (UploadUiTexture(tex, pending.Rgba8.data(), pending.Width, pending.Height, mipLevels)) {
-            mCustomImGuiHandles[pending.Key] =
-                dkMakeTextureHandle(tex.ImageSlot, mResources.SamplerSlot(tex.Sampler));
-        } else {
-            allUploaded = false;
-            failedUploads.push_back(std::move(pending));
-        }
+
+    const uint64_t frame = mDevice.Frame();
+    if (mCustomUiImmediateBudgetFrame != frame) {
+        mCustomUiImmediateBudgetFrame = frame;
+        mCustomUiImmediateBytesThisFrame = 0U;
     }
-    if (!failedUploads.empty()) {
-        std::lock_guard<std::mutex> lock(store.Mutex);
-        for (auto& failed : failedUploads) {
-            if (const auto it = store.Entries.find(failed.Key);
-                it != store.Entries.end() && !it->second.Deleted && !it->second.Dirty) {
-                it->second.PendingRgba8 = std::move(failed.Rgba8);
-                it->second.Width = failed.Width;
-                it->second.Height = failed.Height;
-                it->second.Dirty = true;
+
+    for (auto& pending : uploads) {
+        erasePendingForKey(pending.Key);
+        const uint8_t mipLevels = UiCustomTextureMipLevels(pending.Width, pending.Height);
+        const UiCustomMipLevelLayout mipLayout = PlanUiCustomMipLevels(pending.Width, pending.Height, mipLevels);
+        if (mipLayout.MipLevels == 0U || pending.Rgba8.size() < mipLayout.Bytes[0]) {
+            ++mCounters.UiTextureFailures;
+            continue;
+        }
+        if (allowImmediate && mDevice.FrameOpen() &&
+            ShouldUploadCustomUiTextureImmediately(mipLayout.TotalStagingBytes, mCustomUiImmediateBytesThisFrame,
+                                                   true)) {
+            uint32_t& uiTexId = mCustomImGuiTexIds[pending.Key];
+            if (uiTexId == 0U) {
+                uiTexId = NewTexture();
+            }
+            UiTexture& tex = mUiTextures[uiTexId];
+            tex.Sampler = UiCustomTextureSamplerKey(mipLayout.MipLevels);
+            if (TryUploadCustomUiTextureImmediate(tex, pending.Rgba8.data(), pending.Width, pending.Height,
+                                                  mipLayout.MipLevels, mipLayout.TotalStagingBytes)) {
+                mCustomImGuiHandles[pending.Key] =
+                    dkMakeTextureHandle(tex.ImageSlot, mResources.SamplerSlot(tex.Sampler));
+                mCustomUiImmediateBytesThisFrame += mipLayout.TotalStagingBytes;
+                continue;
             }
         }
-    } else if (allUploaded) {
-        mCustomImGuiSyncedGen = snapshotGen;
+
+        // Route multi-MiB or over-budget custom UI textures through non-blocking
+        // async block allocation + incremental row-banded mipgen + strip-ring
+        // copies in EnsureFrame (before AcquireWindow), keeping any existing
+        // live handle visible until the final strip completes.
+        PendingCustomUiUpload entry{};
+        entry.Key = pending.Key;
+        entry.Width = pending.Width;
+        entry.Height = pending.Height;
+        entry.MipLevels = mipLayout.MipLevels;
+        if (!entry.Plan.Init(pending.Width, pending.Height, mipLayout.MipLevels)) {
+            ++mCounters.UiTextureFailures;
+            continue;
+        }
+        entry.Mip0 = std::move(pending.Rgba8);
+
+        DkImageLayoutMaker maker;
+        dkImageLayoutMakerDefaults(&maker, mDevice.Handle());
+        maker.format = DkImageFormat_RGBA8_Unorm;
+        maker.dimensions[0] = entry.Width;
+        maker.dimensions[1] = entry.Height;
+        maker.mipLevels = entry.MipLevels;
+        if (PicaDekoTileHeightShift(entry.Height) != PicaDekoDefaultTileHeightShift(entry.Height)) {
+            maker.flags |= DkImageFlags_CustomTileSize;
+            maker.tileSize = static_cast<DkTileSize>(PicaDekoTileHeightShift(entry.Height));
+        }
+        dkImageLayoutInitialize(&entry.Layout, &maker);
+        const uint64_t imageSize64 = dkImageLayoutGetSize(&entry.Layout);
+        const uint32_t imageAlign = static_cast<uint32_t>(dkImageLayoutGetAlignment(&entry.Layout));
+        if (imageSize64 == 0U || imageSize64 > 0xFFFFFFFFULL - DK_MEMBLOCK_ALIGNMENT) {
+            ++mCounters.UiTextureFailures;
+            continue;
+        }
+        entry.ImageBytes = static_cast<uint32_t>(imageSize64);
+        entry.ImageAlignment = std::max<uint32_t>(imageAlign, 256U);
+
+        if (entry.ImageBytes <= PicaResources::kImageSlabMaxAlloc) {
+            entry.Allocation = mResources.TryAllocateImageBlockNonBlocking(entry.ImageBytes, entry.ImageAlignment);
+            if (entry.Allocation.Valid()) {
+                entry.ImageSlot = mResources.AllocateImageSlot();
+                if (entry.ImageSlot >= PicaResources::kMaxImages) {
+                    mResources.FreeImageBlock(entry.Allocation);
+                    entry.Allocation = {};
+                    ++mCounters.UiTextureFailures;
+                    continue;
+                }
+                dkImageInitialize(&entry.Image, &entry.Layout, entry.Allocation.Memory, entry.Allocation.Offset());
+            } else if (mResources.CanWaitOnImageSlabPrewarm(entry.ImageBytes)) {
+                entry.WaitingForSlab = true;
+                mResources.RequestSlabPrewarmIfNeeded();
+            } else {
+                entry.BlockToken = mDevice.RequestBlockAsync(
+                    AlignUp(entry.ImageBytes, DK_MEMBLOCK_ALIGNMENT),
+                    DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "ui texture");
+                if (entry.BlockToken == 0U) {
+                    ++mCounters.UiTextureFailures;
+                    continue;
+                }
+                entry.WaitingForBlock = true;
+            }
+        } else {
+            entry.BlockToken = mDevice.RequestBlockAsync(
+                AlignUp(entry.ImageBytes, DK_MEMBLOCK_ALIGNMENT),
+                DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "ui texture");
+            if (entry.BlockToken == 0U) {
+                ++mCounters.UiTextureFailures;
+                continue;
+            }
+            entry.WaitingForBlock = true;
+        }
+        mPendingCustomUiUploads.push_back(std::move(entry));
     }
+}
+
+void GfxRenderingAPIDeko3d::StepCustomImGuiTextureUploads() {
+    if (!mDeviceReady || !mDevice.FrameOpen()) {
+        return;
+    }
+    const uint64_t frame = mDevice.Frame();
+    if (mCustomUiStripStepFrame == frame) {
+        return;
+    }
+    mCustomUiStripStepFrame = frame;
+    IngestCustomImGuiTextures(/*allowImmediate=*/true);
+    if (mPendingCustomUiUploads.empty()) {
+        return;
+    }
+
+    // 1. Poll non-blocking async image block and prewarmed slab completions.
+    mResources.PollSlabPrewarms();
+    for (size_t i = 0U; i < mPendingCustomUiUploads.size();) {
+        PendingCustomUiUpload& entry = mPendingCustomUiUploads[i];
+        if (entry.WaitingForBlock) {
+            const auto polled = mDevice.PollBlockAsync(entry.BlockToken);
+            if (polled.State == PicaBlockRequestState::Ready) {
+                entry.BlockToken = 0U;
+                entry.WaitingForBlock = false;
+                if (polled.Block == nullptr) {
+                    AbandonPendingCustomUiUpload(entry, /*retireForGpu=*/false);
+                    mPendingCustomUiUploads.erase(mPendingCustomUiUploads.begin() + static_cast<std::ptrdiff_t>(i));
+                    ++mCounters.UiTextureFailures;
+                    continue;
+                }
+                entry.ImageSlot = mResources.AllocateImageSlot();
+                if (entry.ImageSlot >= PicaResources::kMaxImages) {
+                    mResources.ReleaseMemBlock(polled.Block);
+                    AbandonPendingCustomUiUpload(entry, /*retireForGpu=*/false);
+                    mPendingCustomUiUploads.erase(mPendingCustomUiUploads.begin() + static_cast<std::ptrdiff_t>(i));
+                    ++mCounters.UiTextureFailures;
+                    continue;
+                }
+                entry.Allocation = {polled.Block, {}, 0U};
+                dkImageInitialize(&entry.Image, &entry.Layout, polled.Block, 0U);
+            } else if (polled.State == PicaBlockRequestState::Failed ||
+                       polled.State == PicaBlockRequestState::Invalid) {
+                entry.BlockToken = 0U;
+                entry.WaitingForBlock = false;
+                AbandonPendingCustomUiUpload(entry, /*retireForGpu=*/false);
+                mPendingCustomUiUploads.erase(mPendingCustomUiUploads.begin() + static_cast<std::ptrdiff_t>(i));
+                ++mCounters.UiTextureFailures;
+                continue;
+            }
+        } else if (entry.WaitingForSlab) {
+            if (!mResources.CanWaitOnImageSlabPrewarm(entry.ImageBytes)) {
+                entry.WaitingForSlab = false;
+                entry.BlockToken = mDevice.RequestBlockAsync(
+                    AlignUp(entry.ImageBytes, DK_MEMBLOCK_ALIGNMENT),
+                    DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "ui texture");
+                if (entry.BlockToken == 0U) {
+                    AbandonPendingCustomUiUpload(entry, /*retireForGpu=*/false);
+                    mPendingCustomUiUploads.erase(mPendingCustomUiUploads.begin() + static_cast<std::ptrdiff_t>(i));
+                    ++mCounters.UiTextureFailures;
+                    continue;
+                }
+                entry.WaitingForBlock = true;
+            } else {
+                entry.Allocation = mResources.TryAllocateImageBlockNonBlocking(entry.ImageBytes, entry.ImageAlignment);
+                if (entry.Allocation.Valid()) {
+                    entry.WaitingForSlab = false;
+                    entry.ImageSlot = mResources.AllocateImageSlot();
+                    if (entry.ImageSlot >= PicaResources::kMaxImages) {
+                        AbandonPendingCustomUiUpload(entry, /*retireForGpu=*/false);
+                        mPendingCustomUiUploads.erase(mPendingCustomUiUploads.begin() + static_cast<std::ptrdiff_t>(i));
+                        ++mCounters.UiTextureFailures;
+                        continue;
+                    }
+                    dkImageInitialize(&entry.Image, &entry.Layout, entry.Allocation.Memory, entry.Allocation.Offset());
+                }
+            }
+        }
+        ++i;
+    }
+
+    // 2. Advance incremental row-banded mip generation (overlaps async block
+    // allocation) and bounded strip copies via the shared strip staging ring.
+    const uint64_t startNs = armTicksToNs(armGetSystemTick());
+    uint32_t copyBytesThisFrame = 0U;
+    bool didAnyWorkThisFrame = false;
+    const auto timeBudgetExhausted = [&]() noexcept -> bool {
+        return didAnyWorkThisFrame &&
+               (armTicksToNs(armGetSystemTick()) - startNs >= kUiCustomStripFrameBudgetNs);
+    };
+
+    for (size_t i = 0U; i < mPendingCustomUiUploads.size();) {
+        PendingCustomUiUpload& entry = mPendingCustomUiUploads[i];
+
+        while (!entry.Plan.IsMipGenDone() && !timeBudgetExhausted()) {
+            uint8_t dstLvl = 1U;
+            uint32_t dstY = 0U;
+            uint32_t dstRows = 0U;
+            uint32_t srcY = 0U;
+            uint32_t srcRows = 0U;
+            if (!entry.Plan.PeekNextMipGenBand(kUiCustomMipGenRowBandPixels, dstLvl, dstY, dstRows, srcY, srcRows)) {
+                break;
+            }
+            auto& dstVec = entry.GeneratedMips[dstLvl - 1U];
+            if (dstVec.size() < entry.Plan.Layout.Bytes[dstLvl]) {
+                dstVec.resize(entry.Plan.Layout.Bytes[dstLvl]);
+            }
+            const uint8_t* srcBase = (dstLvl == 1U) ? entry.Mip0.data() : entry.GeneratedMips[dstLvl - 2U].data();
+            const uint32_t srcW = entry.Plan.Layout.Width[dstLvl - 1U];
+            const uint32_t dstW = entry.Plan.Layout.Width[dstLvl];
+            ::Sm3dl::Renderer::DownscaleRgba8HalfAlphaWeighted(
+                srcBase + static_cast<size_t>(srcY) * srcW * 4U, srcW, srcRows,
+                dstVec.data() + static_cast<size_t>(dstY) * dstW * 4U);
+            entry.Plan.AdvanceMipGenBand(dstRows);
+            didAnyWorkThisFrame = true;
+        }
+
+        if (entry.Allocation.Valid() && entry.Plan.IsMipGenDone()) {
+            while (!entry.Plan.IsCopyDone() && copyBytesThisFrame < kUiCustomStripFrameBudgetBytes &&
+                   !timeBudgetExhausted()) {
+                const uint32_t remBudget = kUiCustomStripFrameBudgetBytes - copyBytesThisFrame;
+                const uint32_t maxStrip =
+                    std::min(remBudget, mResources.StripStagingFailed() ? kUiCustomStripFallbackMaxBytes
+                                                                        : kUiCustomStripTargetBytes);
+                uint8_t lvl = 0U;
+                uint32_t y = 0U;
+                uint32_t rows = 0U;
+                uint32_t stripBytes = 0U;
+                if (!entry.Plan.PeekNextCopyStrip(maxStrip, lvl, y, rows, stripBytes)) {
+                    break;
+                }
+                if (stripBytes > remBudget && copyBytesThisFrame != 0U) {
+                    break;
+                }
+                uint8_t* stagingCpu = nullptr;
+                DkGpuAddr stagingGpu = DK_GPU_ADDR_INVALID;
+                DkMemBlock stagingBlock = nullptr;
+                uint32_t stagingBlockOffset = 0U;
+                if (!mResources.TryAcquireStripStagingSlice(stripBytes, stagingCpu, stagingGpu, stagingBlock,
+                                                            stagingBlockOffset)) {
+                    if (mResources.StripStagingFailed() && stripBytes <= kUiCustomStripFallbackMaxBytes) {
+                        const StreamSpan fallback = mDevice.Stream(stripBytes, 256U);
+                        if (fallback.Cpu != nullptr) {
+                            stagingCpu = static_cast<uint8_t*>(fallback.Cpu);
+                            stagingGpu = fallback.Gpu;
+                        }
+                    }
+                }
+                if (stagingCpu == nullptr || stagingGpu == DK_GPU_ADDR_INVALID) {
+                    break;
+                }
+                const uint8_t* srcBase = (lvl == 0U) ? entry.Mip0.data() : entry.GeneratedMips[lvl - 1U].data();
+                const uint32_t lvlW = entry.Plan.Layout.Width[lvl];
+                std::memcpy(stagingCpu, srcBase + static_cast<size_t>(y) * lvlW * 4U, stripBytes);
+                if (stagingBlock != nullptr) {
+                    const uint32_t blockSize = dkMemBlockGetSize(stagingBlock);
+                    const uint32_t maxFlush = blockSize > stagingBlockOffset ? (blockSize - stagingBlockOffset) : 0U;
+                    const uint32_t flushBytes = std::min<uint32_t>(AlignUp(stripBytes, 64U), maxFlush);
+                    if (flushBytes != 0U) {
+                        dkMemBlockFlushCpuCache(stagingBlock, stagingBlockOffset, flushBytes);
+                    }
+                }
+                DkImageView view;
+                dkImageViewDefaults(&view, &entry.Image);
+                view.mipLevelOffset = lvl;
+                view.mipLevelCount = 1U;
+                const DkCopyBuf copy = {stagingGpu, 0U, 0U};
+                const DkImageRect rect = {0U, y, 0U, lvlW, rows, 1U};
+                dkCmdBufCopyBufferToImage(mDevice.Cmd(), &copy, &view, &rect, 0U);
+                entry.Plan.AdvanceCopyStrip(rows);
+                copyBytesThisFrame += stripBytes;
+                didAnyWorkThisFrame = true;
+                if (lvl == 0U && entry.Plan.CopyLevel >= 1U && !entry.Mip0.empty()) {
+                    entry.Mip0.clear();
+                    entry.Mip0.shrink_to_fit();
+                }
+            }
+        }
+
+        if (entry.Allocation.Valid() && entry.Plan.IsMipGenDone() && entry.Plan.IsCopyDone()) {
+            mResources.NoteImageUploaded();
+            mResources.WriteImageDescriptor(entry.ImageSlot, entry.Image);
+            uint32_t& uiTexId = mCustomImGuiTexIds[entry.Key];
+            if (uiTexId == 0U) {
+                uiTexId = NewTexture();
+            }
+            UiTexture& tex = mUiTextures[uiTexId];
+            if (tex.Allocation.Valid()) {
+                RetireUi(tex.Allocation, tex.ImageSlot);
+            }
+            tex.Allocation = entry.Allocation;
+            tex.Image = entry.Image;
+            tex.ImageSlot = entry.ImageSlot;
+            tex.Width = entry.Width;
+            tex.Height = entry.Height;
+            tex.MipLevels = entry.MipLevels;
+            tex.Sampler = UiCustomTextureSamplerKey(entry.MipLevels);
+            mCustomImGuiHandles[entry.Key] =
+                dkMakeTextureHandle(tex.ImageSlot, mResources.SamplerSlot(tex.Sampler));
+            ++mCounters.UiTexturesCreated;
+            // Ownership transferred to tex; clear before erasing.
+            entry.Allocation = {};
+            entry.ImageSlot = PicaResources::kMaxImages;
+            mPendingCustomUiUploads.erase(mPendingCustomUiUploads.begin() + static_cast<std::ptrdiff_t>(i));
+            continue;
+        }
+        ++i;
+        if (copyBytesThisFrame >= kUiCustomStripFrameBudgetBytes || timeBudgetExhausted()) {
+            break;
+        }
+    }
+}
+
+void GfxRenderingAPIDeko3d::SyncCustomImGuiTextures() {
+    // Runs inside RenderImGui (after AcquireWindow and before SubmitTail):
+    // ingest newly registered/deleted keys, immediately upload only tiny
+    // <= 256 KiB textures within the per-frame immediate budget (using zero
+    // MakeBlock / AcquireLargeStaging), and defer all multi-MiB atlases to
+    // StepCustomImGuiTextureUploads() in EnsureFrame (before AcquireWindow).
+    IngestCustomImGuiTextures(/*allowImmediate=*/true);
 }
 
 void GfxRenderingAPIDeko3d::InitUi() {
@@ -227,6 +651,13 @@ void GfxRenderingAPIDeko3d::ShutdownUi() {
         sImGuiBackend = nullptr;
     }
     // After WaitIdle: nothing in flight.
+    for (PendingCustomUiUpload& entry : mPendingCustomUiUploads) {
+        AbandonPendingCustomUiUpload(entry, /*retireForGpu=*/false);
+    }
+    mPendingCustomUiUploads.clear();
+    mCustomUiImmediateBudgetFrame = ~uint64_t{0};
+    mCustomUiImmediateBytesThisFrame = 0U;
+    mCustomUiStripStepFrame = ~uint64_t{0};
     for (auto& [id, texture] : mUiTextures) {
         if (texture.Allocation.Valid()) {
             mResources.FreeImageBlock(texture.Allocation);

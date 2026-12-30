@@ -2418,6 +2418,10 @@ struct PicaZcullDrawActions {
     bool TargetMsaaSwitch = false;
     bool PendingFromExternal = false;
     bool FlipReadOnly = false;
+    // Deferred Pending invalidation across a depth-untested (!DepthTest or Always)
+    // non-stencil draw on the same depth image so consecutive Always writes coalesce
+    // into a single barrier before the next depth/stencil-testing draw.
+    bool DeferredPending = false;
 
     bool operator==(const PicaZcullDrawActions&) const = default;
 };
@@ -2570,6 +2574,25 @@ struct PicaZcullTracker {
         InvalidatedForCurrentDraw = false;
     }
 
+    // Called at host command-buffer / frame boundaries on the same DkQueue.
+    // Unlike ResetFrame() (used on device init/resize/reset and probes), if the
+    // preceding frame already executed a draining ZCULL-invalidating barrier
+    // (such as SMAA or depth resolve with folded DkInvalidateFlags_Zcull) and
+    // nothing since could have repopulated ZCULL (CleanSinceInvalidate &&
+    // !PendingInvalidate), hardware ZCULL remains provably invalid into the
+    // next frame, allowing the first depth draw from unbound to elide its
+    // redundant Target(unb) barrier.
+    constexpr void OnFrameBoundary() noexcept {
+        const bool keepClean = CleanSinceInvalidate && !PendingInvalidate;
+        LastDepthImageId = 0U;
+        LastDepthIsMsaa = false;
+        LastCompareDir = 0;
+        PendingInvalidate = false;
+        PendingFromExternal = false;
+        CleanSinceInvalidate = keepClean;
+        InvalidatedForCurrentDraw = false;
+    }
+
     // Called after a depth clear is recorded on (imageId, isMsaa). Returns
     // true if the caller must emit DkBarrier_None + DkInvalidateFlags_Zcull
     // immediately after the clear (scissored/partial clear or mid-range clear).
@@ -2678,6 +2701,20 @@ struct PicaZcullTracker {
         } else if (pending) {
             reason = PicaZcullBarrierReason::Pending;
         }
+        // A draw that does not test depth (!DepthTestEnabled or Always) and does
+        // not enable stencil cannot suffer a false ZCULL rejection. On the same
+        // depth image with a non-external in-pass Pending hazard (e.g. back-to-back
+        // Always sky/backdrop depth writes), defer the Pending barrier across this
+        // draw while keeping PendingInvalidate armed for the next draw that tests
+        // depth or stencil.
+        const bool testsDepthOrStencil =
+            (info.DepthTestEnabled && effCompareOp != 8U /* Always */) || info.StencilEnabled;
+        const bool deferPending =
+            (reason == PicaZcullBarrierReason::Pending && !CleanSinceInvalidate &&
+             !testsDepthOrStencil && !pendingExternal);
+        if (deferPending) {
+            reason = PicaZcullBarrierReason::None;
+        }
         const bool wantsInvalid = reason != PicaZcullBarrierReason::None;
         const bool fromUnbound = depthImageChanged && prevDepthImageId == 0U;
         // ZCULL is still invalidated: a second barrier would invalidate
@@ -2691,7 +2728,7 @@ struct PicaZcullTracker {
         LastDepthImageId = info.DepthImageId;
         LastDepthIsMsaa = info.DepthIsMsaa;
         InvalidatedForCurrentDraw = invBefore;
-        if (needsPostInvalidate) {
+        if (needsPostInvalidate || deferPending) {
             PendingInvalidate = true;
             PendingFromExternal = false;
             LastCompareDir = 0;
@@ -2717,6 +2754,7 @@ struct PicaZcullTracker {
             (reason == PicaZcullBarrierReason::Target && prevDepthImageId != 0U && prevDepthIsMsaa != info.DepthIsMsaa);
         actions.PendingFromExternal = (reason == PicaZcullBarrierReason::Pending && pendingExternal);
         actions.FlipReadOnly = (reason == PicaZcullBarrierReason::Flip && !info.DepthWriteEnabled);
+        actions.DeferredPending = deferPending;
         return actions;
     }
 };

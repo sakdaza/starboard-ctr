@@ -6183,6 +6183,41 @@ void PicaResources::PollStripStagingRing() noexcept {
     }
 }
 
+bool PicaResources::TryAcquireStripStagingSlice(uint32_t bytes, uint8_t*& cpuOut, DkGpuAddr& gpuOut,
+                                                DkMemBlock& blockOut, uint32_t& blockOffsetOut) noexcept {
+    cpuOut = nullptr;
+    gpuOut = DK_GPU_ADDR_INVALID;
+    blockOut = nullptr;
+    blockOffsetOut = 0U;
+    if (mDevice == nullptr || mShuttingDown || bytes == 0U || bytes > kPicaStripStagingSlotBytes) {
+        return false;
+    }
+    PollStripStagingRing();
+    if (mStripStagingBlock == nullptr || mStripStagingCpu == nullptr || mStripStagingGpu == DK_GPU_ADDR_INVALID) {
+        return false;
+    }
+    uint32_t ringSlot = 0U;
+    if (!mStripStagingTracker.AcquireSlotForFrame(mFrame, kFramesInFlight, ringSlot)) {
+        return false;
+    }
+    const uint32_t used = mStripStagingTracker.SlotUsedBytes(ringSlot);
+    const uint32_t aligned = AlignUp(used, kPicaStripStagingAlignment);
+    if (aligned < used || aligned > kPicaStripStagingSlotBytes || bytes > kPicaStripStagingSlotBytes - aligned) {
+        return false;
+    }
+    const uint32_t blockOffset = ringSlot * kPicaStripStagingSlotBytes + aligned;
+    const uint32_t blockSize = dkMemBlockGetSize(mStripStagingBlock);
+    if (blockOffset > blockSize || bytes > blockSize - blockOffset) {
+        return false;
+    }
+    mStripStagingTracker.NoteSlotUsedBytes(ringSlot, aligned + bytes);
+    cpuOut = mStripStagingCpu + blockOffset;
+    gpuOut = mStripStagingGpu + blockOffset;
+    blockOut = mStripStagingBlock;
+    blockOffsetOut = blockOffset;
+    return true;
+}
+
 void PicaResources::AbandonPendingStripUpload(PendingStripUpload& entry, bool retireForGpu) noexcept {
     if (entry.BlockToken != 0U && mDevice != nullptr) {
         mDevice->AbandonBlockAsync(entry.BlockToken);

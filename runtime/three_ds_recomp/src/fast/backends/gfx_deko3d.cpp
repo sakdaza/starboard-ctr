@@ -420,6 +420,7 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
             mBoundTargetIsMsaa = false;
             mBoundDepthIsMsaa = false;
             mDrawState.Reset();
+            mZcullTracker.ResetFrame();
             if (willRecreateTopTargets || msaaTargetsRecreated) {
                 mAllowMissingSourceAfterReset = true;
                 mLastDirectPrimaryScanout = {};
@@ -461,6 +462,7 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
             }
         });
         CollectUiRetired();
+        StepCustomImGuiTextureUploads();
         DrainCompletedPendingStages();
         // A new command list: nothing is known to be bound.
         mBoundTarget = nullptr;
@@ -468,7 +470,7 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         mBoundTargetIsMsaa = false;
         mBoundDepthIsMsaa = false;
         mDrawState.Reset();
-        mZcullTracker.ResetFrame();
+        mZcullTracker.OnFrameBoundary();
         // Run hoisted progressive dynamic-atlas ScaleForce passes (or pending
         // HD sub-tile retries) BEFORE the first 3D draw binds/opens the 2x MSAA
         // scene render target so progressive ticks never drain CBC mid-scene.
@@ -571,7 +573,7 @@ void GfxRenderingAPIDeko3d::FinishRender() {
     mBoundDepth = nullptr;
     mBoundTargetIsMsaa = false;
     mBoundDepthIsMsaa = false;
-    mZcullTracker.ResetFrame();
+    mZcullTracker.OnFrameBoundary();
     if (Deko3dPicaLogDue(mDevice.Frame())) {
         LogPicaProgramCounters("frame");
     }

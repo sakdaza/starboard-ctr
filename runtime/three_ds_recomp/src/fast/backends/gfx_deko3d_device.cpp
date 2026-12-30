@@ -407,7 +407,7 @@ void FreeCallback(void*, void* mem) {
 std::atomic<bool> gLogDirect{true};
 
 void Log(const char* format, ...) {
-    char line[512];
+    char line[1536];
     va_list args;
     va_start(args, format);
     std::vsnprintf(line, sizeof(line), format, args);

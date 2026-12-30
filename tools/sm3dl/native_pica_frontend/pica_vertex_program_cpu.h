@@ -402,6 +402,11 @@ struct FlatVariant {
     bool HasMova = false;
     bool StaticTaintReady = false;
     bool StaticOutputProvenanceReady = false;
+    bool CfgAlphaProvenanceValid = false;
+    bool CfgAlphaLoopIntDependent = false;
+    uint8_t CfgAlphaReg = 0;
+    uint8_t CfgAlphaComp = 0;
+    PicaOutputComponentProvenance CfgAlphaProvenance{};
     bool ExecutedLoop = false;
     bool HitUnunrolledLoop = false;
     bool HitDynamicBranch = false;
@@ -1010,6 +1015,8 @@ inline void BuildFlatVariant(const DecodedProgram& prog, uint32_t entryPoint, ui
     out.HasMova = false;
     out.StaticTaintReady = false;
     out.StaticOutputProvenanceReady = false;
+    out.CfgAlphaProvenanceValid = false;
+    out.CfgAlphaLoopIntDependent = false;
     out.ExecutedLoop = false;
     out.HitUnunrolledLoop = false;
     out.HitDynamicBranch = false;
@@ -2418,7 +2425,7 @@ struct FastContext {
                 goto store_scalar;
             case DecodedOp::Mul:
                 r = {a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]};
-                if (!((r[0] == r[0]) & (r[1] == r[1]) & (r[2] == r[2]) & (r[3] == r[3]))) [[unlikely]] {
+                if ((static_cast<int>(r[0] == r[0]) & static_cast<int>(r[1] == r[1]) & static_cast<int>(r[2] == r[2]) & static_cast<int>(r[3] == r[3])) == 0) [[unlikely]] {
                     r = MulSlow(a, b);
                 }
                 goto store_vec;
@@ -2453,7 +2460,7 @@ struct FastContext {
             const Vector& b = OperandRef(inst.Src[1], sb);
             const Vector& c = OperandRef(inst.Src[2], sc);
             r = {a[0] * b[0] + c[0], a[1] * b[1] + c[1], a[2] * b[2] + c[2], a[3] * b[3] + c[3]};
-            if (!((r[0] == r[0]) & (r[1] == r[1]) & (r[2] == r[2]) & (r[3] == r[3]))) [[unlikely]] {
+            if ((static_cast<int>(r[0] == r[0]) & static_cast<int>(r[1] == r[1]) & static_cast<int>(r[2] == r[2]) & static_cast<int>(r[3] == r[3])) == 0) [[unlikely]] {
                 r = MadSlow(a, b, c);
             }
             goto store_vec;
@@ -3022,11 +3029,7 @@ inline bool EvaluateWithTaintImpl(const PicaVertexProgramCpuInput& input, const 
                 if (ctx.BooleanUniforms[inst.UniformId] == (inst.WriteMask != 0U)) target = inst.Target;
                 break;
             default:
-                if (input.FloatUniformReads != nullptr) {
-                    (*input.FloatUniformReads)[0] |= ctx.Read0;
-                    (*input.FloatUniformReads)[1] |= ctx.Read1;
-                }
-                return false;
+                goto finish_taint_eval;
             }
         }
 
@@ -3067,6 +3070,7 @@ inline bool EvaluateWithTaintImpl(const PicaVertexProgramCpuInput& input, const 
             }
         }
     }
+finish_taint_eval:
 
     if constexpr (TrackComponents) {
         outTaint.Discrete = CollapseCompRows(discreteBits);
@@ -3582,6 +3586,928 @@ inline void BuildStaticOutputProvenance(FlatVariant& variant) {
     variant.StaticOutputProvenanceReady = true;
 }
 
+// 100% sound path-conservative static CFG abstract interpreter for a single
+// output component (targetOutReg, targetOutComp) over DecodedProgram.
+// - Resolves IFU / CALLU / JMPU / CALL / END / BREAK exactly via boolMask.
+// - Unrolls executed LOOPs exactly via intUniforms (or returns Unknown(Loop)
+//   if a LOOP is reached without intUniforms).
+// - Joins dynamic branches (IFC / CALLC / JMPC / BREAKC) via a sound Meet
+//   lattice: identical provenance is preserved across unrelated branches (e.g.
+//   per-vertex RGB lighting writing o1.xyz while o1.w is untouched); two
+//   distinct simple products join to MinOfTwo (RequirePositive=true), which
+//   only promotes to opaque when BOTH paths independently prove >= 1.0; any
+//   path that leaves the lane unknown or unwritten conservatively yields
+//   Unknown(Branch).
+[[nodiscard]] inline PicaOutputComponentProvenance AnalyzePrimaryColorAlphaCfg(
+    const DecodedProgram& prog, uint32_t entryPoint, uint16_t boolMask,
+    const std::array<std::array<uint8_t, 4>, 4>* intUniforms,
+    uint8_t targetOutReg, uint8_t targetOutComp, bool& loopIntDependentOut) noexcept {
+    using Kind = PicaOutputComponentProvenanceKind;
+    using Why = PicaOutputComponentUnknownWhy;
+    loopIntDependentOut = false;
+
+    const auto makeUnknown = [](Why why) noexcept -> PicaOutputComponentProvenance {
+        PicaOutputComponentProvenance p{};
+        p.Kind = Kind::Unknown;
+        p.UnknownWhy = why;
+        return p;
+    };
+    const auto isSimpleProduct = [](const PicaOutputComponentProvenance& p) noexcept -> bool {
+        return p.Kind == Kind::Uniform || p.Kind == Kind::Input ||
+               p.Kind == Kind::InputTimesUniform || p.Kind == Kind::UniformTimesUniform ||
+               p.Kind == Kind::InputTimesTwoUniforms;
+    };
+    const auto combineUnknownWhy = [](const PicaOutputComponentProvenance& a,
+                                      const PicaOutputComponentProvenance& b) noexcept -> Why {
+        if ((a.Kind == Kind::Unknown && a.UnknownWhy == Why::Branch) ||
+            (b.Kind == Kind::Unknown && b.UnknownWhy == Why::Branch)) {
+            return Why::Branch;
+        }
+        return Why::Op;
+    };
+    const auto makeMinOrMax = [](Kind opKind, const PicaOutputComponentProvenance& a,
+                                 const PicaOutputComponentProvenance& b,
+                                 bool hasFloor, uint8_t floorRow, uint8_t floorComp) noexcept
+        -> PicaOutputComponentProvenance {
+        PicaOutputComponentProvenance p{};
+        p.Kind = opKind;
+        p.Term0Kind = a.Kind;
+        p.InputReg = a.InputReg;
+        p.InputComp = a.InputComp;
+        p.UniformRow = a.UniformRow;
+        p.UniformComp = a.UniformComp;
+        p.Uniform2Row = a.Uniform2Row;
+        p.Uniform2Comp = a.Uniform2Comp;
+        p.Term1Kind = b.Kind;
+        p.Term1InputReg = b.InputReg;
+        p.Term1InputComp = b.InputComp;
+        p.Term1UniformRow = b.UniformRow;
+        p.Term1UniformComp = b.UniformComp;
+        p.Term1Uniform2Row = b.Uniform2Row;
+        p.Term1Uniform2Comp = b.Uniform2Comp;
+        p.FloorUniformRow = floorRow;
+        p.FloorUniformComp = floorComp;
+        p.HasFloorUniform = hasFloor;
+        p.RequirePositive = true;
+        return p;
+    };
+    const auto extractTerm0 = [](const PicaOutputComponentProvenance& src) noexcept
+        -> PicaOutputComponentProvenance {
+        PicaOutputComponentProvenance t{};
+        t.Kind = src.Term0Kind;
+        t.InputReg = src.InputReg;
+        t.InputComp = src.InputComp;
+        t.UniformRow = src.UniformRow;
+        t.UniformComp = src.UniformComp;
+        t.Uniform2Row = src.Uniform2Row;
+        t.Uniform2Comp = src.Uniform2Comp;
+        return t;
+    };
+    const auto extractTerm1 = [](const PicaOutputComponentProvenance& src) noexcept
+        -> PicaOutputComponentProvenance {
+        PicaOutputComponentProvenance t{};
+        t.Kind = src.Term1Kind;
+        t.InputReg = src.Term1InputReg;
+        t.InputComp = src.Term1InputComp;
+        t.UniformRow = src.Term1UniformRow;
+        t.UniformComp = src.Term1UniformComp;
+        t.Uniform2Row = src.Term1Uniform2Row;
+        t.Uniform2Comp = src.Term1Uniform2Comp;
+        return t;
+    };
+    const auto meetProvenance = [&](const PicaOutputComponentProvenance& a,
+                                    const PicaOutputComponentProvenance& b) noexcept
+        -> PicaOutputComponentProvenance {
+        if (a == b) {
+            return a;
+        }
+        if (a.Kind == Kind::Unknown || b.Kind == Kind::Unknown) {
+            return makeUnknown(Why::Branch);
+        }
+        if (isSimpleProduct(a) && isSimpleProduct(b) &&
+            !a.HasFloorUniform && !b.HasFloorUniform) {
+            return makeMinOrMax(Kind::MinOfTwo, a, b, false, 0U, 0U);
+        }
+        if (a.Kind == Kind::MinOfTwo && !a.HasFloorUniform &&
+            isSimpleProduct(b) && !b.HasFloorUniform &&
+            (b == extractTerm0(a) || b == extractTerm1(a))) {
+            return a;
+        }
+        if (b.Kind == Kind::MinOfTwo && !b.HasFloorUniform &&
+            isSimpleProduct(a) && !a.HasFloorUniform &&
+            (a == extractTerm0(b) || a == extractTerm1(b))) {
+            return b;
+        }
+        return makeUnknown(Why::Branch);
+    };
+
+    const DecodedInst* const base = prog.Insts.data();
+    const uint32_t codeSize = static_cast<uint32_t>(prog.Insts.size());
+    if (entryPoint >= codeSize || targetOutReg >= 16U || targetOutComp >= 4U) {
+        return makeUnknown(Why::NoFlat);
+    }
+
+    struct CfgState {
+        std::array<std::array<PicaOutputComponentProvenance, 4>, 16> Temp{};
+        PicaOutputComponentProvenance TargetOut{};
+        int32_t ALValue = 0;
+        bool ALKnown = true;
+    };
+    const auto makeInitialState = [&]() noexcept -> CfgState {
+        CfgState st{};
+        for (auto& reg : st.Temp) {
+            for (auto& lane : reg) {
+                lane = makeUnknown(Why::Op);
+            }
+        }
+        st.TargetOut = makeUnknown(Why::Out);
+        st.ALValue = 0;
+        st.ALKnown = true;
+        return st;
+    };
+    const auto meetState = [&](const CfgState& a, const CfgState& b) noexcept -> CfgState {
+        CfgState out{};
+        for (size_t r = 0U; r < 16U; ++r) {
+            for (size_t c = 0U; c < 4U; ++c) {
+                out.Temp[r][c] = meetProvenance(a.Temp[r][c], b.Temp[r][c]);
+            }
+        }
+        out.TargetOut = meetProvenance(a.TargetOut, b.TargetOut);
+        out.ALKnown = a.ALKnown && b.ALKnown && (a.ALValue == b.ALValue);
+        out.ALValue = out.ALKnown ? a.ALValue : 0;
+        return out;
+    };
+
+    const auto applyPureInst = [&](const DecodedInst& rawInst, CfgState& st) noexcept {
+        if (rawInst.Op == DecodedOp::Nop || rawInst.Op == DecodedOp::Cmp ||
+            rawInst.Op == DecodedOp::Mova || rawInst.WriteMask == 0U) {
+            return;
+        }
+        // Fast skip for writes to unrelated output registers or unrelated output lanes.
+        if (rawInst.Dst < 0x10U) {
+            if (rawInst.Dst != targetOutReg ||
+                (rawInst.WriteMask & (0x8U >> targetOutComp)) == 0U) {
+                return;
+            }
+        }
+        DecodedInst inst = rawInst;
+        bool alResolved = true;
+        const unsigned srcCount = DataOpSourceCount(inst.Op);
+        for (unsigned s = 0U; s < srcCount; ++s) {
+            if (inst.Src[s].AddrReg == 3U && !st.ALKnown) {
+                alResolved = false;
+                break;
+            }
+        }
+        if (alResolved) {
+            alResolved = ResolveAlOperands(inst, st.ALValue);
+        }
+
+        const auto readLane = [&](const DecodedOperand& op,
+                                  unsigned lane) noexcept -> PicaOutputComponentProvenance {
+            if (!alResolved || op.Negate != 0U) {
+                return makeUnknown(Why::Op);
+            }
+            const uint8_t sc = op.Swz[lane];
+            if (op.Reg < 0x10U) {
+                PicaOutputComponentProvenance p{};
+                p.Kind = Kind::Input;
+                p.InputReg = op.Reg;
+                p.InputComp = sc;
+                return p;
+            }
+            if (op.Reg < 0x20U) {
+                return st.Temp[op.Reg - 0x10U][sc];
+            }
+            if (op.AddrReg != 0U) {
+                return makeUnknown(Why::Op);
+            }
+            const uint8_t row = static_cast<uint8_t>(op.Reg - 0x20U);
+            if (row < 96U) {
+                PicaOutputComponentProvenance p{};
+                p.Kind = Kind::Uniform;
+                p.UniformRow = row;
+                p.UniformComp = sc;
+                return p;
+            }
+            return makeUnknown(Why::Op);
+        };
+
+        std::array<PicaOutputComponentProvenance, 4> computed;
+        computed.fill(makeUnknown(Why::Op));
+        if (alResolved) {
+            if (inst.Op == DecodedOp::Mov || inst.Op == DecodedOp::MovFast) {
+                for (unsigned c = 0U; c < 4U; ++c) {
+                    if ((inst.WriteMask & (0x8U >> c)) != 0U) {
+                        computed[c] = readLane(inst.Src[0], c);
+                    }
+                }
+            } else if (inst.Op == DecodedOp::Mul) {
+                for (unsigned c = 0U; c < 4U; ++c) {
+                    if ((inst.WriteMask & (0x8U >> c)) == 0U) continue;
+                    const auto a = readLane(inst.Src[0], c);
+                    const auto b = readLane(inst.Src[1], c);
+                    if (!a.HasFloorUniform && !b.HasFloorUniform) {
+                        if (a.Kind == Kind::Input && b.Kind == Kind::Uniform) {
+                            PicaOutputComponentProvenance p{};
+                            p.Kind = Kind::InputTimesUniform;
+                            p.InputReg = a.InputReg;
+                            p.InputComp = a.InputComp;
+                            p.UniformRow = b.UniformRow;
+                            p.UniformComp = b.UniformComp;
+                            computed[c] = p;
+                            continue;
+                        }
+                        if (a.Kind == Kind::Uniform && b.Kind == Kind::Input) {
+                            PicaOutputComponentProvenance p{};
+                            p.Kind = Kind::InputTimesUniform;
+                            p.InputReg = b.InputReg;
+                            p.InputComp = b.InputComp;
+                            p.UniformRow = a.UniformRow;
+                            p.UniformComp = a.UniformComp;
+                            computed[c] = p;
+                            continue;
+                        }
+                        if (a.Kind == Kind::Uniform && b.Kind == Kind::Uniform) {
+                            PicaOutputComponentProvenance p{};
+                            p.Kind = Kind::UniformTimesUniform;
+                            p.UniformRow = a.UniformRow;
+                            p.UniformComp = a.UniformComp;
+                            p.Uniform2Row = b.UniformRow;
+                            p.Uniform2Comp = b.UniformComp;
+                            computed[c] = p;
+                            continue;
+                        }
+                        if (a.Kind == Kind::InputTimesUniform && b.Kind == Kind::Uniform) {
+                            PicaOutputComponentProvenance p{};
+                            p.Kind = Kind::InputTimesTwoUniforms;
+                            p.InputReg = a.InputReg;
+                            p.InputComp = a.InputComp;
+                            p.UniformRow = a.UniformRow;
+                            p.UniformComp = a.UniformComp;
+                            p.Uniform2Row = b.UniformRow;
+                            p.Uniform2Comp = b.UniformComp;
+                            computed[c] = p;
+                            continue;
+                        }
+                        if (a.Kind == Kind::Uniform && b.Kind == Kind::InputTimesUniform) {
+                            PicaOutputComponentProvenance p{};
+                            p.Kind = Kind::InputTimesTwoUniforms;
+                            p.InputReg = b.InputReg;
+                            p.InputComp = b.InputComp;
+                            p.UniformRow = b.UniformRow;
+                            p.UniformComp = b.UniformComp;
+                            p.Uniform2Row = a.UniformRow;
+                            p.Uniform2Comp = a.UniformComp;
+                            computed[c] = p;
+                            continue;
+                        }
+                        if (a.Kind == Kind::Input && b.Kind == Kind::UniformTimesUniform) {
+                            PicaOutputComponentProvenance p{};
+                            p.Kind = Kind::InputTimesTwoUniforms;
+                            p.InputReg = a.InputReg;
+                            p.InputComp = a.InputComp;
+                            p.UniformRow = b.UniformRow;
+                            p.UniformComp = b.UniformComp;
+                            p.Uniform2Row = b.Uniform2Row;
+                            p.Uniform2Comp = b.Uniform2Comp;
+                            computed[c] = p;
+                            continue;
+                        }
+                        if (a.Kind == Kind::UniformTimesUniform && b.Kind == Kind::Input) {
+                            PicaOutputComponentProvenance p{};
+                            p.Kind = Kind::InputTimesTwoUniforms;
+                            p.InputReg = b.InputReg;
+                            p.InputComp = b.InputComp;
+                            p.UniformRow = a.UniformRow;
+                            p.UniformComp = a.UniformComp;
+                            p.Uniform2Row = a.Uniform2Row;
+                            p.Uniform2Comp = a.Uniform2Comp;
+                            computed[c] = p;
+                            continue;
+                        }
+                    }
+                    computed[c] = makeUnknown(combineUnknownWhy(a, b));
+                }
+            } else if (inst.Op == DecodedOp::Min) {
+                for (unsigned c = 0U; c < 4U; ++c) {
+                    if ((inst.WriteMask & (0x8U >> c)) == 0U) continue;
+                    const auto a = readLane(inst.Src[0], c);
+                    const auto b = readLane(inst.Src[1], c);
+                    if (isSimpleProduct(a) && isSimpleProduct(b) &&
+                        (!a.HasFloorUniform || !b.HasFloorUniform)) {
+                        const bool hasFloor = a.HasFloorUniform || b.HasFloorUniform;
+                        const uint8_t fRow = a.HasFloorUniform ? a.FloorUniformRow : b.FloorUniformRow;
+                        const uint8_t fComp = a.HasFloorUniform ? a.FloorUniformComp : b.FloorUniformComp;
+                        computed[c] = makeMinOrMax(Kind::MinOfTwo, a, b, hasFloor, fRow, fComp);
+                    } else if (a.Kind == Kind::MaxOfTwo && !a.HasFloorUniform &&
+                               isSimpleProduct(b) && !b.HasFloorUniform) {
+                        if (a.Term1Kind == Kind::Uniform) {
+                            computed[c] = makeMinOrMax(Kind::MinOfTwo, extractTerm0(a), b,
+                                                       true, a.Term1UniformRow, a.Term1UniformComp);
+                        } else if (a.Term0Kind == Kind::Uniform) {
+                            computed[c] = makeMinOrMax(Kind::MinOfTwo, extractTerm1(a), b,
+                                                       true, a.UniformRow, a.UniformComp);
+                        } else {
+                            computed[c] = makeUnknown(combineUnknownWhy(a, b));
+                        }
+                    } else if (b.Kind == Kind::MaxOfTwo && !b.HasFloorUniform &&
+                               isSimpleProduct(a) && !a.HasFloorUniform) {
+                        if (b.Term1Kind == Kind::Uniform) {
+                            computed[c] = makeMinOrMax(Kind::MinOfTwo, extractTerm0(b), a,
+                                                       true, b.Term1UniformRow, b.Term1UniformComp);
+                        } else if (b.Term0Kind == Kind::Uniform) {
+                            computed[c] = makeMinOrMax(Kind::MinOfTwo, extractTerm1(b), a,
+                                                       true, b.UniformRow, b.UniformComp);
+                        } else {
+                            computed[c] = makeUnknown(combineUnknownWhy(a, b));
+                        }
+                    } else if (a.Kind == Kind::MinOfTwo && !a.HasFloorUniform &&
+                               isSimpleProduct(b) && !b.HasFloorUniform &&
+                               (b == extractTerm0(a) || b == extractTerm1(a))) {
+                        computed[c] = a;
+                    } else if (b.Kind == Kind::MinOfTwo && !b.HasFloorUniform &&
+                               isSimpleProduct(a) && !a.HasFloorUniform &&
+                               (a == extractTerm0(b) || a == extractTerm1(b))) {
+                        computed[c] = b;
+                    } else {
+                        computed[c] = makeUnknown(combineUnknownWhy(a, b));
+                    }
+                }
+            } else if (inst.Op == DecodedOp::Max) {
+                for (unsigned c = 0U; c < 4U; ++c) {
+                    if ((inst.WriteMask & (0x8U >> c)) == 0U) continue;
+                    const auto a = readLane(inst.Src[0], c);
+                    const auto b = readLane(inst.Src[1], c);
+                    if (a.Kind == Kind::MinOfTwo && !a.HasFloorUniform &&
+                        b.Kind == Kind::Uniform && !b.HasFloorUniform) {
+                        auto out = a;
+                        out.HasFloorUniform = true;
+                        out.FloorUniformRow = b.UniformRow;
+                        out.FloorUniformComp = b.UniformComp;
+                        out.RequirePositive = true;
+                        computed[c] = out;
+                    } else if (b.Kind == Kind::MinOfTwo && !b.HasFloorUniform &&
+                               a.Kind == Kind::Uniform && !a.HasFloorUniform) {
+                        auto out = b;
+                        out.HasFloorUniform = true;
+                        out.FloorUniformRow = a.UniformRow;
+                        out.FloorUniformComp = a.UniformComp;
+                        out.RequirePositive = true;
+                        computed[c] = out;
+                    } else if (isSimpleProduct(a) && isSimpleProduct(b) &&
+                               !a.HasFloorUniform && !b.HasFloorUniform) {
+                        computed[c] = makeMinOrMax(Kind::MaxOfTwo, a, b, false, 0U, 0U);
+                    } else if (a.Kind == Kind::MaxOfTwo && !a.HasFloorUniform &&
+                               isSimpleProduct(b) && !b.HasFloorUniform &&
+                               (b == extractTerm0(a) || b == extractTerm1(a))) {
+                        computed[c] = a;
+                    } else if (b.Kind == Kind::MaxOfTwo && !b.HasFloorUniform &&
+                               isSimpleProduct(a) && !a.HasFloorUniform &&
+                               (a == extractTerm0(b) || a == extractTerm1(b))) {
+                        computed[c] = b;
+                    } else {
+                        computed[c] = makeUnknown(combineUnknownWhy(a, b));
+                    }
+                }
+            }
+        }
+        if (inst.Dst < 0x10U) {
+            if (inst.Dst == targetOutReg && (inst.WriteMask & (0x8U >> targetOutComp)) != 0U) {
+                st.TargetOut = computed[targetOutComp];
+            }
+        } else if (inst.Dst < 0x20U) {
+            for (unsigned c = 0U; c < 4U; ++c) {
+                if ((inst.WriteMask & (0x8U >> c)) != 0U) {
+                    st.Temp[inst.Dst - 0x10U][c] = computed[c];
+                }
+            }
+        }
+    };
+
+    const auto applyScopePops = [](uint32_t next, bool breakLoop, uint32_t& pc,
+                                   RingStack<CallEntry, 4>& calls, RingStack<IfEntry, 8>& ifs,
+                                   RingStack<LoopEntry, 4>& loops, uint8_t& activeScopes,
+                                   CfgState& st) noexcept -> bool {
+        if (breakLoop && (activeScopes & 4U) == 0U) {
+            return false;
+        }
+        if (activeScopes != 0U) {
+            if ((activeScopes & 1U) != 0U && calls.Top().EndAddress == next) {
+                uint32_t callPc = next;
+                for (unsigned popped = 0U; popped < 4U; ++popped) {
+                    if (calls.Empty() || calls.Top().EndAddress != callPc) break;
+                    if (popped < 3U) {
+                        pc = calls.Top().ReturnAddress;
+                        callPc = pc;
+                    }
+                    calls.Pop();
+                }
+                if (calls.Empty()) activeScopes &= ~1U;
+            }
+            if ((activeScopes & 2U) != 0U && ifs.Top().ElseAddress == next) {
+                pc = ifs.Top().EndAddress;
+                ifs.Pop();
+                if (ifs.Empty()) activeScopes &= ~2U;
+            }
+            if ((activeScopes & 4U) != 0U && (loops.Top().EndAddress == next || breakLoop)) {
+                auto& loop = loops.Top();
+                if (st.ALKnown) {
+                    st.ALValue += loop.Increment;
+                }
+                if (!breakLoop && loop.Remaining-- != 0U) {
+                    pc = loop.EntryAddress;
+                } else {
+                    pc = loop.EndAddress;
+                    if (loops.Size() > 1U) {
+                        st.ALValue = loop.PreviousCounter;
+                        st.ALKnown = true;
+                    }
+                    loops.Pop();
+                    if (loops.Empty()) activeScopes &= ~4U;
+                }
+            }
+        }
+        return true;
+    };
+
+    struct SegmentResult {
+        enum class ResKind : uint8_t {
+            ReachedStop = 0,
+            Ended = 1,
+            JumpedPast = 2,
+            BrokeOuterLoop = 3,
+            Bailout = 4,
+        } Result = ResKind::Bailout;
+        Why BailWhy = Why::Branch;
+        uint32_t JumpedTarget = 0U;
+        CfgState OutState{};
+    };
+
+    constexpr uint32_t kNoStop = 0xFFFFFFFFU;
+    constexpr uint32_t kMaxBranchDepth = 8U;
+    uint32_t stepsRemaining = 4096U;
+    bool hasExit = false;
+    PicaOutputComponentProvenance exitProv{};
+    bool executedLoop = false;
+    bool hitUnunrolledLoop = false;
+    bool hitDynamicBranch = false;
+
+    const auto recordExit = [&](const PicaOutputComponentProvenance& prov) noexcept {
+        if (!hasExit) {
+            hasExit = true;
+            exitProv = prov;
+        } else {
+            exitProv = meetProvenance(exitProv, prov);
+        }
+    };
+
+    auto runSegment = [&](auto&& self, uint32_t pc, uint32_t stopPc,
+                          size_t baseCallDepth, size_t baseIfDepth, size_t baseLoopDepth,
+                          RingStack<CallEntry, 4> calls, RingStack<IfEntry, 8> ifs,
+                          RingStack<LoopEntry, 4> loops, uint8_t activeScopes,
+                          CfgState st, uint32_t branchDepth) noexcept -> SegmentResult {
+        const auto joinTwo = [&](const SegmentResult& a, const SegmentResult& b) noexcept -> SegmentResult {
+            if (a.Result == SegmentResult::ResKind::Bailout) return a;
+            if (b.Result == SegmentResult::ResKind::Bailout) return b;
+            if (a.Result == SegmentResult::ResKind::Ended && b.Result == SegmentResult::ResKind::Ended) {
+                return {SegmentResult::ResKind::Ended, Why::None, 0U, {}};
+            }
+            if (a.Result == SegmentResult::ResKind::Ended) return b;
+            if (b.Result == SegmentResult::ResKind::Ended) return a;
+            if (a.Result == SegmentResult::ResKind::ReachedStop &&
+                b.Result == SegmentResult::ResKind::ReachedStop) {
+                return {SegmentResult::ResKind::ReachedStop, Why::None, 0U,
+                        meetState(a.OutState, b.OutState)};
+            }
+            if (a.Result == SegmentResult::ResKind::JumpedPast &&
+                b.Result == SegmentResult::ResKind::JumpedPast &&
+                a.JumpedTarget == b.JumpedTarget) {
+                return {SegmentResult::ResKind::JumpedPast, Why::None, a.JumpedTarget,
+                        meetState(a.OutState, b.OutState)};
+            }
+            return {SegmentResult::ResKind::Bailout, Why::Branch, 0U, {}};
+        };
+
+        for (;;) {
+            if (stopPc != kNoStop && pc == stopPc &&
+                calls.Size() == baseCallDepth && ifs.Size() == baseIfDepth &&
+                loops.Size() == baseLoopDepth) {
+                return {SegmentResult::ResKind::ReachedStop, Why::None, 0U, st};
+            }
+            if (pc >= codeSize) {
+                return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
+            }
+            if (stepsRemaining == 0U) {
+                return {SegmentResult::ResKind::Bailout,
+                        hitDynamicBranch ? Why::Branch : Why::NoFlat, 0U, {}};
+            }
+            --stepsRemaining;
+
+            const DecodedInst& inst = base[pc];
+            const uint32_t next = pc + 1U;
+            if (inst.Op == DecodedOp::End) {
+                recordExit(st.TargetOut);
+                return {SegmentResult::ResKind::Ended, Why::None, 0U, {}};
+            }
+            if (inst.Op <= DecodedOp::Nop) {
+                applyPureInst(inst, st);
+                pc = next;
+                if (!applyScopePops(next, false, pc, calls, ifs, loops, activeScopes, st)) {
+                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
+                }
+                continue;
+            }
+
+            uint32_t target = next;
+            bool breakLoop = false;
+            switch (inst.Op) {
+            case DecodedOp::Break:
+                if ((activeScopes & 4U) == 0U) {
+                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
+                }
+                if (stopPc != kNoStop && loops.Size() <= baseLoopDepth) {
+                    return {SegmentResult::ResKind::BrokeOuterLoop, Why::Branch, 0U, st};
+                }
+                breakLoop = true;
+                break;
+            case DecodedOp::Call:
+                calls.Push({inst.EndOrCount, next});
+                activeScopes |= 1U;
+                target = inst.Target;
+                break;
+            case DecodedOp::Callu:
+                if (((boolMask >> inst.UniformId) & 1U) != 0U) {
+                    calls.Push({inst.EndOrCount, next});
+                    activeScopes |= 1U;
+                    target = inst.Target;
+                }
+                break;
+            case DecodedOp::Ifu:
+                if (((boolMask >> inst.UniformId) & 1U) != 0U) {
+                    ifs.Push({inst.Target, inst.EndOrCount});
+                    activeScopes |= 2U;
+                } else {
+                    target = inst.Target;
+                }
+                break;
+            case DecodedOp::Loop: {
+                executedLoop = true;
+                if (intUniforms == nullptr) {
+                    hitUnunrolledLoop = true;
+                    return {SegmentResult::ResKind::Bailout, Why::Loop, 0U, {}};
+                }
+                const auto& parameters = (*intUniforms)[inst.UniformId];
+                loops.Push({next, inst.EndOrCount, parameters[0], parameters[2],
+                            static_cast<uint8_t>(st.ALKnown ? st.ALValue : 0)});
+                activeScopes |= 4U;
+                st.ALValue = parameters[1];
+                st.ALKnown = true;
+                break;
+            }
+            case DecodedOp::Jmpu:
+                if ((((boolMask >> inst.UniformId) & 1U) != 0U) == (inst.WriteMask != 0U)) {
+                    target = inst.Target;
+                    if (stopPc != kNoStop && target > stopPc &&
+                        calls.Size() == baseCallDepth && ifs.Size() == baseIfDepth &&
+                        loops.Size() == baseLoopDepth &&
+                        !OuterScopeEndsInRange(calls, ifs, loops, activeScopes, next, target)) {
+                        return {SegmentResult::ResKind::JumpedPast, Why::None, target, st};
+                    }
+                }
+                break;
+            case DecodedOp::Ifc: {
+                hitDynamicBranch = true;
+                if (branchDepth >= kMaxBranchDepth) {
+                    return {SegmentResult::ResKind::Bailout, Why::Branch, 0U, {}};
+                }
+                const bool structuredOk =
+                    inst.Target >= next && inst.EndOrCount >= inst.Target &&
+                    inst.EndOrCount <= codeSize && ifs.Size() < 8U &&
+                    !OuterScopeEndsInRange(calls, ifs, loops, activeScopes, next, inst.EndOrCount);
+                if (structuredOk) {
+                    const uint32_t savedSteps = stepsRemaining;
+                    const bool savedHasExit = hasExit;
+                    const auto savedExitProv = exitProv;
+                    auto thenCalls = calls;
+                    auto thenIfs = ifs;
+                    auto thenLoops = loops;
+                    uint8_t thenScopes = static_cast<uint8_t>(activeScopes | 2U);
+                    CfgState thenInitSt = st;
+                    thenIfs.Push({inst.Target, inst.EndOrCount});
+                    uint32_t thenStartPc = next;
+                    if (!applyScopePops(next, false, thenStartPc, thenCalls, thenIfs, thenLoops,
+                                        thenScopes, thenInitSt)) {
+                        return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
+                    }
+                    const SegmentResult thenRes = self(
+                        self, thenStartPc, inst.EndOrCount, calls.Size(), ifs.Size(), loops.Size(),
+                        thenCalls, thenIfs, thenLoops, thenScopes, thenInitSt, branchDepth + 1U);
+                    const bool thenReachedJoin =
+                        thenRes.Result == SegmentResult::ResKind::ReachedStop;
+                    if (thenReachedJoin || thenRes.Result == SegmentResult::ResKind::Ended) {
+                        const SegmentResult elseRes =
+                            (inst.Target == inst.EndOrCount)
+                                ? SegmentResult{SegmentResult::ResKind::ReachedStop, Why::None, 0U, st}
+                                : self(self, inst.Target, inst.EndOrCount,
+                                       calls.Size(), ifs.Size(), loops.Size(),
+                                       calls, ifs, loops, activeScopes, st, branchDepth + 1U);
+                        const bool elseReachedJoin =
+                            elseRes.Result == SegmentResult::ResKind::ReachedStop;
+                        if (elseReachedJoin || elseRes.Result == SegmentResult::ResKind::Ended) {
+                            if (thenReachedJoin && elseReachedJoin) {
+                                st = meetState(thenRes.OutState, elseRes.OutState);
+                                pc = inst.EndOrCount;
+                                continue;
+                            }
+                            if (thenReachedJoin) {
+                                st = thenRes.OutState;
+                                pc = inst.EndOrCount;
+                                continue;
+                            }
+                            if (elseReachedJoin) {
+                                st = elseRes.OutState;
+                                pc = inst.EndOrCount;
+                                continue;
+                            }
+                            return {SegmentResult::ResKind::Ended, Why::None, 0U, {}};
+                        }
+                        if (elseRes.Result == SegmentResult::ResKind::Bailout &&
+                            elseRes.BailWhy == Why::Loop) {
+                            return elseRes;
+                        }
+                    }
+                    if (thenRes.Result == SegmentResult::ResKind::Bailout &&
+                        thenRes.BailWhy == Why::Loop) {
+                        return thenRes;
+                    }
+                    if (stepsRemaining == 0U) {
+                        return {SegmentResult::ResKind::Bailout, Why::Branch, 0U, {}};
+                    }
+                    // Restore exit accumulator before running exact hardware path fork.
+                    stepsRemaining = savedSteps;
+                    hasExit = savedHasExit;
+                    exitProv = savedExitProv;
+                }
+                // General exact hardware fork (handles scope-boundary IFC / inner BREAK).
+                auto callsTrue = calls;
+                auto ifsTrue = ifs;
+                auto loopsTrue = loops;
+                uint8_t scopesTrue = activeScopes;
+                CfgState stTrue = st;
+                ifsTrue.Push({inst.Target, inst.EndOrCount});
+                scopesTrue |= 2U;
+                uint32_t pcTrue = next;
+                if (!applyScopePops(next, false, pcTrue, callsTrue, ifsTrue, loopsTrue, scopesTrue, stTrue)) {
+                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
+                }
+                const SegmentResult resTrue = self(
+                    self, pcTrue, stopPc, baseCallDepth, baseIfDepth, baseLoopDepth,
+                    callsTrue, ifsTrue, loopsTrue, scopesTrue, stTrue, branchDepth + 1U);
+                if (resTrue.Result == SegmentResult::ResKind::Bailout) {
+                    return resTrue;
+                }
+                auto callsFalse = calls;
+                auto ifsFalse = ifs;
+                auto loopsFalse = loops;
+                uint8_t scopesFalse = activeScopes;
+                CfgState stFalse = st;
+                uint32_t pcFalse = inst.Target;
+                if (!applyScopePops(next, false, pcFalse, callsFalse, ifsFalse, loopsFalse, scopesFalse, stFalse)) {
+                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
+                }
+                const SegmentResult resFalse = self(
+                    self, pcFalse, stopPc, baseCallDepth, baseIfDepth, baseLoopDepth,
+                    callsFalse, ifsFalse, loopsFalse, scopesFalse, stFalse, branchDepth + 1U);
+                return joinTwo(resTrue, resFalse);
+            }
+            case DecodedOp::Callc: {
+                hitDynamicBranch = true;
+                if (branchDepth >= kMaxBranchDepth) {
+                    return {SegmentResult::ResKind::Bailout, Why::Branch, 0U, {}};
+                }
+                const bool structuredOk =
+                    calls.Size() < 4U && inst.Target < codeSize &&
+                    inst.EndOrCount <= codeSize && inst.EndOrCount > inst.Target &&
+                    !OuterScopeEndsInRange(calls, ifs, loops, activeScopes, next, next);
+                if (structuredOk) {
+                    const uint32_t savedSteps = stepsRemaining;
+                    const bool savedHasExit = hasExit;
+                    const auto savedExitProv = exitProv;
+                    auto calleeCalls = calls;
+                    calleeCalls.Push({inst.EndOrCount, next});
+                    const uint8_t calleeScopes = static_cast<uint8_t>(activeScopes | 1U);
+                    const SegmentResult calleeRes = self(
+                        self, inst.Target, next, calls.Size(), ifs.Size(), loops.Size(),
+                        calleeCalls, ifs, loops, calleeScopes, st, branchDepth + 1U);
+                    if (calleeRes.Result == SegmentResult::ResKind::ReachedStop) {
+                        st = meetState(st, calleeRes.OutState);
+                        pc = next;
+                        continue;
+                    }
+                    if (calleeRes.Result == SegmentResult::ResKind::Ended) {
+                        pc = next;
+                        continue;
+                    }
+                    if (calleeRes.Result == SegmentResult::ResKind::Bailout &&
+                        calleeRes.BailWhy == Why::Loop) {
+                        return calleeRes;
+                    }
+                    if (stepsRemaining == 0U) {
+                        return {SegmentResult::ResKind::Bailout, Why::Branch, 0U, {}};
+                    }
+                    stepsRemaining = savedSteps;
+                    hasExit = savedHasExit;
+                    exitProv = savedExitProv;
+                }
+                auto callsTaken = calls;
+                auto ifsTaken = ifs;
+                auto loopsTaken = loops;
+                uint8_t scopesTaken = activeScopes;
+                CfgState stTaken = st;
+                callsTaken.Push({inst.EndOrCount, next});
+                scopesTaken |= 1U;
+                uint32_t pcTaken = inst.Target;
+                if (!applyScopePops(next, false, pcTaken, callsTaken, ifsTaken, loopsTaken, scopesTaken, stTaken)) {
+                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
+                }
+                const SegmentResult resTaken = self(
+                    self, pcTaken, stopPc, baseCallDepth, baseIfDepth, baseLoopDepth,
+                    callsTaken, ifsTaken, loopsTaken, scopesTaken, stTaken, branchDepth + 1U);
+                if (resTaken.Result == SegmentResult::ResKind::Bailout) {
+                    return resTaken;
+                }
+                auto callsSkip = calls;
+                auto ifsSkip = ifs;
+                auto loopsSkip = loops;
+                uint8_t scopesSkip = activeScopes;
+                CfgState stSkip = st;
+                uint32_t pcSkip = next;
+                if (!applyScopePops(next, false, pcSkip, callsSkip, ifsSkip, loopsSkip, scopesSkip, stSkip)) {
+                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
+                }
+                const SegmentResult resSkip = self(
+                    self, pcSkip, stopPc, baseCallDepth, baseIfDepth, baseLoopDepth,
+                    callsSkip, ifsSkip, loopsSkip, scopesSkip, stSkip, branchDepth + 1U);
+                return joinTwo(resTaken, resSkip);
+            }
+            case DecodedOp::Jmpc: {
+                hitDynamicBranch = true;
+                if (branchDepth >= kMaxBranchDepth || inst.Target <= pc || inst.Target > codeSize) {
+                    return {SegmentResult::ResKind::Bailout, Why::Branch, 0U, {}};
+                }
+                const bool structuredOk =
+                    inst.Target > next &&
+                    !OuterScopeEndsInRange(calls, ifs, loops, activeScopes, next, inst.Target);
+                if (structuredOk) {
+                    const uint32_t savedSteps = stepsRemaining;
+                    const bool savedHasExit = hasExit;
+                    const auto savedExitProv = exitProv;
+                    const SegmentResult fallRes = self(
+                        self, next, inst.Target, calls.Size(), ifs.Size(), loops.Size(),
+                        calls, ifs, loops, activeScopes, st, branchDepth + 1U);
+                    if (fallRes.Result == SegmentResult::ResKind::ReachedStop) {
+                        st = meetState(st, fallRes.OutState);
+                        pc = inst.Target;
+                        continue;
+                    }
+                    if (fallRes.Result == SegmentResult::ResKind::Ended) {
+                        pc = inst.Target;
+                        continue;
+                    }
+                    if (fallRes.Result == SegmentResult::ResKind::JumpedPast &&
+                        fallRes.JumpedTarget > inst.Target && fallRes.JumpedTarget <= codeSize &&
+                        !OuterScopeEndsInRange(calls, ifs, loops, activeScopes, inst.Target,
+                                               fallRes.JumpedTarget)) {
+                        const SegmentResult elseRes = self(
+                            self, inst.Target, fallRes.JumpedTarget,
+                            calls.Size(), ifs.Size(), loops.Size(),
+                            calls, ifs, loops, activeScopes, st, branchDepth + 1U);
+                        if (elseRes.Result == SegmentResult::ResKind::ReachedStop) {
+                            st = meetState(fallRes.OutState, elseRes.OutState);
+                            pc = fallRes.JumpedTarget;
+                            continue;
+                        }
+                        if (elseRes.Result == SegmentResult::ResKind::Ended) {
+                            st = fallRes.OutState;
+                            pc = fallRes.JumpedTarget;
+                            continue;
+                        }
+                        if (elseRes.Result == SegmentResult::ResKind::Bailout &&
+                            elseRes.BailWhy == Why::Loop) {
+                            return elseRes;
+                        }
+                    }
+                    if (fallRes.Result == SegmentResult::ResKind::Bailout &&
+                        fallRes.BailWhy == Why::Loop) {
+                        return fallRes;
+                    }
+                    if (stepsRemaining == 0U) {
+                        return {SegmentResult::ResKind::Bailout, Why::Branch, 0U, {}};
+                    }
+                    stepsRemaining = savedSteps;
+                    hasExit = savedHasExit;
+                    exitProv = savedExitProv;
+                }
+                auto callsTaken = calls;
+                auto ifsTaken = ifs;
+                auto loopsTaken = loops;
+                uint8_t scopesTaken = activeScopes;
+                CfgState stTaken = st;
+                uint32_t pcTaken = inst.Target;
+                if (!applyScopePops(next, false, pcTaken, callsTaken, ifsTaken, loopsTaken, scopesTaken, stTaken)) {
+                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
+                }
+                const SegmentResult resTaken = self(
+                    self, pcTaken, stopPc, baseCallDepth, baseIfDepth, baseLoopDepth,
+                    callsTaken, ifsTaken, loopsTaken, scopesTaken, stTaken, branchDepth + 1U);
+                if (resTaken.Result == SegmentResult::ResKind::Bailout) {
+                    return resTaken;
+                }
+                auto callsFall = calls;
+                auto ifsFall = ifs;
+                auto loopsFall = loops;
+                uint8_t scopesFall = activeScopes;
+                CfgState stFall = st;
+                uint32_t pcFall = next;
+                if (!applyScopePops(next, false, pcFall, callsFall, ifsFall, loopsFall, scopesFall, stFall)) {
+                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
+                }
+                const SegmentResult resFall = self(
+                    self, pcFall, stopPc, baseCallDepth, baseIfDepth, baseLoopDepth,
+                    callsFall, ifsFall, loopsFall, scopesFall, stFall, branchDepth + 1U);
+                return joinTwo(resTaken, resFall);
+            }
+            case DecodedOp::Breakc: {
+                hitDynamicBranch = true;
+                if ((activeScopes & 4U) == 0U) {
+                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
+                }
+                if (branchDepth >= kMaxBranchDepth) {
+                    return {SegmentResult::ResKind::Bailout, Why::Branch, 0U, {}};
+                }
+                if (stopPc != kNoStop && loops.Size() <= baseLoopDepth) {
+                    return {SegmentResult::ResKind::BrokeOuterLoop, Why::Branch, 0U, st};
+                }
+                auto callsBreak = calls;
+                auto ifsBreak = ifs;
+                auto loopsBreak = loops;
+                uint8_t scopesBreak = activeScopes;
+                CfgState stBreak = st;
+                uint32_t pcBreak = next;
+                if (!applyScopePops(next, true, pcBreak, callsBreak, ifsBreak, loopsBreak, scopesBreak, stBreak)) {
+                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
+                }
+                const SegmentResult resBreak = self(
+                    self, pcBreak, stopPc, baseCallDepth, baseIfDepth, baseLoopDepth,
+                    callsBreak, ifsBreak, loopsBreak, scopesBreak, stBreak, branchDepth + 1U);
+                if (resBreak.Result == SegmentResult::ResKind::Bailout) {
+                    return resBreak;
+                }
+                auto callsCont = calls;
+                auto ifsCont = ifs;
+                auto loopsCont = loops;
+                uint8_t scopesCont = activeScopes;
+                CfgState stCont = st;
+                uint32_t pcCont = next;
+                if (!applyScopePops(next, false, pcCont, callsCont, ifsCont, loopsCont, scopesCont, stCont)) {
+                    return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
+                }
+                const SegmentResult resCont = self(
+                    self, pcCont, stopPc, baseCallDepth, baseIfDepth, baseLoopDepth,
+                    callsCont, ifsCont, loopsCont, scopesCont, stCont, branchDepth + 1U);
+                return joinTwo(resBreak, resCont);
+            }
+            default:
+                return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
+            }
+
+            pc = target;
+            if (!applyScopePops(next, breakLoop, pc, calls, ifs, loops, activeScopes, st)) {
+                return {SegmentResult::ResKind::Bailout, Why::NoFlat, 0U, {}};
+            }
+        }
+    };
+
+    RingStack<CallEntry, 4> calls;
+    RingStack<IfEntry, 8> ifs;
+    RingStack<LoopEntry, 4> loops;
+    const SegmentResult topRes = runSegment(
+        runSegment, entryPoint, kNoStop, 0U, 0U, 0U,
+        calls, ifs, loops, uint8_t{0U}, makeInitialState(), 0U);
+    loopIntDependentOut = executedLoop || hitUnunrolledLoop;
+    if (topRes.Result == SegmentResult::ResKind::Ended && hasExit) {
+        return exitProv;
+    }
+    if (hitUnunrolledLoop || topRes.BailWhy == Why::Loop) {
+        return makeUnknown(Why::Loop);
+    }
+    if (hitDynamicBranch || topRes.BailWhy == Why::Branch) {
+        return makeUnknown(Why::Branch);
+    }
+    return makeUnknown(Why::NoFlat);
+}
+
 template <bool TrackComponents>
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
@@ -3909,31 +4835,32 @@ ClassifyPicaPrimaryColorAlphaProvenance(
         return (*variant.StaticOutputProvenance)[semantic11Reg][semantic11Comp];
     }
     // Full program did not flatten (e.g. dynamic branch in lighting/skinning):
-    // fall back to a per-output straight-line slice for semantic11Reg, poisoning
-    // any lanes touched by inline conditional branches while preserving
-    // unconditional PrimaryColor.a writes.
-    const auto& sliceConst = PicaVertexProgramCpuDetail::GetOutputSlice(
-        prog, variant, intUniforms, semantic11Reg);
-    auto& slice = const_cast<PicaVertexProgramCpuDetail::OutputSlice&>(sliceConst);
-    if (loopIntDependentOut != nullptr) {
-        *loopIntDependentOut = variant.ExecutedLoop || slice.UsesLoopInts || slice.HitUnunrolledLoop;
-    }
-    if (slice.Valid && slice.HasStraightLine) {
-        if (!slice.OutputProvenanceReady) [[unlikely]] {
-            PicaVertexProgramCpuDetail::FlatVariant::OutputProvenanceTable sliceTable{};
-            PicaVertexProgramCpuDetail::AnalyzeStaticOutputProvenanceInsts(slice.Insts, sliceTable);
-            slice.OutputProvenance = sliceTable[semantic11Reg];
-            slice.OutputProvenanceReady = true;
+    // run our sound path-conservative static CFG abstract interpreter directly
+    // on DecodedProgram for (semantic11Reg, semantic11Comp) and cache the result
+    // on FlatVariant.
+    if (variant.CfgAlphaProvenanceValid &&
+        variant.CfgAlphaReg == semantic11Reg &&
+        variant.CfgAlphaComp == semantic11Comp) {
+        if (loopIntDependentOut != nullptr) {
+            *loopIntDependentOut = variant.ExecutedLoop || variant.HitUnunrolledLoop ||
+                                   variant.CfgAlphaLoopIntDependent;
         }
-        return slice.OutputProvenance[semantic11Comp];
+        return variant.CfgAlphaProvenance;
     }
-    if (variant.HitUnunrolledLoop || slice.HitUnunrolledLoop) {
-        return makeUnknown(Why::Loop);
+    bool cfgLoopIntDep = false;
+    const PicaOutputComponentProvenance cfgProv =
+        PicaVertexProgramCpuDetail::AnalyzePrimaryColorAlphaCfg(
+            prog, entryPoint, effBoolMask, intUniforms,
+            semantic11Reg, semantic11Comp, cfgLoopIntDep);
+    variant.CfgAlphaProvenanceValid = true;
+    variant.CfgAlphaLoopIntDependent = cfgLoopIntDep;
+    variant.CfgAlphaReg = semantic11Reg;
+    variant.CfgAlphaComp = semantic11Comp;
+    variant.CfgAlphaProvenance = cfgProv;
+    if (loopIntDependentOut != nullptr) {
+        *loopIntDependentOut = variant.ExecutedLoop || variant.HitUnunrolledLoop || cfgLoopIntDep;
     }
-    if (variant.HitDynamicBranch) {
-        return makeUnknown(Why::Branch);
-    }
-    return makeUnknown(Why::NoFlat);
+    return cfgProv;
 }
 
 // inputs: the 16 shader input registers of one vertex.

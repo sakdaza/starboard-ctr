@@ -11110,7 +11110,7 @@ int main() {
                     return invBefore;
                 }
             };
-            enum class EventKind : uint8_t { Draw, Clear, ExternalWrite, ResetFrame };
+            enum class EventKind : uint8_t { Draw, Clear, ExternalWrite, ResetFrame, FrameBoundary };
             struct Event {
                 EventKind Kind = EventKind::Draw;
                 PicaZcullDrawInfo Info{};
@@ -11123,7 +11123,9 @@ int main() {
             struct State {
                 PicaZcullTracker Now{};
                 RefTracker Ref{};
-                bool HwInvalid = false; // model: ZCULL invalid, pipeline drained
+                bool HwInvalid = false;    // model: ZCULL invalid, pipeline drained
+                bool HwZcullDirty = false; // model: ZCULL may be stale vs depth buffer
+                bool DeferredArmed = false;
             };
             struct Walker {
                 PicaZcullBarrierCensus Census{};
@@ -11131,6 +11133,7 @@ int main() {
                 uint64_t RefDrawBarriers = 0U;
                 uint64_t DrawBarriers = 0U;
                 uint64_t ElidedBarriers = 0U;
+                uint64_t DeferredBarriers = 0U;
                 uint64_t ClearBarriers = 0U;
                 uint64_t DecisionViolations = 0U; // I1
                 uint64_t SafetyViolations = 0U;   // I2
@@ -11142,34 +11145,101 @@ int main() {
                     ++Events;
                     switch (e.Kind) {
                     case EventKind::Draw: {
+                        const uint64_t prevImg = s.Now.LastDepthImageId;
+                        const bool prevMsaa = s.Now.LastDepthIsMsaa;
+                        const int8_t prevDir = s.Now.LastCompareDir;
+                        const bool prevPendingExternal = s.Now.PendingFromExternal;
                         const bool refBarrier = s.Ref.PrepareDraw(e.Info);
                         const PicaZcullDrawActions a = s.Now.PrepareDraw(e.Info);
                         Census.NoteDraw(a);
                         RefDrawBarriers += refBarrier ? 1U : 0U;
                         DrawBarriers += a.InvalidateBefore ? 1U : 0U;
                         ElidedBarriers += a.Elided ? 1U : 0U;
-                        if ((a.InvalidateBefore && a.Elided) || (a.InvalidateBefore || a.Elided) != refBarrier ||
-                            (a.Reason != PicaZcullBarrierReason::None) != refBarrier ||
-                            s.Now.InvalidatedForCurrentDraw != a.InvalidateBefore) {
+                        DeferredBarriers += a.DeferredPending ? 1U : 0U;
+                        const int actionCount = (a.InvalidateBefore ? 1 : 0) + (a.Elided ? 1 : 0) +
+                                                (a.DeferredPending ? 1 : 0);
+                        if (actionCount > 1 || s.Now.InvalidatedForCurrentDraw != a.InvalidateBefore) {
+                            ++DecisionViolations;
+                        }
+                        if (!s.DeferredArmed) {
+                            if (a.DeferredPending) {
+                                if (!refBarrier || a.Reason != PicaZcullBarrierReason::None) {
+                                    ++DecisionViolations;
+                                }
+                            } else if ((a.InvalidateBefore || a.Elided) != refBarrier ||
+                                       (a.Reason != PicaZcullBarrierReason::None) != refBarrier) {
+                                ++DecisionViolations;
+                            }
+                        } else if (a.DeferredPending && a.Reason != PicaZcullBarrierReason::None) {
                             ++DecisionViolations;
                         }
                         if (a.Elided && !s.HwInvalid) {
                             ++SafetyViolations;
                         }
+                        const bool usesDepth =
+                            e.Info.ZcullEnabled && e.Info.HasBoundDepth && e.Info.DepthImageId != 0U &&
+                            (e.Info.DepthTestEnabled || e.Info.DepthWriteEnabled || e.Info.StencilEnabled);
+                        const uint8_t effCompareOp =
+                            e.Info.DepthTestEnabled ? e.Info.DkDepthCompareOp : uint8_t{8U};
+                        const bool testsDepthOrStencil =
+                            (e.Info.DepthTestEnabled && effCompareOp != 8U) || e.Info.StencilEnabled;
+                        const bool stencilUnsafe = e.Info.StencilEnabled && e.Info.StencilWriteMask != 0U &&
+                                                   e.Info.StencilFailOrDepthFailModifies;
+                        const bool depthImageChanged =
+                            usesDepth && (prevImg != e.Info.DepthImageId || prevMsaa != e.Info.DepthIsMsaa);
+                        const bool liveTargetSwitch = depthImageChanged && prevImg != 0U;
+                        const int8_t dir = PicaZcullCompareDirection(effCompareOp);
+                        const bool compareFlipped =
+                            !depthImageChanged && (dir != 0 && prevDir != 0 && dir != prevDir);
+                        if (a.DeferredPending) {
+                            if (!usesDepth || testsDepthOrStencil || e.Info.ShaderWritesFragDepth ||
+                                stencilUnsafe || liveTargetSwitch || prevPendingExternal ||
+                                !s.Now.PendingInvalidate) {
+                                ++SafetyViolations;
+                            }
+                            s.DeferredArmed = true;
+                        } else if (a.InvalidateBefore || a.Elided) {
+                            s.DeferredArmed = false;
+                        }
                         if (a.Reason == PicaZcullBarrierReason::Target && !a.TargetFromUnbound &&
                             !a.InvalidateBefore) {
                             ++TargetViolations;
                         }
+                        if (liveTargetSwitch && !a.InvalidateBefore) {
+                            ++TargetViolations;
+                        }
                         if (a.InvalidateBefore) {
                             s.HwInvalid = true;
+                            s.HwZcullDirty = false;
+                        }
+                        // Hardware safety check right as the draw executes:
+                        if (usesDepth) {
+                            if ((testsDepthOrStencil || e.Info.ShaderWritesFragDepth || stencilUnsafe) &&
+                                s.HwZcullDirty) {
+                                ++SafetyViolations;
+                            }
+                            if ((e.Info.ShaderWritesFragDepth || stencilUnsafe || compareFlipped) &&
+                                !s.HwInvalid) {
+                                ++SafetyViolations;
+                            }
                         }
                         // The draw itself runs after the barrier.
-                        const bool usesDepth =
+                        const bool anyDepthUse =
                             e.Info.HasBoundDepth &&
                             (e.Info.DepthTestEnabled || e.Info.DepthWriteEnabled || e.Info.StencilEnabled);
                         const bool earlyZDepthWrite = e.Info.DepthWriteEnabled && !e.Info.ShaderWritesFragDepth;
-                        if (usesDepth && (earlyZDepthWrite || e.Info.DepthImageId == 0U)) {
+                        if (anyDepthUse && (earlyZDepthWrite || e.Info.DepthImageId == 0U)) {
                             s.HwInvalid = false;
+                        }
+                        if (usesDepth) {
+                            const bool drawDirtiedZcull =
+                                (e.Info.ShaderWritesFragDepth && e.Info.DepthWriteEnabled) || stencilUnsafe ||
+                                (e.Info.DepthWriteEnabled &&
+                                 (!e.Info.DepthTestEnabled || effCompareOp == 8U || effCompareOp == 6U ||
+                                  compareFlipped));
+                            if (drawDirtiedZcull && !s.HwInvalid) {
+                                s.HwZcullDirty = true;
+                            }
                         }
                         break;
                     }
@@ -11184,26 +11254,47 @@ int main() {
                             ++ClearBarriers;
                         }
                         s.HwInvalid = false;
+                        s.HwZcullDirty = false;
+                        if (!barrier) {
+                            s.DeferredArmed = false;
+                        }
                         break;
                     }
                     case EventKind::ExternalWrite:
                         s.Ref.OnExternalWrite(e.AlreadyInvalidated);
                         s.Now.OnDepthResolveOrExternalWrite(e.AlreadyInvalidated);
                         s.HwInvalid = e.AlreadyInvalidated;
+                        s.HwZcullDirty = !e.AlreadyInvalidated;
+                        s.DeferredArmed = false;
                         break;
                     case EventKind::ResetFrame:
                         s.Ref = RefTracker{};
                         s.Now.ResetFrame();
                         s.HwInvalid = false;
+                        s.HwZcullDirty = true;
+                        s.DeferredArmed = false;
+                        break;
+                    case EventKind::FrameBoundary:
+                        s.Ref = RefTracker{};
+                        s.Now.OnFrameBoundary();
+                        if (!s.Now.CleanSinceInvalidate) {
+                            s.HwInvalid = false;
+                            s.HwZcullDirty = true;
+                        }
+                        s.DeferredArmed = false;
                         break;
                     }
-                    if (s.Now.LastDepthImageId != s.Ref.LastDepthImageId ||
-                        s.Now.LastDepthIsMsaa != s.Ref.LastDepthIsMsaa ||
-                        s.Now.LastCompareDir != s.Ref.LastCompareDir ||
-                        s.Now.PendingInvalidate != s.Ref.PendingInvalidate) {
+                    if (!s.DeferredArmed) {
+                        if (s.Now.LastDepthImageId != s.Ref.LastDepthImageId ||
+                            s.Now.LastDepthIsMsaa != s.Ref.LastDepthIsMsaa ||
+                            s.Now.LastCompareDir != s.Ref.LastCompareDir ||
+                            s.Now.PendingInvalidate != s.Ref.PendingInvalidate) {
+                            ++StateViolations;
+                        }
+                    } else if (!s.Now.PendingInvalidate || s.Now.LastCompareDir != 0) {
                         ++StateViolations;
                     }
-                    if (s.Now.CleanSinceInvalidate && !s.HwInvalid) {
+                    if (s.Now.CleanSinceInvalidate && (!s.HwInvalid || s.HwZcullDirty)) {
                         ++FlagViolations;
                     }
                 }
@@ -11253,6 +11344,8 @@ int main() {
             };
             Event resetFrame{};
             resetFrame.Kind = EventKind::ResetFrame;
+            Event frameBoundary{};
+            frameBoundary.Kind = EventKind::FrameBoundary;
             constexpr uint64_t kImgA = 101ULL;
             constexpr uint64_t kImgB = 202ULL;
             const Event events[] = {
@@ -11260,6 +11353,7 @@ int main() {
                 drawOn(kImgA, false, true, false, kDkLequal, false, false, false),   // read-only depth
                 drawOn(kImgA, false, true, true, kDkGreater, false, false, false),   // reversed direction write
                 drawOn(kImgA, false, false, true, kDkLess, false, false, false),     // Always write
+                drawOn(kImgA, false, true, false, uint8_t{8U}, false, false, false), // Always read-only
                 drawOn(kImgA, false, true, true, kDkNotEqual, false, false, false),  // NotEqual write
                 drawOn(kImgA, false, true, true, kDkLess, true, false, false),       // gl_FragDepth + write
                 drawOn(kImgA, false, true, false, kDkLess, true, false, false),      // gl_FragDepth read-only
@@ -11278,14 +11372,15 @@ int main() {
                 externalWrite(false),
                 externalWrite(true),
                 resetFrame,
+                frameBoundary,
             };
             constexpr size_t kEventCount = sizeof(events) / sizeof(events[0]);
 
             Walker walk;
             walk.Exhaust(State{}, events, kEventCount, 5U);
             const uint64_t exhaustiveEvents = walk.Events;
-            Require(exhaustiveEvents == 22ULL + 22ULL * 22ULL + 22ULL * 22ULL * 22ULL +
-                                            22ULL * 22ULL * 22ULL * 22ULL + 22ULL * 22ULL * 22ULL * 22ULL * 22ULL,
+            constexpr uint64_t kN = kEventCount;
+            Require(exhaustiveEvents == kN + kN * kN + kN * kN * kN + kN * kN * kN * kN + kN * kN * kN * kN * kN,
                     "ZCULL elision proof must visit every event sequence up to length 5");
 
             // Long deterministic random walk (frames far longer than 5 events).
@@ -11294,33 +11389,35 @@ int main() {
             for (uint32_t i = 0U; i < 2000000U; ++i) {
                 lcg = lcg * 6364136223846793005ULL + 1442695040888963407ULL;
                 size_t pick = static_cast<size_t>((lcg >> 33U) % (kEventCount * 8U));
-                // ResetFrame only once in a while, so that frames get long.
-                pick = pick < kEventCount ? pick : pick % (kEventCount - 1U);
+                // ResetFrame / FrameBoundary only once in a while, so that frames get long.
+                pick = pick < kEventCount ? pick : pick % (kEventCount - 2U);
                 walk.Step(longRun, events[pick]);
             }
 
             Require(walk.DecisionViolations == 0U,
-                    "I1: barrier-or-elided must equal the pre-elision ZCULL barrier decision for every draw");
+                    "I1: barrier/elided/deferred actions must remain mutually exclusive and consistent");
             Require(walk.SafetyViolations == 0U,
-                    "I2: a ZCULL barrier may only be elided while the hardware ZCULL is still invalid");
+                    "I2: every depth/stencil/late-Z draw must observe clean GM20B ZCULL and elision only fires while invalid");
             Require(walk.FlagViolations == 0U,
-                    "I3: CleanSinceInvalidate must never outlive an event that can repopulate ZCULL");
-            Require(walk.TargetViolations == 0U, "I4: a depth image switch must always pay its ZCULL barrier");
+                    "I3: CleanSinceInvalidate must never outlive an event that can repopulate or dirty ZCULL");
+            Require(walk.TargetViolations == 0U,
+                    "I4: a live depth image switch must always pay its ZCULL barrier");
             Require(walk.StateViolations == 0U,
-                    "I5: elision must not change any pre-existing ZCULL tracker state or clear barrier");
-            Require(walk.DrawBarriers + walk.ElidedBarriers == walk.RefDrawBarriers &&
-                        walk.Census.Emitted() == walk.DrawBarriers + walk.ClearBarriers &&
+                    "I5: elision/deferral must preserve ZCULL tracker invariants and clear barriers");
+            Require(walk.Census.Emitted() == walk.DrawBarriers + walk.ClearBarriers &&
                         walk.Census.Elided == walk.ElidedBarriers && walk.Census.Clear == walk.ClearBarriers,
                     "I6: the ZCULL census must account for every emitted and every elided barrier");
-            Require(walk.ElidedBarriers > 0U && walk.DrawBarriers > 0U && walk.DrawBarriers < walk.RefDrawBarriers,
-                    "ZCULL elision proof must exercise both emitted and elided barriers");
+            Require(walk.ElidedBarriers > 0U && walk.DeferredBarriers > 0U && walk.DrawBarriers > 0U &&
+                        walk.DrawBarriers < walk.RefDrawBarriers,
+                    "ZCULL elision proof must exercise emitted, elided, and deferred barriers");
             std::printf("zcull elision proof: events=%llu (exhaustive=%llu) ref_draw_barriers=%llu emitted=%llu "
-                        "elided=%llu clear_barriers=%llu violations=0\n",
+                        "elided=%llu deferred=%llu clear_barriers=%llu violations=0\n",
                         static_cast<unsigned long long>(walk.Events),
                         static_cast<unsigned long long>(exhaustiveEvents),
                         static_cast<unsigned long long>(walk.RefDrawBarriers),
                         static_cast<unsigned long long>(walk.DrawBarriers),
                         static_cast<unsigned long long>(walk.ElidedBarriers),
+                        static_cast<unsigned long long>(walk.DeferredBarriers),
                         static_cast<unsigned long long>(walk.ClearBarriers));
 
             // Census reasons, one by one.
@@ -11342,9 +11439,9 @@ int main() {
             PicaZcullTracker t;
             t.ResetFrame();
             Require(!t.OnDepthClear(true, kImgA, false, true, 1.0F), "full extremal clear needs no barrier");
-            const PicaZcullDrawInfo unsafeStencil = events[7].Info;
+            const PicaZcullDrawInfo unsafeStencil = events[8].Info;
             const PicaZcullDrawInfo normalWrite = events[0].Info;
-            const PicaZcullDrawInfo fragDepthWrite = events[5].Info;
+            const PicaZcullDrawInfo fragDepthWrite = events[6].Info;
             const PicaZcullDrawInfo reversedWrite = events[2].Info;
             const auto s1 = t.PrepareDraw(unsafeStencil);
             const auto s2 = t.PrepareDraw(unsafeStencil);
@@ -11363,13 +11460,13 @@ int main() {
             const auto r1 = t.PrepareDraw(reversedWrite);
             Require(n2.Elided && r1.InvalidateBefore && r1.Reason == PicaZcullBarrierReason::Flip,
                     "compare direction flip after ZCULL was repopulated must pay its ZCULL barrier");
-            const PicaZcullDrawInfo unsafeStencilWrite = events[8].Info;
+            const PicaZcullDrawInfo unsafeStencilWrite = events[9].Info;
             const auto w1 = t.PrepareDraw(unsafeStencilWrite);
             const auto w2 = t.PrepareDraw(normalWrite);
             Require(w1.InvalidateBefore && w2.InvalidateBefore && w2.Reason == PicaZcullBarrierReason::Pending,
                     "unsafe stencil draw that writes depth repopulates ZCULL, so its deferred invalidation fires");
             const auto x1 = t.PrepareDraw(fragDepthWrite);
-            const auto x2 = t.PrepareDraw(events[12].Info);
+            const auto x2 = t.PrepareDraw(events[13].Info);
             Require(x1.InvalidateBefore && x2.InvalidateBefore && !x2.Elided &&
                         x2.Reason == PicaZcullBarrierReason::Target,
                     "depth image switch is never elided, even right after a ZCULL barrier");
@@ -16271,6 +16368,243 @@ int main() {
                 ShouldSubmitEarlyScenePart(effPart1, 20U, 20U, 0U, 200U, false, 1U),
             "Wave 32D: Part 1 kicks on shaded draw 20 after 40 prepass draws");
     std::puts("sm3dl_deko3d_backend_tests: Wave 32D prepass Part-1 kickoff: ok");
+  }
+  // Wave 33: Custom UI budgeted mip/strip upload planner + outdoor ZCULL barrier elimination.
+  {
+    using Fast::Deko3d::kUiCustomImmediateFrameBudgetBytes;
+    using Fast::Deko3d::kUiCustomImmediateMaxBytes;
+    using Fast::Deko3d::kUiCustomMipGenRowBandPixels;
+    using Fast::Deko3d::kUiCustomStripTargetBytes;
+    using Fast::Deko3d::PicaZcullBarrierReason;
+    using Fast::Deko3d::PicaZcullDrawInfo;
+    using Fast::Deko3d::PicaZcullTracker;
+    using Fast::Deko3d::PlanUiCustomMipLevels;
+    using Fast::Deko3d::ShouldUploadCustomUiTextureImmediately;
+    using Fast::Deko3d::UiCustomMipStripPlan;
+    using Fast::Deko3d::UiCustomTextureMipLevels;
+
+    // 33A: Custom ImGui RGBA8 mip layout & immediate vs async-strip policy.
+    {
+      const auto invalid = PlanUiCustomMipLevels(0U, 64U, 3U);
+      Require(invalid.MipLevels == 0U && invalid.TotalStagingBytes == 0U,
+              "Wave 33A: zero-dimension custom UI mip plan must fail cleanly");
+
+      const auto atlas2k = PlanUiCustomMipLevels(2048U, 2048U, UiCustomTextureMipLevels(2048U, 2048U));
+      Require(atlas2k.MipLevels == 3U &&
+                  atlas2k.Width[0] == 2048U && atlas2k.Height[0] == 2048U && atlas2k.Bytes[0] == (16U << 20) &&
+                  atlas2k.Width[1] == 1024U && atlas2k.Height[1] == 1024U && atlas2k.Bytes[1] == (4U << 20) &&
+                  atlas2k.Width[2] == 512U && atlas2k.Height[2] == 512U && atlas2k.Bytes[2] == (1U << 20) &&
+                  atlas2k.TotalPixelBytes == (21U << 20) && atlas2k.TotalStagingBytes == (21U << 20) &&
+                  (atlas2k.AlignedOffsets[1] & 255U) == 0U && (atlas2k.AlignedOffsets[2] & 255U) == 0U,
+              "Wave 33A: 2048x2048 3-mip atlas totals 21 MiB with 256-byte-aligned mip offsets");
+
+      const auto smallIcon = PlanUiCustomMipLevels(128U, 128U, UiCustomTextureMipLevels(128U, 128U));
+      Require(smallIcon.MipLevels == 3U && smallIcon.TotalStagingBytes <= kUiCustomImmediateMaxBytes,
+              "Wave 33A: 128x128 3-mip icon fits within the 256 KiB immediate cap");
+
+      const auto non16 = PlanUiCustomMipLevels(240U, 135U, UiCustomTextureMipLevels(240U, 135U));
+      Require(non16.MipLevels == 1U && non16.TotalPixelBytes == 240U * 135U * 4U,
+              "Wave 33A: non-16px custom UI texture stays single-mip");
+
+      Require(ShouldUploadCustomUiTextureImmediately(smallIcon.TotalStagingBytes, 0U, true) &&
+                  !ShouldUploadCustomUiTextureImmediately(smallIcon.TotalStagingBytes, 0U, false) &&
+                  !ShouldUploadCustomUiTextureImmediately(atlas2k.TotalStagingBytes, 0U, true) &&
+                  !ShouldUploadCustomUiTextureImmediately(kUiCustomImmediateMaxBytes + 4U, 0U, true) &&
+                  ShouldUploadCustomUiTextureImmediately(kUiCustomImmediateMaxBytes,
+                                                         kUiCustomImmediateFrameBudgetBytes - kUiCustomImmediateMaxBytes,
+                                                         true) &&
+                  !ShouldUploadCustomUiTextureImmediately(kUiCustomImmediateMaxBytes,
+                                                          kUiCustomImmediateFrameBudgetBytes - kUiCustomImmediateMaxBytes + 1U,
+                                                          true),
+              "Wave 33A: immediate upload gate enforces single-tex cap, per-frame cap, and non-blocking alloc");
+
+      // Step UiCustomMipStripPlan across 2048x2048 3-mip, 512x256 3-mip, 240x135 1-mip, and 64x32 2-mip.
+      struct Case {
+        uint32_t W;
+        uint32_t H;
+        uint8_t Mips;
+      };
+      const Case cases[] = {
+          {2048U, 2048U, 3U},
+          {512U, 256U, 3U},
+          {240U, 135U, 1U},
+          {64U, 32U, 2U},
+          {16U, 1U, 3U},
+      };
+      for (const Case& c : cases) {
+        UiCustomMipStripPlan plan{};
+        Require(plan.Init(c.W, c.H, c.Mips), "Wave 33A: UiCustomMipStripPlan::Init must succeed");
+        std::array<uint32_t, 3> genRows{};
+        while (!plan.IsMipGenDone()) {
+          uint8_t dstLvl = 0U;
+          uint32_t dstY = 0U;
+          uint32_t dstRows = 0U;
+          uint32_t srcY = 0U;
+          uint32_t srcRows = 0U;
+          Require(plan.PeekNextMipGenBand(kUiCustomMipGenRowBandPixels, dstLvl, dstY, dstRows, srcY, srcRows),
+                  "Wave 33A: PeekNextMipGenBand must yield next band");
+          Require(dstLvl >= 1U && dstLvl < plan.Layout.MipLevels && dstY == genRows[dstLvl] && dstRows > 0U,
+                  "Wave 33A: mipgen bands must be contiguous with no gaps or overlaps");
+          const uint32_t srcH = plan.Layout.Height[dstLvl - 1U];
+          if (srcH == 1U) {
+            Require(srcY == 0U && srcRows == 1U && dstRows == 1U,
+                    "Wave 33A: height-1 mipgen clamps srcRows to 1");
+          } else {
+            Require(srcY == dstY * 2U && srcRows == dstRows * 2U && srcY + srcRows <= srcH,
+                    "Wave 33A: mipgen band source rows must match 2x output rows inside source bounds");
+          }
+          genRows[dstLvl] += dstRows;
+          plan.AdvanceMipGenBand(dstRows);
+        }
+        for (uint8_t lvl = 1U; lvl < plan.Layout.MipLevels; ++lvl) {
+          Require(genRows[lvl] == plan.Layout.Height[lvl],
+                  "Wave 33A: mipgen must cover every output row of every mip level exactly once");
+        }
+        std::array<uint32_t, 3> copyRows{};
+        uint32_t totalCopiedBytes = 0U;
+        while (!plan.IsCopyDone()) {
+          uint8_t lvl = 0U;
+          uint32_t y = 0U;
+          uint32_t rows = 0U;
+          uint32_t stripBytes = 0U;
+          Require(plan.PeekNextCopyStrip(kUiCustomStripTargetBytes, lvl, y, rows, stripBytes),
+                  "Wave 33A: PeekNextCopyStrip must yield next strip");
+          Require(lvl < plan.Layout.MipLevels && y == copyRows[lvl] && rows > 0U &&
+                      stripBytes == rows * plan.Layout.Width[lvl] * 4U &&
+                      stripBytes <= std::max<uint32_t>(kUiCustomStripTargetBytes, plan.Layout.Width[lvl] * 4U),
+                  "Wave 33A: copy strips must be contiguous and bounded by strip target size");
+          copyRows[lvl] += rows;
+          totalCopiedBytes += stripBytes;
+          plan.AdvanceCopyStrip(rows);
+        }
+        for (uint8_t lvl = 0U; lvl < plan.Layout.MipLevels; ++lvl) {
+          Require(copyRows[lvl] == plan.Layout.Height[lvl],
+                  "Wave 33A: copy strips must cover every row of every mip level exactly once");
+        }
+        Require(totalCopiedBytes == plan.Layout.TotalPixelBytes && plan.StripsSubmitted > 0U,
+                "Wave 33A: total strip-copied bytes must equal exact sum of mip bytes");
+      }
+    }
+
+    // 33B: Outdoor ZCULL OnFrameBoundary() + DeferredPending coalescing & negative safety tests.
+    {
+      constexpr uint64_t kDepthMain = 0x1001ULL;
+      constexpr uint64_t kDepthSub = 0x2002ULL;
+      constexpr uint8_t kOpLess = 2U;
+      constexpr uint8_t kOpAlways = 8U;
+      const auto makeDraw = [](uint64_t img, bool depthTest, bool depthWrite, uint8_t op, bool fragDepth = false,
+                               bool stencil = false, bool stencilUnsafe = false) {
+        PicaZcullDrawInfo d{};
+        d.ZcullEnabled = true;
+        d.HasBoundDepth = true;
+        d.DepthImageId = img;
+        d.DepthTestEnabled = depthTest;
+        d.DepthWriteEnabled = depthWrite;
+        d.DkDepthCompareOp = op;
+        d.ShaderWritesFragDepth = fragDepth;
+        d.StencilEnabled = stencil;
+        d.StencilWriteMask = stencil ? uint8_t{0xFFU} : uint8_t{0U};
+        d.StencilFailOrDepthFailModifies = stencilUnsafe;
+        return d;
+      };
+      const PicaZcullDrawInfo skyAlwaysWrite = makeDraw(kDepthMain, true, true, kOpAlways);
+      const PicaZcullDrawInfo skyAlwaysReadOnly = makeDraw(kDepthMain, true, false, kOpAlways);
+      const PicaZcullDrawInfo terrainLessWrite = makeDraw(kDepthMain, true, true, kOpLess);
+      const PicaZcullDrawInfo terrainLessReadOnly = makeDraw(kDepthMain, true, false, kOpLess);
+      const PicaZcullDrawInfo stencilPassDraw = makeDraw(kDepthMain, true, false, kOpAlways, false, true, false);
+      const PicaZcullDrawInfo fragDepthAlways = makeDraw(kDepthMain, true, true, kOpAlways, true, false, false);
+      const PicaZcullDrawInfo otherDepthAlways = makeDraw(kDepthSub, true, true, kOpAlways);
+
+      // Outdoor dual-sky frame loop: SMAA folded ZCULL -> OnFrameBoundary -> 2x Always sky -> Less terrain.
+      // Drops from 3 barriers/frame (Target(unb) + Pending + Pending) to 1 barrier/frame!
+      PicaZcullTracker t;
+      t.ResetFrame();
+      t.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/true); // End of Frame N SMAA folded ZCULL.
+      t.OnFrameBoundary();
+      Require(t.CleanSinceInvalidate && !t.PendingInvalidate,
+              "Wave 33B: OnFrameBoundary preserves CleanSinceInvalidate when SMAA folded ZCULL and no pending hazard");
+      const auto aSky1 = t.PrepareDraw(skyAlwaysWrite);
+      Require(!aSky1.InvalidateBefore && aSky1.Elided && aSky1.Reason == PicaZcullBarrierReason::Target &&
+                  aSky1.TargetFromUnbound && t.PendingInvalidate && !t.CleanSinceInvalidate,
+              "Wave 33B: first outdoor sky draw elides redundant Target(unb) after SMAA folded ZCULL");
+      const auto aSky2 = t.PrepareDraw(skyAlwaysWrite);
+      Require(!aSky2.InvalidateBefore && !aSky2.Elided && aSky2.DeferredPending &&
+                  aSky2.Reason == PicaZcullBarrierReason::None && t.PendingInvalidate,
+              "Wave 33B: second back-to-back Always sky draw defers Pending barrier while keeping PendingInvalidate armed");
+      const auto aTerrain = t.PrepareDraw(terrainLessWrite);
+      Require(aTerrain.InvalidateBefore && !aTerrain.Elided && !aTerrain.DeferredPending &&
+                  aTerrain.Reason == PicaZcullBarrierReason::Pending && !t.PendingInvalidate,
+              "Wave 33B: first depth-testing terrain draw emits the single coalesced Pending ZCULL barrier");
+
+      // Negative 1: OnFrameBoundary WITHOUT clean SMAA invalidation (PendingInvalidate=true or !Clean) must NOT elide.
+      PicaZcullTracker tNoSmaa;
+      tNoSmaa.ResetFrame();
+      (void)tNoSmaa.PrepareDraw(skyAlwaysWrite);
+      Require(tNoSmaa.PendingInvalidate && !tNoSmaa.CleanSinceInvalidate, "precondition");
+      tNoSmaa.OnFrameBoundary();
+      Require(!tNoSmaa.CleanSinceInvalidate,
+              "Wave 33B negative: OnFrameBoundary without folded ZCULL must not claim CleanSinceInvalidate");
+      const auto nextSky = tNoSmaa.PrepareDraw(skyAlwaysWrite);
+      Require(nextSky.InvalidateBefore && nextSky.Reason == PicaZcullBarrierReason::Target,
+              "Wave 33B negative: next frame without folded ZCULL must emit Target(unb) barrier");
+
+      // Negative 2: OnFrameBoundary with CleanSinceInvalidate=true AND PendingInvalidate=true (late-Z FragDepth+Write)
+      // must clear CleanSinceInvalidate conservatively.
+      PicaZcullTracker tLateZ;
+      tLateZ.ResetFrame();
+      (void)tLateZ.PrepareDraw(fragDepthAlways);
+      Require(tLateZ.CleanSinceInvalidate && tLateZ.PendingInvalidate, "precondition: late-Z write");
+      tLateZ.OnFrameBoundary();
+      Require(!tLateZ.CleanSinceInvalidate,
+              "Wave 33B negative: OnFrameBoundary with PendingInvalidate=true must drop CleanSinceInvalidate");
+
+      // Negative 3: Always+Write followed by Always+ReadOnly (deferred) -> Less+ReadOnly STILL emits Pending barrier!
+      PicaZcullTracker tRo;
+      tRo.ResetFrame();
+      (void)tRo.PrepareDraw(skyAlwaysWrite);
+      const auto aAlwaysRo = tRo.PrepareDraw(skyAlwaysReadOnly);
+      Require(aAlwaysRo.DeferredPending && !aAlwaysRo.InvalidateBefore && tRo.PendingInvalidate,
+              "Wave 33B: Always read-only defers Pending and MUST keep PendingInvalidate armed");
+      const auto aLessRo = tRo.PrepareDraw(terrainLessReadOnly);
+      Require(aLessRo.InvalidateBefore && aLessRo.Reason == PicaZcullBarrierReason::Pending,
+              "Wave 33B negative: Less read-only draw after deferred Always read-only MUST still get Pending barrier");
+
+      // Negative 4: Stencil, FragDepth, live depth-image switch, and external write must NEVER defer Pending.
+      {
+        PicaZcullTracker ts;
+        ts.ResetFrame();
+        (void)ts.PrepareDraw(skyAlwaysWrite);
+        const auto aSt = ts.PrepareDraw(stencilPassDraw);
+        Require(aSt.InvalidateBefore && !aSt.DeferredPending && aSt.Reason == PicaZcullBarrierReason::Pending,
+                "Wave 33B negative: stencil-enabled draw must never defer Pending barrier");
+      }
+      {
+        PicaZcullTracker tf;
+        tf.ResetFrame();
+        (void)tf.PrepareDraw(skyAlwaysWrite);
+        const auto aFd = tf.PrepareDraw(fragDepthAlways);
+        Require(aFd.InvalidateBefore && !aFd.DeferredPending && aFd.Reason == PicaZcullBarrierReason::FragDepth,
+                "Wave 33B negative: gl_FragDepth draw must never defer barrier");
+      }
+      {
+        PicaZcullTracker ti;
+        ti.ResetFrame();
+        (void)ti.PrepareDraw(skyAlwaysWrite);
+        const auto aImg = ti.PrepareDraw(otherDepthAlways);
+        Require(aImg.InvalidateBefore && !aImg.DeferredPending && aImg.Reason == PicaZcullBarrierReason::Target,
+                "Wave 33B negative: live depth-image switch must never defer barrier");
+      }
+      {
+        PicaZcullTracker te;
+        te.ResetFrame();
+        (void)te.PrepareDraw(skyAlwaysWrite);
+        te.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/false);
+        const auto aExt = te.PrepareDraw(skyAlwaysWrite);
+        Require(aExt.InvalidateBefore && !aExt.DeferredPending,
+                "Wave 33B negative: un-invalidated external write must never be deferred");
+      }
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Wave 33 custom UI strip planner + outdoor ZCULL: ok");
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;
