@@ -2350,6 +2350,34 @@ int main() {
             Require(Sm3dlNativeGame::ComputeHostFrameGuestWallBudget(false) ==
                         std::chrono::microseconds(13000),
                     "active host-frame guest budget must be 13.0 ms");
+            Require(Sm3dlNativeGame::ComputeHostFrameGuestWallBudget(false, false) ==
+                        std::chrono::microseconds(13000),
+                    "active single-refresh host-frame guest budget must be 13.0 ms");
+            Require(Sm3dlNativeGame::ComputeHostFrameGuestWallBudget(false, true) ==
+                        Sm3dlNativeGame::kActivePairHostFrameGuestWallBudget &&
+                        Sm3dlNativeGame::kActivePairHostFrameGuestWallBudget ==
+                            std::chrono::microseconds(28000),
+                    "active 2-refresh pair host-frame guest budget must be 28.0 ms");
+            Require(Sm3dlNativeGame::ComputeHostFrameGuestWallBudget(true, true) ==
+                        std::chrono::microseconds(9500),
+                    "blackout loading must override pair budget and keep 9.5 ms cap");
+
+            // Pair-mode wall override lets a heavy 2-refresh step finish past
+            // 13 ms without spurious ForegroundSpinYield, while still capping
+            // runaway hangs at 28 ms.
+            GuestWaitYieldInput pairIn{};
+            pairIn.ForegroundSpinSlicesLimit = 64U;
+            pairIn.CompletedForegroundSlices = 4U;
+            pairIn.AllowForegroundSpinWallCap = true;
+            pairIn.ForegroundSpinWallCapOverride =
+                Sm3dlNativeGame::ComputeHostFrameGuestWallBudget(false, true);
+            pairIn.ElapsedSinceWaitStart = std::chrono::milliseconds(20);
+            Require(EvaluateGuestWaitYieldAction(pairIn) == GuestWaitYieldAction::Continue,
+                    "2-refresh pair wall budget must allow 20 ms step without yielding");
+            pairIn.ElapsedSinceWaitStart = Sm3dlNativeGame::kActivePairHostFrameGuestWallBudget;
+            Require(EvaluateGuestWaitYieldAction(pairIn) == GuestWaitYieldAction::ForegroundSpinYield,
+                    "2-refresh pair wall budget must still yield at 28 ms safety cap");
+
             Require(Sm3dlNativeGame::ShouldBreakGuestRefreshCatchupLoop(
                         /*guestRefreshIndex=*/0U, /*guestRefreshIterations=*/2U,
                         /*wallDeadlineActive=*/true, /*wallDeadlineReached=*/true),

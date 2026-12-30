@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -196,6 +197,14 @@ class PicaPredecodeCache {
         std::lock_guard lock(mMutex);
         mSeen.erase(key);
         mInFlight.erase(key);
+        mSeenGeneration.fetch_add(1U, std::memory_order_release);
+    }
+
+    // Monotonic generation incremented whenever keys are removed from mSeen
+    // (Forget() or kSeenLimit wrap), allowing callers to keep a lock-free L1
+    // already-handled filter without missing evictions.
+    [[nodiscard]] uint64_t SeenGeneration() const noexcept {
+        return mSeenGeneration.load(std::memory_order_acquire);
     }
 
     struct Stats {
@@ -216,6 +225,7 @@ class PicaPredecodeCache {
         if (mSeen.size() >= kSeenLimit) {
             mSeen.clear();
             mInFlight.clear();
+            mSeenGeneration.fetch_add(1U, std::memory_order_release);
         }
         return mSeen.insert(key).second;
     }
@@ -237,6 +247,7 @@ class PicaPredecodeCache {
     std::unordered_set<PicaPredecodeKey, PicaPredecodeKeyHash> mSeen;
     std::unordered_set<PicaPredecodeKey, PicaPredecodeKeyHash> mInFlight;
     uint64_t mHits = 0U, mMisses = 0U, mEvicted = 0U;
+    std::atomic<uint64_t> mSeenGeneration{1U};
 };
 
 // The one cache shared by the plan worker and the GL backend.

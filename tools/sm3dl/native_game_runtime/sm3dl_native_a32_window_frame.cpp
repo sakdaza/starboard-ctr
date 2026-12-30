@@ -698,6 +698,7 @@ bool NativeA32WindowSession::RunFrame() {
         Sm3dlNativeGame::NotifySm3dlPicaDepthPrepassSceneChange();
       }
       cadenceGovernor.ResetAfterDiscontinuity();
+      latestGamePairP90Ms.store(0.0, std::memory_order_relaxed);
     });
   } else {
     renderStream.Submit([&, presentationTime] {
@@ -733,6 +734,8 @@ bool NativeA32WindowSession::RunFrame() {
                            refreshes = previous.Refreshes,
                            step = hostFrameCompletedStep] {
         cadenceGovernor.ObserveGameFrame(busyMs, guestMs, refreshes, step);
+        latestGamePairP90Ms.store(cadenceGovernor.GamePairP90Ms(),
+                                  std::memory_order_relaxed);
         hitchGameBusyMs = busyMs;
         hitchGuestMs = guestMs;
         hitchInputDelayMs = inputDelayMs;
@@ -1965,11 +1968,22 @@ bool NativeA32WindowSession::RunFrame() {
           Sm3dlNativeGame::NativeRenderCommandStream::Mode::Worker &&
       renderStream.MaxFramesInFlight() == 1U);
   (void)gRenderHeadroomQueue.Drain(inputFrameDelay);
+  const double delaySinglePeriodMs =
+      realtimePacer.TargetRateHz() > 0U
+          ? 1000.0 / static_cast<double>(realtimePacer.TargetRateHz())
+          : (presentationPacingPolicy.TargetRateHz > 0U
+                 ? 1000.0 / static_cast<double>(presentationPacingPolicy.TargetRateHz)
+                 : 1000.0 / 60.0);
+  inputFrameDelay.SetGamePairP90Ms(
+      delaySinglePeriodMs, latestGamePairP90Ms.load(std::memory_order_relaxed));
   using DelayBucket = Sm3dlNativeGame::InputFrameDelay::CadenceBucket;
+  const bool predictedPairPass =
+      gFrameDelayState.LastSubmittedWasPair &&
+      pairPlan.Active && guestRefreshesDue >= 2U && !pairCadence.ExitPending();
   const DelayBucket predictedDelayBucket =
       !guestInterpolationEnabled
           ? DelayBucket::Native30
-          : gFrameDelayState.LastSubmittedWasPair
+          : predictedPairPass
                 ? DelayBucket::Pair
                 : gFrameDelayState.SingleStepParityNext
                       ? DelayBucket::SingleStep
@@ -2417,6 +2431,7 @@ bool NativeA32WindowSession::RunFrame() {
       ResetRenderHeadroomTiming();
       vsyncClock.ResetAcquire();
       cadenceGovernor.ResetAfterDiscontinuity();
+      latestGamePairP90Ms.store(0.0, std::memory_order_relaxed);
     });
   }
 #endif
@@ -3276,27 +3291,39 @@ bool NativeA32WindowSession::RunFrame() {
       !inputTimeline.Enabled() &&
       launch.SavestateActions.empty() &&
       !launch.SaveStateFrameAvailable;
+  const bool pairHostFrameGuestBudget =
+      !blackoutLoadingThisFrame && pairPlan.Active && guestRefreshesDue >= 2U;
   std::optional<std::chrono::steady_clock::time_point> hostFrameGuestDeadline;
   if (useHostFrameGuestDeadline) {
     hostFrameGuestDeadline =
         std::chrono::steady_clock::now() +
         Sm3dlNativeGame::ComputeHostFrameGuestWallBudget(
-            blackoutLoadingThisFrame);
+            blackoutLoadingThisFrame, pairHostFrameGuestBudget);
   }
   const auto *const hostFrameGuestDeadlinePtr =
       hostFrameGuestDeadline.has_value() ? &*hostFrameGuestDeadline : nullptr;
   struct ScopedActiveHostFrameGuestDeadline {
     const std::chrono::steady_clock::time_point *&Slot;
     const std::chrono::steady_clock::time_point *Previous;
+    bool &PairSlot;
+    bool PreviousPair;
     ScopedActiveHostFrameGuestDeadline(
         const std::chrono::steady_clock::time_point *&slot,
-        const std::chrono::steady_clock::time_point *value) noexcept
-        : Slot(slot), Previous(slot) {
+        const std::chrono::steady_clock::time_point *value,
+        bool &pairSlot,
+        bool pairValue) noexcept
+        : Slot(slot), Previous(slot), PairSlot(pairSlot), PreviousPair(pairSlot) {
       Slot = value;
+      PairSlot = pairValue;
     }
-    ~ScopedActiveHostFrameGuestDeadline() noexcept { Slot = Previous; }
+    ~ScopedActiveHostFrameGuestDeadline() noexcept {
+      Slot = Previous;
+      PairSlot = PreviousPair;
+    }
   } activeGuestDeadlineScope(activeHostFrameGuestDeadlinePtr,
-                             hostFrameGuestDeadlinePtr);
+                             hostFrameGuestDeadlinePtr,
+                             activeHostFrameGuestPairBudget,
+                             pairHostFrameGuestBudget);
   const bool continuedGuestRefresh = guestRefreshInterrupted;
   uint32_t guestRefreshesRunThisPass = 0U;
   uint32_t stepsCompletedThisPass = 0U;
@@ -4380,6 +4407,7 @@ bool NativeA32WindowSession::RunFrame() {
                        cadenceThirtyPair, pairPass,
                        delayBucket = actualDelayBucket,
                        recordHeadroom = delayEligible,
+                       pacingPolicyEnabled = presentationPacingPolicy.Enabled,
                        passToken = thisPassToken,
                        pairElapsedSeconds = presentationElapsedSeconds,
                        pairedInBetweenGuiReplay = std::move(pairedInBetweenGuiReplay),
@@ -4580,7 +4608,7 @@ bool NativeA32WindowSession::RunFrame() {
       if (leadMode == 1) inputLatency.FullPresented(pollTime, pairSwappedAt);
     }
     const double stepPrePrepareWaitMs = std::exchange(lastStepPrePrepareWaitMs, 0.0);
-    if (recordHeadroom && realtimePacer.Enabled()) {
+    if (recordHeadroom && (realtimePacer.Enabled() || pacingPolicyEnabled)) {
       Sm3dlNativeGame::InputFrameDelay::RenderHeadroomSample sample{};
       sample.RenderIdleMs = renderIdleMs;
       sample.PacerWaitMs = pacerWaitMs;

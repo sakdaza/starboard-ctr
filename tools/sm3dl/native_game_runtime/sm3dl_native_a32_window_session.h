@@ -203,7 +203,8 @@ RunUntilGuestWait(
     bool allowForegroundSpinWallCap = true,
     const std::chrono::steady_clock::time_point *foregroundWallDeadline = nullptr,
     bool blackoutLoadingActive = false,
-    uint32_t *sharedForegroundSlices = nullptr);
+    uint32_t *sharedForegroundSlices = nullptr,
+    bool pairStepWallBudget = false);
 
 void RequireRunnableGuest(
     const Sm3dlNativeGame::NativeA32ProcessRunResult &result);
@@ -477,6 +478,7 @@ private:
   bool handheldClockLastDocked = false;
   void UpdateSwitchHandheldClocks(bool switchDockedNow) noexcept;
   const std::chrono::steady_clock::time_point *activeHostFrameGuestDeadlinePtr = nullptr;
+  bool activeHostFrameGuestPairBudget = false;
   double refreshAuxGuestSeconds = 0.0;
   bool refreshAuxForegroundSpinYielded = false;
   // Half-step presents (sm3dl_native_half_step.h): two presented pictures per
@@ -844,6 +846,7 @@ private:
   Sm3dlNativeGame::HitchRecorder hitchRecorder;
   uint64_t hitchPresents = 0U;
   double hitchGameBusyMs = 0.0;
+  std::atomic<double> latestGamePairP90Ms{0.0};
   Sm3dlNativeGame::ThinFrameWatch thinFrameWatch;
   // Refreshes given to the guest and sound frames delivered, for the hitch
   // log (HitchSample::Refreshes / SoundFrames).

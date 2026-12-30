@@ -183,8 +183,8 @@ class Sm3dlPicaDeferredPlanBuilder final {
     };
 
     static void EnsureBatchPlanStorageLocked(Sm3dlPicaDeferredPlanBatch& batch);
-    static void CollectPredecodeJobs(const Sm3dlPicaVulkanDrawPlan& plan,
-                                     std::vector<PredecodeJob>& jobs);
+    void CollectPredecodeJobsLocked(const Sm3dlPicaVulkanDrawPlan& plan,
+                                    std::vector<PredecodeJob>& jobs);
     static void RunPredecodeJob(const PredecodeJob& job);
     using DiscardResourceList = std::vector<decltype(Sm3dlPicaDrawSubmission::Resources)>;
 
@@ -234,6 +234,24 @@ class Sm3dlPicaDeferredPlanBuilder final {
     std::atomic<uint64_t> mWorkerLockWaitNanoseconds{0};
     std::atomic<uint64_t> mConsumerLocks{0};
     std::atomic<uint64_t> mWorkerIdleNanoseconds{0};
+    // Direct-mapped L1 filter of texture keys already handled (claimed or
+    // hardware-bypassed) under mBuildMutex, avoiding repeated full-texture
+    // ETC1/ETC1A4 block scans and SharedPicaPredecodeCache mutex traffic on
+    // steady-state frames. Invalidated in O(1) via epoch bump whenever
+    // PicaPredecodeCache::SeenGeneration() or bypass flags change.
+    struct PredecodeSeenSlot {
+        uint64_t ContentHash = 0U;
+        uint16_t Width = 0U;
+        uint16_t Height = 0U;
+        uint8_t Format = 0U;
+        uint8_t MipLevels = 0U;
+        uint32_t Epoch = 0U;
+    };
+    static constexpr size_t kPredecodeSeenL1Slots = 512U;
+    std::array<PredecodeSeenSlot, kPredecodeSeenL1Slots> mPredecodeSeenL1{};
+    uint64_t mPredecodeSeenCacheGen = 0U;
+    uint8_t mPredecodeSeenBypassFlags = 0xFFU;
+    uint32_t mPredecodeSeenEpoch = 0U;
 };
 
 // Replaces a deferred placeholder with its built plan (no-op for a built

@@ -320,7 +320,8 @@ RunUntilGuestWait(
     bool allowForegroundSpinWallCap,
     const std::chrono::steady_clock::time_point *foregroundWallDeadline,
     bool blackoutLoadingActive,
-    uint32_t *sharedForegroundSlices) {
+    uint32_t *sharedForegroundSlices,
+    bool pairStepWallBudget) {
   // With `attention` (GX worker): the run also returns, with threads still
   // ready, once the flag is set and a system call has been handled.
   struct AttentionScope {
@@ -341,7 +342,8 @@ RunUntilGuestWait(
   // short enough to honor the deadline inside NativeA32Process::Run().
   constexpr uint32_t kDeadlineSliceBlocks = 20'000U;
   const auto foregroundWallBudget =
-      Sm3dlNativeGame::ComputeHostFrameGuestWallBudget(blackoutLoadingActive);
+      Sm3dlNativeGame::ComputeHostFrameGuestWallBudget(blackoutLoadingActive,
+                                                       pairStepWallBudget);
   std::optional<std::chrono::steady_clock::time_point> effectiveForegroundDeadline;
   if (gForegroundSpinSlices != 0U) {
     if (foregroundWallDeadline != nullptr) {

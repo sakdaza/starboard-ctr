@@ -761,6 +761,13 @@ template <typename StateT, typename MemoryT>
                 float ndcX = 0.0F;
                 float ndcY = 0.0F;
                 if (!evalClipNdc(clip, ndcX, ndcY)) {
+                    // A successful shader evaluation yielding w <= 0 or non-finite
+                    // clip coordinates is unconditionally invalid regardless of
+                    // requireConstantW; flush exact read uniforms so the memo can
+                    // certify InvalidClip without conflating it with NonConstantW.
+                    empty.ConstantW = false;
+                    session.FlushReads();
+                    empty.InvalidClip = true;
                     return empty;
                 }
                 const float w = clip[posW];
@@ -772,13 +779,13 @@ template <typename StateT, typename MemoryT>
                     maxW = std::max(maxW, w);
                     if ((maxW - minW) > 1.0e-3F * std::max(1.0F, maxW)) {
                         empty.ConstantW = false;
-                        if (session.HasStraightLineSlice() && !session.Slice()->HasMova) {
-                            if (uniformReads != nullptr) {
-                                (*uniformReads)[0] |= session.Slice()->StaticUniformReads[0];
-                                (*uniformReads)[1] |= session.Slice()->StaticUniformReads[1];
-                            }
-                            empty.NonConstantW = true;
-                        }
+                        // Every Eval() above recorded all static and dynamic
+                        // float uniforms read along the executed probe paths
+                        // (including MOVA and branched shaders), so flushing
+                        // them yields an exact soundness certificate for this
+                        // NonConstantW rejection.
+                        session.FlushReads();
+                        empty.NonConstantW = true;
                         return empty;
                     }
                 }
@@ -1682,7 +1689,12 @@ template <typename StateT, typename MemoryT>
             if (!runEval(clip)) return empty;
             float ndcX = 0.0F;
             float ndcY = 0.0F;
-            if (!evalClipNdc(clip, ndcX, ndcY)) return empty;
+            if (!evalClipNdc(clip, ndcX, ndcY)) {
+                empty.ConstantW = false;
+                session.FlushReads();
+                empty.InvalidClip = true;
+                return empty;
+            }
             const float w = clip[posW];
             if (!any) {
                 bounds.MinX = bounds.MaxX = ndcX;
@@ -1737,7 +1749,12 @@ template <typename StateT, typename MemoryT>
         if (!runEval(clip)) return empty;
         float ndcX = 0.0F;
         float ndcY = 0.0F;
-        if (!evalClipNdc(clip, ndcX, ndcY)) return empty;
+        if (!evalClipNdc(clip, ndcX, ndcY)) {
+            empty.ConstantW = false;
+            session.FlushReads();
+            empty.InvalidClip = true;
+            return empty;
+        }
         const float w = clip[posW];
         if (!any) {
             bounds.MinX = bounds.MaxX = ndcX;
@@ -2401,7 +2418,7 @@ class NdcBoundsMemoCache {
             }
         }
 
-        if (!fetcherInitialized) {
+        if (!fetcherInitialized && (smallDraw || versionEligible)) {
             const uint16_t liveFilter =
                 (!smallDraw || !hasProgReadMask) ? uint16_t{0xFFFFU} : progLiveInputMask;
             fetcher.Init(defaultAttrs, state, /*needFullBase=*/!smallDraw, liveFilter);
@@ -2409,6 +2426,7 @@ class NdcBoundsMemoCache {
                 return {};
             }
             fetcher.PrepareBatch(state, memory, input.VertexCount);
+            fetcherInitialized = true;
         }
 
         bool canCertifyVersion =
@@ -2570,15 +2588,15 @@ class NdcBoundsMemoCache {
             const NdcBoundsResult bounds = MeasureNdcFastUncached(
                 state, memory, shaderView, defaultAttrs, posInfo,
                 canCertifyVersion ? &uniformReads : nullptr,
-                nullptr, &fetcher, &mScratchActiveInputs, evalCountOut, &learnedLiveMask,
+                nullptr, fetcherInitialized ? &fetcher : nullptr,
+                &mScratchActiveInputs, evalCountOut, &learnedLiveMask,
                 requireConstantW);
-            if (canCertifyVersion && (bounds.Valid || bounds.NonConstantW)) {
+            if (canCertifyVersion && (bounds.Valid || bounds.NonConstantW || bounds.InvalidClip)) {
                 const auto learnedMask = rememberProgReadMask(uniformReads, learnedLiveMask);
                 if (hasProgramId) {
                     versionKey = mixReadUniforms(baseVersionKey, learnedMask);
                 }
-                const uint16_t slot = static_cast<uint16_t>(mNextSlot);
-                mNextSlot = (mNextSlot + 1U) & (kMemoEntries - 1U);
+                const uint16_t slot = AllocateMemoSlot(currentFrame);
                 mContentIndex.Unlink(slot);
                 mContentKeys[slot] = 0U;
                 mEntries[slot].HasContent = false;
@@ -2760,7 +2778,7 @@ class NdcBoundsMemoCache {
             state, memory, shaderView, defaultAttrs, posInfo,
             &uniformReads, &compactView, &fetcher, nullptr, evalCountOut, &learnedLiveMask,
             requireConstantW);
-        if (requireConstantW && !bounds.Valid && !bounds.NonConstantW) {
+        if (requireConstantW && !bounds.Valid && !bounds.NonConstantW && !bounds.InvalidClip) {
             return bounds;
         }
 
@@ -2823,8 +2841,7 @@ class NdcBoundsMemoCache {
         } else if (sameKeyUnhitCount >= 16U && unhitSameKeyOldest != IndexT::kEmpty) {
             slot = unhitSameKeyOldest;
         } else {
-            slot = static_cast<uint16_t>(mNextSlot);
-            mNextSlot = (mNextSlot + 1U) & (kMemoEntries - 1U);
+            slot = AllocateMemoSlot(currentFrame);
             mContentKeys[slot] = storedContentKey;
             mContentIndex.Relink(slot, storedContentKey);
         }
@@ -2852,6 +2869,25 @@ class NdcBoundsMemoCache {
     }
 
   private:
+    // Clock-hand victim selection: skip entries that recorded a hit on the
+    // current or immediately preceding frame so animated one-shot misses never
+    // evict the live static working set out of the memo cache.
+    [[nodiscard]] uint16_t AllocateMemoSlot(uint64_t currentFrame) noexcept {
+        for (size_t probe = 0U; probe < kMemoEntries; ++probe) {
+            const uint16_t candidate = static_cast<uint16_t>(mNextSlot);
+            mNextSlot = (mNextSlot + 1U) & (kMemoEntries - 1U);
+            const uint64_t fs = mEntries[candidate].FrameState;
+            const bool wasHit = (fs & 1U) != 0U;
+            const uint64_t lastFrame = fs >> 1U;
+            if (!wasHit || lastFrame + 1U < currentFrame) {
+                return candidate;
+            }
+        }
+        const uint16_t fallback = static_cast<uint16_t>(mNextSlot);
+        mNextSlot = (mNextSlot + 1U) & (kMemoEntries - 1U);
+        return fallback;
+    }
+
     struct VersionLoader {
         uint64_t Layout64 = 0U;
         uint64_t WriteGen = 0U;

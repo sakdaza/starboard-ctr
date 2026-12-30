@@ -88,6 +88,11 @@ struct NdcBoundsResult {
     // draw and exited early without computing full NDC bounds. Safe to return
     // on requireConstantW == true cache hits, skipped when requireConstantW == false.
     bool NonConstantW = false;
+    // True when shader evaluation succeeded but produced a behind-camera
+    // (w <= 1e-6) or non-finite clip coordinate. Unconditionally invalid for
+    // both requireConstantW == true and requireConstantW == false, so safe to
+    // cache once exact read uniforms are flushed.
+    bool InvalidClip = false;
 };
 
 struct ShaderProgramView {

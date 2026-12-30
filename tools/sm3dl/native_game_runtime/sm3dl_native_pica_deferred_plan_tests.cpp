@@ -1581,6 +1581,96 @@ void TestPredecodeBurstAndIncrementalPromptness() {
         Require(cache.Take(kRgbaKey) != nullptr,
                 "RGBA8 texture must still be predecoded");
     }
+
+    // 7. L1 predecode-seen table invalidation: Forget() bumps SeenGeneration() so
+    //    forgotten keys are re-predecoded on the same builder, and toggling
+    //    HardwareEtc2PredecodeBypassActive(true -> false) invalidates L1 bypass
+    //    entries so previously skipped ETC1 textures decode immediately.
+    {
+        const auto makeFmtSub = [](uint64_t id, uint64_t textureHash, uint8_t format,
+                                   uint16_t width, uint16_t height, std::vector<uint8_t> raw) {
+            auto sub = MakeSubmission(id, static_cast<uint32_t>(id % 5U), 0x1F000000U, false);
+            sub.State.Textures[0].Enabled = true;
+            sub.State.Textures[0].Width = width;
+            sub.State.Textures[0].Height = height;
+            sub.State.Textures[0].Format = format;
+            sub.State.Textures[0].Type = 0U;
+            sub.State.Textures[0].MaxMipLevel = 0U;
+            sub.State.Textures[0].PhysicalAddress =
+                0x18300000U + static_cast<uint32_t>((id & 0xFFU) * 0x400U);
+            auto bytes = std::make_shared<std::vector<uint8_t>>(std::move(raw));
+            Sm3dlPicaResourceSnapshot texture(
+                Sm3dlPicaResourceKind::Texture, 0U,
+                sub.State.Textures[0].PhysicalAddress, bytes, textureHash, textureHash);
+            sub.Resources.push_back(std::move(texture));
+            return sub;
+        };
+
+        std::vector<uint8_t> etc1Valid(128U, 0x00U);
+        std::vector<uint8_t> rgba8Raw(1024U, 0x55U);
+        constexpr uint64_t kL1HashBase = 0x9700000000000000ULL;
+        const Fast::Sm3dl::PicaPredecodeKey kL1Etc1Key{kL1HashBase + 0U, 16U, 16U, 12U, 1U};
+        const Fast::Sm3dl::PicaPredecodeKey kL1RgbaKey{kL1HashBase + 1U, 16U, 16U, 0U, 1U};
+
+        Fast::Deko3d::SetHardwareEtc2PredecodeBypassActive(true);
+        Sm3dlPicaVulkanShaderSourceCache shaderCache;
+        Sm3dlPicaDeferredPlanBuilder builder(shaderCache);
+        builder.SetPredecodeTextures(true);
+        builder.Configure(true, true);
+
+        auto submitAndWait = [&](std::vector<Sm3dlPicaDrawSubmission> subs,
+                                 const Fast::Sm3dl::PicaPredecodeKey* waitKey) {
+            const size_t beforeEntries = cache.Snapshot().Entries;
+            const size_t n = subs.size();
+            auto batch = builder.BeginBatch(subs);
+            std::vector<Sm3dlPicaVulkanDrawPlan> plans;
+            plans.reserve(n);
+            for (size_t i = 0U; i < n; ++i) {
+                plans.push_back(builder.MakeDeferredPlan(batch, i));
+            }
+            builder.Publish(std::move(batch));
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (cache.Snapshot().Entries < beforeEntries + 1U &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return cache.Take(*waitKey) != nullptr;
+        };
+
+        // Pass 1 (bypass ON): RGBA8 predecodes, ETC1 is bypassed and recorded in L1.
+        // Check Snapshot().Entries instead of Take(kL1Etc1Key) so we do not mark
+        // kL1Etc1Key as seen in SharedPicaPredecodeCache before Negative Test 2.
+        const size_t entriesBeforePass1 = cache.Snapshot().Entries;
+        std::vector<Sm3dlPicaDrawSubmission> subs1;
+        subs1.push_back(makeFmtSub(6000U, kL1HashBase + 0U, 12U, 16U, 16U, etc1Valid));
+        subs1.push_back(makeFmtSub(6001U, kL1HashBase + 1U, 0U, 16U, 16U, rgba8Raw));
+        Require(submitAndWait(std::move(subs1), &kL1RgbaKey),
+                "L1 pass 1 should predecode RGBA8 texture");
+        Require(cache.Snapshot().Entries == entriesBeforePass1,
+                "L1 pass 1 should skip valid ETC1 while hardware ETC2 bypass is active");
+
+        // Negative test 1: Forget() bumps SeenGeneration() and invalidates L1 so the
+        // same builder re-predecodes kL1RgbaKey on the very next batch.
+        const uint64_t genBeforeForget = cache.SeenGeneration();
+        cache.Forget(kL1RgbaKey);
+        Require(cache.SeenGeneration() != genBeforeForget,
+                "SharedPicaPredecodeCache::Forget must increment SeenGeneration");
+        std::vector<Sm3dlPicaDrawSubmission> subs2;
+        subs2.push_back(makeFmtSub(6002U, kL1HashBase + 1U, 0U, 16U, 16U, rgba8Raw));
+        Require(submitAndWait(std::move(subs2), &kL1RgbaKey),
+                "Forgotten RGBA8 key must invalidate L1 seen table and re-predecode");
+
+        // Negative test 2: disabling hardware ETC2 bypass invalidates L1 epoch so the
+        // previously bypassed ETC1 key predecodes on the same builder.
+        Fast::Deko3d::SetHardwareEtc2PredecodeBypassActive(false);
+        std::vector<Sm3dlPicaDrawSubmission> subs3;
+        subs3.push_back(makeFmtSub(6003U, kL1HashBase + 0U, 12U, 16U, 16U, etc1Valid));
+        Require(submitAndWait(std::move(subs3), &kL1Etc1Key),
+                "disabling hardware ETC2 bypass must invalidate L1 and predecode ETC1 texture");
+
+        builder.StopWorker();
+    }
 }
 
 void TestMultiBatchLeadingSwapAndHudLinearPreservation() {

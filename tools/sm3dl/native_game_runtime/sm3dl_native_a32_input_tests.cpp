@@ -1254,6 +1254,72 @@ void TestSingleScreenInput() {
                     Require(steadyTailLates == 0U && avgSteadyDelay > 0.5 && avgSteadyDelay <= 2.5,
                             "high-GPU / low-CPU 60fps simulation tapers Stage 1 safely while keeping early_tail_late == 0");
                 }
+
+                // 7) Game-thread Pair P90 headroom cap:
+                //    - Heavy 30 Hz interpolated Pair passes (gamePairP90 = 24.80 ms at
+                //      33.33 ms budget) cap Pair Stage 1 to 33.3333 - 24.80 - 4.5 = 4.0333 ms
+                //      and disable Stage 2 cross-boundary delay.
+                //    - Unpaired SingleStep passes during heavy 30 Hz work (p90 >= 16.67 ms)
+                //      cap Stage 1 to 0.0 ms so they never sleep into a 17-20 ms hitch.
+                //    - Native30 (native 60 Hz / locked 30) and SingleNonStep remain uncapped.
+                {
+                    constexpr double kPeriod60 = 1000.0 / 60.0;
+                    const double expPairCap =
+                        2.0 * kPeriod60 - 24.80 - InputFrameDelay::kPairGameP90SafetyMarginMs;
+                    Require(std::fabs(InputFrameDelay::ComputeStage1GameBudgetCapMs(
+                                          Bucket::Pair, kPeriod60, 24.80, 14.0) -
+                                      expPairCap) < 1e-6 &&
+                                InputFrameDelay::ComputeStage1GameBudgetCapMs(
+                                    Bucket::Pair, kPeriod60, 29.0, 14.0) == 0.0 &&
+                                std::fabs(InputFrameDelay::ComputeStage1GameBudgetCapMs(
+                                              Bucket::Pair, kPeriod60, 12.0, 14.0) -
+                                          14.0) < 1e-9 &&
+                                InputFrameDelay::ComputeStage1GameBudgetCapMs(
+                                    Bucket::SingleStep, kPeriod60, 20.0, 14.0) == 0.0 &&
+                                std::fabs(InputFrameDelay::ComputeStage1GameBudgetCapMs(
+                                              Bucket::SingleStep, kPeriod60, 10.0, 14.0) -
+                                          14.0) < 1e-9 &&
+                                std::fabs(InputFrameDelay::ComputeStage1GameBudgetCapMs(
+                                              Bucket::Native30, kPeriod60, 24.80, 14.0) -
+                                          14.0) < 1e-9 &&
+                                std::fabs(InputFrameDelay::ComputeStage1GameBudgetCapMs(
+                                              Bucket::SingleNonStep, kPeriod60, 24.80, 14.0) -
+                                          14.0) < 1e-9,
+                            "ComputeStage1GameBudgetCapMs caps Pair/heavy SingleStep while leaving Native30 and SingleNonStep uncapped");
+
+                    InputFrameDelay gameCapDelay;
+                    gameCapDelay.SetUnifiedAdaptiveEnabled(true);
+                    for (size_t i = 0U; i < InputFrameDelay::kWindow; ++i) {
+                        gameCapDelay.Observe(Bucket::Pair, 12.0, 0.0);
+                        gameCapDelay.ObserveRenderHeadroom(
+                            Bucket::Pair, {0.0, 12.0, 8.0, true, false, 0.0, 8.0, kPeriod60});
+                        gameCapDelay.Observe(Bucket::SingleStep, 8.0, 0.0);
+                        gameCapDelay.ObserveRenderHeadroom(
+                            Bucket::SingleStep, {0.0, 12.0, 8.0, true, false, 0.0, 8.0, kPeriod60});
+                        gameCapDelay.Observe(Bucket::Native30, 11.5, 0.0);
+                        gameCapDelay.ObserveRenderHeadroom(
+                            Bucket::Native30, {0.0, 12.0, 8.0, true, false, 0.0, 8.0, kPeriod60});
+                    }
+                    Require(gameCapDelay.Stage1DelayMs(Bucket::Pair) > expPairCap + 3.0 &&
+                                gameCapDelay.CrossBoundaryDelayMs(Bucket::Pair) > 0.0,
+                            "before game P90 cap, light-GPU Pair bucket should arm >7 ms Stage 1 and active Stage 2");
+
+                    gameCapDelay.SetGamePairP90Ms(kPeriod60, 24.80);
+                    Require(std::fabs(gameCapDelay.GamePairP90Ms() - 24.80) < 1e-9 &&
+                                std::fabs(gameCapDelay.Stage1DelayMs(Bucket::Pair) - expPairCap) < 1e-6 &&
+                                gameCapDelay.CrossBoundaryDelayMs(Bucket::Pair) == 0.0 &&
+                                gameCapDelay.DelayMs(Bucket::SingleStep) == 0.0 &&
+                                std::fabs(gameCapDelay.Stage1DelayMs(Bucket::Native30) - 9.5) < 1e-9,
+                            "SetGamePairP90Ms(24.80) caps Pair Stage 1, disables Pair Stage 2, zeroes SingleStep, and preserves Native30");
+
+                    gameCapDelay.SetGamePairP90Ms(kPeriod60, 29.0);
+                    Require(gameCapDelay.DelayMs(Bucket::Pair) == 0.0,
+                            "SetGamePairP90Ms(29.0) zeroes Pair delay completely when CPU P90 consumes pair budget");
+
+                    gameCapDelay.Reset();
+                    Require(gameCapDelay.GamePairP90Ms() == 0.0,
+                            "InputFrameDelay::Reset clears stored GamePairP90Ms");
+                }
             }
         }
 

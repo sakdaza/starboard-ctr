@@ -55,10 +55,28 @@ struct Sm3dlPicaDeferredPlanBuilder::PredecodeJob {
     std::shared_ptr<const std::vector<uint8_t>> Bytes;
 };
 
-void Sm3dlPicaDeferredPlanBuilder::CollectPredecodeJobs(
+void Sm3dlPicaDeferredPlanBuilder::CollectPredecodeJobsLocked(
     const Sm3dlPicaVulkanDrawPlan& plan,
     std::vector<Sm3dlPicaDeferredPlanBuilder::PredecodeJob>& jobs) {
+    if (plan.Textures.empty()) {
+        return;
+    }
     auto& cache = ::Fast::Sm3dl::SharedPicaPredecodeCache();
+    const bool hwEtc2Bypass = ::Fast::Deko3d::HardwareEtc2PredecodeBypassActive();
+    const bool dirtyAtlasBypass = ::Fast::Deko3d::GpuScaleForceDynamicDirtyActive();
+    const uint8_t bypassFlags = static_cast<uint8_t>(
+        (hwEtc2Bypass ? 1U : 0U) | (dirtyAtlasBypass ? 2U : 0U));
+    const uint64_t seenGen = cache.SeenGeneration();
+    if (seenGen != mPredecodeSeenCacheGen ||
+        bypassFlags != mPredecodeSeenBypassFlags || mPredecodeSeenEpoch == 0U) {
+        mPredecodeSeenCacheGen = seenGen;
+        mPredecodeSeenBypassFlags = bypassFlags;
+        ++mPredecodeSeenEpoch;
+        if (mPredecodeSeenEpoch == 0U) {
+            mPredecodeSeenL1.fill({});
+            mPredecodeSeenEpoch = 1U;
+        }
+    }
     for (const auto& texture : plan.Textures) {
         if (texture.State.Type == 2U || !texture.NativeContentHashAvailable ||
             !texture.CopyReferences.empty() ||
@@ -71,32 +89,54 @@ void Sm3dlPicaDeferredPlanBuilder::CollectPredecodeJobs(
         if (levels == 0U) {
             continue;
         }
+        const ::Fast::Sm3dl::PicaPredecodeKey key{
+            texture.NativeContentHash, texture.State.Width,
+            texture.State.Height, texture.State.Format,
+            static_cast<uint8_t>(levels)};
+        const size_t l1Idx =
+            ::Fast::Sm3dl::PicaPredecodeKeyHash{}(key) & (kPredecodeSeenL1Slots - 1U);
+        auto& l1Slot = mPredecodeSeenL1[l1Idx];
+        if (l1Slot.Epoch == mPredecodeSeenEpoch &&
+            l1Slot.ContentHash == key.ContentHash &&
+            l1Slot.Width == key.Width &&
+            l1Slot.Height == key.Height &&
+            l1Slot.Format == key.Format &&
+            l1Slot.MipLevels == key.MipLevels) {
+            continue;
+        }
+        const auto markHandled = [&]() noexcept {
+            l1Slot.ContentHash = key.ContentHash;
+            l1Slot.Width = key.Width;
+            l1Slot.Height = key.Height;
+            l1Slot.Format = key.Format;
+            l1Slot.MipLevels = key.MipLevels;
+            l1Slot.Epoch = mPredecodeSeenEpoch;
+        };
         // When hardware RGB_ETC2 upload handles ETC1 / opaque ETC1A4 directly
         // without a legacy texture-pack or color-transform RGBA8 decode, skip
         // CPU predecoding those textures so PredecodeRunner focuses 100% on
         // textures that actually need CPU RGBA8 decoding.
-        if (::Fast::Deko3d::HardwareEtc2PredecodeBypassActive() &&
+        if (hwEtc2Bypass &&
             ::Fast::Sm3dl::CanPredecodeSkipForHardwareEtc2(
                 texture.State.Format, texture.State.Width,
                 texture.State.Height, levels, *texture.SharedNativeBytes)) {
+            markHandled();
             continue;
         }
         // When Deko3D's incremental dirty-tile dynamic atlas path is active,
         // skip full-atlas CPU predecoding on >512 single-level atlases so
         // animated tile ticks do not burn background CPU decoding 1M+ pixels.
-        if (levels == 1U && ::Fast::Deko3d::GpuScaleForceDynamicDirtyActive() &&
+        if (levels == 1U && dirtyAtlasBypass &&
             (texture.State.Width > 512U || texture.State.Height > 512U) &&
             ::Fast::Deko3d::IsDirtyTileAtlasFormatSupported(texture.State.Format)) {
+            markHandled();
             continue;
         }
-        const ::Fast::Sm3dl::PicaPredecodeKey key{
-            texture.NativeContentHash, texture.State.Width,
-            texture.State.Height, texture.State.Format,
-            static_cast<uint8_t>(levels)};
         if (cache.Claim(key)) {
             jobs.push_back({key, texture.State.MaxMipLevel,
                             texture.SharedNativeBytes});
         }
+        markHandled();
     }
 }
 
@@ -114,9 +154,9 @@ void Sm3dlPicaDeferredPlanBuilder::RunPredecodeJob(
 namespace {
 
 // Maximum consecutive slots the worker builds per mBuildMutex acquisition when
-// no consumer thread is waiting. Keeps lock hold time short so Render or Guest
-// never waits behind a long chunk of draws.
-constexpr size_t kWorkerChunkSize = 4U;
+// no consumer thread is waiting. Keeps lock hold time short while amortizing
+// per-chunk lock/clock overhead (mConsumerWaiting still yields after 1 draw).
+constexpr size_t kWorkerChunkSize = 8U;
 // Minimum consumer-built predecode jobs collected before eagerly waking the
 // predecode runner mid-resolve (remaining jobs flush when Run::Close() unlocks).
 constexpr size_t kConsumerPredecodeFlushThreshold = 8U;
@@ -701,7 +741,7 @@ void Sm3dlPicaDeferredPlanBuilder::WorkerLoop() {
                     if (predecodeEnabled &&
                         batch->Status[index] ==
                             Sm3dlPicaDeferredPlanBatch::SlotStatus::Built) {
-                        CollectPredecodeJobs(batch->Plans[index], predecode);
+                        CollectPredecodeJobsLocked(batch->Plans[index], predecode);
                     }
                 }
                 ++index;
@@ -904,7 +944,7 @@ class DeferredPlanResolver {
                             std::memory_order_relaxed) &&
                         !mBuilder->mStopRequested.load(
                             std::memory_order_relaxed)) {
-                        Sm3dlPicaDeferredPlanBuilder::CollectPredecodeJobs(
+                        mBuilder->CollectPredecodeJobsLocked(
                             plan, mPredecodeJobs);
                         if (mPredecodeJobs.size() >=
                             kConsumerPredecodeFlushThreshold) {

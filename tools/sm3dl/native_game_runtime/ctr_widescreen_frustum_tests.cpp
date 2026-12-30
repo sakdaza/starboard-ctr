@@ -1261,6 +1261,176 @@ void RunMemoCacheAndInvalidationTests() {
         const auto expected = ReferenceMeasureDrawNdcBounds(evSt, mem, sv, defaults, pos0);
         Require(BitExactBounds(postClear, expected), "post-Clear() measure must match reference");
     }
+
+    // Dynamic-branch (IFC) large perspective / behind-camera NonConstantW memoization
+    // + uniform mutation invalidation + requireConstantW=false isolation.
+    {
+        cache.Clear();
+        // Dynamic-branch shader: cmp(v0.x < c0.x); ifc(cond.x) { o0 = dp4(c80..c83, v0) }
+        // else { o0 = dp4(c86..c89, v0) }; end. Forces !HasStraightLineSlice().
+        const std::array<uint32_t, 11> branchProg{
+            PicaAsm::Cmp(2U, 0U, PicaAsm::V(0U), PicaAsm::C(0U), 4U),                          // 0: v0.x < c0.x
+            PicaAsm::Ifc(2U, true, false, 6U, 4U),                                              // 1: if (cond.x) [2..5] else [6..9]
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(80U), PicaAsm::V(0U), 0U),    // 2
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(81U), PicaAsm::V(0U), 1U),    // 3
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(82U), PicaAsm::V(0U), 2U),    // 4
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(83U), PicaAsm::V(0U), 3U),    // 5
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(86U), PicaAsm::V(0U), 0U),    // 6
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(87U), PicaAsm::V(0U), 1U),    // 7
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(88U), PicaAsm::V(0U), 2U),    // 8
+            PicaAsm::F1(PicaAsm::kDp4, PicaAsm::O(0U), PicaAsm::C(89U), PicaAsm::V(0U), 3U),    // 9
+            PicaAsm::End(),                                                                     // 10
+        };
+        auto branchFloats = floats;
+        branchFloats[0] = {0.0F, 0.0F, 0.0F, 0.0F};
+        branchFloats[80] = {1.0F, 0.0F, 0.0F, 0.0F};
+        branchFloats[81] = {0.0F, 1.0F, 0.0F, 0.0F};
+        branchFloats[82] = {0.0F, 0.0F, 1.0F, 0.0F};
+        branchFloats[83] = {0.0F, 0.0F, 0.5F, 1.0F}; // perspective W = 0.5*z + 1.0
+        branchFloats[86] = {1.0F, 0.0F, 0.0F, 0.0F};
+        branchFloats[87] = {0.0F, 1.0F, 0.0F, 0.0F};
+        branchFloats[88] = {0.0F, 0.0F, 1.0F, 0.0F};
+        branchFloats[89] = {0.0F, 0.0F, 0.5F, 1.0F}; // perspective W = 0.5*z + 1.0
+
+        constexpr uint32_t kLargeVerts = 96U;
+        std::array<std::array<float, 4>, kLargeVerts> largeVerts{};
+        for (uint32_t i = 0U; i < kLargeVerts; ++i) {
+            const float t = static_cast<float>(i) / static_cast<float>(kLargeVerts - 1U);
+            largeVerts[i] = {-0.5F + t, -0.25F + 0.5F * t, 0.2F + 2.0F * t, 1.0F};
+        }
+        mem.WriteRaw(kPhysBase + kVtxOff, largeVerts.data(), sizeof(largeVerts));
+
+        auto largeRegs = regs;
+        largeRegs[0x228U] = kLargeVerts;
+        TestDrawState largeSt{};
+        DecodeTestDrawState(largeRegs, false, largeSt);
+        ShaderProgramView branchSv{branchProg, swz, 0xB1001U, 0xB2001U, &branchFloats, &ints, &bools};
+
+        // 1) First call with requireConstantW=true detects varying W via early probe
+        //    and caches NonConstantW under Layer 1.
+        evals = 0U;
+        const auto persp1 = cache.Measure(
+            largeRegs, largeSt, mem, branchSv, defaults, pos0, 300U, &evals, /*requireConstantW=*/true);
+        Require(!persp1.Valid && persp1.NonConstantW && evals > 0U && evals <= 5U,
+                "large branched perspective draw must early-exit NonConstantW in <= 5 probe evals");
+
+        // 2) Repeat call on next frame must take zero-gather, zero-eval VersionHit!
+        evals = 0U;
+        const uint64_t verBefore = cache.Stats().VersionHits;
+        const uint64_t viewsBefore = mem.ViewCalls;
+        const auto persp2 = cache.Measure(
+            largeRegs, largeSt, mem, branchSv, defaults, pos0, 301U, &evals, /*requireConstantW=*/true);
+        Require(!persp2.Valid && persp2.NonConstantW && evals == 0U &&
+                    cache.Stats().VersionHits == verBefore + 1U &&
+                    mem.ViewCalls == viewsBefore,
+                "branched NonConstantW large draw must hit Layer-1 version cache with 0 evals and 0 views");
+
+        // 3) Negative check: requireConstantW=false MUST NOT reuse NonConstantW entry.
+        evals = 0U;
+        const auto refFull = ReferenceMeasureDrawNdcBounds(largeSt, mem, branchSv, defaults, pos0);
+        const auto fullRes = cache.Measure(
+            largeRegs, largeSt, mem, branchSv, defaults, pos0, 302U, &evals, /*requireConstantW=*/false);
+        Require(fullRes.Valid && !fullRes.ConstantW && BitExactBounds(fullRes, refFull) && evals > 0U,
+                "requireConstantW=false must ignore cached NonConstantW entry and match reference");
+
+        // 4) Negative check: mutating perspective W rows to orthographic MUST invalidate
+        //    cached NonConstantW and return valid constant-W bounds.
+        branchFloats[83] = {0.0F, 0.0F, 0.0F, 1.0F};
+        branchFloats[89] = {0.0F, 0.0F, 0.0F, 1.0F};
+        const auto refOrtho = ReferenceMeasureDrawNdcBounds(largeSt, mem, branchSv, defaults, pos0);
+        const auto orthoRes = cache.Measure(
+            largeRegs, largeSt, mem, branchSv, defaults, pos0, 303U, &evals, /*requireConstantW=*/true);
+        Require(orthoRes.Valid && orthoRes.ConstantW && BitExactBounds(orthoRes, refOrtho),
+                "mutating read perspective uniforms to ortho must invalidate cached NonConstantW");
+
+        // 5) Behind-camera vertex (w <= 0) under requireConstantW=true sets InvalidClip
+        //    (keeping NonConstantW=false), hits on repeat frames for both requireConstantW=true
+        //    and false, and invalidates when W row becomes positive again.
+        branchFloats[83] = {0.0F, 0.0F, 0.0F, -1.0F};
+        branchFloats[89] = {0.0F, 0.0F, 0.0F, -1.0F};
+        evals = 0U;
+        const auto behind1 = cache.Measure(
+            largeRegs, largeSt, mem, branchSv, defaults, pos0, 304U, &evals, /*requireConstantW=*/true);
+        Require(!behind1.Valid && !behind1.NonConstantW && behind1.InvalidClip && evals == 1U,
+                "behind-camera w <= 0 probe must return InvalidClip (not NonConstantW) on vertex 0");
+        evals = 0U;
+        const uint64_t verBehind = cache.Stats().VersionHits;
+        const uint64_t viewsBehind = mem.ViewCalls;
+        const auto behind2 = cache.Measure(
+            largeRegs, largeSt, mem, branchSv, defaults, pos0, 305U, &evals, /*requireConstantW=*/true);
+        Require(!behind2.Valid && !behind2.NonConstantW && behind2.InvalidClip && evals == 0U &&
+                    cache.Stats().VersionHits == verBehind + 1U &&
+                    mem.ViewCalls == viewsBehind,
+                "behind-camera InvalidClip large draw must hit Layer-1 cache with 0 evals and 0 views");
+        const auto behind3 = cache.Measure(
+            largeRegs, largeSt, mem, branchSv, defaults, pos0, 305U, &evals, /*requireConstantW=*/false);
+        Require(!behind3.Valid && !behind3.NonConstantW && behind3.InvalidClip && evals == 0U &&
+                    cache.Stats().VersionHits == verBehind + 2U,
+                "behind-camera InvalidClip entry must also hit when requireConstantW=false");
+        branchFloats[83] = {0.0F, 0.0F, 0.0F, 1.0F};
+        branchFloats[89] = {0.0F, 0.0F, 0.0F, 1.0F};
+        const auto recovered = cache.Measure(
+            largeRegs, largeSt, mem, branchSv, defaults, pos0, 306U, &evals, /*requireConstantW=*/true);
+        Require(recovered.Valid && recovered.ConstantW && !recovered.InvalidClip &&
+                    BitExactBounds(recovered, refOrtho),
+                "restoring positive W uniforms must invalidate cached behind-camera InvalidClip");
+    }
+
+    // Clock-hand hot-entry protection: streaming > kMemoEntries animated misses across
+    // frames must never evict a contiguous 48-entry static working set that hits every frame.
+    {
+        cache.Clear();
+        constexpr uint32_t kStaticDraws = 48U;
+        constexpr uint32_t kAnimMissesPerFrame = 12U;
+        constexpr uint32_t kFrames = 64U; // 768 animated misses > 512 kMemoEntries
+        std::array<std::array<uint32_t, 0x300>, kStaticDraws> staticRegs{};
+        std::array<TestDrawState, kStaticDraws> staticStates{};
+        for (uint32_t s = 0U; s < kStaticDraws; ++s) {
+            const uint32_t off = kVtxOff + s * 256U;
+            const float x0 = -0.8F + static_cast<float>(s) * 0.02F;
+            const float q[6][4] = {
+                {x0, -0.2F, 0.0F, 1.0F}, {x0 + 0.05F, -0.2F, 0.0F, 1.0F},
+                {x0 + 0.05F, 0.2F, 0.0F, 1.0F}, {x0, -0.2F, 0.0F, 1.0F},
+                {x0 + 0.05F, 0.2F, 0.0F, 1.0F}, {x0, 0.2F, 0.0F, 1.0F},
+            };
+            mem.WriteRaw(kPhysBase + off, q, sizeof(q));
+            staticRegs[s] = regs;
+            staticRegs[s][0x203U] = off;
+            staticRegs[s][0x228U] = 6U;
+            DecodeTestDrawState(staticRegs[s], false, staticStates[s]);
+        }
+
+        const uint32_t animOff = kVtxOff + kStaticDraws * 256U;
+        auto animRegs = regs;
+        animRegs[0x203U] = animOff;
+        animRegs[0x228U] = 6U;
+        TestDrawState animState{};
+        DecodeTestDrawState(animRegs, false, animState);
+
+        for (uint32_t f = 1U; f <= kFrames; ++f) {
+            for (uint32_t s = 0U; s < kStaticDraws; ++s) {
+                evals = 0U;
+                const auto res = cache.Measure(
+                    staticRegs[s], staticStates[s], mem, sv, defaults, pos0, f, &evals);
+                Require(res.Valid, "hot static draw must stay valid");
+                if (f >= 2U) {
+                    Require(evals == 0U,
+                            "clock-hand victim selection must keep all 48 hot static entries resident across >512 animated misses");
+                }
+            }
+            for (uint32_t a = 0U; a < kAnimMissesPerFrame; ++a) {
+                const float dx = -0.9F + static_cast<float>(f * kAnimMissesPerFrame + a) * 0.001F;
+                const float aq[6][4] = {
+                    {dx, 0.1F, 0.0F, 1.0F}, {dx + 0.04F, 0.1F, 0.0F, 1.0F},
+                    {dx + 0.04F, 0.3F, 0.0F, 1.0F}, {dx, 0.1F, 0.0F, 1.0F},
+                    {dx + 0.04F, 0.3F, 0.0F, 1.0F}, {dx, 0.3F, 0.0F, 1.0F},
+                };
+                mem.WriteRaw(kPhysBase + animOff, aq, sizeof(aq));
+                const auto animRes = cache.Measure(animRegs, animState, mem, sv, defaults, pos0, f);
+                Require(animRes.Valid, "streaming animated draw must remain valid");
+            }
+        }
+    }
 }
 
 void RunDecodedStateForwardingTests() {

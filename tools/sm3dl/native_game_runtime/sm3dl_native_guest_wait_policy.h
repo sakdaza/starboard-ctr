@@ -12,15 +12,23 @@ inline constexpr std::chrono::milliseconds kForegroundSpinWallCap{14};
 // active gameplay frames retain generous headroom.
 inline constexpr std::chrono::microseconds kBlackoutHostFrameGuestWallBudget{9500};
 inline constexpr std::chrono::microseconds kActiveHostFrameGuestWallBudget{13000};
+// A 2-refresh 30 Hz pair pass shares one 33.33 ms presentation window; using
+// the single-refresh 13.0 ms budget chops the second refresh mid-step, forcing
+// repeated pair-mode exits and unpaired 18-20 ms step hitches.
+inline constexpr std::chrono::microseconds kActivePairHostFrameGuestWallBudget{28000};
 // Hard safety ceiling when an active frame withholds an upper transfer waiting
 // for its lower pass (allows normal ~20 ms multi-pass active frames while
 // preventing 80-193 ms decompression freezes).
 inline constexpr std::chrono::milliseconds kWithheldTransferHardWallCap{28};
 
 [[nodiscard]] constexpr std::chrono::microseconds
-ComputeHostFrameGuestWallBudget(bool blackoutLoading) noexcept {
-    return blackoutLoading ? kBlackoutHostFrameGuestWallBudget
-                           : kActiveHostFrameGuestWallBudget;
+ComputeHostFrameGuestWallBudget(bool blackoutLoading,
+                                bool pairStepBudget = false) noexcept {
+    if (blackoutLoading) {
+        return kBlackoutHostFrameGuestWallBudget;
+    }
+    return pairStepBudget ? kActivePairHostFrameGuestWallBudget
+                          : kActiveHostFrameGuestWallBudget;
 }
 
 [[nodiscard]] constexpr bool ShouldBreakGuestRefreshCatchupLoop(

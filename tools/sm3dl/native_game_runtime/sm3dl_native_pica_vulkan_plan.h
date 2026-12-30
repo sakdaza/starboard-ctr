@@ -1120,13 +1120,14 @@ struct Sm3dlPicaVulkanCachedVertexStructuralState {
         bool FloatDependent = false;
         Fast::Renderer3ds::PicaPrimaryColorAlphaProvenance Provenance{};
     };
-    static constexpr uint8_t kPrimaryAlphaCacheCapacity = 16U;
+    static constexpr uint8_t kPrimaryAlphaCacheCapacity = 32U;
     bool PrimaryAlphaCached = false;
     bool PrimaryAlphaBoolDependent = false;
     bool PrimaryAlphaLoopIntDependent = false;
     bool PrimaryAlphaFloatGuarded = false;
     uint8_t PrimaryAlphaCacheCount = 0U;
     uint8_t PrimaryAlphaCacheNext = 0U;
+    uint8_t PrimaryAlphaLastSlot = 0U;
     std::array<PrimaryAlphaCacheEntry, kPrimaryAlphaCacheCapacity> PrimaryAlphaCache{};
     std::shared_ptr<const Sm3dlPicaVertexShaderBlueprint> Blueprint;
 };

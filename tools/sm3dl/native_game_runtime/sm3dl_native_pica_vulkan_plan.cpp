@@ -1594,20 +1594,33 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                     vertexEntry->PrimaryAlphaCache[0].Provenance;
                 primaryAlphaHit = true;
             } else {
-                for (uint8_t i = 0U; i < vertexEntry->PrimaryAlphaCacheCount; ++i) {
-                    const auto& e = vertexEntry->PrimaryAlphaCache[i];
-                    if ((!vertexEntry->PrimaryAlphaBoolDependent ||
-                         e.BoolMask == effBoolMask) &&
-                        (!vertexEntry->PrimaryAlphaLoopIntDependent ||
-                         e.IntUniforms == intUniforms)) {
-                        const bool guardOk =
-                            (e.Provenance.Kind != Fast::Renderer3ds::PicaPrimaryColorAlphaKind::Unknown)
-                                ? matchesPrimaryAlphaGuards(e.Provenance)
-                                : (!e.FloatDependent ||
-                                   (e.Provenance.GuardCount > 0U &&
-                                    matchesPrimaryAlphaGuards(e.Provenance)));
-                        if (guardOk) {
+                const auto matchesPrimaryAlphaEntry =
+                    [&](const Sm3dlPicaVulkanCachedVertexStructuralState::PrimaryAlphaCacheEntry& e) noexcept -> bool {
+                    if ((vertexEntry->PrimaryAlphaBoolDependent &&
+                         e.BoolMask != effBoolMask) ||
+                        (vertexEntry->PrimaryAlphaLoopIntDependent &&
+                         e.IntUniforms != intUniforms)) {
+                        return false;
+                    }
+                    return (e.Provenance.Kind != Fast::Renderer3ds::PicaPrimaryColorAlphaKind::Unknown)
+                               ? matchesPrimaryAlphaGuards(e.Provenance)
+                               : (!e.FloatDependent ||
+                                  (e.Provenance.GuardCount > 0U &&
+                                   matchesPrimaryAlphaGuards(e.Provenance)));
+                };
+                const uint8_t mruSlot = vertexEntry->PrimaryAlphaLastSlot;
+                if (mruSlot < vertexEntry->PrimaryAlphaCacheCount &&
+                    matchesPrimaryAlphaEntry(vertexEntry->PrimaryAlphaCache[mruSlot])) {
+                    plan.VertexShader.PrimaryColorAlphaProvenance =
+                        vertexEntry->PrimaryAlphaCache[mruSlot].Provenance;
+                    primaryAlphaHit = true;
+                } else {
+                    for (uint8_t i = 0U; i < vertexEntry->PrimaryAlphaCacheCount; ++i) {
+                        if (i == mruSlot) continue;
+                        const auto& e = vertexEntry->PrimaryAlphaCache[i];
+                        if (matchesPrimaryAlphaEntry(e)) {
                             plan.VertexShader.PrimaryColorAlphaProvenance = e.Provenance;
+                            vertexEntry->PrimaryAlphaLastSlot = i;
                             primaryAlphaHit = true;
                             break;
                         }
@@ -1735,6 +1748,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 }
                 vertexEntry->PrimaryAlphaCache[slot] = {
                     effBoolMask, intUniforms, floatGuardDependent, provenance};
+                vertexEntry->PrimaryAlphaLastSlot = slot;
             }
         }
     }

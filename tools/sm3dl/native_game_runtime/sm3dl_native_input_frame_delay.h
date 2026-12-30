@@ -135,6 +135,12 @@ class InputFrameDelay {
     static constexpr double kStage1GpuFullHeadroomMs = 5.5;
     static constexpr double kStage1GpuFloorMs = 2.5;
     static constexpr double kStage2GpuMinFreeMs = 5.0;
+    // Game-thread P90 headroom guard: never sleep input delay past the safe
+    // margin remaining inside a Pair pass (2 * singlePeriodMs - gamePairP90Ms
+    // - kPairGameP90SafetyMarginMs), and suppress SingleStep delay whenever
+    // the scene's 30 Hz step P90 already meets or exceeds one display period.
+    static constexpr double kPairGameP90SafetyMarginMs = 4.5;
+    static constexpr double kStage2GameMinExtraHeadroomMs = 1.0;
 
     // Unified adaptive low-latency constants (active when
     // SetUnifiedAdaptiveEnabled(true)).
@@ -209,6 +215,46 @@ class InputFrameDelay {
         }
         return ComputeStage1GpuCapMsFromFree(
             std::max(0.0, periodMs - gpuMs), std::max(0.0, stage1CapMs));
+    }
+
+    // Computes a game-thread P90 ceiling for Stage 1 delay so 30 Hz pair or
+    // temporary single-step passes never sleep past their safe CPU headroom
+    // even when GPU headroom is ample or a short 12-pass slack window looks
+    // optimistic. Leaves Native30 (native 60 Hz / locked 30) and SingleNonStep
+    // uncapped by 30 Hz pair P90.
+    [[nodiscard]] static inline double ComputeStage1GameBudgetCapMs(
+        CadenceBucket bucket, double singlePeriodMs, double gamePairP90Ms,
+        double stage1CapMs) noexcept {
+        if (!(stage1CapMs > 0.0) || !std::isfinite(stage1CapMs)) {
+            return 0.0;
+        }
+        if (!(singlePeriodMs > 0.0) || !std::isfinite(singlePeriodMs) ||
+            !(gamePairP90Ms > 0.0) || !std::isfinite(gamePairP90Ms)) {
+            return stage1CapMs;
+        }
+        if (bucket == CadenceBucket::Pair) {
+            const double pairBudgetMs = 2.0 * singlePeriodMs;
+            const double safeHeadroom =
+                std::max(0.0, pairBudgetMs - gamePairP90Ms - kPairGameP90SafetyMarginMs);
+            return std::min(stage1CapMs, safeHeadroom);
+        }
+        if (bucket == CadenceBucket::SingleStep) {
+            if (gamePairP90Ms >= singlePeriodMs) {
+                return 0.0;
+            }
+        }
+        return stage1CapMs;
+    }
+
+    void SetGamePairP90Ms(double singlePeriodMs, double gamePairP90Ms) noexcept {
+        mGameBudgetSinglePeriodMs =
+            (std::isfinite(singlePeriodMs) && singlePeriodMs > 0.0) ? singlePeriodMs : 0.0;
+        mGamePairP90Ms =
+            (std::isfinite(gamePairP90Ms) && gamePairP90Ms > 0.0) ? gamePairP90Ms : 0.0;
+    }
+
+    [[nodiscard]] double GamePairP90Ms() const noexcept {
+        return mGamePairP90Ms;
     }
 
     [[nodiscard]] double ActiveCapMsForBucket(CadenceBucket bucket) const noexcept {
@@ -510,7 +556,9 @@ class InputFrameDelay {
             (state.GpuFreeCount > 0U)
                 ? ComputeStage1GpuCapMsFromFree(MinGpuFree(state), baseCap)
                 : baseCap;
-        const double effectiveCap = std::min(baseCap, gpuCap);
+        const double gameCap = ComputeStage1GameBudgetCapMs(
+            bucket, mGameBudgetSinglePeriodMs, mGamePairP90Ms, baseCap);
+        const double effectiveCap = std::min(std::min(baseCap, gpuCap), gameCap);
         const double raw = std::clamp(
             smallest - kMarginMs - extraMargin - mExtraSafetyMarginMs, 0.0,
             effectiveCap);
@@ -529,13 +577,20 @@ class InputFrameDelay {
         if (state.GpuFreeCount > 0U && MinGpuFree(state) < kStage2GpuMinFreeMs) {
             return 0.0;
         }
+        const double baseCap = ActiveCapMsForBucket(bucket);
+        const double gameCap = ComputeStage1GameBudgetCapMs(
+            bucket, mGameBudgetSinglePeriodMs, mGamePairP90Ms, baseCap);
+        const double stage1 = Stage1DelayMs(bucket);
+        if (gameCap < baseCap &&
+            (gameCap <= 0.0 || gameCap < stage1 + kStage2GameMinExtraHeadroomMs)) {
+            return 0.0;
+        }
         const double smallestRender = MinRenderHeadroom(state);
         if (!mUnifiedAdaptiveEnabled) {
             return std::clamp(smallestRender - kRenderMarginMs - mExtraSafetyMarginMs,
                               0.0, kMaxCrossBoundaryMs);
         }
         const double smallestSlack = MinSlack(state);
-        const double stage1 = Stage1DelayMs(bucket);
         // Guarantee instant 1-frame backoff to render_idle == 0.0 by bounding
         // crossing distance below both this bucket's minimum game slack and
         // (for 30->60 Hz alternating SingleStep) SingleNonStep's minimum slack.
@@ -633,6 +688,8 @@ class InputFrameDelay {
         for (auto& state : mBuckets) {
             state = {};
         }
+        mGameBudgetSinglePeriodMs = 0.0;
+        mGamePairP90Ms = 0.0;
     }
 
     // Clears a single cadence bucket.
@@ -692,6 +749,8 @@ class InputFrameDelay {
     bool mCrossBoundaryEnabled = true;
     bool mUnifiedAdaptiveEnabled = false;
     double mExtraSafetyMarginMs = 0.0;
+    double mGameBudgetSinglePeriodMs = 0.0;
+    double mGamePairP90Ms = 0.0;
 };
 
 } // namespace Sm3dlNativeGame

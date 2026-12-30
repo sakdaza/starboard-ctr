@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <span>
 #include <string>
@@ -109,10 +110,10 @@ inline bool TranscodePicaEtc1ToEtc2(std::span<const uint8_t> bytes,
         for (size_t b = 0U; b < blockCount; ++b) {
             const uint8_t* block = ptr + b * blockBytes;
             if (hasAlpha) {
-                for (size_t i = 0U; i < 8U; ++i) {
-                    if (block[i] != 0xFFU) {
-                        return false;
-                    }
+                uint64_t alphaWord = 0U;
+                std::memcpy(&alphaWord, block, sizeof(alphaWord));
+                if (alphaWord != ~uint64_t{0U}) {
+                    return false;
                 }
                 block += 8U;
             }
