@@ -2373,23 +2373,90 @@ void TestWave47CutoutPrepassWarmPackSources() {
                 "Wave 47: structural cache hit must keep warm DKSH keys and canonical sources for cutout draws");
     }
 
-    // 3. Negative: non-cutout draw (blended or unlit) while cutout_prepass=on
-    // must NOT generate GLSL source on warm pack hits.
+    // 3. Positive: identity blend (Blend.Enabled=true with Add(One, Zero, One, Zero),
+    // which PlanPicaOutputMerger folds to BlendEnable=false) MUST ALSO retain both
+    // canonical cutout sources alongside warm DKSH keys.
     {
-        Sm3dlPicaDrawSubmission blendedSub = cutoutSub;
-        blendedSub.Packet.Registers[0x101U] = 0x00000100U; // enable blend
-        blendedSub.Packet.Registers[0x107U] = 0x00000F21U; // depth write off
-        blendedSub.State.OutputMerger.Blend.Enabled = true;
-        blendedSub.State.OutputMerger.Depth.WriteEnabled = false;
+        Sm3dlPicaDrawSubmission identityBlendSub = cutoutSub;
+        identityBlendSub.Packet.Registers[0x100U] = 0x00E40100U; // blend mode bit set
+        identityBlendSub.Packet.Registers[0x101U] = 0x00100010U; // Add(One, Zero, One, Zero)
+        identityBlendSub.State.OutputMerger.Blend.Enabled = true;
+        identityBlendSub.State.OutputMerger.Blend.ColorEquation = Sm3dlPicaBlendEquation::Add;
+        identityBlendSub.State.OutputMerger.Blend.AlphaEquation = Sm3dlPicaBlendEquation::Add;
+        identityBlendSub.State.OutputMerger.Blend.SourceColor = Sm3dlPicaBlendFactor::One;
+        identityBlendSub.State.OutputMerger.Blend.DestinationColor = Sm3dlPicaBlendFactor::Zero;
+        identityBlendSub.State.OutputMerger.Blend.SourceAlpha = Sm3dlPicaBlendFactor::One;
+        identityBlendSub.State.OutputMerger.Blend.DestinationAlpha = Sm3dlPicaBlendFactor::Zero;
+
+        Sm3dlPicaVulkanShaderSourceCache idCache;
+        idCache.MinimalPlan = true;
+        idCache.SkipTemporalProgram = true;
+        idCache.WarmDkshLookup = warmLookup;
+
+        Sm3dlPicaVulkanDrawPlan idPlan;
+        Require(BuildSm3dlPicaVulkanDrawPlan(identityBlendSub, idPlan, &err, &idCache), err);
+        Require(idPlan.FragmentShader.PrewarmedDkshKey != 0U &&
+                    idPlan.NoDiscardFragmentShader.PrewarmedDkshKey != 0U,
+                "Wave 50: identity-blend cutout draw must preserve warm DKSH keys");
+        const std::string_view idFragSrc = idPlan.ResolvedFragmentShaderSource();
+        const std::string_view idNoDiscardSrc = idPlan.ResolvedNoDiscardFragmentShaderSource();
+        Require(!idFragSrc.empty() && !idNoDiscardSrc.empty(),
+                "Wave 50: identity-blend cutout draw must retain both canonical sources on warm pack hit");
+        std::string idAlphaOnly;
+        Require(Fast::Deko3d::BuildPicaAlphaOnlyDiscardFragmentSource(idFragSrc, idAlphaOnly) &&
+                    !idAlphaOnly.empty() &&
+                    Fast::Deko3d::PicaNoDiscardFragmentKeepsTestAlpha(idNoDiscardSrc),
+                "Wave 50: identity-blend cutout sources must derive valid AlphaOnlyDiscard + NoDiscard");
+
+        Sm3dlPicaVulkanDrawPlan idPlanHit;
+        Require(BuildSm3dlPicaVulkanDrawPlan(identityBlendSub, idPlanHit, &err, &idCache), err);
+        Require(idPlanHit.FragmentShader.PrewarmedDkshKey == idPlan.FragmentShader.PrewarmedDkshKey &&
+                    !idPlanHit.ResolvedFragmentShaderSource().empty() &&
+                    !idPlanHit.ResolvedNoDiscardFragmentShaderSource().empty(),
+                "Wave 50: identity-blend cutout structural cache hit must keep warm keys and sources");
+    }
+
+    // 4. Negative: non-cutout draws (real non-identity blend, non-Copy logic op,
+    // unsupported DepthCompare=Always, or unlit) while cutout_prepass=on must NOT
+    // generate GLSL source on warm pack hits.
+    {
+        Sm3dlPicaDrawSubmission realBlendSub = cutoutSub;
+        realBlendSub.Packet.Registers[0x100U] = 0x00E40100U;
+        realBlendSub.Packet.Registers[0x101U] = 0x76760000U;
+        realBlendSub.State.OutputMerger.Blend.Enabled = true;
+        realBlendSub.State.OutputMerger.Blend.ColorEquation = Sm3dlPicaBlendEquation::Add;
+        realBlendSub.State.OutputMerger.Blend.AlphaEquation = Sm3dlPicaBlendEquation::Add;
+        realBlendSub.State.OutputMerger.Blend.SourceColor = Sm3dlPicaBlendFactor::SourceAlpha;
+        realBlendSub.State.OutputMerger.Blend.DestinationColor = Sm3dlPicaBlendFactor::OneMinusSourceAlpha;
+        realBlendSub.State.OutputMerger.Blend.SourceAlpha = Sm3dlPicaBlendFactor::SourceAlpha;
+        realBlendSub.State.OutputMerger.Blend.DestinationAlpha = Sm3dlPicaBlendFactor::OneMinusSourceAlpha;
+
         Sm3dlPicaVulkanShaderSourceCache freshCache;
         freshCache.MinimalPlan = true;
         freshCache.SkipTemporalProgram = true;
         freshCache.WarmDkshLookup = warmLookup;
         Sm3dlPicaVulkanDrawPlan plan;
-        Require(BuildSm3dlPicaVulkanDrawPlan(blendedSub, plan, &err, &freshCache), err);
+        Require(BuildSm3dlPicaVulkanDrawPlan(realBlendSub, plan, &err, &freshCache), err);
         Require(plan.FragmentShader.PrewarmedDkshKey != 0U &&
                     plan.ResolvedFragmentShaderSource().empty(),
-                "Wave 47 negative: non-cutout blended draw must stay source-free on warm pack hit");
+                "Wave 50 negative: non-identity blended depth-writing cutout draw must stay source-free");
+
+        Sm3dlPicaDrawSubmission logicOpSub = cutoutSub;
+        logicOpSub.State.OutputMerger.Blend.Enabled = false;
+        logicOpSub.State.OutputMerger.LogicOperation = Sm3dlPicaLogicOperation::Xor;
+        Sm3dlPicaVulkanDrawPlan logicPlan;
+        Require(BuildSm3dlPicaVulkanDrawPlan(logicOpSub, logicPlan, &err, &freshCache), err);
+        Require(logicPlan.FragmentShader.PrewarmedDkshKey != 0U &&
+                    logicPlan.ResolvedFragmentShaderSource().empty(),
+                "Wave 50 negative: non-Copy logic-op draw must stay source-free");
+
+        Sm3dlPicaDrawSubmission depthAlwaysSub = cutoutSub;
+        depthAlwaysSub.State.OutputMerger.Depth.Compare = Sm3dlPicaCompareFunction::Always;
+        Sm3dlPicaVulkanDrawPlan depthAlwaysPlan;
+        Require(BuildSm3dlPicaVulkanDrawPlan(depthAlwaysSub, depthAlwaysPlan, &err, &freshCache), err);
+        Require(depthAlwaysPlan.FragmentShader.PrewarmedDkshKey != 0U &&
+                    depthAlwaysPlan.ResolvedFragmentShaderSource().empty(),
+                "Wave 50 negative: DepthCompare=Always draw must stay source-free");
 
         Sm3dlPicaDrawSubmission unlitSub = cutoutSub;
         unlitSub.Packet.Registers[0x08FU] = 0U; // fragment lighting disabled

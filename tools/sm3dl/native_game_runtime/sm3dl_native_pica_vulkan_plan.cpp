@@ -1914,12 +1914,32 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         const bool hasAlphaTest = (reg104 & 1U) != 0U;
         const uint8_t alphaFn = static_cast<uint8_t>((reg104 >> 4U) & 7U);
         const auto& om = submission.State.OutputMerger;
-        return om.Depth.TestEnabled && om.Depth.WriteEnabled &&
-               !om.Stencil.Enabled && !om.Blend.Enabled &&
-               om.FragmentOperationMode == 0U &&
-               submission.State.Viewport.GlyphOutline <= 0.0F &&
-               hasAlphaTest && alphaFn >= 4U && alphaFn <= 7U &&
-               Fast::Sm3dl::IsPicaFragmentLightingEnabled(packet.Registers);
+        if (!om.Depth.TestEnabled || !om.Depth.WriteEnabled ||
+            om.Stencil.Enabled || om.FragmentOperationMode != 0U ||
+            (om.ColorWriteMask & 0xFU) == 0U ||
+            submission.State.Viewport.GlyphOutline > 0.0F ||
+            !hasAlphaTest || alphaFn < 4U || alphaFn > 7U ||
+            !Fast::Sm3dl::IsPicaFragmentLightingEnabled(packet.Registers)) {
+            return false;
+        }
+        if (om.Depth.Compare != Sm3dlPicaCompareFunction::Less &&
+            om.Depth.Compare != Sm3dlPicaCompareFunction::LessOrEqual &&
+            om.Depth.Compare != Sm3dlPicaCompareFunction::Greater &&
+            om.Depth.Compare != Sm3dlPicaCompareFunction::GreaterOrEqual) {
+            return false;
+        }
+        // Match PlanPicaOutputMerger: fold identity blend Add(One, Zero, One, Zero)
+        // as non-blended (CTR engines routinely keep reg 0x100 blend bit set with
+        // identity factors on opaque and alpha-tested world geometry).
+        if (!om.Blend.Enabled) {
+            return om.LogicOperation == Sm3dlPicaLogicOperation::Copy;
+        }
+        using E = Sm3dlPicaBlendEquation;
+        using F = Sm3dlPicaBlendFactor;
+        const auto& b = om.Blend;
+        return b.ColorEquation == E::Add && b.AlphaEquation == E::Add &&
+               b.SourceColor == F::One && b.DestinationColor == F::Zero &&
+               b.SourceAlpha == F::One && b.DestinationAlpha == F::Zero;
     };
 
     bool fragmentStructuralHit = false;

@@ -3476,7 +3476,7 @@ int main() {
                 "Reset section",
                 "Deadzones",
                 "Turn on Show HUD to adjust this setting",
-                "Frame rate, graphics, HD textures, HUD, and overlays",
+                "Frame rate, graphics, HD textures, HUD, brightness, and color",
                 "Graphics, HD textures, HUD, and display",
                 "Manage texture packs, quality, and priority",
                 "Anti-aliasing, color, bloom, AO, and texture upscaling",
@@ -7089,7 +7089,7 @@ int main() {
                 scaleRow.Category = "Display";
                 Menu m60({fpsRow, scaleRow});
                 Require(std::string_view(ResolveDisplayCategoryNote(m60)) ==
-                            "Frame rate, graphics, HD textures, HUD, and overlays",
+                            "Frame rate, graphics, HD textures, HUD, brightness, and color",
                         "ResolveDisplayCategoryNote mentions Frame rate when fps60 is visible on Display");
                 (void)m60.SetRowHidden("fps60", true);
                 Require(std::string_view(ResolveDisplayCategoryNote(m60)) ==
@@ -7497,7 +7497,7 @@ int main() {
             {
                 const Row rebuildRow = MakeRebuildShaderCacheRow();
                 Require(rebuildRow.Key == "rebuild_shader_cache" &&
-                            rebuildRow.Label == "Rebuild Shader Cache" &&
+                            rebuildRow.Label == "Rebuild shader cache" &&
                             rebuildRow.When == Applies::NextStart &&
                             !rebuildRow.Resettable &&
                             !rebuildRow.CanReset() &&
@@ -7553,7 +7553,7 @@ int main() {
                         "CJK dynamic v10 (Latest) must stay within GB2312/Big5 ranges");
 
                 constexpr std::array<const char*, 4> kRebuildKeys = {
-                    "Rebuild Shader Cache",
+                    "Rebuild shader cache",
                     "Rebuild",
                     "Rebuild shader cache on next launch",
                     "Restart to rebuild shaders",
@@ -7680,6 +7680,15 @@ int main() {
         nonSlider.IsSlider = false;
         Require(!SliderZeroAnchorFraction(nonSlider).has_value(),
                 "Wave 43A: non-slider rows must return nullopt from SliderZeroAnchorFraction");
+
+        // Wave 50: centered zero tick must protrude unmistakably above & below the
+        // selected knob (>= 5px beyond selected radius) while staying inside row bounds.
+        const float tick720 = ComputeSliderZeroTickHalfHeight(/*trackH=*/6.0F, /*baseThumbR=*/6.9F, /*rowH=*/46.0F);
+        Require(tick720 >= 6.9F * 1.10F + 5.0F && tick720 <= 46.0F * 0.42F,
+                "Wave 50: 720p centered zero tick must extend cleanly above/below selected knob within row");
+        const float tick1080 = ComputeSliderZeroTickHalfHeight(/*trackH=*/10.0F, /*baseThumbR=*/11.5F, /*rowH=*/69.0F);
+        Require(tick1080 >= 11.5F * 1.10F + 5.0F && tick1080 <= 69.0F * 0.42F,
+                "Wave 50: 1080p centered zero tick must extend cleanly above/below selected knob within row");
     }
 
     // Wave 43A: English Settings > System custom code-patch label prompt formatting

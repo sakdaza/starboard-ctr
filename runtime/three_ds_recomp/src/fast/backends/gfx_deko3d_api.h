@@ -851,6 +851,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     std::unordered_map<Renderer3ds::PicaShaderSourceIdentity, CutoutStageCacheEntry,
                        Deko3d::PicaShaderIdentityHash>
         mCutoutStageCache;
+    uint32_t mCutoutDiagLogs = 0U;
     // Stages the console compiler is working on (identity -> key, used uniform
     // bytes, and optional ready fallback shader): looked at before the stage cache.
     using PendingStage = Deko3d::PicaPendingStage<DkShader>;

@@ -1624,7 +1624,7 @@ inline constexpr uint32_t kLatestShaderPackRecipeVersion = 13U;
     Row row;
     row.Key = "rebuild_shader_cache";
     row.File.clear();
-    row.Label = "Rebuild Shader Cache";
+    row.Label = "Rebuild shader cache";
     row.When = Applies::NextStart;
     row.Values = {{"Rebuild", std::nullopt, 0U}};
     row.Configured = row.Current = 0;
@@ -2471,7 +2471,7 @@ inline constexpr int kDisplayScreenScaleDefaultIndex = 4;
     const bool hasFrameRate =
         fpsRow != nullptr && !fpsRow->Hidden && fpsRow->Category == "Display";
     return hasFrameRate
-               ? "Frame rate, graphics, HD textures, HUD, and overlays"
+               ? "Frame rate, graphics, HD textures, HUD, brightness, and color"
                : "Graphics, HD textures, HUD, and display";
 }
 
@@ -3137,8 +3137,9 @@ struct RewindFilmstripLayout {
 // 0%, while staying comfortably inside the row bounds.
 [[nodiscard]] inline float ComputeSliderZeroTickHalfHeight(
     float trackH, float baseThumbR, float rowH) noexcept {
-    const float minAboveKnob = std::round(baseThumbR + std::max(3.5F, trackH * 0.50F));
-    const float maxInRow = std::max(trackH * 0.5F + 2.0F, std::floor(rowH * 0.36F));
+    const float minAboveKnob =
+        std::round(baseThumbR * 1.10F + std::max(5.5F, trackH * 0.85F));
+    const float maxInRow = std::max(trackH * 0.5F + 3.0F, std::floor(rowH * 0.42F));
     return std::min(minAboveKnob, maxInRow);
 }
 

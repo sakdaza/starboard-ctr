@@ -202,6 +202,7 @@ void GfxRenderingAPIDeko3d::Shutdown() {
         mFragmentStages.Clear();
         mNoDiscardFragmentCache.clear();
         mCutoutStageCache.clear();
+        mCutoutDiagLogs = 0U;
         mLastProgramCache.Valid = false;
         for (auto& slot : mProgramL1) {
             slot.Valid = false;
@@ -1218,18 +1219,38 @@ void GfxRenderingAPIDeko3d::ResolvePicaCutoutStages(const GfxNativePicaDrawView&
         if (mCutoutStageCache.size() >= 4096U) {
             return;
         }
+        // Never poison mCutoutStageCache with Unavailable when a warm-pack draw
+        // arrived without canonical sources; wait until a draw with sources fills it.
+        if (draw.FragmentShaderSource.empty() || draw.NoDiscardFragmentShaderSource.empty()) {
+            if (mCutoutDiagLogs < 8U) {
+                ++mCutoutDiagLogs;
+                Deko3d::Log("pica: cutout stage deferred (empty_src frag=%u nodisc=%u key=%016llx)",
+                            draw.FragmentShaderSource.empty() ? 0U : 1U,
+                            draw.NoDiscardFragmentShaderSource.empty() ? 0U : 1U,
+                            static_cast<unsigned long long>(draw.FragmentShaderKey));
+            }
+            return;
+        }
         CutoutStageCacheEntry entry;
         // Pass 2 needs the alpha the test looks at on the color output; pass 1
         // is the draw's own canonical stage cut after its hoisted alpha kill.
-        if (Deko3d::PicaNoDiscardFragmentKeepsTestAlpha(draw.NoDiscardFragmentShaderSource) &&
-            !draw.FragmentShaderSource.empty() &&
-            Deko3d::BuildPicaAlphaOnlyDiscardFragmentSource(draw.FragmentShaderSource, entry.AlphaOnlyCanonical)) {
+        const bool keepAlphaOk = Deko3d::PicaNoDiscardFragmentKeepsTestAlpha(draw.NoDiscardFragmentShaderSource);
+        const bool alphaOnlyOk =
+            keepAlphaOk &&
+            Deko3d::BuildPicaAlphaOnlyDiscardFragmentSource(draw.FragmentShaderSource, entry.AlphaOnlyCanonical);
+        if (alphaOnlyOk) {
             entry.AlphaOnlyIdentity = Renderer3ds::IdentifyPicaShaderSource(entry.AlphaOnlyCanonical);
             entry.AlphaOnlyStageFlags = Deko3d::ComputeCanonicalShaderStageFlags(
                 Deko3d::ShaderStage::Fragment, entry.AlphaOnlyCanonical);
         } else {
             entry.Unavailable = true;
             entry.AlphaOnlyCanonical.clear();
+            if (mCutoutDiagLogs < 8U) {
+                ++mCutoutDiagLogs;
+                Deko3d::Log("pica: cutout stage unavailable (%s key=%016llx)",
+                            keepAlphaOk ? "no_alpha_only" : "no_keep_alpha",
+                            static_cast<unsigned long long>(draw.FragmentShaderKey));
+            }
         }
         found = mCutoutStageCache.emplace(identity, std::move(entry)).first;
     }
@@ -1247,6 +1268,11 @@ void GfxRenderingAPIDeko3d::ResolvePicaCutoutStages(const GfxNativePicaDrawView&
         }
         if (stage.Shader == nullptr) {
             entry.Unavailable = true;
+            if (mCutoutDiagLogs < 8U) {
+                ++mCutoutDiagLogs;
+                Deko3d::Log("pica: cutout stage unavailable (alpha_compile_fail key=%016llx)",
+                            static_cast<unsigned long long>(draw.FragmentShaderKey));
+            }
             return;
         }
         entry.AlphaOnly = stage.Shader;
@@ -1283,6 +1309,11 @@ void GfxRenderingAPIDeko3d::ResolvePicaCutoutStages(const GfxNativePicaDrawView&
                 }
                 if (colorStage.Shader == nullptr) {
                     entry.Unavailable = true;
+                    if (mCutoutDiagLogs < 8U) {
+                        ++mCutoutDiagLogs;
+                        Deko3d::Log("pica: cutout stage unavailable (color_compile_fail key=%016llx)",
+                                    static_cast<unsigned long long>(draw.FragmentShaderKey));
+                    }
                     return;
                 }
                 entry.ColorNoDiscard = colorStage.Shader;
@@ -1304,6 +1335,17 @@ void GfxRenderingAPIDeko3d::ResolvePicaCutoutStages(const GfxNativePicaDrawView&
             Deko3d::kShaderStageFlagPlainNoSideEffect ||
         !fitsPreparedDraw(color.FragmentUsedBytes, color.FragmentStageFlags) ||
         !fitsPreparedDraw(entry.AlphaOnlyUsedBytes, entry.AlphaOnlyStageFlags)) {
+        if (mCutoutDiagLogs < 8U) {
+            ++mCutoutDiagLogs;
+            Deko3d::Log("pica: cutout stage rejected (color_ready=%u same=%u flags=0x%x/0x%x/0x%x used=%zu/%zu/%zu key=%016llx)",
+                        colorReady ? 1U : 0U,
+                        (color.Fragment == program.Fragment) ? 1U : 0U,
+                        static_cast<unsigned>(program.FragmentStageFlags),
+                        static_cast<unsigned>(entry.AlphaOnlyStageFlags),
+                        static_cast<unsigned>(color.FragmentStageFlags),
+                        preparedBytes, entry.AlphaOnlyUsedBytes, color.FragmentUsedBytes,
+                        static_cast<unsigned long long>(draw.FragmentShaderKey));
+        }
         return;
     }
     stages.AlphaOnly = entry.AlphaOnly;

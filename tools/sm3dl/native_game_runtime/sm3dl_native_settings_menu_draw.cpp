@@ -2357,17 +2357,24 @@ void DrawMenuImpl(State& state, float width, float height) {
                 const float thumbX = tMin.x + baseThumbR * 0.5F + thumbSpan * frac;
                 const std::optional<float> zeroFrac =
                     isDownloading ? std::nullopt : SettingsMenu::SliderZeroAnchorFraction(row);
+                const float zeroX =
+                    zeroFrac.has_value()
+                        ? std::round(tMin.x + baseThumbR * 0.5F + thumbSpan * (*zeroFrac))
+                        : 0.0F;
+                const float tickHalfH =
+                    zeroFrac.has_value()
+                        ? SettingsMenu::ComputeSliderZeroTickHalfHeight(trackH, baseThumbR, activeRowH)
+                        : 0.0F;
+                const ImU32 tickCol =
+                    ScaleAlpha(selected && !disabled ? WithAlpha(kSelectRim, 245) : WithAlpha(kSelectedText, 225),
+                               rowAlpha);
                 if (zeroFrac.has_value()) {
-                    const float zeroX = std::round(tMin.x + baseThumbR * 0.5F + thumbSpan * (*zeroFrac));
-                    const float tickHalfH =
-                        SettingsMenu::ComputeSliderZeroTickHalfHeight(trackH, baseThumbR, activeRowH);
-                    const ImU32 tickCol = selected && !disabled
-                                              ? WithAlpha(kSelectRim, 210)
-                                              : ScaleAlpha(kNoteText, 0.72F);
+                    // Continuous center stem through the track (visible whenever the
+                    // knob moves away from 0%).
                     list->AddRectFilled(
                         ImVec2(zeroX - 1.0F, std::round(midY - tickHalfH)),
                         ImVec2(zeroX + 1.0F, std::round(midY + tickHalfH)),
-                        ScaleAlpha(tickCol, rowAlpha),
+                        tickCol,
                         1.0F);
                 }
                 const auto [fillL, fillR] =
@@ -2389,6 +2396,25 @@ void DrawMenuImpl(State& state, float width, float height) {
                     list->AddCircleFilled(ImVec2(thumbX, midY), thumbR, fillCol, 24);
                     list->AddCircleFilled(ImVec2(thumbX, midY), thumbR * (selected ? 0.62F : 0.66F),
                                           ScaleAlpha(kThumbFill, rowAlpha), 24);
+                    if (zeroFrac.has_value()) {
+                        // Crisp top and bottom outer notches drawn above the selection
+                        // halo and drop shadow so the centered zero origin remains
+                        // unmistakably readable even when the thumb sits squarely at 0%.
+                        const float notchInner = std::round(thumbR + 1.5F);
+                        const float notchOuter = std::round(tickHalfH);
+                        if (notchOuter - notchInner >= 2.0F) {
+                            list->AddRectFilled(
+                                ImVec2(zeroX - 1.0F, std::round(midY - notchOuter)),
+                                ImVec2(zeroX + 1.0F, std::round(midY - notchInner)),
+                                tickCol,
+                                1.0F);
+                            list->AddRectFilled(
+                                ImVec2(zeroX - 1.0F, std::round(midY + notchInner)),
+                                ImVec2(zeroX + 1.0F, std::round(midY + notchOuter)),
+                                tickCol,
+                                1.0F);
+                        }
+                    }
                 }
             }
             continue;
