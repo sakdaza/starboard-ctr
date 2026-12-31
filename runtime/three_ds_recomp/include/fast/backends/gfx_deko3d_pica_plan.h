@@ -6159,22 +6159,29 @@ inline constexpr uint64_t kPicaScaleForceProgressiveDirtyPiggybackMaxPixels = 64
 
 // GPU-busy adaptive pacing for live visible frames (opaque blackout curtains
 // always retain full blackout throughput):
-// - < 9.0 ms: full default budget (menus, boot, light scenes unchanged).
-// - [9.0 .. 13.0 ms): cap to 1 pass and tighter pixel budget (64 Kpx handheld,
-//   128 Kpx static / 192 Kpx general docked) so xBRZ stays under ~1.2 ms GPU
-//   and 10 ms handheld courses never suffer +6 ms dynamic atlas bursts.
-// - >= 13.0 ms: cap to 1 small pass (32 Kpx handheld, 64 Kpx static / 96 Kpx
-//   general docked) so heavy scenes stay under the 16.67 ms refresh budget.
+// - < 6.5 ms: full default budget (menus, boot, light 2D scenes unchanged).
+// - [6.5 .. 9.5 ms): cap to 1 pass and 64 Kpx handheld (192 Kpx general /
+//   128 Kpx static docked) so 7-9 ms 60 Hz gameplay courses stay <= ~1.5 ms
+//   ScaleForce per frame without 6 ms bursts or EWMA sawtooth oscillation.
+// - [9.5 .. 12.5 ms): cap to 1 pass and 48 Kpx handheld (128 Kpx general /
+//   96 Kpx static docked) so ~10 ms scenes stay <= ~1.1 ms ScaleForce.
+// - >= 12.5 ms: cap to 1 small pass (32 Kpx handheld, 96 Kpx general /
+//   64 Kpx static docked) so heavy scenes stay under the 16.67 ms refresh budget.
 // - >= 14.5 ms after an active ScaleForce frame: insert 1 zero-pass cooldown
 //   frame so the GPU queue drains completely while guaranteeing forward
 //   progress every <= 2 frames.
-inline constexpr uint64_t kPicaScaleForceModerateBusyNs = 9'000'000ULL;
-inline constexpr uint64_t kPicaScaleForceHeavyBusyNs = 13'000'000ULL;
+inline constexpr uint64_t kPicaScaleForceModerateBusyNs = 6'500'000ULL;
+inline constexpr uint64_t kPicaScaleForceHighBusyNs = 9'500'000ULL;
+inline constexpr uint64_t kPicaScaleForceHeavyBusyNs = 12'500'000ULL;
 inline constexpr uint64_t kPicaScaleForceCooldownBusyNs = 14'500'000ULL;
 inline constexpr uint64_t kPicaScaleForceModerateMaxPixelsHandheld = 64ULL * 1024ULL;
 inline constexpr uint64_t kPicaScaleForceModerateMaxPixelsDocked = 192ULL * 1024ULL;
 inline constexpr uint64_t kPicaScaleForceModerateStaticPixelsHandheld = 64ULL * 1024ULL;
 inline constexpr uint64_t kPicaScaleForceModerateStaticPixelsDocked = 128ULL * 1024ULL;
+inline constexpr uint64_t kPicaScaleForceHighMaxPixelsHandheld = 48ULL * 1024ULL;
+inline constexpr uint64_t kPicaScaleForceHighMaxPixelsDocked = 128ULL * 1024ULL;
+inline constexpr uint64_t kPicaScaleForceHighStaticPixelsHandheld = 48ULL * 1024ULL;
+inline constexpr uint64_t kPicaScaleForceHighStaticPixelsDocked = 96ULL * 1024ULL;
 inline constexpr uint64_t kPicaScaleForceHeavyMaxPixelsHandheld = 32ULL * 1024ULL;
 inline constexpr uint64_t kPicaScaleForceHeavyMaxPixelsDocked = 96ULL * 1024ULL;
 inline constexpr uint64_t kPicaScaleForceHeavyStaticPixelsHandheld = 32ULL * 1024ULL;
@@ -6237,6 +6244,17 @@ struct ScaleForceFrameBudgetPlan {
             docked ? kPicaScaleForceHeavyStaticPixelsDocked
                    : kPicaScaleForceHeavyStaticPixelsHandheld);
         plan.PausedForCooldown = pause;
+        return plan;
+    }
+    if (recentGpuBusyNs >= kPicaScaleForceHighBusyNs) {
+        plan.MaxPasses = 1U;
+        plan.MaxPixels = docked ? kPicaScaleForceHighMaxPixelsDocked
+                                : kPicaScaleForceHighMaxPixelsHandheld;
+        plan.MaxStaticWorldPasses = 1U;
+        plan.MaxStaticWorldPixels = std::min(
+            plan.MaxPixels,
+            docked ? kPicaScaleForceHighStaticPixelsDocked
+                   : kPicaScaleForceHighStaticPixelsHandheld);
         return plan;
     }
     if (recentGpuBusyNs >= kPicaScaleForceModerateBusyNs) {

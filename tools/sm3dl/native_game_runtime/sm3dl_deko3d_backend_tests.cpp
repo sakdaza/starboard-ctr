@@ -18649,33 +18649,45 @@ int main() {
       static_assert(UpdateRecentGpuBusyNs(12'000'000ULL, 8'000'000ULL) == 11'000'000ULL);
       static_assert(UpdateRecentGpuBusyNs(12'000'000ULL, 60'000'000ULL) == 12'000'000ULL);
 
-      // Light scene (< 10.5 ms): preserves full default handheld/docked throughput.
-      const auto lightHh = PlanScaleForceFrameBudget(false, false, 8'500'000ULL, true);
+      // Light menu/boot scene (< 6.5 ms): preserves full default handheld/docked throughput.
+      const auto lightHh = PlanScaleForceFrameBudget(false, false, 6'000'000ULL, true);
       Require(lightHh.MaxPasses == kPicaScaleForceMaxPassesHandheld &&
                   lightHh.MaxPixels == kPicaScaleForceMaxPixelsHandheld &&
                   lightHh.MaxStaticWorldPixels == kPicaScaleForceVisibleStaticMaxPixelsHandheld &&
                   !lightHh.PausedForCooldown,
-              "Wave 45C: light scenes (< 10.5 ms busy) keep full ScaleForce throughput");
-      const auto lightDk = PlanScaleForceFrameBudget(true, false, 8'500'000ULL, true);
+              "Wave 45C: light scenes (< 6.5 ms busy) keep full ScaleForce throughput");
+      const auto lightDk = PlanScaleForceFrameBudget(true, false, 6'000'000ULL, true);
       Require(lightDk.MaxPasses == kPicaScaleForceMaxPassesDocked &&
                   lightDk.MaxPixels == kPicaScaleForceMaxPixelsDocked &&
                   lightDk.MaxStaticWorldPixels == kPicaScaleForceVisibleStaticMaxPixels,
               "Wave 45C: light docked scenes keep full ScaleForce throughput");
 
-      // Moderate GPU load (11.5 ms): caps to 1 pass / 64 Kpx handheld, 1 pass / 128 Kpx static docked.
-      const auto modHh = PlanScaleForceFrameBudget(false, false, 11'500'000ULL, true);
+      // Moderate gameplay GPU load (7.5 ms): caps to 1 pass / 64 Kpx handheld, 1 pass / 128 Kpx static docked.
+      const auto modHh = PlanScaleForceFrameBudget(false, false, 7'500'000ULL, true);
       Require(modHh.MaxPasses == 1U && modHh.MaxStaticWorldPasses == 1U &&
                   modHh.MaxPixels == kPicaScaleForceModerateMaxPixelsHandheld &&
                   modHh.MaxStaticWorldPixels == kPicaScaleForceModerateStaticPixelsHandheld &&
                   !modHh.PausedForCooldown,
               "Wave 45C: moderate handheld GPU load caps ScaleForce to 1 pass / 64 Kpx");
-      const auto modDk = PlanScaleForceFrameBudget(true, false, 11'500'000ULL, true);
+      const auto modDk = PlanScaleForceFrameBudget(true, false, 7'500'000ULL, true);
       Require(modDk.MaxPasses == 1U && modDk.MaxPixels == kPicaScaleForceModerateMaxPixelsDocked &&
                   modDk.MaxStaticWorldPixels == kPicaScaleForceModerateStaticPixelsDocked,
               "Wave 45C: moderate docked GPU load caps ScaleForce to 1 pass / 128 Kpx static");
 
-      // Heavy GPU load (13.5 ms): caps to 1 small pass / 32 Kpx handheld, 64 Kpx static docked.
-      const auto heavyHh = PlanScaleForceFrameBudget(false, false, 13'500'000ULL, true);
+      // High gameplay GPU load (10.5 ms): caps to 1 pass / 48 Kpx handheld, 1 pass / 96 Kpx static docked.
+      const auto highHh = PlanScaleForceFrameBudget(false, false, 10'500'000ULL, true);
+      Require(highHh.MaxPasses == 1U && highHh.MaxStaticWorldPasses == 1U &&
+                  highHh.MaxPixels == kPicaScaleForceHighMaxPixelsHandheld &&
+                  highHh.MaxStaticWorldPixels == kPicaScaleForceHighStaticPixelsHandheld &&
+                  !highHh.PausedForCooldown,
+              "Wave 45C: high handheld GPU load caps ScaleForce to 1 pass / 48 Kpx");
+      const auto highDk = PlanScaleForceFrameBudget(true, false, 10'500'000ULL, true);
+      Require(highDk.MaxPasses == 1U && highDk.MaxPixels == kPicaScaleForceHighMaxPixelsDocked &&
+                  highDk.MaxStaticWorldPixels == kPicaScaleForceHighStaticPixelsDocked,
+              "Wave 45C: high docked GPU load caps ScaleForce to 1 pass / 96 Kpx static");
+
+      // Heavy GPU load (13.0 ms): caps to 1 small pass / 32 Kpx handheld, 64 Kpx static docked.
+      const auto heavyHh = PlanScaleForceFrameBudget(false, false, 13'000'000ULL, true);
       Require(heavyHh.MaxPasses == 1U && heavyHh.MaxPixels == kPicaScaleForceHeavyMaxPixelsHandheld &&
                   heavyHh.MaxStaticWorldPixels == kPicaScaleForceHeavyStaticPixelsHandheld &&
                   !heavyHh.PausedForCooldown,
@@ -18777,30 +18789,38 @@ int main() {
   {
     using namespace Fast::Deko3d;
 
-    // 53A: Moderate GPU ScaleForce pacing threshold tightened to 9.0 ms so
-    //      10.0-10.3 ms handheld gameplay scenes pace cleanly while < 9.0 ms
-    //      light scenes retain full throughput.
+    // 53A: Smooth 4-tier GPU ScaleForce pacing curve (< 6.5 ms full speed,
+    //      [6.5..9.5) 64 Kpx, [9.5..12.5) 48 Kpx, >= 12.5 ms 32 Kpx) prevents
+    //      EWMA sawtooth drops into 256 Kpx xBRZ bursts on 7.5-9.5 ms 60 Hz
+    //      handheld courses while keeping boot/menu scenes at full speed.
     {
-      const auto light85 = PlanScaleForceFrameBudget(false, false, 8'500'000ULL, true);
-      const auto mod95 = PlanScaleForceFrameBudget(false, false, 9'500'000ULL, true);
-      const auto mod102 = PlanScaleForceFrameBudget(false, false, 10'200'000ULL, true);
-      Require(light85.MaxPasses == kPicaScaleForceMaxPassesHandheld &&
-                  light85.MaxPixels == kPicaScaleForceMaxPixelsHandheld &&
-                  mod95.MaxPasses == 1U && mod95.MaxPixels == kPicaScaleForceModerateMaxPixelsHandheld &&
-                  mod102.MaxPasses == 1U && mod102.MaxPixels == kPicaScaleForceModerateMaxPixelsHandheld,
-              "Wave 53A: 9.0 ms moderate threshold paces 9.5-10.2 ms handheld courses while keeping <=8.5 ms light");
+      const auto light60 = PlanScaleForceFrameBudget(false, false, 6'000'000ULL, true);
+      const auto mod80 = PlanScaleForceFrameBudget(false, false, 8'000'000ULL, true);
+      const auto high102 = PlanScaleForceFrameBudget(false, false, 10'200'000ULL, true);
+      const auto heavy128 = PlanScaleForceFrameBudget(false, false, 12'800'000ULL, true);
+      Require(light60.MaxPasses == kPicaScaleForceMaxPassesHandheld &&
+                  light60.MaxPixels == kPicaScaleForceMaxPixelsHandheld &&
+                  mod80.MaxPasses == 1U && mod80.MaxPixels == kPicaScaleForceModerateMaxPixelsHandheld &&
+                  high102.MaxPasses == 1U && high102.MaxPixels == kPicaScaleForceHighMaxPixelsHandheld &&
+                  heavy128.MaxPasses == 1U && heavy128.MaxPixels == kPicaScaleForceHeavyMaxPixelsHandheld,
+              "Wave 53A: smooth 4-tier curve paces 6.5-12.5+ ms gameplay without EWMA cliff while keeping <6.5 ms fast");
 
       // ComputeDynamicDirtyXbrzBudgetPixels accounts for Mip1+Mip2 overhead (16/21),
       // drops to 0 on cooldown / exhausted pass budget, and stays unlimited in blackout.
       PicaScaleForceFrameBudget b{};
-      b.BeginFrame(false, false, 10'200'000ULL);
+      b.BeginFrame(false, false, 8'000'000ULL);
       const uint64_t modMip3 = ComputeDynamicDirtyXbrzBudgetPixels(b, 3U);
       const uint64_t modMip1 = ComputeDynamicDirtyXbrzBudgetPixels(b, 1U);
       Require(modMip1 == 64ULL * 1024ULL &&
                   modMip3 + ComputePicaScaleForceAreaMipPixels(modMip3, 3U) <= 64ULL * 1024ULL &&
                   modMip3 >= 48ULL * 1024ULL,
               "Wave 53A: moderate dynamic dirty xBRZ budget reserves mip overhead inside 64 Kpx");
-      b.RecordPixels(64ULL * 1024ULL);
+      b.BeginFrame(false, false, 10'200'000ULL);
+      const uint64_t highMip3 = ComputeDynamicDirtyXbrzBudgetPixels(b, 3U);
+      Require(highMip3 + ComputePicaScaleForceAreaMipPixels(highMip3, 3U) <= 48ULL * 1024ULL &&
+                  highMip3 >= 36ULL * 1024ULL,
+              "Wave 53A: high-load dynamic dirty xBRZ budget reserves mip overhead inside 48 Kpx");
+      b.RecordPixels(48ULL * 1024ULL);
       Require(ComputeDynamicDirtyXbrzBudgetPixels(b, 3U) == 0U,
               "Wave 53A: exhausted pass budget yields 0 immediate dirty xBRZ budget");
       b.BeginFrame(false, false, 14'800'000ULL);
@@ -18815,7 +18835,7 @@ int main() {
     //      GPU-paced piggyback gating keep 4096x4096 dynamic bands <= budget.
     {
       PicaScaleForceFrameBudget paced{};
-      paced.BeginFrame(false, false, 10'200'000ULL); // MaxPasses=1, MaxPixels=64 Kpx
+      paced.BeginFrame(false, false, 8'000'000ULL); // MaxPasses=1, MaxPixels=64 Kpx
       const uint64_t maxChunkPx = ComputeProgressiveBandMaxPixelsForFrame(paced, 0U, 3U);
       Require(maxChunkPx > 0U && maxChunkPx < 64ULL * 1024ULL,
               "Wave 53B: paced 64 Kpx budget requests horizontal sub-chunking for 4K bands");
@@ -18901,6 +18921,26 @@ int main() {
       MergeDeferredDirtyXbrzRects(queue, def);
       Require(queue.size() == 3U && queue.size() <= kDirtyAtlasMaxRects,
               "Wave 53C: merging duplicate deferred rects collapses overlaps cleanly");
+
+      // 5) Halo-inclusive budgeting (kDirtyAtlasHaloTexels = 2) keeps scattered 8x8 tiles
+      //    and wide strips strictly within maxXbrzDstPixels post-halo while conserving 100% area.
+      std::vector<DirtyAtlasRect> scattered;
+      for (uint32_t i = 0U; i < 20U; ++i) {
+        scattered.push_back({i * 32U, 0U, 8U, 8U}); // 20 x 8x8 = 20 Kpx raw, 45 Kpx post-halo @ 4x!
+      }
+      PartitionDynamicDirtyXbrzRects(scattered, 4U, 36ULL * 1024ULL, imm, def, kDirtyAtlasHaloTexels);
+      const uint64_t haloImmPx = ComputeDynamicDirtyXbrzHaloDstPixels(imm, 4U, kDirtyAtlasHaloTexels);
+      Require(haloImmPx > 0U && haloImmPx <= 36ULL * 1024ULL &&
+                  imm.size() + def.size() == scattered.size() && !def.empty(),
+              "Wave 53C: halo-inclusive budgeting prevents scattered 8x8 tiles from expanding 2.25x over cap");
+
+      PartitionDynamicDirtyXbrzRects(wideRow, 4U, 48ULL * 1024ULL, imm, def, kDirtyAtlasHaloTexels);
+      const uint64_t wideHaloPx = ComputeDynamicDirtyXbrzHaloDstPixels(imm, 4U, kDirtyAtlasHaloTexels);
+      Require(imm.size() == 1U && def.size() == 1U &&
+                  (imm[0].W % kDirtyAtlasTileSize) == 0U &&
+                  imm[0].W + def[0].W == wideRow[0].W &&
+                  wideHaloPx <= 48ULL * 1024ULL && wideHaloPx >= 40ULL * 1024ULL,
+              "Wave 53C: wide-row split with halo stays tile-aligned, conserves area, and obeys post-halo cap");
     }
 
     // 53D: EarlySubmitAdaptiveController Bugs C, D, E (exact real-hardware traces + negative tests).

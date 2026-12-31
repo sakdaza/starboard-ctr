@@ -2574,14 +2574,14 @@ void PicaResources::BeginFrame(uint64_t frame, uint64_t recentGpuBusyNs) {
                 }
             } else if (!src.ProgressiveRefresh.SeedPending() &&
                        !src.DeferredDirtyXbrzSrcRects.empty() &&
-                       !(src.LastDirtyFrame != ~0ULL && frame <= src.LastDirtyFrame)) {
+                       !(src.LastDirtyFrame != ~0ULL && frame <= src.LastDirtyFrame + 1U)) {
                 const uint64_t maxDeferredPx =
                     ComputeDynamicDirtyXbrzBudgetPixels(mScaleForceBudget, slot.MipLevels);
                 if (maxDeferredPx > 0U) {
                     std::vector<DirtyAtlasRect> immediateSrc;
                     std::vector<DirtyAtlasRect> remainingSrc;
                     PartitionDynamicDirtyXbrzRects(src.DeferredDirtyXbrzSrcRects, scale, maxDeferredPx,
-                                                   immediateSrc, remainingSrc);
+                                                   immediateSrc, remainingSrc, kDirtyAtlasHaloTexels);
                     if (!immediateSrc.empty()) {
                         src.DeferredDirtyXbrzSrcRects = std::move(remainingSrc);
                         std::vector<DirtyAtlasRect> haloSubTileRects;
@@ -3843,7 +3843,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                 std::vector<DirtyAtlasRect> immediateSrc;
                 std::vector<DirtyAtlasRect> remainingSrc;
                 PartitionDynamicDirtyXbrzRects(src.DeferredDirtyXbrzSrcRects, scale, maxDeferredPx,
-                                               immediateSrc, remainingSrc);
+                                               immediateSrc, remainingSrc, kDirtyAtlasHaloTexels);
                 if (!immediateSrc.empty()) {
                     src.DeferredDirtyXbrzSrcRects = std::move(remainingSrc);
                     const bool wrapRepeatS = srcSamplerKey.WrapS != PicaWrap::ClampToEdge;
@@ -4176,6 +4176,33 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                         break;
                     }
                 }
+                bool drainedDeferredInBypass = false;
+                if (!advancedBand && !src.ProgressiveRefresh.SeedPending() && !src.DeferredDirtyXbrzSrcRects.empty()) {
+                    const uint64_t maxDeferredPx =
+                        ComputeDynamicDirtyXbrzBudgetPixels(mScaleForceBudget, slot.MipLevels);
+                    if (maxDeferredPx > 0U) {
+                        std::vector<DirtyAtlasRect> immediateSrc;
+                        std::vector<DirtyAtlasRect> remainingSrc;
+                        PartitionDynamicDirtyXbrzRects(src.DeferredDirtyXbrzSrcRects, scale, maxDeferredPx,
+                                                       immediateSrc, remainingSrc, kDirtyAtlasHaloTexels);
+                        if (!immediateSrc.empty()) {
+                            src.DeferredDirtyXbrzSrcRects = std::move(remainingSrc);
+                            std::vector<DirtyAtlasRect> haloSubTileRects;
+                            BuildHaloAndScissorRects(immediateSrc, view.Width, view.Height, scale, wrapRepeatS,
+                                                     wrapRepeatT, haloSubTileRects, scissorRects);
+                            if (!retryFullAtlas && !haloSubTileRects.empty()) {
+                                CollectSubTileBlits(view.Width, view.Height, view.NativeFormat, scale, dstW, dstH,
+                                                    rawSpan, haloSubTileRects, blits, anyPending, anyMatched,
+                                                    /*clipToTouchedRects=*/true, /*appendToOutBlits=*/true,
+                                                    coveredSrcRects);
+                            }
+                            for (const DirtyAtlasRect& sr : scissorRects) {
+                                bandArea += sr.Area();
+                            }
+                            drainedDeferredInBypass = !scissorRects.empty();
+                        }
+                    }
+                }
                 src.PendingSubTilePackRetry = retryFullAtlas ? anyPending : (src.PendingSubTilePackRetry || anyPending);
                 if (anyMatched) {
                     src.LastSubTileHadMatches = true;
@@ -4190,10 +4217,15 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                 job.DstHeight = dstH;
                 job.MipLevels = slot.MipLevels;
                 job.IsDynamicSlot = true;
-                job.SkipUpscale = !advancedBand;
+                job.SkipUpscale = !(advancedBand || drainedDeferredInBypass);
                 job.DynamicSlotIndex = slotIdx;
                 if (advancedBand) {
                     mScaleForceBudget.RecordProgressiveDynamicPixels(
+                        bandArea + ComputePicaScaleForceAreaMipPixels(bandArea, slot.MipLevels));
+                    job.ScissorRects = std::move(scissorRects);
+                    ++mStats.ScaleForcePassesQueued;
+                } else if (drainedDeferredInBypass) {
+                    mScaleForceBudget.RecordPixels(
                         bandArea + ComputePicaScaleForceAreaMipPixels(bandArea, slot.MipLevels));
                     job.ScissorRects = std::move(scissorRects);
                     ++mStats.ScaleForcePassesQueued;
@@ -4292,22 +4324,46 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                             src.Last4KPageHashes.clear();
                         }
 
-                        const uint64_t maxDirtyXbrzPx =
-                            ComputeDynamicDirtyXbrzBudgetPixels(mScaleForceBudget, slot.MipLevels);
-                        std::vector<DirtyAtlasRect> immediateSrcRects;
-                        std::vector<DirtyAtlasRect> overflowSrcRects;
-                        PartitionDynamicDirtyXbrzRects(uploadRects, scale, maxDirtyXbrzPx, immediateSrcRects,
-                                                       overflowSrcRects);
+                        // Drop any queued deferred rects superseded by this frame's
+                        // HD sub-tile blits or fresh dirty writes before budgeting
+                        // so animated cells are never shaded twice.
                         if (!src.DeferredDirtyXbrzSrcRects.empty()) {
                             std::vector<DirtyAtlasRect> removeRects;
-                            removeRects.reserve(coveredSrcRects.size() + immediateSrcRects.size());
+                            removeRects.reserve(coveredSrcRects.size() + uploadRects.size());
                             removeRects.insert(removeRects.end(), coveredSrcRects.begin(), coveredSrcRects.end());
-                            removeRects.insert(removeRects.end(), immediateSrcRects.begin(), immediateSrcRects.end());
+                            removeRects.insert(removeRects.end(), uploadRects.begin(), uploadRects.end());
                             if (!removeRects.empty()) {
                                 std::vector<DirtyAtlasRect> remainingDeferred;
                                 SubtractCoveredSourceRects(src.DeferredDirtyXbrzSrcRects, removeRects,
                                                            remainingDeferred);
                                 src.DeferredDirtyXbrzSrcRects = std::move(remainingDeferred);
+                            }
+                        }
+                        const uint64_t maxDirtyXbrzPx =
+                            ComputeDynamicDirtyXbrzBudgetPixels(mScaleForceBudget, slot.MipLevels);
+                        std::vector<DirtyAtlasRect> immediateSrcRects;
+                        std::vector<DirtyAtlasRect> overflowSrcRects;
+                        PartitionDynamicDirtyXbrzRects(uploadRects, scale, maxDirtyXbrzPx, immediateSrcRects,
+                                                       overflowSrcRects, kDirtyAtlasHaloTexels);
+                        bool drainedDeferred = false;
+                        if (overflowSrcRects.empty() && !src.DeferredDirtyXbrzSrcRects.empty() &&
+                            maxDirtyXbrzPx > 0U) {
+                            const uint64_t usedImmediatePx = ComputeDynamicDirtyXbrzHaloDstPixels(
+                                immediateSrcRects, scale, kDirtyAtlasHaloTexels);
+                            if (maxDirtyXbrzPx == ~0ULL || usedImmediatePx < maxDirtyXbrzPx) {
+                                const uint64_t leftoverPx =
+                                    (maxDirtyXbrzPx == ~0ULL) ? ~0ULL : (maxDirtyXbrzPx - usedImmediatePx);
+                                std::vector<DirtyAtlasRect> extraImmediate;
+                                std::vector<DirtyAtlasRect> remainingDeferred;
+                                PartitionDynamicDirtyXbrzRects(src.DeferredDirtyXbrzSrcRects, scale, leftoverPx,
+                                                               extraImmediate, remainingDeferred,
+                                                               kDirtyAtlasHaloTexels);
+                                if (!extraImmediate.empty()) {
+                                    src.DeferredDirtyXbrzSrcRects = std::move(remainingDeferred);
+                                    immediateSrcRects.insert(immediateSrcRects.end(), extraImmediate.begin(),
+                                                             extraImmediate.end());
+                                    drainedDeferred = true;
+                                }
                             }
                         }
                         if (!overflowSrcRects.empty()) {
@@ -4333,7 +4389,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
 
                         std::vector<DirtyAtlasRect> haloSubTileRects;
                         std::vector<DirtyAtlasRect> scissorRects;
-                        if (overflowSrcRects.empty() && coveredSrcRects.empty()) {
+                        if (overflowSrcRects.empty() && coveredSrcRects.empty() && !drainedDeferred) {
                             scissorRects = mDirtyAtlasPlanScratch.UpscaleScissorRects;
                             haloSubTileRects = mDirtyAtlasPlanScratch.HaloSourceRects;
                         } else if (!immediateSrcRects.empty()) {

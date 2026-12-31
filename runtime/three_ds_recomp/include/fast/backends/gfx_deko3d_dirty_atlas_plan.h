@@ -773,28 +773,57 @@ struct ProgressiveAtlasRefreshState {
     }
 };
 
+// Computes the conservative halo-inclusive destination pixel area shaded by
+// xBRZ for a list of dirty source rectangles (matching the +/- haloSrcTexels
+// expansion applied when building GPU scissor rects).
+[[nodiscard]] inline uint64_t ComputeDynamicDirtyXbrzHaloDstPixels(std::span<const DirtyAtlasRect> srcRects,
+                                                                   uint32_t scaleFactor,
+                                                                   uint32_t haloSrcTexels = 0U) noexcept {
+    if (srcRects.empty() || scaleFactor == 0U) {
+        return 0U;
+    }
+    const uint64_t scaleSq = static_cast<uint64_t>(scaleFactor) * static_cast<uint64_t>(scaleFactor);
+    const uint64_t haloPad = static_cast<uint64_t>(haloSrcTexels) * 2ULL;
+    uint64_t total = 0U;
+    for (const DirtyAtlasRect& r : srcRects) {
+        if (r.Empty()) {
+            continue;
+        }
+        total += (static_cast<uint64_t>(r.W) + haloPad) * (static_cast<uint64_t>(r.H) + haloPad) * scaleSq;
+    }
+    return total;
+}
+
 // Partitions tile-aligned dirty source rectangles into an immediate xBRZ set
 // bounded by `maxXbrzDstPixels` and an overflow set that can be updated
 // immediately via a fast 2D linear blit on Frame N (zero stale/flickering
 // animation frames) and upgraded to crisp xBRZ on subsequent frame(s).
 // Single rects larger than `maxXbrzDstPixels` are split cleanly along 8x8 tile
 // boundaries (row-first, then column-wise) with zero dropped or duplicated area.
+// When `haloSrcTexels > 0`, charges conservative (W + 2*halo) * (H + 2*halo)
+// shaded destination pixels so scattered small tiles cannot expand 1.6-2.25x
+// past the GPU pixel cap after scissor halo expansion.
 inline void PartitionDynamicDirtyXbrzRects(std::span<const DirtyAtlasRect> srcRects, uint32_t scaleFactor,
                                            uint64_t maxXbrzDstPixels,
                                            std::vector<DirtyAtlasRect>& outImmediateSrcRects,
-                                           std::vector<DirtyAtlasRect>& outDeferredSrcRects) {
+                                           std::vector<DirtyAtlasRect>& outDeferredSrcRects,
+                                           uint32_t haloSrcTexels = 0U) {
     outImmediateSrcRects.clear();
     outDeferredSrcRects.clear();
     if (srcRects.empty() || scaleFactor == 0U) {
         return;
     }
     const uint64_t scaleSq = static_cast<uint64_t>(scaleFactor) * static_cast<uint64_t>(scaleFactor);
+    const uint64_t haloPad = static_cast<uint64_t>(haloSrcTexels) * 2ULL;
+    const auto rectShadedDstPx = [scaleSq, haloPad](uint32_t w, uint32_t h) noexcept -> uint64_t {
+        return (static_cast<uint64_t>(w) + haloPad) * (static_cast<uint64_t>(h) + haloPad) * scaleSq;
+    };
     uint64_t remainingDstPx = maxXbrzDstPixels;
     for (const DirtyAtlasRect& r : srcRects) {
         if (r.Empty()) {
             continue;
         }
-        const uint64_t rectDstPx = r.Area() * scaleSq;
+        const uint64_t rectDstPx = rectShadedDstPx(r.W, r.H);
         if (remainingDstPx == ~0ULL || rectDstPx <= remainingDstPx) {
             outImmediateSrcRects.push_back(r);
             if (remainingDstPx != ~0ULL) {
@@ -810,34 +839,46 @@ inline void PartitionDynamicDirtyXbrzRects(std::span<const DirtyAtlasRect> srcRe
             ((r.W % kDirtyAtlasTileSize) == 0U && (r.H % kDirtyAtlasTileSize) == 0U)
                 ? kDirtyAtlasTileSize
                 : 1U;
-        const uint64_t fullRowDstPx = static_cast<uint64_t>(r.W) * static_cast<uint64_t>(tileStep) * scaleSq;
-        if (fullRowDstPx > 0U && fullRowDstPx <= remainingDstPx) {
-            const uint32_t fitStrips = static_cast<uint32_t>(
-                std::min<uint64_t>(remainingDstPx / fullRowDstPx, r.H / tileStep));
-            const uint32_t takeH = fitStrips * tileStep;
-            if (takeH > 0U && takeH < r.H) {
-                const DirtyAtlasRect head{r.X, r.Y, r.W, takeH};
-                outImmediateSrcRects.push_back(head);
-                remainingDstPx -= head.Area() * scaleSq;
-                outDeferredSrcRects.push_back({r.X, r.Y + takeH, r.W, r.H - takeH});
-                continue;
+        const uint64_t rowHaloWidthDst = (static_cast<uint64_t>(r.W) + haloPad) * scaleSq;
+        if (rowHaloWidthDst > 0U) {
+            const uint64_t maxSrcHWithHalo = remainingDstPx / rowHaloWidthDst;
+            if (maxSrcHWithHalo > haloPad) {
+                const uint32_t fitStrips = static_cast<uint32_t>(
+                    std::min<uint64_t>((maxSrcHWithHalo - haloPad) / tileStep, r.H / tileStep));
+                const uint32_t takeH = fitStrips * tileStep;
+                if (takeH > 0U && takeH < r.H) {
+                    const DirtyAtlasRect head{r.X, r.Y, r.W, takeH};
+                    const uint64_t headPx = rectShadedDstPx(head.W, head.H);
+                    if (headPx <= remainingDstPx) {
+                        outImmediateSrcRects.push_back(head);
+                        remainingDstPx -= headPx;
+                        outDeferredSrcRects.push_back({r.X, r.Y + takeH, r.W, r.H - takeH});
+                        continue;
+                    }
+                }
             }
         }
         const uint32_t stripH = std::min<uint32_t>(r.H, tileStep);
-        const uint64_t tileCellDstPx = static_cast<uint64_t>(tileStep) * static_cast<uint64_t>(stripH) * scaleSq;
-        if (tileCellDstPx > 0U && tileCellDstPx <= remainingDstPx) {
-            const uint32_t fitCols = static_cast<uint32_t>(
-                std::min<uint64_t>(remainingDstPx / tileCellDstPx, r.W / tileStep));
-            const uint32_t takeW = fitCols * tileStep;
-            if (takeW > 0U && takeW < r.W) {
-                const DirtyAtlasRect head{r.X, r.Y, takeW, stripH};
-                outImmediateSrcRects.push_back(head);
-                remainingDstPx -= head.Area() * scaleSq;
-                outDeferredSrcRects.push_back({r.X + takeW, r.Y, r.W - takeW, stripH});
-                if (r.H > stripH) {
-                    outDeferredSrcRects.push_back({r.X, r.Y + stripH, r.W, r.H - stripH});
+        const uint64_t stripHaloHeightDst = (static_cast<uint64_t>(stripH) + haloPad) * scaleSq;
+        if (stripHaloHeightDst > 0U) {
+            const uint64_t maxSrcWWithHalo = remainingDstPx / stripHaloHeightDst;
+            if (maxSrcWWithHalo > haloPad) {
+                const uint32_t fitCols = static_cast<uint32_t>(
+                    std::min<uint64_t>((maxSrcWWithHalo - haloPad) / tileStep, r.W / tileStep));
+                const uint32_t takeW = fitCols * tileStep;
+                if (takeW > 0U && takeW < r.W) {
+                    const DirtyAtlasRect head{r.X, r.Y, takeW, stripH};
+                    const uint64_t headPx = rectShadedDstPx(head.W, head.H);
+                    if (headPx <= remainingDstPx) {
+                        outImmediateSrcRects.push_back(head);
+                        remainingDstPx -= headPx;
+                        outDeferredSrcRects.push_back({r.X + takeW, r.Y, r.W - takeW, stripH});
+                        if (r.H > stripH) {
+                            outDeferredSrcRects.push_back({r.X, r.Y + stripH, r.W, r.H - stripH});
+                        }
+                        continue;
+                    }
                 }
-                continue;
             }
         }
         outDeferredSrcRects.push_back(r);
