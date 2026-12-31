@@ -1,4 +1,5 @@
 #include "sm3dl_native_settings_menu_state_internal.h"
+#include "sm3dl_native_settings_menu_overlay_internal.h"
 
 #if defined(__SWITCH__)
 #include "fast/backends/gfx_deko3d_shader_pack.h"
@@ -2520,6 +2521,11 @@ void AddSystemBodyFonts(GameFonts& fonts) {
     {
         ImFontGlyphRangesBuilder builder;
         builder.AddRanges(atlas->GetGlyphRangesDefault());
+        if (std::string_view(source) == "config/menu_font.ttf") {
+            Detail::ThaiMenuFontLoaded() = true;
+            static constexpr ImWchar kThaiRanges[] = {0x0E00, 0x0E7F, 0x2010, 0x2026, 0x2190, 0x2193, 0};
+            builder.AddRanges(kThaiRanges);
+        }
         if (needed.Cyrillic) {
             builder.AddRanges(atlas->GetGlyphRangesCyrillic());
         }
@@ -2597,9 +2603,11 @@ void AddSystemBodyFonts(GameFonts& fonts) {
     largeConfig.OversampleV = anyCjk ? 1 : 2;
 #endif
     largeConfig.PixelSnapH = true;
+    if (Detail::ThaiMenuFontLoaded()) largeConfig.GlyphExtraAdvanceX = 0.75F;
     std::snprintf(largeConfig.Name, sizeof(largeConfig.Name), "%s", "MenuBody");
+    const float bodyLargePx = Detail::ThaiMenuFontLoaded() ? (kBodyFontLargePixels * 1.18F) : kBodyFontLargePixels;
     fonts.Body = atlas->AddFontFromMemoryTTF(data.data(), static_cast<int>(data.size()),
-                                             kBodyFontLargePixels, &largeConfig, baseRanges.Data);
+                                             bodyLargePx, &largeConfig, baseRanges.Data);
     if (fonts.Body != nullptr) {
         mergeCjkIntoLastFont(kBodyFontLargePixels);
     }
@@ -2609,9 +2617,11 @@ void AddSystemBodyFonts(GameFonts& fonts) {
     smallConfig.OversampleH = anyCjk ? 1 : 3;
     smallConfig.OversampleV = anyCjk ? 1 : 2;
     smallConfig.PixelSnapH = true;
+    if (Detail::ThaiMenuFontLoaded()) smallConfig.GlyphExtraAdvanceX = 0.50F;
     std::snprintf(smallConfig.Name, sizeof(smallConfig.Name), "%s", "MenuBodySmall");
+    const float bodySmallPx = Detail::ThaiMenuFontLoaded() ? (kBodyFontSmallPixels * 1.18F) : kBodyFontSmallPixels;
     fonts.BodySmall = atlas->AddFontFromMemoryTTF(data.data(), static_cast<int>(data.size()),
-                                                  kBodyFontSmallPixels, &smallConfig, baseRanges.Data);
+                                                  bodySmallPx, &smallConfig, baseRanges.Data);
     if (fonts.BodySmall != nullptr) {
         mergeCjkIntoLastFont(kBodyFontSmallPixels);
     }
@@ -5900,6 +5910,11 @@ uint32_t ActiveShaderPackRecipeVersion() noexcept {
 
 
 namespace Detail {
+
+bool& ThaiMenuFontLoaded() noexcept {
+    static bool loaded = false;
+    return loaded;
+}
 
 OverlayRuntimeSnapshot SnapshotForOverlay() noexcept {
     const State& state = Get();

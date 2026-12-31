@@ -305,7 +305,10 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
     const ShortcutCombo combo = snap.ActiveShortcutCombo;
     const bool isStickClick = (combo == ShortcutCombo::L3R3);
     const std::string uiLang = ActiveUiLanguageCode();
-    const char* settingsText = TranslateUiCStr("Settings", uiLang);
+    const char* rawSettingsText = TranslateUiCStr("Settings", uiLang);
+    std::string settingsThaiScratch;
+    const std::string_view settingsView = Detail::TranslateThaiUiView(std::string_view(rawSettingsText), settingsThaiScratch);
+    const char* settingsText = settingsView.data();
     // Avoid rendering "??" on CJK/Cyrillic builds when neither a game font nor
     // a Switch shared system font covers the translated word (e.g. headless emu).
     if (settingsText != nullptr) {
@@ -646,40 +649,41 @@ class ImGuiTitleOverlayCanvas final : public StarboardCtr::TitleOverlayCanvas {
 
     [[nodiscard]] StarboardCtr::TitleOverlaySize MeasureText(StarboardCtr::TitleOverlayFont font, float size,
                                                              std::string_view text) override {
-        ImFont* used = Font(font, size, text);
-        if (used == nullptr || text.empty()) return {0.0F, size};
-        const ImVec2 measured = used->CalcTextSizeA(size, 1.0e9F, 0.0F, text.data(), text.data() + text.size());
-        return {measured.x + (HeadingInBodyFont(font, text) ? HeadingShift(size) : 0.0F), measured.y};
+        if (text.empty()) return {0.0F, size};
+        std::string scratch;
+        const std::string_view tr = Detail::TranslateThaiUiView(text, scratch);
+        ImFont* used = Font(font, size, tr);
+        if (used == nullptr) return {0.0F, size};
+        const ImVec2 measured = used->CalcTextSizeA(size, 1.0e9F, 0.0F, tr.data(), tr.data() + tr.size());
+        return {measured.x + (HeadingInBodyFont(font, tr) ? HeadingShift(size) : 0.0F), measured.y};
     }
     [[nodiscard]] StarboardCtr::TitleOverlayInkBounds MeasureTextInkBounds(
         StarboardCtr::TitleOverlayFont font, float size, std::string_view text) const override {
-        ImFont* used = Font(font, size, text);
-        if (used == nullptr || text.empty()) {
+        if (text.empty()) {
             return StarboardCtr::TitleOverlayInkBounds{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, size, false};
         }
-        const float fauxBoldShiftX = HeadingInBodyFont(font, text) ? HeadingShift(size) : 0.0F;
-        return Detail::MeasureImFontInkBounds(used, size, text, fauxBoldShiftX);
+        std::string scratch;
+        const std::string_view tr = Detail::TranslateThaiUiView(text, scratch);
+        ImFont* used = Font(font, size, tr);
+        if (used == nullptr) {
+            return StarboardCtr::TitleOverlayInkBounds{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, size, false};
+        }
+        const float fauxBoldShiftX = HeadingInBodyFont(font, tr) ? HeadingShift(size) : 0.0F;
+        return Detail::MeasureImFontInkBounds(used, size, tr, fauxBoldShiftX);
     }
     void Text(StarboardCtr::TitleOverlayFont font, float size, float x, float y, uint32_t colour,
               std::string_view text, float wrapWidth) override {
-        ImFont* used = Font(font, size, text);
-        if (used == nullptr || text.empty()) return;
-        const bool fauxBold = HeadingInBodyFont(font, text);
+        if (text.empty()) return;
+        std::string scratch;
+        const std::string_view tr = Detail::TranslateThaiUiView(text, scratch);
+        ImFont* used = Font(font, size, tr);
+        if (used == nullptr) return;
+        const bool fauxBold = HeadingInBodyFont(font, tr);
         const float shiftX = fauxBold ? HeadingShift(size) : 0.0F;
-        if (wrapWidth > 0.0F) {
-            const ImVec2 snapped(std::round(x), std::round(y));
-            mList->AddText(used, size, snapped, colour, text.data(), text.data() + text.size(), wrapWidth);
-            if (fauxBold) {
-                // The body face has one weight: a second pass makes the heading.
-                mList->AddText(used, size, ImVec2(snapped.x + shiftX, snapped.y), colour,
-                               text.data(), text.data() + text.size(), wrapWidth);
-            }
-            return;
-        }
-        Detail::DrawImFontTextExact(mList, used, size, ImVec2(x, y), colour, text);
+        const float w = wrapWidth > 0.0F ? wrapWidth : 0.0F;
+        Detail::AddThaiAwareText(mList, used, size, ImVec2(std::round(x), std::round(y)), colour, tr, w);
         if (fauxBold) {
-            // The body face has one weight: a second pass makes the heading.
-            Detail::DrawImFontTextExact(mList, used, size, ImVec2(x + shiftX, y), colour, text);
+            Detail::AddThaiAwareText(mList, used, size, ImVec2(std::round(x) + shiftX, std::round(y)), colour, tr, w);
         }
     }
 
