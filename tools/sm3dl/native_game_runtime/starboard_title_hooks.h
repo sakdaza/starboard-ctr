@@ -148,6 +148,9 @@ struct TitleSettingRowSpec {
     // Off/On toggle only (no Options): on until the player turns it off.
     // Off is stored as "0"; the file is removed again when it goes back on.
     bool DefaultOn = false;
+    // Optional sub-page inside Category (e.g. "HUD" or "Graphics" under "Display").
+    // nullptr or empty places the row on Category's main page (default).
+    const char* SubPage = nullptr;
 };
 
 using TitleCheatOption = TitleSettingOption;

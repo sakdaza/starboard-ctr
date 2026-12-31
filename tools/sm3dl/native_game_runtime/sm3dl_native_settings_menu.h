@@ -1468,7 +1468,30 @@ struct TitleRowPlacement {
     std::string Category;
     std::string Description;
     bool Placed = false;
+    std::string SubPage = {};
 };
+
+// Normalizes an optional TitleSettingRowSpec::SubPage (e.g. "HUD" or "Graphics"
+// under "Display") into the canonical internal sub-page ID used by Menu.
+// Unknown or null/empty values fall back cleanly to the category's main page.
+[[nodiscard]] inline std::string NormalizeTitleSettingSubPage(
+    std::string_view category, const char* rawSubPage) {
+    if (rawSubPage == nullptr || rawSubPage[0] == '\0') {
+        return {};
+    }
+    std::string lower;
+    for (const char* p = rawSubPage; *p != '\0'; ++p) {
+        const char c = *p;
+        lower.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+    }
+    if (category == "Display") {
+        if (lower == "hud") return "hud";
+        if (lower == "graphics") return "graphics";
+    } else if (category == "Controls") {
+        if (lower == "controls_tuning" || lower == "sticks") return "controls_tuning";
+    }
+    return {};
+}
 
 // Computes vertical stack offset for bottom-left host status toasts (Fable P2
 // review of Akokoo rc.9 item 3). When anchored bottom-left (`!overlayTopLeft`
@@ -1666,6 +1689,7 @@ inline constexpr uint32_t kLatestShaderPackRecipeVersion = 13U;
     row.File = std::string(spec.File.empty() ? spec.Key : spec.File);
     row.Label = std::string(spec.Label);
     row.Category = std::string(spec.Category.empty() ? defaultCategory : spec.Category);
+    row.SubPage = NormalizeTitleSettingSubPage(row.Category, spec.SubPage);
     row.Description = std::string(spec.Description);
     row.Source = source;
     row.When = Applies::Now;
@@ -1775,7 +1799,7 @@ template <typename ReadSettingFn>
             readSetting(file.c_str(), env.empty() ? nullptr : env.c_str());
         if (AppendTitleSettingRow(rows, spec, text, defaultCategory, source)) {
             const Row& added = rows.back();
-            placements.push_back(TitleRowPlacement{added.Key, added.Category, added.Description, false});
+            placements.push_back(TitleRowPlacement{added.Key, added.Category, added.Description, false, added.SubPage});
         }
     };
     for (const auto& spec : hooks.Settings.Rows) {
@@ -1788,11 +1812,12 @@ template <typename ReadSettingFn>
 }
 
 inline void PushTitleRowsForCategory(std::vector<TitleRowPlacement>& titleRows, std::string_view category,
-                                     std::vector<RowPlacement>& placements) {
+                                     std::vector<RowPlacement>& placements,
+                                     std::string_view subPage = {}) {
     for (auto& entry : titleRows) {
-        if (entry.Placed || entry.Category != category) continue;
+        if (entry.Placed || entry.Category != category || entry.SubPage != subPage) continue;
         entry.Placed = true;
-        placements.push_back(RowPlacement{entry.Key, entry.Category, entry.Description});
+        placements.push_back(RowPlacement{entry.Key, entry.Category, entry.Description, entry.SubPage});
     }
 }
 
@@ -2767,7 +2792,8 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
     };
     TitleRowPlacement* titleHudMode = nullptr;
     for (auto& entry : titleRows) {
-        if (!entry.Placed && entry.Category == "Display" && entry.Key == "hud_mode") {
+        if (!entry.Placed && entry.Category == "Display" && entry.Key == "hud_mode" &&
+            (entry.SubPage.empty() || entry.SubPage == "hud")) {
             titleHudMode = &entry;
             break;
         }
@@ -2805,10 +2831,11 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
     if (p.ShowDistanceFogSetting) {
         placements.push_back({"distance_fog", "Display", "Adjust in-game 3D distance fog intensity", "graphics"});
     }
+    PushTitleRowsForCategory(titleRows, "Display", placements, "graphics");
     placements.push_back({"rebuild_shader_cache", "Display",
                           "Rebuild shader cache on next launch", "graphics"});
 
-    // --- Display > HUD sub-page (1-3 rows, zero scrollbar) ---
+    // --- Display > HUD sub-page (built-in HUD rows + optional title HUD sub-page rows) ---
     if (titleProvidesHudMode) {
         placements.push_back({titleHudMode->Key, "Display", titleHudMode->Description, "hud"});
     } else {
@@ -2827,6 +2854,7 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
                                             : "Choose how the lower screen is shown",
                               "hud"});
     }
+    PushTitleRowsForCategory(titleRows, "Display", placements, "hud");
 
     // --- Performance (4 top-level rows, zero scrollbar) ---
     placements.push_back({"handheld_gpu", "Performance",
@@ -2854,9 +2882,10 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
     placements.push_back({"menu_combo", "Controls", "Button combo held 0.5s to open this menu"});
     placements.push_back({"subpage_controls_tuning", "Controls", "Left and right stick deadzones"});
 
-    // --- Controls > Sticks sub-page (2 rows, zero scrollbar) ---
+    // --- Controls > Sticks sub-page (2+ rows) ---
     placements.push_back({"left_stick_deadzone", "Controls", "Adjust left stick inner deadzone", "controls_tuning"});
     placements.push_back({"right_stick_deadzone", "Controls", "Adjust right stick inner deadzone", "controls_tuning"});
+    PushTitleRowsForCategory(titleRows, "Controls", placements, "controls_tuning");
 
     // --- Camera (2-6 rows, zero scrollbar; gyro sub-rows hide when motion is Off) ---
     if (p.SingleScreen) {

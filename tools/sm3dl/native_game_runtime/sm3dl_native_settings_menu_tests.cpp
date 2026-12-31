@@ -7860,6 +7860,172 @@ int main() {
                 "Wave 44A: non-default named preset summarizes with its preset label");
     }
 
+    // Wave 50: Optional TitleSettingRowSpec::SubPage routing into Display > HUD
+    // and Display > Graphics (preserving 100% default behavior when nullptr).
+    {
+        Require(NormalizeTitleSettingSubPage("Display", nullptr).empty() &&
+                    NormalizeTitleSettingSubPage("Display", "").empty() &&
+                    NormalizeTitleSettingSubPage("Display", "HUD") == "hud" &&
+                    NormalizeTitleSettingSubPage("Display", "hud") == "hud" &&
+                    NormalizeTitleSettingSubPage("Display", "Graphics") == "graphics" &&
+                    NormalizeTitleSettingSubPage("Display", "graphics") == "graphics" &&
+                    NormalizeTitleSettingSubPage("Display", "unknown").empty() &&
+                    NormalizeTitleSettingSubPage("Controls", "Sticks") == "controls_tuning" &&
+                    NormalizeTitleSettingSubPage("Audio", "HUD").empty(),
+                "Wave 50: NormalizeTitleSettingSubPage must normalize valid sub-pages case-insensitively and fall back cleanly");
+
+        static constexpr std::array<StarboardCtr::TitleSettingRowSpec, 9> kTitleSubPageRows{{
+            // 7 per-element HUD toggles placed inside Display > HUD (default On).
+            {"hud_elem_0", "hud_elem_0", "", "Element 0", "Toggle element 0", {}, "Display", true, "HUD"},
+            {"hud_elem_1", "hud_elem_1", "", "Element 1", "Toggle element 1", {}, "Display", true, "hud"},
+            {"hud_elem_2", "hud_elem_2", "", "Element 2", "Toggle element 2", {}, "Display", true, "HUD"},
+            {"hud_elem_3", "hud_elem_3", "", "Element 3", "Toggle element 3", {}, "Display", true, "HUD"},
+            {"hud_elem_4", "hud_elem_4", "", "Element 4", "Toggle element 4", {}, "Display", true, "HUD"},
+            {"hud_elem_5", "hud_elem_5", "", "Element 5", "Toggle element 5", {}, "Display", true, "HUD"},
+            {"hud_elem_6", "hud_elem_6", "", "Element 6", "Toggle element 6", {}, "Display", true, "HUD"},
+            // 1 Graphics sub-page toggle placed inside Display > Graphics (before rebuild_shader_cache).
+            {"gfx_custom_fx", "gfx_custom_fx", "", "Custom FX", "Toggle custom FX", {}, "Display", false, "Graphics"},
+            // 1 main Display row with SubPage == nullptr (default) stays on main Display page.
+            {"disp_main_opt", "disp_main_opt", "", "Main display opt", "Main page opt", {}, "Display", false, nullptr},
+        }};
+
+        StarboardCtr::TitleHooks hooks{};
+        hooks.Settings.Rows = kTitleSubPageRows;
+
+        std::vector<Row> rows;
+        rows.push_back(MakeSubPageLinkRow("subpage_graphics", "Graphics", "graphics"));
+        rows.push_back(MakeSubPageLinkRow("subpage_hud", "HUD", "hud"));
+        {
+            Row hd;
+            hd.Key = "hd_textures";
+            hd.Label = "HD textures";
+            hd.Values = {{"Off", std::string("0"), 0U}, {"Full", std::nullopt, 0U}};
+            hd.Current = hd.Configured = hd.DefaultValue = 1;
+            rows.push_back(std::move(hd));
+        }
+        rows.push_back(BuildDisplayBrightnessRow(std::nullopt));
+        rows.push_back(BuildDisplayColorProfileRow(std::nullopt));
+        rows.push_back(BuildDisplayScreenScaleRow(std::nullopt));
+        {
+            Row fxaa;
+            fxaa.Key = "fxaa";
+            fxaa.Label = "Anti-aliasing";
+            fxaa.Values = {{"Off", std::string("0"), 0U}, {"SMAA", std::nullopt, 0U}};
+            fxaa.Current = fxaa.Configured = fxaa.DefaultValue = 1;
+            rows.push_back(std::move(fxaa));
+        }
+        rows.push_back(MakeRebuildShaderCacheRow());
+        {
+            Row showHud;
+            showHud.Key = "hide_hud";
+            showHud.Label = "Show HUD";
+            showHud.Values = {{"off", std::string("0"), 0U}, {"on", std::nullopt, 0U}};
+            showHud.Current = showHud.Configured = showHud.DefaultValue = 1;
+            showHud.Resettable = true;
+            rows.push_back(std::move(showHud));
+        }
+        {
+            Row hudScale;
+            hudScale.Key = "hud_scale";
+            hudScale.Label = "HUD size";
+            hudScale.Values = {{"Compact", std::string("0.85"), 0U}, {"Normal", std::nullopt, 0U}};
+            hudScale.Current = hudScale.Configured = hudScale.DefaultValue = 1;
+            hudScale.Resettable = true;
+            rows.push_back(std::move(hudScale));
+        }
+
+        std::vector<TitleRowPlacement> titleRows = AppendTitleHookRows(
+            rows, hooks, [](const char*, const char*) -> std::optional<std::string> { return std::nullopt; });
+
+        StandardPlacementProfile prof{};
+        prof.Native60Hz = true;
+        prof.SingleScreen = true;
+        prof.HasHudOverlay = true;
+        prof.HasNativeOverlay = true;
+        prof.HasCornerMinimapCrop = false; // omits bottom_screen_style -> 2 built-in + 7 title = 9 HUD rows!
+        prof.ShowDistanceFogSetting = false;
+
+        const std::vector<RowPlacement> placements = BuildStandardRowPlacements(prof, titleRows);
+        rows = ApplyRowPlacements(std::move(rows), placements, /*listAll=*/false);
+        Menu menu(std::move(rows));
+
+        // 1. No duplicate top-level "HUD" sidebar tab; Display is the only top-level tab here.
+        Require(menu.Categories().size() == 1U && menu.Categories()[0] == "Display",
+                "Wave 50: Display > HUD title rows must not create an extra top-level HUD sidebar tab");
+
+        // 2. Main Display page has the 6 built-in rows + disp_main_opt (SubPage==nullptr), NOT the HUD/Graphics rows.
+        size_t mainDisplayCount = 0U;
+        bool sawMainOptOnMain = false;
+        for (size_t i = 0U; i < menu.Rows().size(); ++i) {
+            if (menu.ListedInCategory(i, 0U)) {
+                ++mainDisplayCount;
+                if (menu.Rows()[i].Key == "disp_main_opt") sawMainOptOnMain = true;
+                Require(menu.Rows()[i].Key != "hud_elem_0" && menu.Rows()[i].Key != "gfx_custom_fx",
+                        "Wave 50: SubPage title rows must not appear on main Display page");
+            }
+        }
+        Require(mainDisplayCount == 7U && sawMainOptOnMain,
+                "Wave 50: SubPage==nullptr title row stays on main Display page while SubPage rows move cleanly");
+
+        // 3. Display > Graphics contains gfx_custom_fx before rebuild_shader_cache.
+        std::vector<std::string> gfxKeys;
+        for (size_t i = 0U; i < menu.Rows().size(); ++i) {
+            if (menu.ListedInSubPage(i, 0U, "graphics")) {
+                gfxKeys.push_back(menu.Rows()[i].Key);
+            }
+        }
+        Require(gfxKeys.size() == 3U && gfxKeys[0] == "fxaa" &&
+                    gfxKeys[1] == "gfx_custom_fx" && gfxKeys[2] == "rebuild_shader_cache",
+                "Wave 50: Display > Graphics title row places cleanly before rebuild_shader_cache");
+
+        // 4. Display > HUD contains built-in hide_hud + hud_scale followed by all 7 title elements (9 total!).
+        std::vector<std::string> hudKeys;
+        for (size_t i = 0U; i < menu.Rows().size(); ++i) {
+            if (menu.ListedInSubPage(i, 0U, "hud")) {
+                hudKeys.push_back(menu.Rows()[i].Key);
+            }
+        }
+        Require(hudKeys.size() == 9U && hudKeys[0] == "hide_hud" && hudKeys[1] == "hud_scale" &&
+                    hudKeys[2] == "hud_elem_0" && hudKeys[8] == "hud_elem_6",
+                "Wave 50: Display > HUD must order built-in HUD rows followed by all 7 title HUD rows");
+
+        // 5. Scrolling & navigation through all 9 Display > HUD rows + breadcrumb label + ResetSubPage.
+        const auto metrics9 = ComputeMenuLayoutMetrics(
+            1280.0F, 720.0F, /*hasTabs=*/true, menu.MaxCategoryRowCount(), hudKeys.size());
+        Require(metrics9.SlotCount == MenuLayoutMetrics::kMaxVisibleSlots &&
+                    hudKeys.size() > metrics9.SlotCount && metrics9.ShowHeaderCounter,
+                "Wave 50: 9-row Display > HUD sub-page must enable clean scrolling and header scroll counter");
+
+        size_t hudLinkIdx = menu.Rows().size();
+        for (size_t i = 0U; i < menu.Rows().size(); ++i) {
+            if (menu.Rows()[i].Key == "subpage_hud") {
+                hudLinkIdx = i;
+                break;
+            }
+        }
+        Require(hudLinkIdx < menu.Rows().size() && menu.EnterSubPage("hud", hudLinkIdx) &&
+                    menu.InSubPage() && menu.ActiveSubPage() == "hud" &&
+                    menu.ActiveSubPageLabel() == "HUD" && menu.ListedCount() == 9U,
+                "Wave 50: EnterSubPage('hud') must activate Display > HUD breadcrumb and list all 9 rows");
+
+        // Mutate built-in hud_scale + two title HUD rows, then ResetSubPage("hud") must reset all 3 cleanly
+        // without touching disp_main_opt or gfx_custom_fx.
+        Require(menu.SetRowValue("hud_scale", 0).has_value() &&
+                    menu.SetRowValue("hud_elem_0", 0).has_value() &&
+                    menu.SetRowValue("hud_elem_6", 0).has_value() &&
+                    menu.SetRowValue("gfx_custom_fx", 1).has_value() &&
+                    menu.SetRowValue("disp_main_opt", 1).has_value(),
+                "Wave 50: test setup mutations must succeed");
+        const auto resetChanges = menu.ResetSubPage(0U, "hud");
+        Require(resetChanges.size() == 3U &&
+                    menu.Find("hud_scale")->Current == 1 &&
+                    menu.Find("hud_elem_0")->Current == 1 &&
+                    menu.Find("hud_elem_6")->Current == 1 &&
+                    menu.Find("gfx_custom_fx")->Current == 1 &&
+                    menu.Find("disp_main_opt")->Current == 1,
+                "Wave 50: ResetSubPage('hud') must reset built-in + title HUD rows without affecting other pages");
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");
     return gFailures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
