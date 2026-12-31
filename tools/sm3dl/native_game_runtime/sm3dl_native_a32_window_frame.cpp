@@ -985,6 +985,8 @@ bool NativeA32WindowSession::RunFrame() {
   }
   if (widescreenFilterStorage.has_value()) {
     widescreenFilterStorage->SetHudScale(hudScaleNow);
+    widescreenFilterStorage->SetUpperHudRegionOffsetY(
+        titleOverlayLastResult.UpperHudRegionOffsetY);
     if (hudTuneWatcher.Active()) {
       size_t applied = 0U;
       if (hudTuneWatcher.PollReload(runFrameCount, titleProfile, &applied, 30U)) {
@@ -2736,6 +2738,8 @@ bool NativeA32WindowSession::RunFrame() {
   if (widescreenFilterStorage.has_value()) {
     const auto ovOverlay = computeOverlayVisibility();
     widescreenFilterStorage->SetHideHud(hideHudPostInput && !ovOverlay.ModalOpen);
+    widescreenFilterStorage->SetUpperHudRegionOffsetY(
+        titleOverlayLastResult.UpperHudRegionOffsetY);
     if (hideHudPostInput) {
       widescreenFilterStorage->SetLowerHudComposeEnabled(false);
     }

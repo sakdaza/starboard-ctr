@@ -195,6 +195,25 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         }
     }
 
+    // Optional per-frame vertical offsets (in 3DS upper-screen pixels) indexed
+    // by UpperHudRegions[0..15] and applied before corner HUD scaling.
+    // Safe to call from the host thread every frame.
+    static_assert(CtrTitleProfile::kMaxUpperHudRegions == 16U);
+    void SetUpperHudRegionOffsetY(
+            const std::array<float, CtrTitleProfile::kMaxUpperHudRegions>& offsetsPx) noexcept {
+        for (size_t i = 0U; i < mUpperHudRegionOffsetY.size(); ++i) {
+            const float v = std::isfinite(offsetsPx[i]) ? std::clamp(offsetsPx[i], -240.0F, 240.0F) : 0.0F;
+            mUpperHudRegionOffsetY[i].store(v, std::memory_order_relaxed);
+        }
+    }
+    [[nodiscard]] std::array<float, CtrTitleProfile::kMaxUpperHudRegions> UpperHudRegionOffsetY() const noexcept {
+        std::array<float, CtrTitleProfile::kMaxUpperHudRegions> out{};
+        for (size_t i = 0U; i < mUpperHudRegionOffsetY.size(); ++i) {
+            out[i] = mUpperHudRegionOffsetY[i].load(std::memory_order_relaxed);
+        }
+        return out;
+    }
+
     void SetUpperDrawProbes(const CtrTitleProfile::UpperDrawProbe* probes, size_t count) noexcept {
         mUpperDrawProbeCount = 0U;
         if (probes != nullptr) {
@@ -1531,6 +1550,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::atomic<bool> mPreserveLowerScreenDuringCompose{false};
     std::array<CtrTitleProfile::UpperHudRegion, CtrTitleProfile::kMaxUpperHudRegions> mUpperHudRegions{};
     uint8_t mUpperHudRegionCount = 0U;
+    std::array<std::atomic<float>, CtrTitleProfile::kMaxUpperHudRegions> mUpperHudRegionOffsetY{};
     std::array<CtrTitleProfile::UpperDrawProbe, CtrTitleProfile::kMaxUpperDrawProbes> mUpperDrawProbes{};
     uint8_t mUpperDrawProbeCount = 0U;
     uint8_t mCurrentUpperProbeMask = 0U;

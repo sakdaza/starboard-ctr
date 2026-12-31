@@ -2245,6 +2245,7 @@ void PicaResources::BeginFrame(uint64_t frame, uint64_t recentGpuBusyNs) {
                     mScaleForceDynamicSources[i].PendingSubTilePackRetry = false;
                     mScaleForceDynamicSources[i].LastSubTileHadMatches = false;
                     mScaleForceDynamicSources[i].ProgressiveRefresh.Reset();
+                    mScaleForceDynamicSources[i].DeferredDirtyXbrzSrcRects.clear();
                     mScaleForceDynamicPool.InvalidateSlotContent(i);
                 }
             }
@@ -2346,6 +2347,7 @@ void PicaResources::BeginFrame(uint64_t frame, uint64_t recentGpuBusyNs) {
                     mScaleForceDynamicSlots[i].LastBandFrame = ~0ULL;
                     mScaleForceDynamicSources[i].LastRawValid = false;
                     mScaleForceDynamicSources[i].ProgressiveRefresh.Reset();
+                    mScaleForceDynamicSources[i].DeferredDirtyXbrzSrcRects.clear();
                     mScaleForceDynamicPool.InvalidateSlotContent(i);
                 }
             }
@@ -2424,7 +2426,8 @@ void PicaResources::BeginFrame(uint64_t frame, uint64_t recentGpuBusyNs) {
         // dynamic slot so Draw 0 of this frame always checks live state while
         // subsequent draws on the same frame still hit L1 cleanly.
         for (size_t slotIdx = 0U; slotIdx < kPicaScaleForceDynamicMaxSlots; ++slotIdx) {
-            if (mScaleForceDynamicSources[slotIdx].ProgressiveRefresh.Active()) {
+            if (mScaleForceDynamicSources[slotIdx].ProgressiveRefresh.Active() ||
+                !mScaleForceDynamicSources[slotIdx].DeferredDirtyXbrzSrcRects.empty()) {
                 InvalidateTextureL1ForExtraFrame(mScaleForceDynamicPool.MutableLastUsedFrame(slotIdx));
             }
         }
@@ -2497,14 +2500,20 @@ void PicaResources::BeginFrame(uint64_t frame, uint64_t recentGpuBusyNs) {
                 src.ProgressiveRefresh.SrcHeight == src.Height &&
                 src.ProgressiveRefresh.CanAdvanceOnFrame(frame) &&
                 !(src.LastDirtyFrame != ~0ULL && frame <= src.LastDirtyFrame + 1U) &&
-                CanAdvanceProgressiveScaleForceBand(mScaleForceBudget, /*dirtyPixels=*/0U,
-                                                    src.ProgressiveRefresh.NextBandDstPixels())) {
-                // Skip up to 4 consecutive all-zero empty bands without
+                CanAdvanceProgressiveScaleForceBand(
+                    mScaleForceBudget, /*dirtyPixels=*/0U,
+                    src.ProgressiveRefresh.NextBandDstPixels(
+                        ComputeProgressiveBandMaxPixelsForFrame(mScaleForceBudget, /*dirtyPixels=*/0U,
+                                                                slot.MipLevels)))) {
+                const uint64_t maxBandPx = ComputeProgressiveBandMaxPixelsForFrame(
+                    mScaleForceBudget, /*dirtyPixels=*/0U, slot.MipLevels);
+                // Skip up to 4 consecutive all-zero empty chunks without
                 // queueing a GPU job or barrier (linear seed already matches).
                 bool queuedBandJob = false;
                 for (uint32_t emptySkip = 0U; emptySkip < 4U && src.ProgressiveRefresh.Active(); ++emptySkip) {
                     ProgressiveAtlasBand band{};
-                    if (!src.ProgressiveRefresh.AdvanceBand(frame, band, /*allowSameFrame=*/emptySkip > 0U)) {
+                    if (!src.ProgressiveRefresh.AdvanceBand(frame, band, /*allowSameFrame=*/emptySkip > 0U,
+                                                            maxBandPx)) {
                         break;
                     }
                     std::vector<PendingSubTileBlit> blits;
@@ -2562,6 +2571,58 @@ void PicaResources::BeginFrame(uint64_t frame, uint64_t recentGpuBusyNs) {
                 }
                 if (queuedBandJob) {
                     break;
+                }
+            } else if (!src.ProgressiveRefresh.SeedPending() &&
+                       !src.DeferredDirtyXbrzSrcRects.empty() &&
+                       !(src.LastDirtyFrame != ~0ULL && frame <= src.LastDirtyFrame)) {
+                const uint64_t maxDeferredPx =
+                    ComputeDynamicDirtyXbrzBudgetPixels(mScaleForceBudget, slot.MipLevels);
+                if (maxDeferredPx > 0U) {
+                    std::vector<DirtyAtlasRect> immediateSrc;
+                    std::vector<DirtyAtlasRect> remainingSrc;
+                    PartitionDynamicDirtyXbrzRects(src.DeferredDirtyXbrzSrcRects, scale, maxDeferredPx,
+                                                   immediateSrc, remainingSrc);
+                    if (!immediateSrc.empty()) {
+                        src.DeferredDirtyXbrzSrcRects = std::move(remainingSrc);
+                        std::vector<DirtyAtlasRect> haloSubTileRects;
+                        std::vector<DirtyAtlasRect> scissorRects;
+                        BuildHaloAndScissorRects(immediateSrc, src.Width, src.Height, scale, wrapRepeatS,
+                                                 wrapRepeatT, haloSubTileRects, scissorRects);
+                        std::vector<PendingSubTileBlit> blits;
+                        bool anyPending = false;
+                        bool anyMatched = false;
+                        CollectSubTileBlits(src.Width, src.Height, src.Format, scale, slot.DstWidth,
+                                            slot.DstHeight, rawSpan, haloSubTileRects, blits, anyPending,
+                                            anyMatched, /*clipToTouchedRects=*/true,
+                                            /*appendToOutBlits=*/true);
+                        src.PendingSubTilePackRetry = src.PendingSubTilePackRetry || anyPending;
+                        if (anyMatched) {
+                            src.LastSubTileHadMatches = true;
+                        }
+                        uint64_t area = 0U;
+                        for (const DirtyAtlasRect& r : scissorRects) {
+                            area += r.Area();
+                        }
+                        InvalidateTextureL1ForExtraFrame(mScaleForceDynamicPool.MutableLastUsedFrame(slotIdx));
+                        PendingScaleForceJob job{};
+                        job.SrcImageSlot = src.ImageSlot;
+                        job.SrcSamplerSlot = SamplerSlot(srcSamplerKey);
+                        job.SrcWidth = src.Width;
+                        job.SrcHeight = src.Height;
+                        job.DstWidth = slot.DstWidth;
+                        job.DstHeight = slot.DstHeight;
+                        job.MipLevels = slot.MipLevels;
+                        job.IsDynamicSlot = true;
+                        job.DynamicSlotIndex = slotIdx;
+                        mScaleForceBudget.RecordPixels(
+                            area + ComputePicaScaleForceAreaMipPixels(area, slot.MipLevels));
+                        job.ScissorRects = std::move(scissorRects);
+                        job.SubTileBlits = std::move(blits);
+                        mPendingScaleForceJobs.push_back(std::move(job));
+                        ++mStats.ScaleForcePassesQueued;
+                        ++mStats.ScaleForceIncrementalPasses;
+                        break;
+                    }
                 }
             } else if (!src.ProgressiveRefresh.Active() && src.PendingSubTilePackRetry && mFrameTexturePackActive) {
                 std::vector<PendingSubTileBlit> blits;
@@ -3027,6 +3088,7 @@ bool PicaResources::CreateDynamicSourceImage(ScaleForceDynamicSource& source, ui
     source.LastSubTileHadMatches = false;
     source.LastDirtyFrame = ~0ULL;
     source.ProgressiveRefresh.Reset();
+    source.DeferredDirtyXbrzSrcRects.clear();
     mScaleForceDynamicSourceBytes += source.Bytes;
     mStats.ScaleForceBytes =
         mScaleForceDynamicBytes + mScaleForceDynamicSourceBytes + mScaleForceStaticBytes + mSubTilePackImageBytes;
@@ -3054,6 +3116,7 @@ void PicaResources::DestroyDynamicSourceImage(ScaleForceDynamicSource& source) n
     source.LastSubTileHadMatches = false;
     source.LastDirtyFrame = ~0ULL;
     source.ProgressiveRefresh.Reset();
+    source.DeferredDirtyXbrzSrcRects.clear();
 }
 
 void PicaResources::RetireDynamicSourceImage(ScaleForceDynamicSource& source, uint64_t retiredFrame) {
@@ -3077,6 +3140,7 @@ void PicaResources::RetireDynamicSourceImage(ScaleForceDynamicSource& source, ui
     source.LastSubTileHadMatches = false;
     source.LastDirtyFrame = ~0ULL;
     source.ProgressiveRefresh.Reset();
+    source.DeferredDirtyXbrzSrcRects.clear();
     mStats.ScaleForceBytes =
         mScaleForceDynamicBytes + mScaleForceDynamicSourceBytes + mScaleForceStaticBytes + mSubTilePackImageBytes;
 }
@@ -3452,6 +3516,7 @@ void PicaResources::InvalidatePendingScaleForceJob(const PendingScaleForceJob& j
             mScaleForceDynamicSources[job.DynamicSlotIndex].PendingSubTilePackRetry = false;
             mScaleForceDynamicSources[job.DynamicSlotIndex].LastDirtyFrame = ~0ULL;
             mScaleForceDynamicSources[job.DynamicSlotIndex].ProgressiveRefresh.Reset();
+            mScaleForceDynamicSources[job.DynamicSlotIndex].DeferredDirtyXbrzSrcRects.clear();
             mScaleForceDynamicPool.InvalidateSlotContent(job.DynamicSlotIndex);
             InvalidateTextureL1ForExtraFrame(
                 mScaleForceDynamicPool.MutableLastUsedFrame(job.DynamicSlotIndex));
@@ -3586,6 +3651,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                 src.Last4KPageHashes.clear();
                 src.LastDirtyFrame = ~0ULL;
                 src.ProgressiveRefresh.Reset();
+                src.DeferredDirtyXbrzSrcRects.clear();
             }
         }
         if (!CreateScaleForceTarget(slot, dstW, dstH, mipLevels)) {
@@ -3691,14 +3757,17 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
             return returnSlotOrDynamicSource();
         }
         if (src.ProgressiveRefresh.Active()) {
-            const uint64_t nextBandPx = src.ProgressiveRefresh.NextBandDstPixels();
+            const uint64_t maxBandPx = ComputeProgressiveBandMaxPixelsForFrame(
+                mScaleForceBudget, /*dirtyPixels=*/0U, slot.MipLevels);
+            const uint64_t nextBandPx = src.ProgressiveRefresh.NextBandDstPixels(maxBandPx);
             const bool wrapRepeatS = srcSamplerKey.WrapS != PicaWrap::ClampToEdge;
             const bool wrapRepeatT = srcSamplerKey.WrapT != PicaWrap::ClampToEdge;
             if (src.ProgressiveRefresh.CanAdvanceOnFrame(mFrame) &&
                 CanAdvanceProgressiveScaleForceBand(mScaleForceBudget, /*dirtyPixels=*/0U, nextBandPx)) {
                 for (uint32_t emptySkip = 0U; emptySkip < 4U && src.ProgressiveRefresh.Active(); ++emptySkip) {
                     ProgressiveAtlasBand band{};
-                    if (!src.ProgressiveRefresh.AdvanceBand(mFrame, band, /*allowSameFrame=*/emptySkip > 0U)) {
+                    if (!src.ProgressiveRefresh.AdvanceBand(mFrame, band, /*allowSameFrame=*/emptySkip > 0U,
+                                                            maxBandPx)) {
                         break;
                     }
                     std::vector<PendingSubTileBlit> blits;
@@ -3752,18 +3821,80 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                     ++mStats.ScaleForceIncrementalPasses;
                     break;
                 }
-                if (!src.PendingSubTilePackRetry && !src.ProgressiveRefresh.SeedPending()) {
+                if (!src.PendingSubTilePackRetry && !src.ProgressiveRefresh.SeedPending() &&
+                    src.DeferredDirtyXbrzSrcRects.empty()) {
                     InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel,
                                     outLodBiasQuarters);
                 }
                 return returnSlotOrDynamicSource();
             }
             ++mStats.ScaleForceCacheHits;
-            if (!src.PendingSubTilePackRetry && !src.ProgressiveRefresh.SeedPending()) {
+            if (!src.PendingSubTilePackRetry && !src.ProgressiveRefresh.SeedPending() &&
+                src.DeferredDirtyXbrzSrcRects.empty()) {
                 InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel,
                                 outLodBiasQuarters);
             }
             return returnSlotOrDynamicSource();
+        }
+        if (!src.DeferredDirtyXbrzSrcRects.empty()) {
+            const uint64_t maxDeferredPx =
+                ComputeDynamicDirtyXbrzBudgetPixels(mScaleForceBudget, slot.MipLevels);
+            if (maxDeferredPx > 0U) {
+                std::vector<DirtyAtlasRect> immediateSrc;
+                std::vector<DirtyAtlasRect> remainingSrc;
+                PartitionDynamicDirtyXbrzRects(src.DeferredDirtyXbrzSrcRects, scale, maxDeferredPx,
+                                               immediateSrc, remainingSrc);
+                if (!immediateSrc.empty()) {
+                    src.DeferredDirtyXbrzSrcRects = std::move(remainingSrc);
+                    const bool wrapRepeatS = srcSamplerKey.WrapS != PicaWrap::ClampToEdge;
+                    const bool wrapRepeatT = srcSamplerKey.WrapT != PicaWrap::ClampToEdge;
+                    std::vector<DirtyAtlasRect> haloSubTileRects;
+                    std::vector<DirtyAtlasRect> scissorRects;
+                    BuildHaloAndScissorRects(immediateSrc, view.Width, view.Height, scale, wrapRepeatS,
+                                             wrapRepeatT, haloSubTileRects, scissorRects);
+                    std::vector<PendingSubTileBlit> blits;
+                    bool anyPending = false;
+                    bool anyMatched = false;
+                    CollectSubTileBlits(view.Width, view.Height, view.NativeFormat, scale, dstW, dstH,
+                                        rawSpan, haloSubTileRects, blits, anyPending, anyMatched,
+                                        /*clipToTouchedRects=*/true, /*appendToOutBlits=*/true);
+                    src.PendingSubTilePackRetry = src.PendingSubTilePackRetry || anyPending;
+                    if (anyMatched) {
+                        src.LastSubTileHadMatches = true;
+                    }
+                    uint64_t area = 0U;
+                    for (const DirtyAtlasRect& r : scissorRects) {
+                        area += r.Area();
+                    }
+                    InvalidateTextureL1ForExtraFrame(slotLastUsedPtr);
+                    PendingScaleForceJob job{};
+                    job.SrcImageSlot = src.ImageSlot;
+                    job.SrcSamplerSlot = SamplerSlot(srcSamplerKey);
+                    job.SrcWidth = view.Width;
+                    job.SrcHeight = view.Height;
+                    job.DstWidth = dstW;
+                    job.DstHeight = dstH;
+                    job.MipLevels = slot.MipLevels;
+                    job.IsDynamicSlot = true;
+                    job.DynamicSlotIndex = slotIdx;
+                    mScaleForceBudget.RecordPixels(
+                        area + ComputePicaScaleForceAreaMipPixels(area, slot.MipLevels));
+                    job.ScissorRects = std::move(scissorRects);
+                    job.SubTileBlits = std::move(blits);
+                    mPendingScaleForceJobs.push_back(std::move(job));
+                    ++mStats.ScaleForcePassesQueued;
+                    ++mStats.ScaleForceIncrementalPasses;
+                    if (countDirtyNoOp) {
+                        ++mStats.ScaleForceDirtyNoOps;
+                    }
+                    ++mStats.ScaleForceCacheHits;
+                    if (!src.PendingSubTilePackRetry && src.DeferredDirtyXbrzSrcRects.empty()) {
+                        InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr,
+                                        isMultiLevel, outLodBiasQuarters);
+                    }
+                    return returnSlotOrDynamicSource();
+                }
+            }
         }
         if (countDirtyNoOp) {
             ++mStats.ScaleForceDirtyNoOps;
@@ -3794,7 +3925,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                 mPendingScaleForceJobs.push_back(std::move(blitJob));
             }
         }
-        if (!src.PendingSubTilePackRetry) {
+        if (!src.PendingSubTilePackRetry && src.DeferredDirtyXbrzSrcRects.empty()) {
             InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel,
                             outLodBiasQuarters);
         }
@@ -3986,16 +4117,25 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                 } else {
                     src.Last4KPageHashes.clear();
                 }
+                if (!src.DeferredDirtyXbrzSrcRects.empty() && !coveredSrcRects.empty()) {
+                    std::vector<DirtyAtlasRect> remainingDeferred;
+                    SubtractCoveredSourceRects(src.DeferredDirtyXbrzSrcRects, coveredSrcRects, remainingDeferred);
+                    src.DeferredDirtyXbrzSrcRects = std::move(remainingDeferred);
+                }
                 std::vector<DirtyAtlasRect> scissorRects;
                 bool advancedBand = false;
                 uint64_t bandArea = 0U;
+                const uint64_t maxBypassBandPx = ComputeProgressiveBandMaxPixelsForFrame(
+                    mScaleForceBudget, /*dirtyPixels=*/0U, slot.MipLevels);
                 if (src.ProgressiveRefresh.CanAdvanceOnFrame(mFrame) &&
-                    CanAdvanceProgressiveScaleForceBand(mScaleForceBudget, /*dirtyPixels=*/0U,
-                                                        src.ProgressiveRefresh.NextBandDstPixels())) {
+                    CanAdvanceProgressiveScaleForceBand(
+                        mScaleForceBudget, /*dirtyPixels=*/0U,
+                        src.ProgressiveRefresh.NextBandDstPixels(maxBypassBandPx))) {
                     for (uint32_t emptySkip = 0U; emptySkip < 4U && src.ProgressiveRefresh.Active(); ++emptySkip) {
                         ProgressiveAtlasBand extraBand{};
                         if (!src.ProgressiveRefresh.AdvanceBand(mFrame, extraBand,
-                                                                /*allowSameFrame=*/emptySkip > 0U)) {
+                                                                /*allowSameFrame=*/emptySkip > 0U,
+                                                                maxBypassBandPx)) {
                             break;
                         }
                         const std::array<DirtyAtlasRect, 1U> extraBandSpan{extraBand.SrcRect};
@@ -4062,7 +4202,8 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                 mPendingScaleForceJobs.push_back(std::move(job));
                 ++mStats.ScaleForceIncrementalPasses;
                 ++mStats.ScaleForceDynamicReuses;
-                if (!src.PendingSubTilePackRetry && !src.ProgressiveRefresh.SeedPending()) {
+                if (!src.PendingSubTilePackRetry && !src.ProgressiveRefresh.SeedPending() &&
+                    src.DeferredDirtyXbrzSrcRects.empty()) {
                     InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel,
                                     outLodBiasQuarters);
                 }
@@ -4151,28 +4292,73 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                             src.Last4KPageHashes.clear();
                         }
 
+                        const uint64_t maxDirtyXbrzPx =
+                            ComputeDynamicDirtyXbrzBudgetPixels(mScaleForceBudget, slot.MipLevels);
+                        std::vector<DirtyAtlasRect> immediateSrcRects;
+                        std::vector<DirtyAtlasRect> overflowSrcRects;
+                        PartitionDynamicDirtyXbrzRects(uploadRects, scale, maxDirtyXbrzPx, immediateSrcRects,
+                                                       overflowSrcRects);
+                        if (!src.DeferredDirtyXbrzSrcRects.empty()) {
+                            std::vector<DirtyAtlasRect> removeRects;
+                            removeRects.reserve(coveredSrcRects.size() + immediateSrcRects.size());
+                            removeRects.insert(removeRects.end(), coveredSrcRects.begin(), coveredSrcRects.end());
+                            removeRects.insert(removeRects.end(), immediateSrcRects.begin(), immediateSrcRects.end());
+                            if (!removeRects.empty()) {
+                                std::vector<DirtyAtlasRect> remainingDeferred;
+                                SubtractCoveredSourceRects(src.DeferredDirtyXbrzSrcRects, removeRects,
+                                                           remainingDeferred);
+                                src.DeferredDirtyXbrzSrcRects = std::move(remainingDeferred);
+                            }
+                        }
+                        if (!overflowSrcRects.empty()) {
+                            for (const DirtyAtlasRect& ov : overflowSrcRects) {
+                                PendingScaleForceJob linJob{};
+                                linJob.SrcImageSlot = src.ImageSlot;
+                                linJob.SrcSamplerSlot = SamplerSlot(srcSamplerKey);
+                                linJob.SrcWidth = view.Width;
+                                linJob.SrcHeight = view.Height;
+                                linJob.DstWidth = dstW;
+                                linJob.DstHeight = dstH;
+                                linJob.MipLevels = slot.MipLevels;
+                                linJob.IsDynamicSlot = true;
+                                linJob.SkipUpscale = true;
+                                linJob.SeedBlitFromDynamicSource = true;
+                                linJob.DynamicSlotIndex = slotIdx;
+                                linJob.SeedSrcRect = ov;
+                                linJob.SeedDstRect = {ov.X * scale, ov.Y * scale, ov.W * scale, ov.H * scale};
+                                mPendingScaleForceJobs.push_back(std::move(linJob));
+                            }
+                            MergeDeferredDirtyXbrzRects(src.DeferredDirtyXbrzSrcRects, overflowSrcRects);
+                        }
+
                         std::vector<DirtyAtlasRect> haloSubTileRects;
                         std::vector<DirtyAtlasRect> scissorRects;
-                        if (coveredSrcRects.empty()) {
+                        if (overflowSrcRects.empty() && coveredSrcRects.empty()) {
                             scissorRects = mDirtyAtlasPlanScratch.UpscaleScissorRects;
                             haloSubTileRects = mDirtyAtlasPlanScratch.HaloSourceRects;
-                        } else {
-                            BuildHaloAndScissorRects(uploadRects, view.Width, view.Height, scale, wrapRepeatS,
+                        } else if (!immediateSrcRects.empty()) {
+                            BuildHaloAndScissorRects(immediateSrcRects, view.Width, view.Height, scale, wrapRepeatS,
                                                      wrapRepeatT, haloSubTileRects, scissorRects);
                         }
                         uint64_t dirtyPixels = 0U;
                         for (const DirtyAtlasRect& r : scissorRects) {
                             dirtyPixels += r.Area();
                         }
+                        const uint64_t dirtyWithMips =
+                            dirtyPixels + ComputePicaScaleForceAreaMipPixels(dirtyPixels, slot.MipLevels);
                         bool advancedExtraBand = false;
-                        if (src.ProgressiveRefresh.CanAdvanceOnFrame(mFrame) &&
-                            CanAdvanceProgressiveScaleForceBand(mScaleForceBudget, dirtyPixels,
-                                                                src.ProgressiveRefresh.NextBandDstPixels())) {
+                        const uint64_t maxExtraBandPx = ComputeProgressiveBandMaxPixelsForFrame(
+                            mScaleForceBudget, dirtyWithMips, slot.MipLevels);
+                        if (overflowSrcRects.empty() && src.ProgressiveRefresh.CanAdvanceOnFrame(mFrame) &&
+                            CanAdvanceProgressiveScaleForceBand(
+                                mScaleForceBudget, dirtyWithMips,
+                                src.ProgressiveRefresh.NextBandDstPixels(maxExtraBandPx))) {
                             for (uint32_t emptySkip = 0U; emptySkip < 4U && src.ProgressiveRefresh.Active();
                                  ++emptySkip) {
                                 ProgressiveAtlasBand extraBand{};
                                 if (!src.ProgressiveRefresh.AdvanceBand(mFrame, extraBand,
-                                                                        /*allowSameFrame=*/emptySkip > 0U)) {
+                                                                        /*allowSameFrame=*/emptySkip > 0U,
+                                                                        maxExtraBandPx)) {
                                     break;
                                 }
                                 const std::array<DirtyAtlasRect, 1U> extraBandSpan{extraBand.SrcRect};
@@ -4216,7 +4402,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                             }
                         }
 
-                        if (!retryFullAtlas) {
+                        if (!retryFullAtlas && !haloSubTileRects.empty()) {
                             // Restore only the 2-texel halo borders touched by
                             // uncovered dirty rects without re-hashing or
                             // re-blitting full cells already collected in Call 1.
@@ -4225,7 +4411,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                                                 /*clipToTouchedRects=*/true, /*appendToOutBlits=*/true,
                                                 coveredSrcRects);
                             src.PendingSubTilePackRetry = src.PendingSubTilePackRetry || anyPending;
-                        } else {
+                        } else if (retryFullAtlas) {
                             src.PendingSubTilePackRetry = anyPending;
                         }
                         if (anyMatched) {
@@ -4233,30 +4419,36 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                         }
 
                         InvalidateTextureL1ForExtraFrame(slotLastUsedPtr);
-                        PendingScaleForceJob job{};
-                        job.SrcImageSlot = src.ImageSlot;
-                        job.SrcSamplerSlot = SamplerSlot(srcSamplerKey);
-                        job.SrcWidth = view.Width;
-                        job.SrcHeight = view.Height;
-                        job.DstWidth = dstW;
-                        job.DstHeight = dstH;
-                        job.MipLevels = slot.MipLevels;
-                        job.IsDynamicSlot = true;
-                        job.DynamicSlotIndex = slotIdx;
-                        const uint64_t dirtyCharge =
-                            dirtyPixels + ComputePicaScaleForceAreaMipPixels(dirtyPixels, slot.MipLevels);
-                        if (advancedExtraBand) {
-                            mScaleForceBudget.RecordProgressiveDynamicPixels(dirtyCharge);
-                        } else {
-                            mScaleForceBudget.RecordPixels(dirtyCharge);
+                        if (!scissorRects.empty() || !blits.empty()) {
+                            PendingScaleForceJob job{};
+                            job.SrcImageSlot = src.ImageSlot;
+                            job.SrcSamplerSlot = SamplerSlot(srcSamplerKey);
+                            job.SrcWidth = view.Width;
+                            job.SrcHeight = view.Height;
+                            job.DstWidth = dstW;
+                            job.DstHeight = dstH;
+                            job.MipLevels = slot.MipLevels;
+                            job.IsDynamicSlot = true;
+                            job.SkipUpscale = scissorRects.empty();
+                            job.DynamicSlotIndex = slotIdx;
+                            if (!scissorRects.empty()) {
+                                const uint64_t dirtyCharge =
+                                    dirtyPixels + ComputePicaScaleForceAreaMipPixels(dirtyPixels, slot.MipLevels);
+                                if (advancedExtraBand) {
+                                    mScaleForceBudget.RecordProgressiveDynamicPixels(dirtyCharge);
+                                } else {
+                                    mScaleForceBudget.RecordPixels(dirtyCharge);
+                                }
+                                ++mStats.ScaleForcePassesQueued;
+                            }
+                            job.ScissorRects = std::move(scissorRects);
+                            job.SubTileBlits = std::move(blits);
+                            mPendingScaleForceJobs.push_back(std::move(job));
                         }
-                        job.ScissorRects = std::move(scissorRects);
-                        job.SubTileBlits = std::move(blits);
-                        mPendingScaleForceJobs.push_back(std::move(job));
-                        ++mStats.ScaleForcePassesQueued;
                         ++mStats.ScaleForceIncrementalPasses;
                         ++mStats.ScaleForceDynamicReuses;
-                        if (!src.PendingSubTilePackRetry && !src.ProgressiveRefresh.SeedPending()) {
+                        if (!src.PendingSubTilePackRetry && !src.ProgressiveRefresh.SeedPending() &&
+                            src.DeferredDirtyXbrzSrcRects.empty()) {
                             InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr,
                                             isMultiLevel, outLodBiasQuarters);
                         }
@@ -4283,6 +4475,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
             slot.Rendered = false;
             src.LastRawValid = false;
             src.ProgressiveRefresh.Reset();
+            src.DeferredDirtyXbrzSrcRects.clear();
             return 0U;
         }
     } else {
@@ -4293,6 +4486,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
             slot.Rendered = false;
             src.LastRawValid = false;
             src.ProgressiveRefresh.Reset();
+            src.DeferredDirtyXbrzSrcRects.clear();
             return 0U;
         }
         stagingCpu = span.Cpu;
@@ -4305,6 +4499,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
         slot.Rendered = false;
         src.LastRawValid = false;
         src.ProgressiveRefresh.Reset();
+        src.DeferredDirtyXbrzSrcRects.clear();
         return 0U;
     }
     if (doColdPackProbe) {
@@ -4336,6 +4531,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
             slot.Rendered = false;
             src.LastRawValid = false;
             src.ProgressiveRefresh.Reset();
+            src.DeferredDirtyXbrzSrcRects.clear();
             return 0U;
         }
         mPackMissQuarantine.QuarantineImmediate(qKey, contentHash, mFrame);
@@ -4377,6 +4573,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
     src.Format = view.NativeFormat;
     src.LastRawValid = true;
     src.LastDirtyFrame = ~0ULL;
+    src.DeferredDirtyXbrzSrcRects.clear();
 
     const bool opaqueBlackout = mScaleForceBudget.HiddenTransition();
     const uint32_t plannedBands = ComputeProgressiveAtlasBandCount(
@@ -4398,16 +4595,6 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
         src.LastSubTileHadMatches = false;
         queueSeedStripJob(strip0);
     } else {
-        PendingScaleForceJob job{};
-        job.SrcImageSlot = src.ImageSlot;
-        job.SrcSamplerSlot = SamplerSlot(srcSamplerKey);
-        job.SrcWidth = view.Width;
-        job.SrcHeight = view.Height;
-        job.DstWidth = dstW;
-        job.DstHeight = dstH;
-        job.MipLevels = slot.MipLevels;
-        job.IsDynamicSlot = true;
-        job.DynamicSlotIndex = slotIdx;
         const ProgressiveAtlasBand band0 =
             src.ProgressiveRefresh.Begin(view.Width, view.Height, scale, mDocked, mFrame, opaqueBlackout);
         std::vector<PendingSubTileBlit> blits;
@@ -4418,26 +4605,84 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                             anyPending, anyMatched);
         src.PendingSubTilePackRetry = anyPending;
         src.LastSubTileHadMatches = anyMatched;
-        job.SeedBlitFromDynamicSource = band0.NeedsSeedBlit;
-        if (band0.BandCount > 1U) {
-            job.ScissorRects.push_back(band0.DstRect);
-            const uint64_t bandArea = band0.DstRect.Area();
-            mScaleForceBudget.RecordProgressiveDynamicPixels(
-                bandArea + ComputePicaScaleForceAreaMipPixels(bandArea, slot.MipLevels));
+        const uint64_t fullArea = static_cast<uint64_t>(dstW) * static_cast<uint64_t>(dstH);
+        const uint64_t maxSingleFullXbrzPx =
+            ComputeDynamicDirtyXbrzBudgetPixels(mScaleForceBudget, slot.MipLevels);
+        if (!opaqueBlackout && band0.BandCount <= 1U && fullArea > maxSingleFullXbrzPx) {
+            // Visible-frame full refresh of a medium dynamic atlas (e.g.
+            // 256x256 -> 1024x1024 = 1 MiPx) that exceeds the live per-frame
+            // xBRZ pixel cap: populate Mip 0..2 immediately via fast 2D linear
+            // seed blit + HD sub-tiles (zero stale/black pixels), then upgrade
+            // uncovered regions to crisp xBRZ progressively within budget.
+            PendingScaleForceJob seedJob{};
+            seedJob.SrcImageSlot = src.ImageSlot;
+            seedJob.SrcSamplerSlot = SamplerSlot(srcSamplerKey);
+            seedJob.SrcWidth = view.Width;
+            seedJob.SrcHeight = view.Height;
+            seedJob.DstWidth = dstW;
+            seedJob.DstHeight = dstH;
+            seedJob.MipLevels = slot.MipLevels;
+            seedJob.IsDynamicSlot = true;
+            seedJob.SkipUpscale = true;
+            seedJob.SeedBlitFromDynamicSource = true;
+            seedJob.DynamicSlotIndex = slotIdx;
+            seedJob.SeedSrcRect = fullSrcRect;
+            seedJob.SeedDstRect = {0U, 0U, dstW, dstH};
+            mPendingScaleForceJobs.push_back(std::move(seedJob));
+            std::vector<DirtyAtlasRect> coveredSrc;
+            CollectCoveredSubTileSourceRects(blits, scale, coveredSrc);
+            std::vector<DirtyAtlasRect> uncoveredFull;
+            SubtractCoveredSourceRects(bandSpan, coveredSrc, uncoveredFull);
+            MergeDeferredDirtyXbrzRects(src.DeferredDirtyXbrzSrcRects, uncoveredFull);
+            if (!blits.empty()) {
+                PendingScaleForceJob blitJob{};
+                blitJob.SrcImageSlot = src.ImageSlot;
+                blitJob.SrcSamplerSlot = SamplerSlot(srcSamplerKey);
+                blitJob.SrcWidth = view.Width;
+                blitJob.SrcHeight = view.Height;
+                blitJob.DstWidth = dstW;
+                blitJob.DstHeight = dstH;
+                blitJob.MipLevels = slot.MipLevels;
+                blitJob.IsDynamicSlot = true;
+                blitJob.SkipUpscale = true;
+                blitJob.DynamicSlotIndex = slotIdx;
+                blitJob.SubTileBlits = std::move(blits);
+                mPendingScaleForceJobs.push_back(std::move(blitJob));
+            }
+            mScaleForceBudget.RecordPixels(std::min(fullArea, mScaleForceBudget.MaxPixels()));
             ++mStats.ScaleForceIncrementalPasses;
         } else {
-            const uint64_t fullArea = static_cast<uint64_t>(dstW) * static_cast<uint64_t>(dstH);
-            mScaleForceBudget.RecordPixels(
-                fullArea + ComputePicaScaleForceMipPyramidPixels(dstW, dstH, slot.MipLevels));
+            PendingScaleForceJob job{};
+            job.SrcImageSlot = src.ImageSlot;
+            job.SrcSamplerSlot = SamplerSlot(srcSamplerKey);
+            job.SrcWidth = view.Width;
+            job.SrcHeight = view.Height;
+            job.DstWidth = dstW;
+            job.DstHeight = dstH;
+            job.MipLevels = slot.MipLevels;
+            job.IsDynamicSlot = true;
+            job.DynamicSlotIndex = slotIdx;
+            job.SeedBlitFromDynamicSource = band0.NeedsSeedBlit;
+            if (band0.BandCount > 1U) {
+                job.ScissorRects.push_back(band0.DstRect);
+                const uint64_t bandArea = band0.DstRect.Area();
+                mScaleForceBudget.RecordProgressiveDynamicPixels(
+                    bandArea + ComputePicaScaleForceAreaMipPixels(bandArea, slot.MipLevels));
+                ++mStats.ScaleForceIncrementalPasses;
+            } else {
+                mScaleForceBudget.RecordPixels(
+                    fullArea + ComputePicaScaleForceMipPyramidPixels(dstW, dstH, slot.MipLevels));
+            }
+            job.SubTileBlits = std::move(blits);
+            ++mStats.ScaleForcePassesQueued;
+            mPendingScaleForceJobs.push_back(std::move(job));
         }
-        job.SubTileBlits = std::move(blits);
-        ++mStats.ScaleForcePassesQueued;
-        mPendingScaleForceJobs.push_back(std::move(job));
     }
     if (decision.Action == PicaScaleForceSlotAction::ReuseInPlace) {
         ++mStats.ScaleForceDynamicReuses;
     }
-    if (!src.PendingSubTilePackRetry && !src.ProgressiveRefresh.Active()) {
+    if (!src.PendingSubTilePackRetry && !src.ProgressiveRefresh.Active() &&
+        src.DeferredDirtyXbrzSrcRects.empty()) {
         InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel,
                         outLodBiasQuarters);
     }
@@ -4686,6 +4931,7 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
             if (!(prevKeys[decision.SlotIndex] == dynKey)) {
                 mScaleForceDynamicSources[decision.SlotIndex].LastRawValid = false;
                 mScaleForceDynamicSources[decision.SlotIndex].ProgressiveRefresh.Reset();
+                mScaleForceDynamicSources[decision.SlotIndex].DeferredDirtyXbrzSrcRects.clear();
             }
             slot.LastUsedFrame = mFrame;
             slot.ColorTransformMatched = colorTransformMatched;

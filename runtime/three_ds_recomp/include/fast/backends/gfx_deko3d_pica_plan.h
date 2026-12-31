@@ -3667,6 +3667,7 @@ class EarlySubmitAdaptiveController {
             mReference = means;
             mMaxParts = 2U;
             mUnalignedFallback = false;
+            mBaselineFromPartialSplit = false;
             mProbe = true;
             mPassedWindows = 0U;
             mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
@@ -3679,7 +3680,10 @@ class EarlySubmitAdaptiveController {
         // exact same barrier/idle/busy rollback guards. When some frames in
         // the aligned probe DID split (alignedMisses < window), preserve the
         // steady-state 1-part baseline so partial 2-part savings do not shrink
-        // mBaseline.IdleNs; warmup-polluted baselines (> 5 ms) still refresh.
+        // mBaseline.IdleNs; warmup-polluted baselines (> 5 ms) still refresh,
+        // flagging mBaselineFromPartialSplit when the replacement window had
+        // partial/confirmed 2-part splits so subsequent unaligned wins are not
+        // falsely rolled back against an understated baseline.
         if (!mUnalignedFallback && alignedMisses * 2U >= kEarlySubmitAdaptiveWindowFrames &&
             means.IdleNs >= kEarlySubmitAdaptiveRaiseIdleNs) {
             const bool preserveTrueOnePartBaseline =
@@ -3689,8 +3693,12 @@ class EarlySubmitAdaptiveController {
                 mBaseline.IdleNs = std::max(mBaseline.IdleNs, means.IdleNs);
                 mBaseline.BusyNs = std::max(mBaseline.BusyNs, means.BusyNs);
                 mBaseline.BarrierNs = std::min(mBaseline.BarrierNs, means.BarrierNs);
+                mBaselineFromPartialSplit = false;
             } else {
+                const bool hadPriorOrPartialSplits =
+                    mPassedWindows > 0U || alignedMisses < kEarlySubmitAdaptiveWindowFrames;
                 mBaseline = means;
+                mBaselineFromPartialSplit = hadPriorOrPartialSplits;
             }
             mReference = means;
             mUnalignedFallback = true;
@@ -3709,7 +3717,20 @@ class EarlySubmitAdaptiveController {
             idleGain >= kEarlySubmitAdaptiveMinIdleGainNs &&
             means.BusyNs < mBaseline.BusyNs &&
             (windowTotalNs + needTotalGain <= baselineTotalNs);
-        const bool idleDroppedEnough = idleDroppedQuarter || netGpuTotalWin;
+        // When FallbackUnaligned had to replace a warmup-spike (> 5 ms)
+        // baseline using a window that already included aligned 2-part splits,
+        // mBaseline.IdleNs understates true 1-part idle (e.g. 0.50-0.84 ms).
+        // Accept genuine relative drops (>= 25% without the 0.20 ms floor),
+        // already-low idle (<= 0.40 ms), net total GPU wins (>= 0.25 ms), or
+        // steady-state windows that remain strictly below that partial baseline.
+        const bool partialSplitIdleOk =
+            mBaselineFromPartialSplit &&
+            means.IdleNs <= mBaseline.IdleNs &&
+            (means.IdleNs * 4U <= mBaseline.IdleNs * 3U ||
+             means.IdleNs <= 400'000ULL ||
+             (windowTotalNs + kEarlySubmitAdaptiveMinTotalGainNs <= baselineTotalNs) ||
+             (!mProbe && means.IdleNs < mBaseline.IdleNs));
+        const bool idleDroppedEnough = idleDroppedQuarter || netGpuTotalWin || partialSplitIdleOk;
         const uint64_t gain = idleDroppedEnough ? idleGain : 0U;
         uint64_t barrierSlack = kEarlySubmitAdaptiveBarrierSlackNs;
         if (mUnalignedFallback && mProbe && idleDroppedEnough) {
@@ -3728,8 +3749,14 @@ class EarlySubmitAdaptiveController {
         // Guard busy regression against max(mReference.BusyNs, mBaseline.BusyNs)
         // so transient light windows never ratchet the reference below the true
         // 1-part baseline and trigger false rollbacks while still faster than 1 part.
+        // Once confirmed (!mProbe), never roll back a window whose net total GPU
+        // time (busy + idle) remains at least 0.25 ms faster than the 1-part baseline.
         const uint64_t busyRef = std::max(mReference.BusyNs, mBaseline.BusyNs);
-        if (means.BusyNs > busyRef + std::max(kEarlySubmitAdaptiveBusySlackNs, gain / 2U)) {
+        const bool netSteadyTotalWin =
+            !mProbe &&
+            (windowTotalNs + kEarlySubmitAdaptiveMinTotalGainNs <= baselineTotalNs);
+        if (means.BusyNs > busyRef + std::max(kEarlySubmitAdaptiveBusySlackNs, gain / 2U) &&
+            !netSteadyTotalWin) {
             return RollBack(EarlySubmitAdaptiveEvent::RollbackBusy);
         }
         mReference.BusyNs = means.BusyNs;
@@ -3763,6 +3790,7 @@ class EarlySubmitAdaptiveController {
     constexpr void DropToOnePart() noexcept {
         mMaxParts = 1U;
         mUnalignedFallback = false;
+        mBaselineFromPartialSplit = false;
         mProbe = false;
         mPassedWindows = 0U;
         mSettleFrames = kEarlySubmitAdaptiveSettleFrames;
@@ -3777,6 +3805,7 @@ class EarlySubmitAdaptiveController {
 
     uint32_t mMaxParts = kEarlySubmitDefaultMaxPartsPerFrame;
     bool mUnalignedFallback = false;
+    bool mBaselineFromPartialSplit = false;
     bool mProbe = false;
     uint32_t mWindowFrames = 0;
     uint32_t mWindowIdleFrames = 0;
@@ -6130,15 +6159,16 @@ inline constexpr uint64_t kPicaScaleForceProgressiveDirtyPiggybackMaxPixels = 64
 
 // GPU-busy adaptive pacing for live visible frames (opaque blackout curtains
 // always retain full blackout throughput):
-// - < 10.5 ms: full default budget (menus, boot, light scenes unchanged).
-// - [10.5 .. 13.0 ms): cap to 1 pass and tighter pixel budget (64 Kpx handheld,
-//   128 Kpx static / 192 Kpx general docked) so xBRZ stays under ~1.2 ms GPU.
+// - < 9.0 ms: full default budget (menus, boot, light scenes unchanged).
+// - [9.0 .. 13.0 ms): cap to 1 pass and tighter pixel budget (64 Kpx handheld,
+//   128 Kpx static / 192 Kpx general docked) so xBRZ stays under ~1.2 ms GPU
+//   and 10 ms handheld courses never suffer +6 ms dynamic atlas bursts.
 // - >= 13.0 ms: cap to 1 small pass (32 Kpx handheld, 64 Kpx static / 96 Kpx
 //   general docked) so heavy scenes stay under the 16.67 ms refresh budget.
 // - >= 14.5 ms after an active ScaleForce frame: insert 1 zero-pass cooldown
 //   frame so the GPU queue drains completely while guaranteeing forward
 //   progress every <= 2 frames.
-inline constexpr uint64_t kPicaScaleForceModerateBusyNs = 10'500'000ULL;
+inline constexpr uint64_t kPicaScaleForceModerateBusyNs = 9'000'000ULL;
 inline constexpr uint64_t kPicaScaleForceHeavyBusyNs = 13'000'000ULL;
 inline constexpr uint64_t kPicaScaleForceCooldownBusyNs = 14'500'000ULL;
 inline constexpr uint64_t kPicaScaleForceModerateMaxPixelsHandheld = 64ULL * 1024ULL;
@@ -6557,6 +6587,52 @@ template <typename PostParamsT>
     return FusedSmaaPostVariant::Full;
 }
 
+// Computes the maximum base-level (Mip 0) xBRZ destination pixels that a
+// dynamic dirty-tile atlas may spend on the current frame without blowing the
+// per-frame GPU budget. Overflow dirty rects are updated immediately via fast
+// 2D linear blit from DynamicSource (zero stale animation frames) and upgraded
+// to crisp xBRZ on subsequent calm frame(s).
+[[nodiscard]] constexpr uint64_t ComputeDynamicDirtyXbrzBudgetPixels(
+    const PicaScaleForceFrameBudget& budget, uint32_t mipLevels) noexcept {
+    if (budget.HiddenTransition()) {
+        return ~uint64_t{0};
+    }
+    if (budget.MaxPasses() == 0U || budget.UsedPasses() >= budget.MaxPasses()) {
+        return 0U;
+    }
+    const uint64_t rem = budget.RemainingPixels();
+    if (rem == 0U) {
+        return 0U;
+    }
+    if (mipLevels > 1U) {
+        // Reserve 5/16 of the remaining pixel budget for Mip 1 + Mip 2 blits
+        // (1 + 1/4 + 1/16 = 21/16) so base xBRZ + mip generation stay inside rem.
+        return (rem * 16ULL) / 21ULL;
+    }
+    return rem;
+}
+
+// Computes the per-frame destination pixel cap handed to
+// ProgressiveAtlasRefreshState::AdvanceBand / NextBandDstPixels so wide dynamic
+// atlases (e.g. 4096x32 = 128 Kpx rows) sub-slice horizontally inside the live
+// GPU-paced budget instead of dumping 128-192 Kpx in one frame. Returns 0 when
+// full-width bands are allowed (blackout or unpaced light scenes).
+[[nodiscard]] constexpr uint64_t ComputeProgressiveBandMaxPixelsForFrame(
+    const PicaScaleForceFrameBudget& budget, uint64_t dirtyPixels, uint32_t mipLevels) noexcept {
+    if (budget.HiddenTransition() || budget.MaxPasses() > 1U) {
+        return 0U;
+    }
+    if (budget.MaxPasses() == 0U || budget.UsedPasses() >= budget.MaxPasses()) {
+        return 0U;
+    }
+    const uint64_t rem = budget.RemainingPixels();
+    if (dirtyPixels >= rem) {
+        return 0U;
+    }
+    const uint64_t avail = rem - dirtyPixels;
+    return mipLevels > 1U ? ((avail * 16ULL) / 21ULL) : avail;
+}
+
 // Pure gate deciding whether a progressive dynamic-atlas band (bandPixels) may
 // run on the current frame alongside `dirtyPixels` (0 for no-op frames, >0 for
 // incremental dirty-tile frames) without stacking multiple atlases/bursts or
@@ -6566,14 +6642,19 @@ template <typename PostParamsT>
     if (bandPixels == 0U) {
         return false;
     }
-    if (dirtyPixels == 0U) {
-        return budget.CanConsume(bandPixels);
-    }
     if (budget.UsedPasses() >= budget.MaxPasses()) {
         return false;
     }
+    if (dirtyPixels == 0U) {
+        return budget.CanConsume(bandPixels);
+    }
     if (dirtyPixels + bandPixels <= budget.RemainingPixels()) {
         return true;
+    }
+    // On GPU-paced frames (MaxPasses == 1, recent busy >= 9.0 ms), never bypass
+    // RemainingPixels() to piggyback an oversized band onto dirty tiles.
+    if (budget.MaxPasses() <= 1U) {
+        return false;
     }
     return budget.UsedPasses() == 0U && budget.UsedPixels() == 0U &&
            dirtyPixels <= kPicaScaleForceProgressiveDirtyPiggybackMaxPixels;

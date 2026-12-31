@@ -548,6 +548,7 @@ struct ProgressiveAtlasRefreshState {
     uint32_t ScaleFactor = 0U;
     uint32_t BandCount = 0U;
     uint32_t NextBand = 0U;
+    uint32_t NextSrcX = 0U;
     uint64_t LastBandFrame = ~0ULL;
     uint32_t SeedStripCount = 0U;
     uint32_t NextSeedStrip = 0U;
@@ -559,6 +560,7 @@ struct ProgressiveAtlasRefreshState {
         ScaleFactor = 0U;
         BandCount = 0U;
         NextBand = 0U;
+        NextSrcX = 0U;
         LastBandFrame = ~0ULL;
         SeedStripCount = 0U;
         NextSeedStrip = 0U;
@@ -599,15 +601,48 @@ struct ProgressiveAtlasRefreshState {
         return !SeedPending() && BandCount > 1U && NextBand < BandCount && LastBandFrame != frame;
     }
 
-    [[nodiscard]] constexpr uint64_t NextBandDstPixels() const noexcept {
+    [[nodiscard]] static constexpr uint32_t ComputeChunkSrcWidth(uint32_t srcW, uint32_t rowSrcH,
+                                                                 uint32_t scaleFactor,
+                                                                 uint64_t maxBandDstPixels) noexcept {
+        if (maxBandDstPixels == 0U || srcW == 0U || rowSrcH == 0U || scaleFactor == 0U) {
+            return srcW;
+        }
+        const uint64_t rowDstH = static_cast<uint64_t>(rowSrcH) * scaleFactor;
+        const uint64_t fullRowDstPx = static_cast<uint64_t>(srcW) * scaleFactor * rowDstH;
+        if (fullRowDstPx <= maxBandDstPixels) {
+            return srcW;
+        }
+        const uint64_t tileColDstPx = static_cast<uint64_t>(kDirtyAtlasTileSize) * scaleFactor * rowDstH;
+        if (tileColDstPx == 0U) {
+            return srcW;
+        }
+        const uint64_t fitTiles = std::max<uint64_t>(1ULL, maxBandDstPixels / tileColDstPx);
+        const uint64_t rawChunkW = std::min<uint64_t>(fitTiles * kDirtyAtlasTileSize, srcW);
+        // Snap down to the largest power-of-two multiple of kDirtyAtlasTileSize
+        // (e.g. 512, 256, 128, 64, 32, 16, 8) so horizontal sub-chunks align
+        // cleanly with 16x16/32x32/64x64 HD sub-tile grids and divide power-of-2
+        // atlas widths evenly with zero seam overlap.
+        uint32_t pow2Chunk = kDirtyAtlasTileSize;
+        while (static_cast<uint64_t>(pow2Chunk) * 2ULL <= rawChunkW) {
+            pow2Chunk *= 2U;
+        }
+        return std::min<uint32_t>(pow2Chunk, srcW);
+    }
+
+    [[nodiscard]] constexpr uint64_t NextBandDstPixels(uint64_t maxBandDstPixels = 0U) const noexcept {
         if (SeedPending() || !(BandCount > 1U && NextBand < BandCount)) {
             return 0ULL;
         }
         const uint32_t k = NextBand;
         const uint32_t srcY0 = (SrcHeight * k) / BandCount;
         const uint32_t srcY1 = (SrcHeight * (k + 1U)) / BandCount;
-        return static_cast<uint64_t>(SrcWidth) * ScaleFactor *
-               static_cast<uint64_t>(srcY1 - srcY0) * ScaleFactor;
+        const uint32_t rowSrcH = srcY1 - srcY0;
+        const uint32_t x0 = NextSrcX < SrcWidth ? NextSrcX : 0U;
+        const uint32_t remW = SrcWidth - x0;
+        const uint32_t chunkW =
+            std::min<uint32_t>(remW, ComputeChunkSrcWidth(SrcWidth, rowSrcH, ScaleFactor, maxBandDstPixels));
+        return static_cast<uint64_t>(chunkW) * ScaleFactor *
+               static_cast<uint64_t>(rowSrcH) * ScaleFactor;
     }
 
     // Starts a full refresh and returns Band 0 (or the full atlas as a single
@@ -695,11 +730,16 @@ struct ProgressiveAtlasRefreshState {
         return true;
     }
 
-    // Advances to the next horizontal strip (at most once per host frame unless
-    // `allowSameFrame` is explicitly set to skip past an already-empty band).
+    // Advances to the next horizontal strip or tile-aligned sub-chunk (at most
+    // once per host frame unless `allowSameFrame` is explicitly set to skip past
+    // an already-empty chunk). When `maxBandDstPixels > 0` and a full-width row
+    // exceeds that budget (e.g. a 4096x32 = 128 Kpx band on a paced 64 Kpx /
+    // 32 Kpx handheld frame), the row is cleanly split horizontally into
+    // 8-texel-aligned chunks without changing BandCount or introducing seams.
     // Returns false when inactive, still seeding, or already advanced on `frame`.
     [[nodiscard]] constexpr bool AdvanceBand(uint64_t frame, ProgressiveAtlasBand& outBand,
-                                             bool allowSameFrame = false) noexcept {
+                                             bool allowSameFrame = false,
+                                             uint64_t maxBandDstPixels = 0U) noexcept {
         outBand = {};
         if (SeedPending() || !(BandCount > 1U && NextBand < BandCount) ||
             (!allowSameFrame && LastBandFrame == frame)) {
@@ -708,20 +748,119 @@ struct ProgressiveAtlasRefreshState {
         const uint32_t k = NextBand;
         const uint32_t srcY0 = (SrcHeight * k) / BandCount;
         const uint32_t srcY1 = (SrcHeight * (k + 1U)) / BandCount;
+        const uint32_t rowSrcH = srcY1 - srcY0;
+        const uint32_t x0 = NextSrcX < SrcWidth ? NextSrcX : 0U;
+        const uint32_t remW = SrcWidth - x0;
+        const uint32_t chunkW =
+            std::min<uint32_t>(remW, ComputeChunkSrcWidth(SrcWidth, rowSrcH, ScaleFactor, maxBandDstPixels));
         outBand.BandIndex = k;
         outBand.BandCount = BandCount;
-        outBand.SrcRect = {0U, srcY0, SrcWidth, srcY1 - srcY0};
-        outBand.DstRect = {0U, srcY0 * ScaleFactor, SrcWidth * ScaleFactor, (srcY1 - srcY0) * ScaleFactor};
-        outBand.NeedsSeedBlit = (k == 0U);
-        ++NextBand;
+        outBand.SrcRect = {x0, srcY0, chunkW, rowSrcH};
+        outBand.DstRect = {x0 * ScaleFactor, srcY0 * ScaleFactor, chunkW * ScaleFactor, rowSrcH * ScaleFactor};
+        outBand.NeedsSeedBlit = (k == 0U && x0 == 0U);
         LastBandFrame = frame;
-        if (NextBand >= BandCount) {
-            BandCount = 0U;
-            NextBand = 0U;
+        if (x0 + chunkW < SrcWidth) {
+            NextSrcX = x0 + chunkW;
+        } else {
+            NextSrcX = 0U;
+            ++NextBand;
+            if (NextBand >= BandCount) {
+                BandCount = 0U;
+                NextBand = 0U;
+            }
         }
         return true;
     }
 };
+
+// Partitions tile-aligned dirty source rectangles into an immediate xBRZ set
+// bounded by `maxXbrzDstPixels` and an overflow set that can be updated
+// immediately via a fast 2D linear blit on Frame N (zero stale/flickering
+// animation frames) and upgraded to crisp xBRZ on subsequent frame(s).
+// Single rects larger than `maxXbrzDstPixels` are split cleanly along 8x8 tile
+// boundaries (row-first, then column-wise) with zero dropped or duplicated area.
+inline void PartitionDynamicDirtyXbrzRects(std::span<const DirtyAtlasRect> srcRects, uint32_t scaleFactor,
+                                           uint64_t maxXbrzDstPixels,
+                                           std::vector<DirtyAtlasRect>& outImmediateSrcRects,
+                                           std::vector<DirtyAtlasRect>& outDeferredSrcRects) {
+    outImmediateSrcRects.clear();
+    outDeferredSrcRects.clear();
+    if (srcRects.empty() || scaleFactor == 0U) {
+        return;
+    }
+    const uint64_t scaleSq = static_cast<uint64_t>(scaleFactor) * static_cast<uint64_t>(scaleFactor);
+    uint64_t remainingDstPx = maxXbrzDstPixels;
+    for (const DirtyAtlasRect& r : srcRects) {
+        if (r.Empty()) {
+            continue;
+        }
+        const uint64_t rectDstPx = r.Area() * scaleSq;
+        if (remainingDstPx == ~0ULL || rectDstPx <= remainingDstPx) {
+            outImmediateSrcRects.push_back(r);
+            if (remainingDstPx != ~0ULL) {
+                remainingDstPx -= rectDstPx;
+            }
+            continue;
+        }
+        if (remainingDstPx == 0U) {
+            outDeferredSrcRects.push_back(r);
+            continue;
+        }
+        const uint32_t tileStep =
+            ((r.W % kDirtyAtlasTileSize) == 0U && (r.H % kDirtyAtlasTileSize) == 0U)
+                ? kDirtyAtlasTileSize
+                : 1U;
+        const uint64_t fullRowDstPx = static_cast<uint64_t>(r.W) * static_cast<uint64_t>(tileStep) * scaleSq;
+        if (fullRowDstPx > 0U && fullRowDstPx <= remainingDstPx) {
+            const uint32_t fitStrips = static_cast<uint32_t>(
+                std::min<uint64_t>(remainingDstPx / fullRowDstPx, r.H / tileStep));
+            const uint32_t takeH = fitStrips * tileStep;
+            if (takeH > 0U && takeH < r.H) {
+                const DirtyAtlasRect head{r.X, r.Y, r.W, takeH};
+                outImmediateSrcRects.push_back(head);
+                remainingDstPx -= head.Area() * scaleSq;
+                outDeferredSrcRects.push_back({r.X, r.Y + takeH, r.W, r.H - takeH});
+                continue;
+            }
+        }
+        const uint32_t stripH = std::min<uint32_t>(r.H, tileStep);
+        const uint64_t tileCellDstPx = static_cast<uint64_t>(tileStep) * static_cast<uint64_t>(stripH) * scaleSq;
+        if (tileCellDstPx > 0U && tileCellDstPx <= remainingDstPx) {
+            const uint32_t fitCols = static_cast<uint32_t>(
+                std::min<uint64_t>(remainingDstPx / tileCellDstPx, r.W / tileStep));
+            const uint32_t takeW = fitCols * tileStep;
+            if (takeW > 0U && takeW < r.W) {
+                const DirtyAtlasRect head{r.X, r.Y, takeW, stripH};
+                outImmediateSrcRects.push_back(head);
+                remainingDstPx -= head.Area() * scaleSq;
+                outDeferredSrcRects.push_back({r.X + takeW, r.Y, r.W - takeW, stripH});
+                if (r.H > stripH) {
+                    outDeferredSrcRects.push_back({r.X, r.Y + stripH, r.W, r.H - stripH});
+                }
+                continue;
+            }
+        }
+        outDeferredSrcRects.push_back(r);
+    }
+}
+
+// Appends deferred xBRZ source rects and coalesces overlaps while keeping the
+// pending queue bounded to `kDirtyAtlasMaxRects`.
+inline void MergeDeferredDirtyXbrzRects(std::vector<DirtyAtlasRect>& deferred,
+                                        std::span<const DirtyAtlasRect> addRects) {
+    if (addRects.empty()) {
+        return;
+    }
+    deferred.reserve(deferred.size() + addRects.size());
+    for (const DirtyAtlasRect& r : addRects) {
+        if (!r.Empty()) {
+            deferred.push_back(r);
+        }
+    }
+    if (deferred.size() > 1U) {
+        detail::CoalesceRectsToLimit(deferred, kDirtyAtlasMaxRects);
+    }
+}
 
 // Conservatively trims 8x8 tile spans inside `inputSrcRects` whose entire 3x3
 // tile neighborhood (8 texels in every direction >> 2-texel EASU tap radius)

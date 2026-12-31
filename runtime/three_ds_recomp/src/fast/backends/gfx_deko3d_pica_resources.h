@@ -570,6 +570,7 @@ class PicaResources {
         bool LastSubTileHadMatches = false;
         uint64_t LastDirtyFrame = ~0ULL;
         ProgressiveAtlasRefreshState ProgressiveRefresh{};
+        std::vector<DirtyAtlasRect> DeferredDirtyXbrzSrcRects;
     };
     static_assert(!std::is_copy_constructible_v<ScaleForceDynamicSource> &&
                   !std::is_move_constructible_v<ScaleForceDynamicSource>);

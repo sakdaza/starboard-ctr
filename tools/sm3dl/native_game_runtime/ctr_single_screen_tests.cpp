@@ -15160,6 +15160,169 @@ int main() {
                     "Wave 29A-4: different measured centers must produce distinct viewport offsets");
         }
 
+        // 2b. SetUpperHudRegionOffsetY shifts UpperHudRegions[0..15] vertically
+        //     in 3DS upper-screen pixels (scaled cleanly by ClampCtrHudScale(hudScale)),
+        //     leaving zero-initialized offsets unchanged and sanitizing non-finite inputs to 0.
+        {
+            Sm3dlNativePicaSubmissionQueue q(view, true);
+            CtrWidescreenFilter wf(q, view, kWide);
+            std::array<CtrTitleProfile::UpperHudRegion, CtrTitleProfile::kMaxUpperHudRegions> regs{};
+            regs[0].SrcLeft = 2.0F;
+            regs[0].SrcTop = 3.0F;
+            regs[0].SrcRight = 106.0F;
+            regs[0].SrcBottom = 33.0F;
+            regs[0].MaxDrawWidth = 104.0F;
+            regs[0].MaxDrawHeight = 30.0F;
+            regs[0].AnchorX = 3.0F;
+            regs[0].AnchorY = 6.0F;
+            regs[0].TargetX = 10.0F;
+            regs[0].TargetY = 61.0F;
+            regs[0].Scale = 0.64F;
+            regs[0].WideSide = -1.0F;
+
+            regs[1].SrcLeft = 320.0F;
+            regs[1].SrcTop = 2.0F;
+            regs[1].SrcRight = 400.0F;
+            regs[1].SrcBottom = 36.0F;
+            regs[1].MaxDrawWidth = 80.0F;
+            regs[1].MaxDrawHeight = 34.0F;
+            regs[1].AnchorX = 396.0F;
+            regs[1].AnchorY = 7.0F;
+            regs[1].TargetX = 390.0F;
+            regs[1].TargetY = 20.0F;
+            regs[1].Scale = 0.69F;
+            regs[1].WideSide = 1.0F;
+
+            // Fill slots 2..13 with non-overlapping valid dummy regions so slot 14 sits at index 14.
+            for (size_t i = 2U; i < 14U; ++i) {
+                regs[i].SrcLeft = 200.0F + static_cast<float>(i);
+                regs[i].SrcTop = 200.0F;
+                regs[i].SrcRight = 202.0F + static_cast<float>(i);
+                regs[i].SrcBottom = 202.0F;
+                regs[i].MaxDrawWidth = 2.0F;
+                regs[i].MaxDrawHeight = 2.0F;
+                regs[i].AnchorX = regs[i].SrcLeft;
+                regs[i].AnchorY = regs[i].SrcTop;
+                regs[i].TargetX = regs[i].SrcLeft;
+                regs[i].TargetY = regs[i].SrcTop;
+                regs[i].Scale = 1.0F;
+                regs[i].WideSide = 0.0F;
+            }
+            regs[14].SrcLeft = 2.0F;
+            regs[14].SrcTop = 40.0F;
+            regs[14].SrcRight = 106.0F;
+            regs[14].SrcBottom = 56.0F;
+            regs[14].MaxDrawWidth = 104.0F;
+            regs[14].MaxDrawHeight = 16.0F;
+            regs[14].AnchorX = 3.0F;
+            regs[14].AnchorY = 42.0F;
+            regs[14].TargetX = 10.0F;
+            regs[14].TargetY = 61.0F;
+            regs[14].Scale = 0.64F;
+            regs[14].WideSide = -1.0F;
+            wf.SetUpperHudRegions(regs.data(), 15U);
+
+            auto makeUpperBox = [&](uint32_t vtxOff, float left, float top, float right, float bottom) {
+                const float minX = 1.0F - bottom / 120.0F;
+                const float maxX = 1.0F - top / 120.0F;
+                const float minY = 1.0F - right / 200.0F;
+                const float maxY = 1.0F - left / 200.0F;
+                return makeQuadPkt(vtxOff, minX, minY, maxX, maxY,
+                                   240U, 400U, 120.0F, 200.0F, false, false, true);
+            };
+            auto expectedVp = [&](const CtrTitleProfile::UpperHudRegion& reg, float offsetY, float hudScale) {
+                const auto t = ScaleCtrHudCornerTarget(reg.TargetX, reg.TargetY + offsetY, reg.WideSide, hudScale);
+                CtrUpperScreenPlacement p{};
+                p.Moves = true;
+                p.Scale = reg.Scale * ClampCtrHudScale(hudScale);
+                p.AnchorX = reg.AnchorX;
+                p.AnchorY = reg.AnchorY;
+                p.TargetX = t.X;
+                p.TargetY = t.Y;
+                p.WideSide = reg.WideSide;
+                return CtrUpperScreenViewportFor(p, 1.0F);
+            };
+
+            // Default zero offsets at 1.0x and 1.25x.
+            for (const float scale : {1.0F, 1.25F}) {
+                wf.SetHudScale(scale);
+                std::array<float, 16> offsets{};
+                wf.SetUpperHudRegionOffsetY(offsets);
+                Require(wf.SubmitDrawPacket(makeUpperBox(kVertexOffset, 4.0F, 6.0F, 92.0F, 28.0F)),
+                        "upper offset base r0");
+                Require(wf.SubmitDrawPacket(makeUpperBox(kVertexOffset + 0x100U, 330.0F, 7.0F, 396.0F, 30.0F)),
+                        "upper offset base r1");
+                Require(wf.SubmitDrawPacket(makeUpperBox(kVertexOffset + 0x200U, 4.0F, 42.0F, 92.0F, 52.0F)),
+                        "upper offset base r14");
+                const auto baseBatch = q.TakePendingBatch();
+                Require(baseBatch.Draws.size() == 3U, "upper offset base draw count");
+                const auto expBase0 = expectedVp(regs[0], 0.0F, scale);
+                const auto expBase1 = expectedVp(regs[1], 0.0F, scale);
+                const auto expBase14 = expectedVp(regs[14], 0.0F, scale);
+                Require(baseBatch.Draws[0].State.Viewport.CornerX == expBase0.CornerX &&
+                            baseBatch.Draws[1].State.Viewport.CornerX == expBase1.CornerX &&
+                            baseBatch.Draws[2].State.Viewport.CornerX == expBase14.CornerX,
+                        "default zero UpperHudRegionOffsetY must preserve baseline placement");
+
+                // Shift UpperHudRegions[0] and [14] together by -18 px (scaled by ClampCtrHudScale(scale));
+                // UpperHudRegions[1] stays untouched.
+                constexpr float kShift0 = -18.0F;
+                offsets = {};
+                offsets[0] = kShift0;
+                offsets[14] = kShift0;
+                wf.SetUpperHudRegionOffsetY(offsets);
+                Require(wf.SubmitDrawPacket(makeUpperBox(kVertexOffset, 4.0F, 6.0F, 92.0F, 28.0F)),
+                        "upper offset shifted r0");
+                Require(wf.SubmitDrawPacket(makeUpperBox(kVertexOffset + 0x100U, 330.0F, 7.0F, 396.0F, 30.0F)),
+                        "upper offset unshifted r1");
+                Require(wf.SubmitDrawPacket(makeUpperBox(kVertexOffset + 0x200U, 4.0F, 42.0F, 92.0F, 52.0F)),
+                        "upper offset shifted r14");
+                const auto shiftedBatch = q.TakePendingBatch();
+                Require(shiftedBatch.Draws.size() == 3U, "upper offset shifted draw count");
+                const auto expShift0 = expectedVp(regs[0], kShift0, scale);
+                const auto expShift14 = expectedVp(regs[14], kShift0, scale);
+                Require(shiftedBatch.Draws[0].State.Viewport.CornerX == expShift0.CornerX &&
+                            shiftedBatch.Draws[1].State.Viewport.CornerX == expBase1.CornerX &&
+                            shiftedBatch.Draws[2].State.Viewport.CornerX == expShift14.CornerX,
+                        "UpperHudRegionOffsetY[0] & [14] must shift cleanly in lockstep without moving region 1");
+                const float actualDeltaY = static_cast<float>(baseBatch.Draws[0].State.Viewport.CornerX -
+                                                              shiftedBatch.Draws[0].State.Viewport.CornerX);
+                Require(Near(actualDeltaY, kShift0 * scale, 1.0F),
+                        "UpperHudRegionOffsetY[0] vertical shift must scale linearly with ClampCtrHudScale(hudScale)");
+
+                // Compacting UpperHudRegions[0] & [14] all the way to top safe margin (61 - 54.5 = 6.5) pins at 6.5.
+                offsets = {};
+                offsets[0] = -54.5F;
+                offsets[1] = 15.0F;
+                offsets[14] = -54.5F;
+                wf.SetUpperHudRegionOffsetY(offsets);
+                Require(wf.SubmitDrawPacket(makeUpperBox(kVertexOffset, 4.0F, 6.0F, 92.0F, 28.0F)),
+                        "upper offset top-compact r0");
+                Require(wf.SubmitDrawPacket(makeUpperBox(kVertexOffset + 0x100U, 330.0F, 7.0F, 396.0F, 30.0F)),
+                        "upper offset shifted r1");
+                Require(wf.SubmitDrawPacket(makeUpperBox(kVertexOffset + 0x200U, 4.0F, 42.0F, 92.0F, 52.0F)),
+                        "upper offset top-compact r14");
+                const auto bothBatch = q.TakePendingBatch();
+                Require(bothBatch.Draws.size() == 3U, "upper offset both draw count");
+                const auto expCompact0 = expectedVp(regs[0], -54.5F, scale);
+                const auto expShift1 = expectedVp(regs[1], 15.0F, scale);
+                const auto expCompact14 = expectedVp(regs[14], -54.5F, scale);
+                Require(bothBatch.Draws[0].State.Viewport.CornerX == expCompact0.CornerX &&
+                            bothBatch.Draws[1].State.Viewport.CornerX == expShift1.CornerX &&
+                            bothBatch.Draws[2].State.Viewport.CornerX == expCompact14.CornerX,
+                        "UpperHudRegionOffsetY must compact regions 0 & 14 to top margin and independently shift region 1");
+            }
+            // Non-finite values sanitize safely to 0.0F across all 16 slots.
+            std::array<float, 16> badOffsets{};
+            badOffsets[0] = std::numeric_limits<float>::quiet_NaN();
+            badOffsets[1] = std::numeric_limits<float>::infinity();
+            badOffsets[14] = -std::numeric_limits<float>::infinity();
+            wf.SetUpperHudRegionOffsetY(badOffsets);
+            const auto sanitized = wf.UpperHudRegionOffsetY();
+            Require(sanitized[0] == 0.0F && sanitized[1] == 0.0F && sanitized[14] == 0.0F,
+                    "SetUpperHudRegionOffsetY must sanitize NaN/Inf to 0.0F");
+        }
+
         // 3. CtrWidescreenFilter NoteFlatRows: uniform-matrix 2D translations, scales,
         //    and color fades interpolate smoothly at 60 Hz on BOTH upper and lower screens,
         //    while discrete UV rows never smudge and 3D perspective meshes stay untagged.

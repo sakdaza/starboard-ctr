@@ -250,6 +250,12 @@ struct TitleOverlayInputResult {
     // character icon pinned at the left edge, reserving space for a secondary
     // player badge alongside it.
     float CourseLivesValueOffsetX = 0.0F;
+    // Optional per-frame vertical offsets (in 3DS upper-screen pixels,
+    // default all 0) indexed by UpperHudRegions[0..15] and applied before
+    // corner HUD scaling (ClampCtrHudScale(hudScale)), allowing a title
+    // overlay to compact stacked upper HUD rows vertically when elements
+    // above them are hidden.
+    std::array<float, 16> UpperHudRegionOffsetY{};
     // Suppress lower-screen HUD extraction and RequireLowerHudPresent upper HUD
     // relocation during non-gameplay states where the lower HUD stays resident
     // (such as a Game Over screen whose own buttons overlap upper HUD bounds).

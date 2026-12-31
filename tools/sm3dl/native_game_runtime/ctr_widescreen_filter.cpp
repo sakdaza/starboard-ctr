@@ -3910,6 +3910,9 @@ CtrWidescreenFilter::UpperHudMatch CtrWidescreenFilter::MatchUpperHudRegion(
                                     topDialog, bottomDialog, nudgeX, nudgeY)) {
             return {UpperHudMatchOutcome::Drop, &r, 0.0F, 0.0F, false};
         }
+        if (ri < mUpperHudRegionOffsetY.size()) {
+            nudgeY += mUpperHudRegionOffsetY[ri].load(std::memory_order_relaxed);
+        }
         return {UpperHudMatchOutcome::Relocate, &r, nudgeX, nudgeY, false};
     }
     return {};

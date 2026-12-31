@@ -18772,6 +18772,233 @@ int main() {
             "Wave 47: SetDeko3dCutoutPrepassActive(false) must restore false");
     std::puts("sm3dl_deko3d_backend_tests: Wave 47 ScaleForce blackout gate + cutout_prepass flag: ok");
   }
+
+  // ---- Wave 53: Dynamic dirty-rect ScaleForce pacing + EarlySubmitAdaptive Bugs C/D/E ----
+  {
+    using namespace Fast::Deko3d;
+
+    // 53A: Moderate GPU ScaleForce pacing threshold tightened to 9.0 ms so
+    //      10.0-10.3 ms handheld gameplay scenes pace cleanly while < 9.0 ms
+    //      light scenes retain full throughput.
+    {
+      const auto light85 = PlanScaleForceFrameBudget(false, false, 8'500'000ULL, true);
+      const auto mod95 = PlanScaleForceFrameBudget(false, false, 9'500'000ULL, true);
+      const auto mod102 = PlanScaleForceFrameBudget(false, false, 10'200'000ULL, true);
+      Require(light85.MaxPasses == kPicaScaleForceMaxPassesHandheld &&
+                  light85.MaxPixels == kPicaScaleForceMaxPixelsHandheld &&
+                  mod95.MaxPasses == 1U && mod95.MaxPixels == kPicaScaleForceModerateMaxPixelsHandheld &&
+                  mod102.MaxPasses == 1U && mod102.MaxPixels == kPicaScaleForceModerateMaxPixelsHandheld,
+              "Wave 53A: 9.0 ms moderate threshold paces 9.5-10.2 ms handheld courses while keeping <=8.5 ms light");
+
+      // ComputeDynamicDirtyXbrzBudgetPixels accounts for Mip1+Mip2 overhead (16/21),
+      // drops to 0 on cooldown / exhausted pass budget, and stays unlimited in blackout.
+      PicaScaleForceFrameBudget b{};
+      b.BeginFrame(false, false, 10'200'000ULL);
+      const uint64_t modMip3 = ComputeDynamicDirtyXbrzBudgetPixels(b, 3U);
+      const uint64_t modMip1 = ComputeDynamicDirtyXbrzBudgetPixels(b, 1U);
+      Require(modMip1 == 64ULL * 1024ULL &&
+                  modMip3 + ComputePicaScaleForceAreaMipPixels(modMip3, 3U) <= 64ULL * 1024ULL &&
+                  modMip3 >= 48ULL * 1024ULL,
+              "Wave 53A: moderate dynamic dirty xBRZ budget reserves mip overhead inside 64 Kpx");
+      b.RecordPixels(64ULL * 1024ULL);
+      Require(ComputeDynamicDirtyXbrzBudgetPixels(b, 3U) == 0U,
+              "Wave 53A: exhausted pass budget yields 0 immediate dirty xBRZ budget");
+      b.BeginFrame(false, false, 14'800'000ULL);
+      Require(b.PausedForCooldown() && ComputeDynamicDirtyXbrzBudgetPixels(b, 3U) == 0U,
+              "Wave 53A: cooldown frame yields 0 immediate dirty xBRZ budget (linear blit + defer)");
+      b.BeginFrame(false, true, 16'000'000ULL);
+      Require(ComputeDynamicDirtyXbrzBudgetPixels(b, 3U) == ~uint64_t{0},
+              "Wave 53A: opaque blackout keeps unlimited dirty xBRZ budget");
+    }
+
+    // 53B: ProgressiveAtlasRefreshState horizontal power-of-two sub-chunking and
+    //      GPU-paced piggyback gating keep 4096x4096 dynamic bands <= budget.
+    {
+      PicaScaleForceFrameBudget paced{};
+      paced.BeginFrame(false, false, 10'200'000ULL); // MaxPasses=1, MaxPixels=64 Kpx
+      const uint64_t maxChunkPx = ComputeProgressiveBandMaxPixelsForFrame(paced, 0U, 3U);
+      Require(maxChunkPx > 0U && maxChunkPx < 64ULL * 1024ULL,
+              "Wave 53B: paced 64 Kpx budget requests horizontal sub-chunking for 4K bands");
+
+      ProgressiveAtlasRefreshState prog{};
+      const auto strip0 = prog.BeginBandedSeed(1024U, 1024U, 4U, 128U, 1U);
+      Require(strip0.StripIndex == 0U, "Wave 53B setup: banded seed begins");
+      uint64_t f = 2U;
+      while (prog.SeedPending()) {
+        ProgressiveSeedStrip st{};
+        Require(prog.AdvanceSeedStrip(f++, st), "Wave 53B setup: seed strip advances");
+      }
+      // First 4 chunks cover exact row 0 ([0..1024) x [0..8)) in 256-texel (32 Kpx) power-of-2 slices.
+      uint32_t coveredX = 0U;
+      for (uint32_t c = 0U; c < 4U; ++c) {
+        const uint64_t nextPx = prog.NextBandDstPixels(maxChunkPx);
+        Require(nextPx == 32ULL * 1024ULL && CanAdvanceProgressiveScaleForceBand(paced, 0U, nextPx),
+                "Wave 53B: 4096x32 row sub-chunks to 32 Kpx (256x8 src) power-of-two slices");
+        ProgressiveAtlasBand band{};
+        Require(prog.AdvanceBand(f++, band, false, maxChunkPx) &&
+                    band.BandIndex == 0U && band.SrcRect.X == coveredX && band.SrcRect.Y == 0U &&
+                    band.SrcRect.W == 256U && band.SrcRect.H == 8U &&
+                    band.DstRect.Area() == 32ULL * 1024ULL &&
+                    band.NeedsSeedBlit == (c == 0U),
+                "Wave 53B: each horizontal sub-chunk is contiguous, tile/subtile aligned, and <= 32 Kpx");
+        coveredX += band.SrcRect.W;
+      }
+      Require(coveredX == 1024U && prog.NextBand == 1U && prog.NextSrcX == 0U,
+              "Wave 53B: completing all horizontal chunks advances cleanly to NextBand=1, NextSrcX=0");
+
+      // GPU-paced frame with 24 Kpx dirty work + 32 Kpx chunk (56 Kpx <= 64 Kpx) fits,
+      // while 48 Kpx dirty + 32 Kpx chunk (80 Kpx > 64 Kpx) MUST NOT piggyback on paced frame.
+      Require(CanAdvanceProgressiveScaleForceBand(paced, 24ULL * 1024ULL, 32ULL * 1024ULL) &&
+                  !CanAdvanceProgressiveScaleForceBand(paced, 48ULL * 1024ULL, 32ULL * 1024ULL) &&
+                  !CanAdvanceProgressiveScaleForceBand(paced, 16ULL * 1024ULL, 128ULL * 1024ULL),
+              "Wave 53B: GPU-paced frame admits progressive chunk only within RemainingPixels (no oversized piggyback)");
+    }
+
+    // 53C: PartitionDynamicDirtyXbrzRects + MergeDeferredDirtyXbrzRects conserve exact area
+    //      across multi-rect bursts, single oversized rects, and 0-budget cooldown frames.
+    {
+      // 1) Multi-rect burst exceeding 48 Kpx cap splits cleanly without losing any texel.
+      const std::array<DirtyAtlasRect, 3> burst{{
+          {0U, 0U, 32U, 32U},   // 16 Kpx @ 4x
+          {64U, 0U, 32U, 32U},  // 16 Kpx @ 4x
+          {128U, 0U, 64U, 32U}, // 32 Kpx @ 4x -> splits into 16 Kpx immediate + 16 Kpx deferred
+      }};
+      std::vector<DirtyAtlasRect> imm, def;
+      PartitionDynamicDirtyXbrzRects(burst, 4U, 48ULL * 1024ULL, imm, def);
+      uint64_t immDst = 0U, defDst = 0U, totalSrc = 0U;
+      for (const auto& r : burst) totalSrc += r.Area();
+      for (const auto& r : imm) {
+        Require((r.X % kDirtyAtlasTileSize) == 0U && (r.Y % kDirtyAtlasTileSize) == 0U &&
+                    (r.W % kDirtyAtlasTileSize) == 0U && (r.H % kDirtyAtlasTileSize) == 0U,
+                "Wave 53C: immediate dirty rect stays 8x8 tile-aligned");
+        immDst += r.Area() * 16ULL;
+      }
+      for (const auto& r : def) {
+        Require((r.X % kDirtyAtlasTileSize) == 0U && (r.Y % kDirtyAtlasTileSize) == 0U &&
+                    (r.W % kDirtyAtlasTileSize) == 0U && (r.H % kDirtyAtlasTileSize) == 0U,
+                "Wave 53C: deferred dirty rect stays 8x8 tile-aligned");
+        defDst += r.Area() * 16ULL;
+      }
+      Require(immDst == 48ULL * 1024ULL && defDst == 16ULL * 1024ULL &&
+                  immDst + defDst == totalSrc * 16ULL,
+              "Wave 53C: multi-rect burst caps immediate xBRZ at 48 Kpx and conserves 100% area in deferred list");
+
+      // 2) Single wide strip exceeding budget splits horizontally along 8-texel tile boundaries.
+      const std::array<DirtyAtlasRect, 1> wideRow{{{0U, 16U, 1024U, 8U}}}; // 128 Kpx @ 4x
+      PartitionDynamicDirtyXbrzRects(wideRow, 4U, 48ULL * 1024ULL, imm, def);
+      Require(imm.size() == 1U && imm[0] == (DirtyAtlasRect{0U, 16U, 384U, 8U}) &&
+                  def.size() == 1U && def[0] == (DirtyAtlasRect{384U, 16U, 640U, 8U}),
+              "Wave 53C: wide single-row dirty rect slices cleanly horizontally at exact 48 Kpx");
+
+      // 3) Cooldown (0 budget) defers 100% of dirty rects (for Phase 1a linear blit + next-frame xBRZ).
+      PartitionDynamicDirtyXbrzRects(burst, 4U, 0U, imm, def);
+      Require(imm.empty() && def.size() == burst.size(),
+              "Wave 53C: 0-pixel cooldown budget defers all rects cleanly");
+
+      // 4) MergeDeferredDirtyXbrzRects coalesces overlapping/adjacent bursts within kDirtyAtlasMaxRects.
+      std::vector<DirtyAtlasRect> queue;
+      MergeDeferredDirtyXbrzRects(queue, def);
+      MergeDeferredDirtyXbrzRects(queue, def);
+      Require(queue.size() == 3U && queue.size() <= kDirtyAtlasMaxRects,
+              "Wave 53C: merging duplicate deferred rects collapses overlaps cleanly");
+    }
+
+    // 53D: EarlySubmitAdaptiveController Bugs C, D, E (exact real-hardware traces + negative tests).
+    {
+      const uint32_t kW = kEarlySubmitAdaptiveWindowFrames;
+      const uint32_t kS = kEarlySubmitAdaptiveSettleFrames;
+      auto feedN = [](EarlySubmitAdaptiveController& c, uint32_t n, uint32_t draws, uint64_t idleUs,
+                      uint64_t busyUs, uint64_t barUs, bool alignedMiss = false) {
+        EarlySubmitAdaptiveEvent last = EarlySubmitAdaptiveEvent::None;
+        for (uint32_t i = 0U; i < n; ++i) {
+          const auto ev = c.Observe({draws, idleUs * 1000ULL, busyUs * 1000ULL, barUs * 1000ULL, alignedMiss});
+          if (ev != EarlySubmitAdaptiveEvent::None) {
+            last = ev;
+          }
+        }
+        return last;
+      };
+
+      // Bug C: Warmup raise (40.80 ms) -> aligned confirm (0.50 ms) -> FallbackUnaligned (0.50 ms, 13.89 ms)
+      //        -> unaligned probe drops idle to 0.32 ms (-36%) and busy to 12.35 ms (-1.72 ms total win)
+      //        MUST confirm instead of rolling back for 300 frames!
+      {
+        EarlySubmitAdaptiveController c;
+        Require(feedN(c, kW, 175U, 40800U, 14590U, 50U, false) == EarlySubmitAdaptiveEvent::Raised,
+                "Wave 53D Bug C setup: warmup raise");
+        (void)feedN(c, kS, 175U, 500U, 14470U, 210U, false);
+        Require(feedN(c, kW, 175U, 500U, 14470U, 210U, false) == EarlySubmitAdaptiveEvent::Confirmed,
+                "Wave 53D Bug C setup: aligned 2-part confirms");
+        Require(feedN(c, kW, 175U, 500U, 13890U, 190U, true) == EarlySubmitAdaptiveEvent::FallbackUnaligned,
+                "Wave 53D Bug C setup: transitions to unaligned 2-part fallback");
+        (void)feedN(c, kS, 175U, 320U, 12350U, 130U, false);
+        Require(feedN(c, kW, 175U, 320U, 12350U, 130U, false) == EarlySubmitAdaptiveEvent::Confirmed &&
+                    c.MaxParts() == 2U && c.Rollbacks() == 0U,
+                "Wave 53D Bug C: unaligned 2-part confirming -36% idle / -1.72 ms total GPU win stays at 2 parts");
+        // Negative Bug C: if unaligned fallback worsens idle (0.50 -> 0.56 ms) with no total win, MUST roll back.
+        EarlySubmitAdaptiveController neg;
+        (void)feedN(neg, kW, 175U, 40800U, 14590U, 50U, false);
+        (void)feedN(neg, kS, 175U, 500U, 14470U, 210U, false);
+        (void)feedN(neg, kW, 175U, 500U, 14470U, 210U, false);
+        (void)feedN(neg, kW, 175U, 500U, 13890U, 190U, true);
+        (void)feedN(neg, kS, 175U, 560U, 13890U, 190U, false);
+        Require(feedN(neg, kW, 175U, 560U, 13890U, 190U, false) == EarlySubmitAdaptiveEvent::RollbackIdle,
+                "Wave 53D Bug C negative: worse idle after partial-split fallback still rolls back");
+      }
+
+      // Bug D: Warmup raise -> partial-split FallbackUnaligned (0.84 ms) -> confirm (0.37 ms)
+      //        -> steady drift to 0.69 ms (still strictly < 0.84 ms partial baseline) MUST stay Kept!
+      {
+        EarlySubmitAdaptiveController c;
+        (void)feedN(c, kW, 131U, 12210U, 10790U, 120U, false);
+        (void)feedN(c, kS, 131U, 840U, 9220U, 10U, false);
+        EarlySubmitAdaptiveEvent fb = EarlySubmitAdaptiveEvent::None;
+        for (uint32_t i = 0U; i < kW; ++i) {
+          const auto ev = c.Observe({131U, 840'000ULL, 9'220'000ULL, 10'000ULL, i < 20U});
+          if (ev != EarlySubmitAdaptiveEvent::None) fb = ev;
+        }
+        Require(fb == EarlySubmitAdaptiveEvent::FallbackUnaligned,
+                "Wave 53D Bug D setup: partial-split warmup fallback");
+        (void)feedN(c, kS, 131U, 370U, 9050U, 10U, false);
+        Require(feedN(c, kW, 131U, 370U, 9050U, 10U, false) == EarlySubmitAdaptiveEvent::Confirmed,
+                "Wave 53D Bug D setup: confirmed at 0.37 ms");
+        Require(feedN(c, kW, 131U, 690U, 9650U, 10U, false) == EarlySubmitAdaptiveEvent::Kept &&
+                    c.MaxParts() == 2U,
+                "Wave 53D Bug D: steady window staying below partial-split baseline stays Kept");
+        // Negative Bug D: climbing back up to >= 0.84 ms partial baseline MUST roll back.
+        Require(feedN(c, kW, 131U, 850U, 9650U, 10U, false) == EarlySubmitAdaptiveEvent::RollbackIdle,
+                "Wave 53D Bug D negative: idle climbing to/above partial-split baseline still rolls back");
+      }
+
+      // Bug E: Confirmed steady-state 2-part with net -0.39 ms total GPU win (idle -1.00 ms, busy +0.61 ms
+      //        jumping > 0.50 ms busy slack) MUST stay Kept instead of firing RollbackBusy; negative jumps
+      //        erasing the 0.25 ms net total GPU win MUST still trigger RollbackBusy.
+      {
+        EarlySubmitAdaptiveController c;
+        (void)feedN(c, kW, 136U, 42310U, 12580U, 30U, false);
+        (void)feedN(c, kS, 136U, 1600U, 11970U, 10U, true);
+        Require(feedN(c, kW, 136U, 1600U, 11970U, 10U, true) == EarlySubmitAdaptiveEvent::FallbackUnaligned,
+                "Wave 53D Bug E setup: unaligned fallback at 1.60 ms idle / 11.97 ms busy");
+        (void)feedN(c, kS, 136U, 650U, 11970U, 30U, false);
+        Require(feedN(c, kW, 136U, 650U, 11970U, 30U, false) == EarlySubmitAdaptiveEvent::Confirmed,
+                "Wave 53D Bug E setup: confirmed at 0.65 ms idle / 11.97 ms busy");
+        // Negative Bug E (cloned before Kept): +0.90 ms busy jump (only 0.10 ms net win < 0.25 ms floor) rolls back.
+        EarlySubmitAdaptiveController neg = c;
+        Require(feedN(neg, kW, 136U, 600U, 12870U, 50U, false) == EarlySubmitAdaptiveEvent::RollbackBusy &&
+                    neg.MaxParts() == 1U,
+                "Wave 53D Bug E negative: steady busy rise erasing net total GPU win still triggers RollbackBusy");
+        // Positive Bug E: +0.61 ms busy jump (> 0.50 ms slack) while preserving -0.39 ms net total win stays Kept.
+        Require(feedN(c, kW, 136U, 600U, 12580U, 50U, false) == EarlySubmitAdaptiveEvent::Kept &&
+                    c.MaxParts() == 2U && c.Rollbacks() == 0U,
+                "Wave 53D Bug E: steady -0.39 ms net total GPU win (idle -1.00, busy +0.61) stays Kept");
+        // Negative Bug E follow-up: subsequent +0.60 ms busy jump erasing total win (13.78 > 13.57 ms) rolls back.
+        Require(feedN(c, kW, 136U, 600U, 13180U, 50U, false) == EarlySubmitAdaptiveEvent::RollbackBusy &&
+                    c.MaxParts() == 1U,
+                "Wave 53D Bug E negative follow-up: subsequent busy jump above baseline total triggers RollbackBusy");
+      }
+    }
+    std::puts("sm3dl_deko3d_backend_tests: Wave 53 dynamic ScaleForce pacing + EarlySubmit Bugs C/D/E: ok");
+  }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;
 }
